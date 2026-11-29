@@ -1,0 +1,47 @@
+"""Entry point shared by mfx and msgflux tui."""
+
+import argparse
+import asyncio
+import sys
+from pathlib import Path
+
+from msgflux._private.cli_output import escape_human_text
+from msgflux.utils.errors import exception_message
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="mfx", description="Interact with a msgFlux Agent Service thread."
+    )
+    parser.add_argument("--thread", help="reattach to an existing thread")
+    parser.add_argument("--agent", help="configured agent ID")
+    parser.add_argument("--account-name", help="credential bundle")
+    parser.add_argument(
+        "--model", metavar="PROVIDER/MODEL", help="model for a new thread"
+    )
+    parser.add_argument("--config", type=Path, help="Agent Service configuration")
+    parser.add_argument("--mfx-config", type=Path, help="mfx configuration file")
+    parser.add_argument(
+        "--runtime-dir", type=Path, help="local service runtime directory"
+    )
+    parser.add_argument("--cwd", type=Path, help="project directory")
+    options = parser.parse_args(argv)
+
+    try:
+        from msgflux.tui.app import run  # noqa: PLC0415
+    except ModuleNotFoundError as error:
+        if error.name not in {"prompt_toolkit", "termflow"}:
+            raise
+        parser.exit(1, 'mfx requires the TUI extra. Install "msgflux[mfx]".\n')
+
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        parser.error("mfx requires an interactive terminal")
+
+    try:
+        thread_id = asyncio.run(run(options))
+    except KeyboardInterrupt:
+        raise SystemExit(130) from None
+    except Exception as error:
+        parser.exit(1, f"mfx: {escape_human_text(exception_message(error))}\n")
+    if thread_id:
+        sys.stderr.write(f"Thread: {escape_human_text(thread_id)}\n")

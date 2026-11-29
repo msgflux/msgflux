@@ -1,0 +1,136 @@
+"""Registration and context API for Python extensions running in mfx."""
+
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from importlib import metadata
+from inspect import isawaitable
+from math import isfinite
+from re import fullmatch
+from typing import Literal
+
+from msgflux.runtime.service.records import EventRecord, ServiceThread, SnapshotRecord
+from msgflux.utils.imports import load_factory
+
+
+@dataclass(frozen=True)
+class Context:
+    """Current view of the service thread available to extension callbacks."""
+
+    thread: ServiceThread
+    snapshot: SnapshotRecord | None
+    event: EventRecord | None
+    notify: Callable[[str], None]
+
+
+CommandHandler = Callable[[str, Context], str | None | Awaitable[str | None]]
+CompletionHandler = Callable[[str, Context], tuple[str, ...] | list[str]]
+WidgetRenderer = Callable[[Context, int], tuple[str, ...] | list[str]]
+ShortcutHandler = Callable[[Context], str | None | Awaitable[str | None]]
+
+
+@dataclass(frozen=True)
+class Command:
+    name: str
+    description: str
+    handler: CommandHandler
+    complete: CompletionHandler | None
+    requires_argument: bool
+
+
+@dataclass(frozen=True)
+class StatusField:
+    render: Callable[[Context], str]
+    placement: Literal["top", "bottom"]
+    interval: float | None
+
+
+class ExtensionAPI:
+    """Register commands, shortcuts and status widgets in this mfx process."""
+
+    def __init__(self):
+        self.commands: dict[str, Command] = {}
+        self.shortcuts: dict[str, ShortcutHandler] = {}
+        self.widgets: dict[str, WidgetRenderer] = {}
+        self.status_fields: dict[str, StatusField] = {}
+        self.observers: list[Callable[[Context], None]] = []
+
+    def register_command(
+        self,
+        name: str,
+        handler: CommandHandler,
+        *,
+        description: str,
+        complete: CompletionHandler | None = None,
+        requires_argument: bool = False,
+    ) -> None:
+        if not fullmatch(r"[a-z][a-z0-9-]*", name):
+            raise ValueError(f"Invalid mfx command name {name!r}")
+        self._register(
+            self.commands,
+            name,
+            Command(name, description, handler, complete, requires_argument),
+        )
+
+    def register_shortcut(self, key: str, handler: ShortcutHandler) -> None:
+        if not fullmatch(r"(?:alt|ctrl|super)-(?:shift-)?[a-z0-9]", key) or key in {
+            "ctrl-a",
+            "ctrl-c",
+            "ctrl-d",
+            "ctrl-e",
+            "ctrl-j",
+            "ctrl-q",
+            "ctrl-y",
+            "ctrl-z",
+        }:
+            raise ValueError(f"Unavailable mfx shortcut {key!r}")
+        self._register(self.shortcuts, key, handler)
+
+    def register_widget(self, name: str, render: WidgetRenderer) -> None:
+        self._register(self.widgets, name, render)
+
+    def register_status(
+        self,
+        name: str,
+        render: Callable[[Context], str],
+        *,
+        placement: Literal["top", "bottom"] = "bottom",
+        interval: float | None = None,
+    ) -> None:
+        """Add a status field with an optional refresh period in seconds."""
+        if placement not in {"top", "bottom"}:
+            raise ValueError("Status placement must be top or bottom")
+        if interval is not None and (not isfinite(interval) or interval <= 0):
+            raise ValueError("Status interval must be finite and positive")
+        self._register(
+            self.status_fields, name, StatusField(render, placement, interval)
+        )
+
+    def register_observer(self, callback: Callable[[Context], None]) -> None:
+        """Observe each service snapshot or live event for the current thread."""
+        self.observers.append(callback)
+
+    @staticmethod
+    def _register(entries, name, value):
+        if name in entries:
+            raise ValueError(f"Duplicate mfx registration {name!r}")
+        entries[name] = value
+
+
+async def load_extensions(registry, configs):
+    installed = metadata.entry_points(group="msgflux.mfx_extensions") if configs else ()
+    for name, config in configs.items():
+        try:
+            if config.factory is not None:
+                setup = load_factory(config.factory)
+            else:
+                matches = [entry for entry in installed if entry.name == name]
+                if len(matches) != 1:
+                    raise ValueError(
+                        "configure a factory or install one matching entry point"
+                    )
+                setup = matches[0].load()
+            result = setup(registry, **config.options)
+            if isawaitable(result):
+                await result
+        except Exception as error:
+            raise ValueError(f"mfx extension {name!r}: {error}") from error

@@ -77,6 +77,7 @@ doc = [
 
 [project.scripts]
 msgflux = "msgflux.cli:main"
+mfx = "msgflux.tui.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/msgflux/msgflux"
@@ -98,6 +99,11 @@ service = [
     "litestar[opentelemetry]>=2.24,<3",
     "tomlkit>=0.15.2",
     "uvicorn>=0.35,<1",
+]
+mfx = [
+    "msgflux[coding,service]",
+    "prompt-toolkit>=3.0.52,<4",
+    "termflow-md>=1.0.0,<2",
 ]
 
 [tool.ruff]

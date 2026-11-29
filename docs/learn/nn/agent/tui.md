@@ -1,0 +1,145 @@
+# mfx Terminal Interface
+
+mfx is the interactive terminal client for the msgFlux Agent Service. It uses
+the same local daemon, configuration, and threads as the
+[coding CLI](coding-cli.md). The daemon keeps running after the terminal
+disconnects.
+
+## Start A Conversation
+
+Install the terminal dependencies with the `mfx` extra.
+
+```bash
+pip install "msgflux[mfx]"
+```
+
+Use an existing Agent Service configuration, or follow the
+[coding CLI setup](coding-cli.md) to configure an agent. Start mfx from the
+project directory.
+
+```bash
+mfx
+```
+
+This opens a thread bound to the current project and displays the thread ID
+above the transcript. Run `mfx --agent explorer --account-name work` to select
+a configured agent and credential bundle. Use `--cwd PATH` to select another
+project and `--model PROVIDER/MODEL` to request a model for a new thread. The
+agent factory must support model overrides.
+
+| Key | Action |
+| --- | --- |
+| Enter | Submit a prompt or execute a slash command. |
+| / | Open the command menu. Type to filter, use the arrow keys to select, and press Enter to choose or Tab to fill the draft. |
+| Ctrl+J | Insert a new line. Shift+Enter also works in terminals that report it distinctly. |
+| Page Up / Page Down | Scroll through the transcript. |
+| Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
+
+## Reopen A Thread
+
+Use the ID printed when mfx exits, or find it in `msgflux threads ls`.
+
+```bash
+msgflux tui --thread THREAD_ID
+```
+
+`msgflux tui` is an alias for `mfx`. The reopened transcript loads the thread's
+saved messages and the service's current live state. If the event stream
+disconnects, mfx attempts to reconnect and refresh the transcript from a new
+snapshot. Missed token deltas are transient. If admission is unconfirmed,
+pressing Enter with the same draft uses the original request ID.
+
+## Slash Commands
+
+Use `/help` to list the commands available in the current terminal. Press
+Enter on a selected command like `/clear` or `/new` to run it immediately.
+When a command requires an argument, Enter fills in the command so you can
+supply that argument. Extension authors can declare a required argument with
+`register_command(..., requires_argument=True)`.
+`/status` shows the current binding, `/threads` lists saved threads, and
+`/thread THREAD_ID` attaches to one. `/new [AGENT]` opens a fresh thread,
+and `/model PROVIDER/MODEL` opens a fresh thread for the current agent with
+another model when supported. The service continues any work in the thread
+you leave. Start a prompt with `//` to send a literal leading slash.
+
+## Configure And Extend mfx
+
+mfx reads `~/.msgflux/mfx.toml`. Pass `--mfx-config PATH` to use a different
+file. The default accent is msgFlux yellow, `#ffc300`. Extension factories are
+selected by name in the terminal configuration.
+
+```toml
+accent = "#ffc300"
+
+[extensions.project]
+factory = "my_mfx_extensions:setup"
+options = { label = "Project" }
+```
+
+Put `my_mfx_extensions` in a Python package installed in the environment
+that runs mfx. This extension adds a `/project` command, a keyboard shortcut,
+and a widget above the editor.
+
+```python
+from pathlib import Path
+
+from msgflux.tui.extensions import ExtensionAPI
+
+
+def setup(mfx: ExtensionAPI, *, label: str = "Project") -> None:
+    def project_name(context):
+        return Path(context.thread.cwd).name if context.thread.cwd else "unbound"
+
+    def command(argument, context):
+        return f"{argument or label} · {project_name(context)}"
+
+    mfx.register_command(
+        "project",
+        command,
+        description="Show the current project",
+        complete=lambda prefix, context: ["Workspace", "Project"],
+    )
+    mfx.register_shortcut("alt-p", lambda context: command("", context))
+    mfx.register_widget(
+        "project", lambda context, width: [f"{label} · {project_name(context)}"]
+    )
+```
+
+The command's argument suggestions appear after `/project `. Command and
+shortcut handlers can be async. Return a string to add a transcript entry,
+or call `context.notify(text)` to update the status. Widget renderers return
+plain text rows. `register_observer(callback)` gives a synchronous callback
+the current context on each snapshot or live event. Use observers to maintain
+extension state that commands and widgets can read. A snapshot replaces the
+previous view and has `context.event is None`.
+
+To distribute an extension, publish its setup function in the
+`msgflux.mfx_extensions` entry point group. Users enable an installed entry
+point by adding its name under `[extensions]` without a `factory` field.
+The factory runs in the terminal process. Agent extensions continue to run in
+the Agent Service and can be configured independently.
+
+### Update The Status Bars
+
+Use `register_status` to add fields to either status bar. Set `interval` in
+seconds to refresh the field while the terminal is idle. Without an interval,
+the field is evaluated when the screen redraws.
+
+```python
+from itertools import cycle
+
+from msgflux.tui.extensions import ExtensionAPI
+
+
+def setup(mfx: ExtensionAPI) -> None:
+    labels = cycle(("Work", "Staging"))
+    mfx.register_status(
+        "environment", lambda context: next(labels), placement="top", interval=5
+    )
+    mfx.register_status(
+        "agent", lambda context: context.thread.agent_id, placement="bottom"
+    )
+```
+
+This rotates the upper field every five seconds and shows the current agent in
+the lower field. The render callbacks return one line of plain text.

@@ -597,3 +597,132 @@ async def create_hanging(runtime_dir):
         assert handle is not None
     with process_lock(runtime_dir / "startup.lock") as handle:
         assert handle is not None
+
+
+@pytest.mark.asyncio
+async def test_mfx_detaches_and_reattaches_in_a_terminal(daemon_workspace):
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    import pty
+
+    project, _, _, runtime_dir = daemon_workspace
+    config = project / "mfx.toml"
+    config.write_text(
+        '[extensions.test]\nfactory = "test_mfx_extension:setup"\n'
+        'options = { label = "Extension widget" }\n'
+    )
+    (project / "test_mfx_extension.py").write_text("""
+def setup(mfx, *, label):
+    mfx.register_command("mark", lambda args, ctx: "Extension command ran",
+                         description="Mark workspace")
+    mfx.register_widget("example", lambda ctx, width: [label])
+""")
+    code = """
+import sys
+from msgflux import cli
+from msgflux.runtime.service.local import connect_local_service
+from msgflux.tui import app
+
+async def connect(**options):
+    return await connect_local_service("daemon_fixture:create_service", **options)
+
+app.connect_local_service = connect
+args = ["--runtime-dir", sys.argv[1], *sys.argv[2:]]
+if "--agent" not in args:
+    from msgflux.tui.cli import main
+    main(args)
+else:
+    cli.main(["tui", *args])
+"""
+
+    async def interact(*args, expected, exercise=False):
+        master, slave = pty.openpty()
+        process = None
+        try:
+            process = subprocess.Popen(  # noqa: S603 - controlled fixture code
+                [
+                    sys.executable,
+                    "-c",
+                    code,
+                    str(runtime_dir),
+                    "--mfx-config",
+                    str(config),
+                    *args,
+                ],
+                cwd=project,
+                stdin=slave,
+                stdout=slave,
+                stderr=subprocess.PIPE,
+            )
+            os.set_blocking(master, False)
+            screen = bytearray()
+
+            def displayed(marker):
+                try:
+                    screen.extend(os.read(master, 65536))
+                except BlockingIOError:
+                    pass
+                return marker in screen or process.poll() is not None
+
+            async def expect(marker):
+                await _until(lambda: displayed(marker), timeout=20)
+                if process.poll() is not None:
+                    _, stderr = process.communicate()
+                    pytest.fail(stderr.decode())
+                assert marker in screen
+
+            await expect(expected)
+            assert b"Extension widget" in screen
+            assert b"48;2;255;195;0" in screen
+            if exercise:
+                os.write(master, b"/ma")
+                await expect(b"Mark workspace")
+                os.write(master, b"\t\r")
+                await expect(b"Extension command ran")
+                os.write(master, b"block\r")
+                await _until((runtime_dir / "model_calls").exists)
+                os.write(master, b"/thread other-mfx-ui\r")
+                await expect(b"other-mfx-ui")
+            os.write(master, b"\x11")  # Ctrl+Q
+            _, stderr = await asyncio.to_thread(process.communicate, timeout=10)
+            assert process.returncode == 0, stderr.decode()
+            displayed(b"\x1b[?1049l")
+            assert b"\x1b[?1049l" in screen
+            return stderr.decode().strip().removeprefix("Thread: ")
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait()
+            os.close(master)
+            os.close(slave)
+
+    client = await connect_local_service(FACTORY, runtime_dir=runtime_dir, cwd=project)
+    try:
+        thread_id = "mfx-source"
+        await client.open_thread("main", thread_id="other-mfx-ui")
+        assert (
+            await interact(
+                "--agent",
+                "main",
+                "--thread",
+                thread_id,
+                expected=b"Ctrl+Q detach",
+                exercise=True,
+            )
+            == "other-mfx-ui"
+        )
+        assert (await client.thread_result(thread_id)).status == "running"
+        (runtime_dir / "release").touch()
+
+        async def settled():
+            while (await client.thread_result(thread_id)).status == "running":
+                await asyncio.sleep(0.02)
+
+        await asyncio.wait_for(settled(), 5)
+        assert (
+            await interact("--thread", thread_id, expected=b"daemon response: block")
+            == thread_id
+        )
+        assert (runtime_dir / "model_calls").read_text().splitlines() == ["call"]
+    finally:
+        await client.aclose()
