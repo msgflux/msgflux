@@ -1,0 +1,404 @@
+"""Run the terminal UI while the service owns execution and conversation state."""
+
+import asyncio
+import sys
+from inspect import isawaitable
+from math import inf
+from pathlib import Path
+from uuid import uuid4
+
+from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.input import create_input
+
+from msgflux.coding.config import validate_model_path
+from msgflux.runtime.service.local import connect_local_service
+from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
+from msgflux.tui.commands import register_commands, suggestions
+from msgflux.tui.config import load_config
+from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
+from msgflux.tui.keys import PromptKeys
+from msgflux.tui.surface import Surface
+from msgflux.tui.transcript import Transcript
+from msgflux.utils.errors import exception_message
+
+_EDIT_KEYS = {
+    "left": Buffer.cursor_left,
+    "right": Buffer.cursor_right,
+    "up": Buffer.cursor_up,
+    "down": Buffer.cursor_down,
+    "backspace": Buffer.delete_before_cursor,
+    "delete": Buffer.delete,
+    "ctrl-z": Buffer.undo,
+    "ctrl-y": Buffer.redo,
+}
+
+
+class App:
+    def __init__(self, session, surface):
+        self.session = session
+        self.surface = surface
+        self.draft = Buffer(multiline=True)
+        self.transcript = Transcript()
+        self.ready = False
+        self.notice = "Connecting…"
+        self.pending = None
+        self.submission = None
+        self.closed = asyncio.Event()
+        self.dirty = True
+        self.registry = ExtensionAPI()
+        register_commands(self.registry, self)
+        self.session_changed = asyncio.Event()
+        self.current_snapshot = None
+        self.latest_event = None
+        self.matches = ()
+        self.selection = 0
+        self.dismissed = False
+        self.status_values = {}
+        self.next_status_refresh = inf
+
+    def notify(self, text):
+        self.notice = text
+        self.dirty = True
+
+    @property
+    def context(self):
+        return Context(
+            self.session.thread, self.current_snapshot, self.latest_event, self.notify
+        )
+
+    def snapshot(self, record):
+        self.current_snapshot = record
+        self.latest_event = None
+        self.transcript.snapshot(record)
+        self.ready = True
+        self.notice = ""
+        self.publish_observation()
+
+    def event(self, record):
+        self.latest_event = record
+        self.transcript.event(record)
+        self.publish_observation()
+
+    def publish_observation(self):
+        context = self.context
+        for callback in self.registry.observers:
+            try:
+                callback(context)
+            except Exception as error:
+                self.notify(exception_message(error))
+        self.dirty = True
+
+    def disconnected(self):
+        self.ready = False
+        self.notice = "Disconnected · reconnecting…"
+        self.dirty = True
+
+    def key(self, key, data):
+        self.dirty = True
+        if key in {"ctrl-q", "ctrl-c", "ctrl-d"}:
+            self.closed.set()
+        elif self.menu_key(key):
+            return
+        elif key in self.registry.shortcuts:
+            if self.submission is None:
+                self.submission = asyncio.create_task(
+                    self.run_action(self.registry.shortcuts[key], self.context)
+                )
+        elif key == "pageup":
+            self.surface.scroll += self.surface.page
+        elif key == "pagedown":
+            self.surface.scroll = max(0, self.surface.scroll - self.surface.page)
+        elif key == "enter":
+            self.send_draft()
+        else:
+            before = self.draft.text
+            self.edit(key, data)
+            if self.draft.text != before:
+                self.selection = 0
+                self.dismissed = False
+                self.update_menu()
+
+    def edit(self, key, data):
+        if key in {"home", "ctrl-a", "end", "ctrl-e"}:
+            document = self.draft.document
+            self.draft.cursor_position += (
+                document.get_start_of_line_position()
+                if key in {"home", "ctrl-a"}
+                else document.get_end_of_line_position()
+            )
+        elif key in _EDIT_KEYS:
+            if key in {"backspace", "delete"}:
+                self.draft.save_to_undo_stack()
+            _EDIT_KEYS[key](self.draft)
+        elif key in {"shift-enter", "ctrl-j", "paste"}:
+            self.insert(
+                data.replace("\r\n", "\n").replace("\r", "\n")
+                if key == "paste"
+                else "\n"
+            )
+        elif len(key) == 1 and len(data) == 1 and data.isprintable():
+            self.insert(data)
+
+    def update_menu(self):
+        self.matches = (
+            ()
+            if self.dismissed
+            else suggestions(self.draft.text, self.registry, self.context)
+        )
+        self.selection = min(self.selection, max(0, len(self.matches) - 1))
+
+    def menu_key(self, key):
+        if not self.matches:
+            return False
+        if key == "escape":
+            self.dismissed = True
+            self.update_menu()
+        elif key in {"up", "down"}:
+            self.selection = (self.selection + (1 if key == "down" else -1)) % len(
+                self.matches
+            )
+        elif key == "tab" or (key == "enter" and " " not in self.draft.text):
+            self.complete_command(execute=key == "enter")
+        else:
+            return False
+        return True
+
+    def complete_command(self, *, execute):
+        text = self.matches[self.selection][0]
+        self.draft.save_to_undo_stack()
+        self.draft.text = text
+        self.draft.cursor_position = len(text)
+        self.update_menu()
+        name = text[1:].partition(" ")[0]
+        if execute and not self.registry.commands[name].requires_argument:
+            self.send_draft()
+
+    async def run_action(self, handler, *args):
+        try:
+            result = handler(*args)
+            if isawaitable(result):
+                result = await result
+            if result:
+                self.transcript.add("service", result)
+                self.surface.scroll = 0
+        except Exception as error:
+            self.notify(exception_message(error))
+        finally:
+            self.submission = None
+            self.dirty = True
+
+    def send_draft(self):
+        text = self.draft.text
+        if self.submission is not None or not text.strip():
+            return
+        if text.startswith("/") and not text.startswith("//") and "\n" not in text:
+            name, _, argument = text[1:].partition(" ")
+            if command := self.registry.commands.get(name):
+                self.draft.reset()
+                self.update_menu()
+                self.submission = asyncio.create_task(
+                    self.run_action(command.handler, argument.strip(), self.context)
+                )
+            else:
+                self.notify(f"Unknown command /{name}. Use /help.")
+            return
+        if not self.ready:
+            return
+        if self.pending is None or self.pending[0] != text:
+            self.pending = (text, uuid4().hex)
+        self.surface.scroll = 0
+        self.submission = asyncio.create_task(self.submit(*self.pending))
+
+    def insert(self, text):
+        self.draft.save_to_undo_stack()
+        self.draft.insert_text(text)
+
+    async def submit(self, text, request_id):
+        content = text[1:] if text.startswith("//") else text
+        message = self.transcript.add("user", content)
+        self.notice = "Submitting…"
+        self.dirty = True
+        try:
+            receipt = await self.session.submit(content, request_id)
+        except AdmissionUnconfirmedError:
+            self.transcript.discard(message)
+            self.notice = (
+                f"Admission unconfirmed ({request_id}) · Enter to retry the same draft"
+            )
+        except Exception as error:
+            self.transcript.discard(message)
+            self.pending = None
+            self.notice = exception_message(error)
+        else:
+            self.pending = None
+            self.notice = receipt.error or ""
+            if self.draft.text == text:
+                self.draft.reset()
+                self.update_menu()
+        finally:
+            self.submission = None
+            self.dirty = True
+
+    async def open_thread(self, **options):
+        current = self.session
+        thread = await current.client.open_thread(**options)
+        if thread.thread_id == current.thread.thread_id:
+            return
+        self.session = TerminalSession(
+            current.client, thread, account_name=current.account_name
+        )
+        self.ready = False
+        self.pending = None
+        self.status_values.clear()
+        self.current_snapshot = self.latest_event = None
+        self.transcript = Transcript()
+        self.surface.scroll = 0
+        self.notify("Connecting…")
+        self.session_changed.set()
+
+    async def observe(self):
+        while True:
+            session = self.session
+
+            def current(callback, observed=session):
+                def receive(*args):
+                    if self.session is observed:
+                        callback(*args)
+
+                return receive
+
+            watch = asyncio.create_task(
+                session.observe(
+                    current(self.snapshot),
+                    current(self.event),
+                    current(self.disconnected),
+                )
+            )
+            changed = asyncio.create_task(self.session_changed.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    (watch, changed), return_when=asyncio.FIRST_COMPLETED
+                )
+                if watch in done and not self.session_changed.is_set():
+                    watch.result()
+            finally:
+                for task in (watch, changed):
+                    task.cancel()
+                await asyncio.gather(watch, changed, return_exceptions=True)
+            self.session_changed.clear()
+
+    def widget_rows(self, width):
+        rows = []
+        context = self.context
+        for name, render in self.registry.widgets.items():
+            try:
+                rows.extend(render(context, width))
+            except Exception as error:
+                rows.append(f"{name}: {exception_message(error)}")
+        return rows
+
+    def status_bars(self, now):
+        bars = {"top": [], "bottom": []}
+        self.next_status_refresh = inf
+        context = self.context
+        for name, field in self.registry.status_fields.items():
+            value, refresh = self.status_values.get(name, ("", now))
+            if now >= refresh:
+                try:
+                    value = field.render(context)
+                    if not isinstance(value, str):
+                        raise TypeError("status renderers must return a string")
+                except Exception as error:
+                    value = f"{name}: {exception_message(error)}"
+                if field.interval is not None:
+                    refresh = now + field.interval
+                    self.status_values[name] = value, refresh
+            if field.interval is not None:
+                self.next_status_refresh = min(self.next_status_refresh, refresh)
+            if value:
+                bars[field.placement].append(value)
+        return " · ".join(bars["top"]), " · ".join(bars["bottom"])
+
+    async def paint(self):
+        loop = asyncio.get_running_loop()
+        while not self.closed.is_set():
+            size = self.surface.dimensions()
+            now = loop.time()
+            if (
+                self.dirty
+                or size != self.surface.size
+                or now >= self.next_status_refresh
+            ):
+                status = self.notice or self.transcript.run_status
+                if not status:
+                    status = (
+                        "↑↓ select  ·  Enter choose  ·  Tab complete  ·  Esc close"
+                        if self.matches
+                        else "Enter send  ·  / commands  ·  Ctrl+J newline  ·  "
+                        "Ctrl+Q detach"
+                    )
+                self.surface.paint(
+                    self.transcript,
+                    self.draft,
+                    self.session.thread,
+                    status,
+                    size,
+                    matches=self.matches,
+                    selection=self.selection,
+                    widgets=self.widget_rows(size[0]),
+                    status_bars=self.status_bars(now),
+                )
+                self.dirty = False
+            try:
+                await asyncio.wait_for(self.closed.wait(), timeout=1 / 30)
+            except TimeoutError:
+                pass
+
+    async def run(self, source):
+        keys = PromptKeys(source=source, feed=self.key, eof=self.closed.set)
+        with self.surface.opened():
+            tasks = []
+            try:
+                keys.start()
+                tasks = [
+                    asyncio.create_task(self.paint()),
+                    asyncio.create_task(self.observe()),
+                ]
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                keys.stop()
+                if self.submission is not None:
+                    tasks.append(self.submission)
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def run(options):
+    if options.model is not None:
+        validate_model_path(options.model)
+    cwd = options.cwd.expanduser().resolve() if options.cwd else None
+    preferences = load_config(options.mfx_config)
+    client = await connect_local_service(
+        config=options.config, runtime_dir=options.runtime_dir, cwd=cwd
+    )
+    try:
+        thread = await client.open_thread(
+            options.agent,
+            thread_id=options.thread,
+            cwd=cwd if options.thread else cwd or Path.cwd(),
+            model=options.model,
+        )
+        session = TerminalSession(client, thread, account_name=options.account_name)
+        app = App(session, Surface(sys.stdout, preferences.accent))
+        await load_extensions(app.registry, preferences.extensions)
+        source = create_input()
+        try:
+            await app.run(source)
+        finally:
+            source.close()
+        return app.session.thread.thread_id
+    finally:
+        await client.aclose()

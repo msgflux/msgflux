@@ -21,7 +21,8 @@ def _prompt_parser() -> argparse.ArgumentParser:
             "'msgflux service', 'msgflux init', and 'msgflux accounts'."
         ),
         epilog=(
-            "Commands: msgflux --version; msgflux version --check; msgflux update; "
+            "Commands: msgflux tui; msgflux --version; msgflux version --check; "
+            "msgflux update; "
             "msgflux init --model PROVIDER/MODEL; "
             "msgflux accounts login PROVIDER --account-name NAME; "
             "msgflux service; msgflux service status; msgflux service stop; "
@@ -190,6 +191,11 @@ class _PromptOutput:
 
 
 def _dispatch_administration(args: list[str]) -> bool:
+    if args and args[0] == "tui":
+        from msgflux.tui.cli import main as tui_main  # noqa: PLC0415
+
+        tui_main(args[1:])
+        return True
     if args and args[0] in {"version", "update"}:
         from msgflux._private.updates import main as updates_main  # noqa: PLC0415
 
