@@ -32,15 +32,20 @@ agent factory must support model overrides.
 | Enter | Submit a prompt or execute a slash command. |
 | / | Open the command menu. Type to filter, use the arrow keys to select, and press Enter to choose or Tab to fill the draft. |
 | Ctrl+J | Insert a new line. Shift+Enter also works in terminals that report it distinctly. |
+| Ctrl+R | Open the thread picker. |
+| Ctrl+T | Collapse or expand the latest turn. |
 | Page Up / Page Down | Scroll the transcript or move a page in the thread picker. |
 | Mouse wheel | Scroll the transcript or move through the thread picker. |
 | Click on a turn header | Collapse or expand that turn. |
-| Ctrl+O | Copy the latest assistant response to the terminal clipboard. |
+| Ctrl+O | Copy the latest assistant response like `/copy`. |
 | Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
+
+The composer grows as you type, up to 20 visible lines when the terminal has
+room. Longer drafts scroll inside the composer with the cursor.
 
 ## Reopen A Thread
 
-Run `/resume` or `/threads` to open the picker. Type to filter by agent,
+Press Ctrl+R or run `/resume` or `/threads` to open the picker. Type to filter by agent,
 thread ID or workspace. Move the selection with the arrow keys, Page Up /
 Page Down or the mouse wheel. The picker shows a short preview of the
 focused thread's first saved user prompt. Press Enter to reopen the thread
@@ -85,10 +90,13 @@ shown explicitly. Successful commands with no output show `No output`.
 
 Click a turn header to collapse or expand it in terminals that send mouse
 events. The prompt and event count stay visible, and updates that arrive
-while the turn is folded appear when it is expanded. Use `/fold` as the
-keyboard alternative for the latest turn, or `/fold NUMBER` for a specific
-turn. Ctrl+O sends the latest assistant response to the clipboard using
-OSC 52, which requires clipboard support in the terminal.
+while the turn is folded appear when it is expanded. Press Ctrl+T or use
+`/fold` for the latest turn, or use `/fold NUMBER` for a specific turn.
+
+Ctrl+O and `/copy` copy the latest assistant response. mfx first tries an
+installed desktop clipboard command. In an SSH session, or if no local
+clipboard command succeeds, it sends an OSC 52 request to the terminal.
+The copy notification clears after a short delay.
 
 The transcript shows input tokens, output tokens and cache hit for each
 observed model response that reports those counters. `/usage` also shows the

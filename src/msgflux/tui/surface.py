@@ -182,7 +182,7 @@ class Surface:
         rows, (cursor_row, cursor_column) = _draft_rows(
             draft.text, draft.cursor_position, content_width - 2
         )
-        composer_height = min(len(rows), max(1, min(6, height - 5)))
+        composer_height = min(len(rows), 20, max(1, height - 4))
         start = max(0, min(cursor_row, len(rows) - composer_height))
         top = height - composer_height - 1
         decorated = top >= 4
