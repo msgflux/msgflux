@@ -1,6 +1,8 @@
 """Bounded tool previews and model-usage summaries for the transcript."""
 
 from dataclasses import dataclass
+from itertools import islice
+from json import loads
 from reprlib import Repr
 
 from msgflux.runtime.tool_results import get_tool_result_reference
@@ -34,25 +36,43 @@ def result_preview(value):
     return f"{_preview(preview)}\nStored result: {reference.result_id}"
 
 
+def format_arguments(arguments):
+    if isinstance(arguments, str) and len(arguments) <= _MAX_TEXT:
+        try:
+            arguments = loads(arguments)
+        except (ValueError, RecursionError):
+            pass
+    if isinstance(arguments, dict):
+        parts = [
+            f"{key}={_PREVIEW.repr(value)}"
+            for key, value in islice(arguments.items(), _PREVIEW.maxdict)
+        ]
+        if len(arguments) > _PREVIEW.maxdict:
+            parts.append("…")
+        arguments = ", ".join(parts)
+    return _preview(arguments) if arguments else ""
+
+
 @dataclass(eq=False)
 class ToolCard:
     name: str
     arguments: str
     status: str = "Running"
     result: str = ""
+    turn: int | None = None
     role = "tool"
 
     @property
     def title(self):
-        return f"{self.name} · {self.status}"
+        return f"{self.name}({self.arguments})"
 
     @property
     def text(self):
-        return "\n".join(filter(None, (self.arguments, self.result)))
+        return self.result
 
     @classmethod
     def from_call(cls, name, arguments):
-        return cls(name, f"Args: {_preview(arguments)}" if arguments else "")
+        return cls(name, format_arguments(arguments))
 
     def finish(self, data):
         if data.get("error") is not None:

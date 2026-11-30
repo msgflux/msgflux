@@ -33,6 +33,7 @@ agent factory must support model overrides.
 | / | Open the command menu. Type to filter, use the arrow keys to select, and press Enter to choose or Tab to fill the draft. |
 | Ctrl+J | Insert a new line. Shift+Enter also works in terminals that report it distinctly. |
 | Page Up / Page Down | Scroll through the transcript. |
+| Ctrl+O | Collapse or expand the latest turn. |
 | Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
 
 ## Reopen A Thread
@@ -64,18 +65,23 @@ you leave. Start a prompt with `//` to send a literal leading slash.
 
 ## Tool Activity And Token Usage
 
-User messages appear on a shaded background. Tool cards show arguments
-and update in place when the tool returns a result or an error. The card
-uses the tool's display name when the service provides one. Large outputs
-show a preview, and offloaded results include the stored result ID when
-reported. Reopening a thread shows the tool calls and results present in
-its conversation snapshot.
+User messages appear on a shaded background. The rest of the conversation
+flows below each prompt without speaker labels. A tool card shows a status
+dot, the tool's display name when available and its arguments in parentheses.
+The dot is yellow while running, green on success and red on error. The card
+updates in place with a result or error. Large or offloaded results show a
+preview when one is available.
 
-The upper bar shows input tokens, output tokens and the percentage of
-input tokens read from cache for the latest model call seen by mfx.
-`/usage` shows the cached token count and the reported input and output
-totals observed since attaching. Fields without a reported counter are
-omitted.
+Press Ctrl+O to collapse the latest turn, or use `/fold NUMBER` for a turn
+identified by its number in the transcript. The prompt and event count stay
+visible. Press again to expand the events, including updates that arrived
+while the turn was folded.
+
+The transcript shows input tokens, output tokens and cache hit for each
+observed model response that reports those counters. `/usage` also shows the
+latest cached token count and the input and output totals reported since
+attaching. To add the latest usage to a status bar, register a field that
+reads `context.usage` in an mfx extension.
 
 `/extensions` lists the Agent extensions enabled for new runs in the current
 thread, including extensions installed by its factory or preset. With an

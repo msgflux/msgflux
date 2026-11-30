@@ -683,6 +683,12 @@ else:
                 await _until((runtime_dir / "model_calls").exists)
                 os.write(master, b"/thread other-mfx-ui\r")
                 await expect(b"other-mfx-ui")
+            else:
+                os.write(master, b"\x0f")  # Ctrl+O
+                await expect("▸".encode())
+                screen.clear()
+                os.write(master, b"\x0f")
+                await expect(expected)
             os.write(master, b"\x11")  # Ctrl+Q
             _, stderr = await asyncio.to_thread(process.communicate, timeout=10)
             assert process.returncode == 0, stderr.decode()

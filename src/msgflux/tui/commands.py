@@ -22,7 +22,7 @@ def register_commands(registry, app):
         return latest + total
 
     def clear(_argument, _context):
-        app.transcript.messages.clear()
+        app.transcript.clear()
         app.surface.scroll = 0
 
     def quit_command(_argument, _context):
@@ -31,10 +31,13 @@ def register_commands(registry, app):
     async def extensions(_argument, context):
         return await _extensions_text(app.session.client, context.thread)
 
+    fold = _fold_command(app)
+    registry.register_shortcut("ctrl-o", lambda context: fold("", context))
     for name, handler, description in (
         ("help", help_command, "List commands"),
         ("status", status, "Show thread, model and workspace"),
         ("clear", clear, "Clear the visible transcript"),
+        ("fold", fold, "Collapse or expand a turn, optionally by number"),
         ("usage", usage, "Show tokens and cache for the latest model call"),
         ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),
@@ -43,6 +46,19 @@ def register_commands(registry, app):
         registry.register_command(
             name, handler, description=description, requires_argument=name == "thread"
         )
+
+
+def _fold_command(app):
+    def fold(argument, _context):
+        try:
+            number = int(argument) if argument else None
+        except ValueError:
+            return "Usage: /fold [TURN_NUMBER]"
+        if not app.transcript.fold(number):
+            return "No matching turn in the transcript."
+        return None
+
+    return fold
 
 
 def _usage_text(usage):

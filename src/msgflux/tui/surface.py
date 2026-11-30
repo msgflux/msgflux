@@ -37,11 +37,13 @@ from termflow.render import RenderStyle
 from termflow.render.document import render_markdown_lines
 from termflow.tui.layout import truncate
 
+from msgflux.tui.activity import ToolCard
+
 # The terminal modes below follow Pax's alternate-screen path.
 _ENTER = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>4;1m\x1b[>5u"
 _LEAVE = "\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
-_LABELS = {"user": "You", "assistant": "Assistant", "service": "Service"}
+_TOOL_DOTS = {"Done": "#6ed391", "Failed": "#ff707a", "Running": None}
 
 
 def _safe(text):
@@ -52,21 +54,34 @@ def _one_line(text):
     return _safe(text).replace("\n", " ").expandtabs()
 
 
-@lru_cache(maxsize=300)
-def _message_rows(role, text, width, accent, title=None):
-    return _render_rows(role, text, width, accent, title)
-
-
-def _render_rows(role, text, width, accent, title=None):
-    rows = (
-        render_markdown_lines(_safe(text), width, style=RenderStyle(bright=accent))
-        if role == "assistant"
-        else wrap_ansi(_safe(text).expandtabs(), width, break_words=True)
+def _assistant_rows(text, width, accent):
+    return (
+        *render_markdown_lines(_safe(text), width, style=RenderStyle(bright=accent)),
+        "",
     )
-    label = f"{fg_color(accent)}{_one_line(title or _LABELS[role])}\x1b[0m"
+
+
+@lru_cache(maxsize=300)
+def _message_rows(role, text, width, accent):
+    if role == "assistant":
+        return _assistant_rows(text, width, accent)
+    rows = wrap_ansi(_safe(text).expandtabs(), width, break_words=True)
     if role == "user":
         rows = [f"{fg_color('#eeeeee')}{row}" for row in rows]
-    return (label, *rows, "")
+    elif role in {"fold", "usage"}:
+        return tuple(f"{fg_color('#909090')}{row}" for row in rows)
+    elif role == "service":
+        return (f"{fg_color(accent)}Service\x1b[0m", *rows, "")
+    return (*rows, "")
+
+
+@lru_cache(maxsize=300)
+def _tool_rows(title, result, status, width, accent):
+    dot = _TOOL_DOTS.get(status, "#909090") or accent
+    prefix = f"{fg_color(dot)}●\x1b[0m "
+    heading = wrap_ansi(prefix + _one_line(title), width, break_words=True)
+    body = wrap_ansi(_safe(result).expandtabs(), max(1, width - 2), break_words=True)
+    return (*heading, *(f"  {line}" for line in body), "")
 
 
 def _draft_rows(text, cursor, width):
@@ -99,7 +114,7 @@ class Surface:
         self.accent_color = int(accent[1:], 16)
         self.border = 0x555555
         self.panel = 0x212121
-        self.user_panel = 0x302B22
+        self.user_panel = 0x3E3E3E
         self.paper = 0xEEEEEE
         self.previous = None
         self.cursor = None
@@ -211,20 +226,25 @@ class Surface:
 
     def history(self, region, transcript, start, height):
         history = []
-        for message in transcript.messages:
+        for message in transcript.visible_messages():
+            if isinstance(message, ToolCard):
+                lines = _tool_rows(
+                    message.title,
+                    message.text,
+                    message.status,
+                    region.width,
+                    self.accent,
+                )
+                history.extend((line, False) for line in lines)
+                continue
             highlighted = message.role == "user"
             width = max(1, region.width - 4) if highlighted else region.width
-            lines = _message_rows(
-                message.role, message.text, width, self.accent, message.title
+            lines = (
+                _assistant_rows(message.text, width, self.accent)
+                if message.role == "streaming"
+                else _message_rows(message.role, message.text, width, self.accent)
             )
             history.extend((line, highlighted and bool(line)) for line in lines)
-        for chunks in transcript.streaming.values():
-            history.extend(
-                (line, False)
-                for line in _render_rows(
-                    "assistant", "".join(chunks), region.width, self.accent
-                )
-            )
         self.scroll = min(self.scroll, max(0, len(history) - height))
         end = len(history) - self.scroll
         for y, (line, highlighted) in enumerate(

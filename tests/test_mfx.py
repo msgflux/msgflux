@@ -209,15 +209,16 @@ def test_tool_results_update_the_same_card_across_snapshot_and_live_events():
         )
     )
     assert len(transcript.messages) == 1
-    assert transcript.messages[0].title == "Read · Running"
+    assert transcript.messages[0].title == "Read(path='README.md')"
+    assert transcript.messages[0].status == "Running"
 
     transcript.event(
         EventRecord("tool.end", "", {**details, "result": "README text"}, "run", source)
     )
     assert len(transcript.messages) == 1
     card = transcript.messages[0]
-    assert card.title == "Read · Done"
-    assert "README.md" in card.text
+    assert card.title == "Read(path='README.md')"
+    assert card.status == "Done"
     assert "Result: README text" in card.text
     assert not transcript.running_tools
 
@@ -230,7 +231,7 @@ def test_tool_results_update_the_same_card_across_snapshot_and_live_events():
             source,
         )
     )
-    assert transcript.messages[-1].title == "Read · Failed"
+    assert transcript.messages[-1].status == "Failed"
     assert "Error: denied" in transcript.messages[-1].text
 
 
@@ -249,6 +250,10 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
     transcript.event(
         EventRecord("tool.end", "", {"tool_name": "read", "result": "Some output"})
     )
+    transcript.event(
+        EventRecord("tool.end", "", {"tool_name": "write", "error": "Denied"})
+    )
+    transcript.add("assistant", "Final answer")
     transcript.event(
         EventRecord(
             "model.response",
@@ -270,16 +275,23 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
         ServiceThread("thread", "main"),
         "Ready",
         (90, 20),
-        status_bars=(usage, ""),
     )
     frame = surface.previous
     rows = [frame.row_text(y) for y in range(frame.height)]
-    start = next(y for y, row in enumerate(rows) if "You" in row)
-    for y in range(start, start + 4):
+    start = next(y for y, row in enumerate(rows) if "first line" in row)
+    for y in range(start, start + 3):
         assert frame.bg[y * frame.width + 4] == surface.user_panel
-    assert frame.bg[(start + 4) * frame.width + 4] != surface.user_panel
+    assert frame.bg[(start + 3) * frame.width + 4] != surface.user_panel
+    assert all(row.strip() not in {"You", "Assistant"} for row in rows)
     assert any("Result: Some output" in row for row in rows)
-    assert "Cache 75%" in rows[1]
+    assert any("Cache 75%" in row for row in rows[2:])
+
+    def dot_color(heading):
+        y, row = next((y, row) for y, row in enumerate(rows) if heading in row)
+        return frame.fg[y * frame.width + row.index("●")]
+
+    assert dot_color("read()") == 0x6ED391
+    assert dot_color("write()") == 0xFF707A
 
 
 @pytest.mark.asyncio
@@ -311,3 +323,58 @@ async def test_extensions_command_lists_configured_agent_extensions():
         "Enabled extensions for main\nruntime_only"
     )
     assert client.inspect_agent.await_count == 1
+
+
+def test_folded_turns_keep_receiving_events_and_expand_independently():
+    transcript = Transcript()
+    first = transcript.add("user", "First prompt")
+    transcript.bind_run("first", first.turn)
+    assert transcript.fold()
+    second = transcript.add("user", "Second prompt")
+    transcript.bind_run("second", second.turn)
+
+    nested = ("agent:root", "agent:child")
+    transcript.event(
+        EventRecord("run.start", "", {"root_run_id": "first"}, "child", nested)
+    )
+    transcript.event(
+        EventRecord("tool.end", "", {"result": "First tool result"}, "child", nested)
+    )
+    transcript.event(
+        EventRecord("message.end", "", {"content": "Second answer"}, "second")
+    )
+    transcript.event(
+        EventRecord("message.delta", "", {"delta": "Still running"}, "first")
+    )
+
+    shown = [item.text for item in transcript.visible_messages()]
+    assert shown == [
+        "First prompt",
+        "▸ Turn 1 · 2 events",
+        "Second prompt",
+        "▾ Turn 2 · 1 event",
+        "Second answer",
+    ]
+
+    assert transcript.fold(first.turn)
+    assert transcript.fold(second.turn)
+    shown = [item.text for item in transcript.visible_messages()]
+    assert "Result: First tool result" in shown
+    assert "Still running" in shown
+    assert "Second answer" not in shown
+
+
+@pytest.mark.asyncio
+async def test_usage_can_be_registered_as_a_status_extension():
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+
+    app = App(TerminalSession(None, ServiceThread("thread", "main")), None)
+    event = EventRecord("model.response", "", {"usage": {"input_tokens": 9}})
+    app.event(event)
+    assert app.status_bars(0) == ("", "")
+    app.registry.register_status(
+        "usage", lambda ctx: ctx.usage.summary() if ctx.usage else "", placement="top"
+    )
+    assert app.status_bars(0) == ("In 9", "")
