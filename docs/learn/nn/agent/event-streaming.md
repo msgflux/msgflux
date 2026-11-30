@@ -220,6 +220,9 @@ The snapshot contains:
 | `active_run` | Convenience access to the most recently started active run |
 | `streaming_message` | Convenience access to that run's accumulated assistant output |
 
+An active-run entry can include `root_run_id` from its `run.start` event.
+Clients can use it to associate a nested run with its root after reconnecting.
+
 Each active-run snapshot also carries accumulated clear-text reasoning and
 reasoning summaries when the provider exposes them. This lets a reconnecting UI
 render the partial state first and then apply only the new deltas.

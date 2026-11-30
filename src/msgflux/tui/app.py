@@ -63,7 +63,11 @@ class App:
     @property
     def context(self):
         return Context(
-            self.session.thread, self.current_snapshot, self.latest_event, self.notify
+            self.session.thread,
+            self.current_snapshot,
+            self.latest_event,
+            self.notify,
+            self.transcript.usage,
         )
 
     def snapshot(self, record):
@@ -216,6 +220,7 @@ class App:
     async def submit(self, text, request_id):
         content = text[1:] if text.startswith("//") else text
         message = self.transcript.add("user", content)
+        self.transcript.pending_turn = message.turn
         self.notice = "Submitting…"
         self.dirty = True
         try:
@@ -232,10 +237,12 @@ class App:
         else:
             self.pending = None
             self.notice = receipt.error or ""
+            self.transcript.bind_run(receipt.run_id, message.turn)
             if self.draft.text == text:
                 self.draft.reset()
                 self.update_menu()
         finally:
+            self.transcript.pending_turn = None
             self.submission = None
             self.dirty = True
 
@@ -300,8 +307,6 @@ class App:
     def status_bars(self, now):
         bars = {"top": [], "bottom": []}
         self.next_status_refresh = inf
-        if self.transcript.usage is not None:
-            bars["top"].append(self.transcript.usage.summary())
         context = self.context
         for name, field in self.registry.status_fields.items():
             value, refresh = self.status_values.get(name, ("", now))

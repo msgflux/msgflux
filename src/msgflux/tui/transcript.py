@@ -3,7 +3,7 @@
 from collections import deque
 from dataclasses import dataclass
 
-from msgflux.tui.activity import ToolCard, Usage
+from msgflux.tui.activity import ToolCard, Usage, format_arguments
 
 _RUN_END = {
     "run.end": "",
@@ -17,7 +17,7 @@ _RUN_END = {
 class Message:
     role: str
     text: str
-    title: str | None = None
+    turn: int | None = None
 
 
 def _text(content):
@@ -40,23 +40,111 @@ class Transcript:
         self.running_tools = {}
         self.usage = None
         self.reported_usage = Usage(None, None, None)
+        self.turn_number = 0
+        self.turn_prompts = {}
+        self.folded = set()
+        self.run_turns = {}
+        self.pending_turn = None
 
-    def add(self, role, text):
-        message = Message(role, text)
+    def add(self, role, text, *, turn=None):
+        if role == "user":
+            self.turn_number += 1
+            turn = self.turn_number
+            oldest = turn - self.messages.maxlen
+            self.folded = {entry for entry in self.folded if entry > oldest}
+            self.run_turns = {
+                run: entry for run, entry in self.run_turns.items() if entry > oldest
+            }
+        message = Message(role, text, turn)
+        if role == "user":
+            self.turn_prompts[turn] = message
+            self.turn_prompts.pop(oldest, None)
         self.messages.append(message)
         return message
+
+    def bind_run(self, run_id, turn):
+        if run_id is not None and turn is not None:
+            self.run_turns[run_id] = turn
+
+    def fold(self, number=None):
+        turns = {
+            entry.turn for entry in self.messages if entry.turn in self.turn_prompts
+        }
+        turns.update(
+            turn
+            for run_id, _ in self.streaming
+            if (turn := self.run_turns.get(run_id)) in self.turn_prompts
+        )
+        if not turns:
+            return False
+        selected = max(turns) if number is None else number
+        if selected not in turns:
+            return False
+        self.folded.symmetric_difference_update({selected})
+        return True
+
+    def visible_messages(self):
+        streamed = [
+            Message("streaming", "".join(chunks), self.run_turns.get(run_id))
+            for (run_id, _), chunks in self.streaming.items()
+        ]
+        entries = (*self.messages, *streamed)
+        groups = {}
+        for entry in entries:
+            if entry.turn in self.turn_prompts:
+                events = groups.setdefault(entry.turn, [])
+                if entry.role != "user":
+                    events.append(entry)
+        for entry in entries:
+            turn = entry.turn
+            if turn in groups:
+                events = groups.pop(turn)
+                yield self.turn_prompts[turn]
+                if events or turn in self.folded:
+                    collapsed = turn in self.folded
+                    marker = "▸" if collapsed else "▾"
+                    count = len(events)
+                    label = "event" if count == 1 else "events"
+                    yield Message("fold", f"{marker} Turn {turn} · {count} {label}")
+                    if not collapsed:
+                        yield from events
+            elif turn not in self.turn_prompts:
+                yield entry
 
     def discard(self, message):
         if message in self.messages:
             self.messages.remove(message)
+        if message.role == "user" and self.turn_prompts.get(message.turn) is message:
+            self.turn_prompts.pop(message.turn, None)
+            self.folded.discard(message.turn)
+            if message.turn == self.turn_number:
+                bound = message.turn in self.run_turns.values()
+                if not bound:
+                    self.turn_number -= 1
+
+    def clear(self):
+        self.messages.clear()
+        self.turn_prompts.clear()
+        self.folded.clear()
 
     def snapshot(self, record):
         self.messages.clear()
+        self.turn_prompts.clear()
         self.streaming.clear()
         self.running_tools.clear()
+        self.turn_number = 0
+        self.run_turns.clear()
         calls = {}
         for message in record.messages or ():
             self.history_message(message, calls)
+        self.folded.intersection_update(range(1, self.turn_number + 1))
+        current = self.turn_number or None
+        for run in record.active_runs:
+            if len(run.get("source_path", ())) <= 1:
+                self.bind_run(run.get("run_id"), current)
+        for run in record.active_runs:
+            if root_id := run.get("root_run_id"):
+                self.bind_run(run.get("run_id"), self.run_turns.get(root_id))
         for state in record.running_tools:
             key = (
                 state.get("run_id"),
@@ -64,7 +152,9 @@ class Transcript:
                 state.get("tool_call_id") or state.get("tool_name"),
             )
             card = calls.pop(key[2], None)
-            self.running_tools[key] = self.tool_card(state, card)
+            self.running_tools[key] = self.tool_card(
+                state, card, turn=self.run_turns.get(key[0])
+            )
         for run in record.active_runs:
             source = tuple(run.get("source_path", ()))
             if len(source) <= 1 and (text := _text(run.get("streaming_message"))):
@@ -75,14 +165,16 @@ class Transcript:
 
     def history_message(self, message, calls):
         role = message.get("role")
+        turn = self.turn_number or None
         if role in {"user", "assistant"} and (text := _text(message.get("content"))):
-            self.add(role, text)
+            self.add(role, text, turn=turn)
         if role == "assistant":
             for call in message.get("tool_calls") or ():
                 function = call.get("function") or {}
                 name = function.get("name")
                 card = self.tool_card(
-                    {"tool_name": name, "arguments": function.get("arguments")}
+                    {"tool_name": name, "arguments": function.get("arguments")},
+                    turn=turn,
                 )
                 if call_id := call.get("id"):
                     calls[call_id] = card
@@ -91,16 +183,21 @@ class Transcript:
         elif role == "tool":
             card = calls.pop(message.get("tool_call_id"), None)
             if card is None:
-                card = self.tool_card({"tool_name": message.get("name")})
+                card = self.tool_card({"tool_name": message.get("name")}, turn=turn)
             card.finish({"result": message.get("content")})
 
-    def tool_card(self, data, card=None):
+    def tool_card(self, data, card=None, *, turn=None):
         name = data.get("tool_name") or data.get("name")
         display = data.get("display_name")
         if card is None:
             card = ToolCard.from_call(display or name or "Tool", data.get("arguments"))
-        elif display:
-            card.name = display
+        else:
+            if display:
+                card.name = display
+            if data.get("arguments") is not None:
+                card.arguments = format_arguments(data["arguments"])
+        if card.turn is None:
+            card.turn = turn
         if card not in self.messages:
             self.messages.append(card)
         return card
@@ -109,7 +206,9 @@ class Transcript:
         data = record.data
         identity = data.get("tool_call_id") or data.get("tool_name") or data.get("name")
         key = (record.run_id, record.source_path, identity)
-        card = self.tool_card(data, self.running_tools.get(key))
+        card = self.tool_card(
+            data, self.running_tools.get(key), turn=self.run_turns.get(record.run_id)
+        )
         if record.type == "tool.end":
             self.running_tools.pop(key, None)
             card.finish(data)
@@ -117,12 +216,22 @@ class Transcript:
             self.running_tools[key] = card
 
     def event(self, record):
+        if record.type == "run.start":
+            if len(record.source_path) <= 1:
+                self.bind_run(record.run_id, self.pending_turn)
+            else:
+                root_id = record.data.get("root_run_id") or record.data.get(
+                    "parent_run_id"
+                )
+                self.bind_run(record.run_id, self.run_turns.get(root_id))
         if record.type in {"tool.start", "tool.end"}:
             self.tool_event(record)
         elif record.type == "model.response":
             self.usage = Usage.from_data(record.data.get("usage"))
             if self.usage is not None:
                 self.reported_usage = self.reported_usage.add(self.usage)
+                if summary := self.usage.summary():
+                    self.add("usage", summary, turn=self.run_turns.get(record.run_id))
         else:
             if record.type in _RUN_END:
                 self.settle_tools(record)
@@ -142,6 +251,7 @@ class Transcript:
             return
         key = (record.run_id, record.source_path)
         kind = record.type
+        turn = self.run_turns.get(record.run_id)
         if kind == "run.start":
             self.run_status = "Running"
         elif kind == "message.delta":
@@ -150,10 +260,10 @@ class Transcript:
         elif kind == "message.end":
             chunks = self.streaming.pop(key, ())
             if text := _text(record.data.get("content")) or "".join(chunks):
-                self.add("assistant", text)
+                self.add("assistant", text, turn=turn)
         elif kind in _RUN_END:
             if text := "".join(self.streaming.pop(key, ())):
-                self.add("assistant", text)
+                self.add("assistant", text, turn=turn)
             self.run_status = _RUN_END[kind]
             if error := _text(record.data.get("error")):
-                self.add("service", error)
+                self.add("service", error, turn=turn)

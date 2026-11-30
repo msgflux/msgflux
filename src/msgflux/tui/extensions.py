@@ -9,6 +9,7 @@ from re import fullmatch
 from typing import Literal
 
 from msgflux.runtime.service.records import EventRecord, ServiceThread, SnapshotRecord
+from msgflux.tui.activity import Usage
 from msgflux.utils.imports import load_factory
 
 
@@ -20,6 +21,7 @@ class Context:
     snapshot: SnapshotRecord | None
     event: EventRecord | None
     notify: Callable[[str], None]
+    usage: Usage | None = None
 
 
 CommandHandler = Callable[[str, Context], str | None | Awaitable[str | None]]

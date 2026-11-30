@@ -26,6 +26,7 @@ class LiveRunSnapshot:
     streaming_message: Any = None
     reasoning: str | None = None
     reasoning_summary: str | None = None
+    root_run_id: str | None = None
     message_id: str | None = None
 
 
@@ -86,6 +87,7 @@ class _LiveRun:
     message_chunks: list[Any] = field(default_factory=list)
     reasoning_chunks: list[Any] = field(default_factory=list)
     reasoning_summary_chunks: list[Any] = field(default_factory=list)
+    root_run_id: str | None = None
     message_id: str | None = None
 
     @staticmethod
@@ -111,6 +113,7 @@ class _LiveRun:
             run_id=self.run_id,
             source_path=self.source_path,
             namespace=self.namespace,
+            root_run_id=self.root_run_id,
             streaming_message=self._combine(
                 self.message_chunks,
                 self.streaming_message,
@@ -424,7 +427,9 @@ class EventHub:
             run = _LiveRun(run_id=event.run_id, source_path=event.source_path)
             state.runs[run_key] = run
 
-        if event_type == "message.start" and run is not None:
+        if event_type == "run.start" and run is not None:
+            run.root_run_id = event.data.get("root_run_id")
+        elif event_type == "message.start" and run is not None:
             run.message_id = event.data.get("message_id")
             run.streaming_message = None
             run.message_chunks.clear()
