@@ -53,17 +53,19 @@ def _one_line(text):
 
 
 @lru_cache(maxsize=300)
-def _message_rows(role, text, width, accent):
-    return _render_rows(role, text, width, accent)
+def _message_rows(role, text, width, accent, title=None):
+    return _render_rows(role, text, width, accent, title)
 
 
-def _render_rows(role, text, width, accent):
+def _render_rows(role, text, width, accent, title=None):
     rows = (
         render_markdown_lines(_safe(text), width, style=RenderStyle(bright=accent))
         if role == "assistant"
         else wrap_ansi(_safe(text).expandtabs(), width, break_words=True)
     )
-    label = f"{fg_color(accent)}{_LABELS[role]}\x1b[0m"
+    label = f"{fg_color(accent)}{_one_line(title or _LABELS[role])}\x1b[0m"
+    if role == "user":
+        rows = [f"{fg_color('#eeeeee')}{row}" for row in rows]
     return (label, *rows, "")
 
 
@@ -97,6 +99,7 @@ class Surface:
         self.accent_color = int(accent[1:], 16)
         self.border = 0x555555
         self.panel = 0x212121
+        self.user_panel = 0x302B22
         self.paper = 0xEEEEEE
         self.previous = None
         self.cursor = None
@@ -209,17 +212,29 @@ class Surface:
     def history(self, region, transcript, start, height):
         history = []
         for message in transcript.messages:
-            history.extend(
-                _message_rows(message.role, message.text, region.width, self.accent)
+            highlighted = message.role == "user"
+            width = max(1, region.width - 4) if highlighted else region.width
+            lines = _message_rows(
+                message.role, message.text, width, self.accent, message.title
             )
+            history.extend((line, highlighted and bool(line)) for line in lines)
         for chunks in transcript.streaming.values():
             history.extend(
-                _render_rows("assistant", "".join(chunks), region.width, self.accent)
+                (line, False)
+                for line in _render_rows(
+                    "assistant", "".join(chunks), region.width, self.accent
+                )
             )
         self.scroll = min(self.scroll, max(0, len(history) - height))
         end = len(history) - self.scroll
-        for y, line in enumerate(history[max(0, end - height) : end], start=start):
-            region.ansi(0, y, line)
+        for y, (line, highlighted) in enumerate(
+            history[max(0, end - height) : end], start=start
+        ):
+            if highlighted:
+                region.text(0, y, " " * region.width, bg=self.user_panel)
+                region.ansi(2, y, line, bg=self.user_panel)
+            else:
+                region.ansi(0, y, line)
 
     def menu(self, region, matches, selection, start, height):
         first = max(0, selection - height + 1)

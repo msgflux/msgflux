@@ -35,6 +35,7 @@ class RunningToolSnapshot:
     tool_call_id: str | None
     tool_name: str | None
     arguments: Mapping[str, Any] = field(default_factory=dict)
+    display_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -415,6 +416,7 @@ class EventHub:
                 tool_call_id=tool_call_id,
                 tool_name=event.data.get("tool_name"),
                 arguments=dict(event.data.get("arguments") or {}),
+                display_name=event.data.get("display_name"),
             )
         elif event_type == "tool.end":
             tool_call_id = event.data.get("tool_call_id")

@@ -40,6 +40,7 @@ from msgflux.runtime.service.http.records import (
     ShutdownRequest,
     ShutdownResponse,
     SteerRequest,
+    ThreadExtensionsResponse,
     ThreadsResponse,
     WorkspacePolicyRequest,
 )
@@ -237,6 +238,11 @@ def create_service_app(  # noqa: C901
         )
         return _response(policy)
 
+    @get("/v1/threads/{thread_id:str}/extensions")
+    async def list_thread_extensions(thread_id: PathValue) -> Response:
+        extensions = await service.thread_extensions(thread_id)
+        return _response(ThreadExtensionsResponse(extensions=extensions))
+
     @get("/v1/threads/{thread_id:str}/snapshot")
     async def get_snapshot(thread_id: PathValue) -> Response:
         return _response(await service.snapshot(thread_id), encoder=encode_snapshot)
@@ -418,6 +424,7 @@ def create_service_app(  # noqa: C901
         get_workspace_policy,
         update_workspace_policy,
         get_snapshot,
+        list_thread_extensions,
         list_runs,
         run_activity,
         run_tool_calls,

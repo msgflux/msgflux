@@ -62,6 +62,26 @@ and `/model PROVIDER/MODEL` opens a fresh thread for the current agent with
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
 
+## Tool Activity And Token Usage
+
+User messages appear on a shaded background. Tool cards show arguments
+and update in place when the tool returns a result or an error. The card
+uses the tool's display name when the service provides one. Large outputs
+show a preview, and offloaded results include the stored result ID when
+reported. Reopening a thread shows the tool calls and results present in
+its conversation snapshot.
+
+The upper bar shows input tokens, output tokens and the percentage of
+input tokens read from cache for the latest model call seen by mfx.
+`/usage` shows the cached token count and the reported input and output
+totals observed since attaching. Fields without a reported counter are
+omitted.
+
+`/extensions` lists the Agent extensions enabled for new runs in the current
+thread, including extensions installed by its factory or preset. With an
+older daemon, it shows the configured names when agent inspection provides
+them. mfx's own UI extensions are configured separately.
+
 ## Configure And Extend mfx
 
 mfx reads `~/.msgflux/mfx.toml`. Pass `--mfx-config PATH` to use a different

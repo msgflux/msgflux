@@ -668,3 +668,24 @@ async def test_run_failure_message_matches_event_result_and_reopened_journal(
         assert reopened.get(thread.thread_id, "failed").receipt.error == expected
     finally:
         reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_thread_extensions_include_factory_registrations_and_live_changes():
+    from msgflux.nn.extensions import AgentExtension
+
+    agent = _agent(lambda **_kwargs: _response("answer"))
+    defaults = tuple(sorted(agent.extensions))
+    agent.register_extension("factory_only", AgentExtension("factory_only"))
+    async with _server(lambda _thread: AgentSession(agent)) as (_, url):
+        client = AgentServiceClient(url, token=TOKEN)
+        try:
+            thread = await client.open_thread("main")
+            assert (await client.inspect_agent("main")).configuration is None
+            assert await client.thread_extensions(thread.thread_id) == tuple(
+                sorted((*defaults, "factory_only"))
+            )
+            await agent.aremove_extension("factory_only")
+            assert await client.thread_extensions(thread.thread_id) == defaults
+        finally:
+            await client.aclose()

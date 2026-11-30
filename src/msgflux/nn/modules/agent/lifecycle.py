@@ -249,6 +249,10 @@ class AgentLifecycleMixin:
         )
         return owned_hook.register(target)
 
+    def _enabled_extension_names(self) -> tuple[str, ...]:
+        with self._extension_lock:
+            return tuple(sorted(self.extensions))
+
     def has_extension(self, name: str) -> bool:
         """Return whether an extension is enabled for new runs."""
         with self._extension_lock:

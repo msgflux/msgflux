@@ -1,5 +1,6 @@
 """Built-in commands registered through the same API as extensions."""
 
+from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.utils.errors import exception_message
 
 
@@ -14,6 +15,12 @@ def register_commands(registry, app):
         model = thread.model or "default model"
         return f"{thread.agent_id} · {model}\n{thread.thread_id}\n{thread.cwd or ''}"
 
+    def usage(_argument, _context):
+        latest = _usage_text(app.transcript.usage)
+        tokens = app.transcript.reported_usage.summary()
+        total = f"\nReported while attached: {tokens}" if tokens else ""
+        return latest + total
+
     def clear(_argument, _context):
         app.transcript.messages.clear()
         app.surface.scroll = 0
@@ -21,16 +28,48 @@ def register_commands(registry, app):
     def quit_command(_argument, _context):
         app.closed.set()
 
+    async def extensions(_argument, context):
+        return await _extensions_text(app.session.client, context.thread)
+
     for name, handler, description in (
         ("help", help_command, "List commands"),
         ("status", status, "Show thread, model and workspace"),
         ("clear", clear, "Clear the visible transcript"),
+        ("usage", usage, "Show tokens and cache for the latest model call"),
+        ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),
         ("quit", quit_command, "Detach from the service"),
     ):
         registry.register_command(
             name, handler, description=description, requires_argument=name == "thread"
         )
+
+
+def _usage_text(usage):
+    if usage is None:
+        return "No token usage reported for the latest observed model call."
+    summary = usage.summary()
+    if usage.cached_tokens is not None:
+        summary += f" · Cached input {usage.cached_tokens:,}"
+    return f"Latest observed model call\n{summary}"
+
+
+async def _extensions_text(client, thread):
+    try:
+        extensions = await client.thread_extensions(thread.thread_id)
+    except AgentServiceHTTPError as error:
+        if error.status_code != 404:
+            raise
+    else:
+        names = "\n".join(extensions)
+        return f"Enabled extensions for {thread.agent_id}\n{names or 'None'}"
+
+    agent = await client.inspect_agent(thread.agent_id)
+    configuration = agent.configuration
+    if configuration is None or configuration.extensions is None:
+        return f"{agent.agent_id}: extension configuration is unavailable."
+    names = "\n".join(configuration.extensions)
+    return f"Extensions configured for {agent.agent_id}\n{names or 'None'}"
 
 
 def _service_commands(app):

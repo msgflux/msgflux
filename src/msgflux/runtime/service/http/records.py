@@ -43,6 +43,7 @@ __all__ = [
     "SnapshotRecord",
     "SteerRequest",
     "ThreadSteerResult",
+    "ThreadExtensionsResponse",
     "ThreadsResponse",
     "WorkspacePolicyRequest",
 ]
@@ -106,6 +107,10 @@ class AgentsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 class ThreadsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     threads: tuple[ServiceThread, ...]
+
+
+class ThreadExtensionsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    extensions: tuple[str, ...]
 
 
 class RunsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

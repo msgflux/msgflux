@@ -300,6 +300,8 @@ class App:
     def status_bars(self, now):
         bars = {"top": [], "bottom": []}
         self.next_status_refresh = inf
+        if self.transcript.usage is not None:
+            bars["top"].append(self.transcript.usage.summary())
         context = self.context
         for name, field in self.registry.status_fields.items():
             value, refresh = self.status_values.get(name, ("", now))
