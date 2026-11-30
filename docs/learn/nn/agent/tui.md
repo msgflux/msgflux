@@ -79,7 +79,9 @@ flows below each prompt without speaker labels. A tool card shows a status
 dot, the tool's display name when available and its arguments in parentheses.
 The dot is yellow while running, green on success and red on error. The card
 updates in place with a result or error next to `└`. Large or offloaded
-results show a preview when one is available.
+results show a preview when one is available. Bash shows a short
+preview of command output and stderr, with nonzero exit codes and timeouts
+shown explicitly. Successful commands with no output show `No output`.
 
 Click a turn header to collapse or expand it in terminals that send mouse
 events. The prompt and event count stay visible, and updates that arrive

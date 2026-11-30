@@ -381,3 +381,52 @@ async def test_usage_can_be_registered_as_a_status_extension():
         "usage", lambda ctx: ctx.usage.summary() if ctx.usage else "", placement="top"
     )
     assert app.status_bars(0) == ("In 9", "")
+
+
+def test_bash_preview_keeps_output_and_signals_failures():
+    from msgflux.tui.activity import ToolCard
+
+    bash = ToolCard.from_call("Bash", {"command": "example"})
+    bash.finish(
+        {
+            "result": {
+                "results": [
+                    {"status": "exited", "stdout": "stdout text", "returncode": 0},
+                    {"status": "exited", "stderr": "stderr text", "returncode": 7},
+                    {"status": "timed_out"},
+                    {"status": "not_executed"},
+                ]
+            }
+        }
+    )
+    assert bash.status == "Failed"
+    assert bash.text == (
+        "Command 1\nstdout text\n"
+        "Command 2 · Exit 7\nstderr text\n"
+        "Command 3 · Timed out\nNo output\n"
+        "… 1 more command (1 failed)"
+    )
+
+    bash.finish({"result": '{"results":[{"status":"exited","returncode":0}]}'})
+    assert bash.status == "Done"
+    assert bash.text == "No output"
+
+
+def test_bash_preview_limits_large_output():
+    from msgflux.tui.activity import ToolCard
+
+    bash = ToolCard.from_call("Bash", {})
+    bash.finish(
+        {
+            "result": {
+                "results": [
+                    {
+                        "status": "exited",
+                        "stdout": "\n".join(f"line {i}" for i in range(1000)),
+                        "returncode": 0,
+                    }
+                ]
+            }
+        }
+    )
+    assert bash.text.splitlines() == [*(f"line {i}" for i in range(5)), "…"]
