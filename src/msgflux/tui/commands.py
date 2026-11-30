@@ -32,7 +32,15 @@ def register_commands(registry, app):
         return await _extensions_text(app.session.client, context.thread)
 
     fold = _fold_command(app)
-    registry.register_shortcut("ctrl-o", lambda context: fold("", context))
+
+    def copy_answer(context):
+        if answer := app.transcript.latest_answer():
+            app.surface.copy(answer)
+            context.notify("Sent the latest answer to the terminal clipboard.")
+        else:
+            context.notify("No answer to copy.")
+
+    registry.register_shortcut("ctrl-o", copy_answer)
     for name, handler, description in (
         ("help", help_command, "List commands"),
         ("status", status, "Show thread, model and workspace"),
@@ -41,11 +49,10 @@ def register_commands(registry, app):
         ("usage", usage, "Show tokens and cache for the latest model call"),
         ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),
-        ("quit", quit_command, "Detach from the service"),
+        ("exit", quit_command, "Detach from the service (quit)"),
+        ("quit", quit_command, "Alias for /exit"),
     ):
-        registry.register_command(
-            name, handler, description=description, requires_argument=name == "thread"
-        )
+        registry.register_command(name, handler, description=description)
 
 
 def _fold_command(app):
@@ -89,26 +96,20 @@ async def _extensions_text(client, thread):
 
 
 def _service_commands(app):
-    async def threads(_argument, _context):
-        return (
-            "\n".join(
-                f"{thread.thread_id}  {thread.agent_id}  {thread.cwd or ''}"
-                for thread in await app.session.client.threads()
-            )
-            or "No threads"
-        )
-
     async def agents(_argument, _context):
         return "\n".join(await app.session.client.agents())
 
-    async def thread(argument, _context):
+    async def resume(argument, _context):
+        available = await app.session.client.threads()
         if not argument:
-            return "Usage: /thread THREAD_ID"
-        client = app.session.client
-        available = await client.threads()
+            if not available:
+                return "No threads"
+            app.show_threads(available)
+            return None
         if not any(item.thread_id == argument for item in available):
             return f"Unknown thread {argument}"
         await app.open_thread(thread_id=argument)
+        return None
 
     async def new(argument, context):
         current = context.thread
@@ -127,8 +128,9 @@ def _service_commands(app):
         )
 
     return (
-        ("threads", threads, "List service threads"),
-        ("thread", thread, "Attach to a thread by ID"),
+        ("resume", resume, "Browse or reopen a thread"),
+        ("threads", resume, "Browse service threads"),
+        ("thread", resume, "Alias for /resume"),
         ("agents", agents, "List configured agents"),
         ("new", new, "Start a new thread, optionally with an agent"),
         ("model", model, "Show the model or start a thread with another model"),

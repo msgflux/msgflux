@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import sys
 from pathlib import Path
+from shlex import join
 
 from msgflux._private.cli_output import escape_human_text
 from msgflux.utils.errors import exception_message
@@ -13,7 +14,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="mfx", description="Interact with a msgFlux Agent Service thread."
     )
-    parser.add_argument("--thread", help="reattach to an existing thread")
+    parser.add_argument(
+        "--resume", "--thread", dest="thread", help="reattach to an existing thread"
+    )
     parser.add_argument("--agent", help="configured agent ID")
     parser.add_argument("--account-name", help="credential bundle")
     parser.add_argument(
@@ -45,3 +48,14 @@ def main(argv=None):
         parser.exit(1, f"mfx: {escape_human_text(exception_message(error))}\n")
     if thread_id:
         sys.stderr.write(f"Thread: {escape_human_text(thread_id)}\n")
+        command = ["mfx", "--resume", thread_id]
+        for flag, path in (
+            ("--config", options.config),
+            ("--runtime-dir", options.runtime_dir),
+            ("--mfx-config", options.mfx_config),
+        ):
+            if path is not None:
+                command.extend((flag, str(path.expanduser().resolve())))
+        if options.account_name:
+            command.extend(("--account-name", options.account_name))
+        sys.stderr.write(f"Resume: {escape_human_text(join(command))}\n")

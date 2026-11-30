@@ -32,16 +32,25 @@ agent factory must support model overrides.
 | Enter | Submit a prompt or execute a slash command. |
 | / | Open the command menu. Type to filter, use the arrow keys to select, and press Enter to choose or Tab to fill the draft. |
 | Ctrl+J | Insert a new line. Shift+Enter also works in terminals that report it distinctly. |
-| Page Up / Page Down | Scroll through the transcript. |
-| Ctrl+O | Collapse or expand the latest turn. |
+| Page Up / Page Down | Scroll the transcript or move a page in the thread picker. |
+| Mouse wheel | Scroll the transcript or move through the thread picker. |
+| Click on a turn header | Collapse or expand that turn. |
+| Ctrl+O | Copy the latest assistant response to the terminal clipboard. |
 | Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
 
 ## Reopen A Thread
 
-Use the ID printed when mfx exits, or find it in `msgflux threads ls`.
+Run `/resume` or `/threads` to open the picker. Type to filter by agent,
+thread ID or workspace. Move the selection with the arrow keys, Page Up /
+Page Down or the mouse wheel. The picker shows a short preview of the
+focused thread's first saved user prompt. Press Enter to reopen the thread
+or Esc to close the picker.
+
+Ctrl+C, Ctrl+Q, `/exit` and its alias `/quit` display a command you can run
+from your shell to reopen the thread.
 
 ```bash
-msgflux tui --thread THREAD_ID
+mfx --resume THREAD_ID
 ```
 
 `msgflux tui` is an alias for `mfx`. The reopened transcript loads the thread's
@@ -57,8 +66,8 @@ Enter on a selected command like `/clear` or `/new` to run it immediately.
 When a command requires an argument, Enter fills in the command so you can
 supply that argument. Extension authors can declare a required argument with
 `register_command(..., requires_argument=True)`.
-`/status` shows the current binding, `/threads` lists saved threads, and
-`/thread THREAD_ID` attaches to one. `/new [AGENT]` opens a fresh thread,
+`/status` shows the current binding. `/resume THREAD_ID` attaches directly
+to a thread, and `/thread` is an alias for `/resume`. `/new [AGENT]` opens a fresh thread,
 and `/model PROVIDER/MODEL` opens a fresh thread for the current agent with
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
@@ -69,13 +78,15 @@ User messages appear on a shaded background. The rest of the conversation
 flows below each prompt without speaker labels. A tool card shows a status
 dot, the tool's display name when available and its arguments in parentheses.
 The dot is yellow while running, green on success and red on error. The card
-updates in place with a result or error. Large or offloaded results show a
-preview when one is available.
+updates in place with a result or error next to `└`. Large or offloaded
+results show a preview when one is available.
 
-Press Ctrl+O to collapse the latest turn, or use `/fold NUMBER` for a turn
-identified by its number in the transcript. The prompt and event count stay
-visible. Press again to expand the events, including updates that arrived
-while the turn was folded.
+Click a turn header to collapse or expand it in terminals that send mouse
+events. The prompt and event count stay visible, and updates that arrive
+while the turn is folded appear when it is expanded. Use `/fold` as the
+keyboard alternative for the latest turn, or `/fold NUMBER` for a specific
+turn. Ctrl+O sends the latest assistant response to the clipboard using
+OSC 52, which requires clipboard support in the terminal.
 
 The transcript shows input tokens, output tokens and cache hit for each
 observed model response that reports those counters. `/usage` also shows the
