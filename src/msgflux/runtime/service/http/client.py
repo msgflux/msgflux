@@ -50,6 +50,7 @@ from msgflux.runtime.service.http.records import (
     ShutdownResponse,
     SnapshotRecord,
     SteerRequest,
+    ThreadExtensionsResponse,
     ThreadsResponse,
     WorkspacePolicyRequest,
 )
@@ -337,6 +338,15 @@ class AgentServiceClient:
         else:
             payload.pop("model", None)
         return await self._json("POST", "/v1/threads", ServiceThread, payload)
+
+    async def thread_extensions(self, thread_id: str) -> tuple[str, ...]:
+        """List the Agent extension names enabled for new runs on a thread."""
+        result = await self._json(
+            "GET",
+            self._thread_path(thread_id) + "/extensions",
+            ThreadExtensionsResponse,
+        )
+        return result.extensions
 
     async def snapshot(self, thread_id: str) -> SnapshotRecord:
         return await self._json(

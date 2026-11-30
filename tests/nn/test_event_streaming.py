@@ -896,6 +896,7 @@ async def test_tool_events_wrap_validated_foreground_execution():
         """Double a value."""
         return value * 2
 
+    double.display_name = "Double value"
     library = ToolLibrary(name="math", tools=[double])
 
     events = [
@@ -916,6 +917,10 @@ async def test_tool_events_wrap_validated_foreground_execution():
     ]
     assert tool_events[0].data["tool_call_id"] == "call_1"
     assert tool_events[1].data["result"] == 6
+    assert [event.data["display_name"] for event in tool_events] == [
+        "Double value",
+        "Double value",
+    ]
 
 
 @pytest.mark.asyncio

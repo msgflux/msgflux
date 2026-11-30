@@ -1054,11 +1054,16 @@ class ToolLibraryExecutionMixin:
         call_params: Mapping[str, Any],
         visible_params: Mapping[str, Any],
     ) -> dict[str, Any]:
-        return {
+        name = tool.get_module_name()
+        data = {
             "tool_call_id": call_params.get("tool_call_id"),
-            "tool_name": tool.get_module_name(),
+            "tool_name": name,
             "arguments": dict(visible_params),
         }
+        display_name = getattr(tool, "display_name", None)
+        if isinstance(display_name, str) and display_name and display_name != name:
+            data["display_name"] = display_name
+        return data
 
     def run(
         self,

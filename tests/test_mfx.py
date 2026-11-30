@@ -177,3 +177,137 @@ async def test_status_bars_refresh_while_the_terminal_is_idle():
     finally:
         app.closed.set()
         await painter
+
+
+def test_tool_results_update_the_same_card_across_snapshot_and_live_events():
+    transcript = Transcript()
+    source = ("main", "tools", "read_file")
+    details = {
+        "tool_name": "read_file",
+        "display_name": "Read",
+        "tool_call_id": "call",
+        "arguments": {"path": "README.md"},
+    }
+    transcript.snapshot(
+        SnapshotRecord(
+            "thread",
+            messages=(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call",
+                            "function": {
+                                "name": "read_file",
+                                "arguments": '{"path":"README.md"}',
+                            },
+                        },
+                    ],
+                },
+            ),
+            running_tools=({**details, "source_path": source, "run_id": "run"},),
+        )
+    )
+    assert len(transcript.messages) == 1
+    assert transcript.messages[0].title == "Read · Running"
+
+    transcript.event(
+        EventRecord("tool.end", "", {**details, "result": "README text"}, "run", source)
+    )
+    assert len(transcript.messages) == 1
+    card = transcript.messages[0]
+    assert card.title == "Read · Done"
+    assert "README.md" in card.text
+    assert "Result: README text" in card.text
+    assert not transcript.running_tools
+
+    transcript.event(
+        EventRecord(
+            "tool.end",
+            "",
+            {**details, "tool_call_id": "failure", "error": "denied"},
+            "run",
+            source,
+        )
+    )
+    assert transcript.messages[-1].title == "Read · Failed"
+    assert "Error: denied" in transcript.messages[-1].text
+
+
+def test_highlights_every_user_line_and_paints_tokens_and_tools():
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from prompt_toolkit.document import Document
+
+    from msgflux.tui.surface import Surface
+
+    surface = Surface(StringIO(), "#ffc300")
+    transcript = Transcript()
+    transcript.add("user", "first line\n\nlast line")
+    transcript.event(
+        EventRecord("tool.end", "", {"tool_name": "read", "result": "Some output"})
+    )
+    transcript.event(
+        EventRecord(
+            "model.response",
+            "",
+            {
+                "usage": {
+                    "input_tokens": 100,
+                    "output_tokens": 10,
+                    "cached_input_tokens": 75,
+                }
+            },
+        )
+    )
+    usage = transcript.usage.summary()
+    assert usage == "In 100 · Out 10 · Cache 75%"
+    surface.paint(
+        transcript,
+        Document(),
+        ServiceThread("thread", "main"),
+        "Ready",
+        (90, 20),
+        status_bars=(usage, ""),
+    )
+    frame = surface.previous
+    rows = [frame.row_text(y) for y in range(frame.height)]
+    start = next(y for y, row in enumerate(rows) if "You" in row)
+    for y in range(start, start + 4):
+        assert frame.bg[y * frame.width + 4] == surface.user_panel
+    assert frame.bg[(start + 4) * frame.width + 4] != surface.user_panel
+    assert any("Result: Some output" in row for row in rows)
+    assert "Cache 75%" in rows[1]
+
+
+@pytest.mark.asyncio
+async def test_extensions_command_lists_configured_agent_extensions():
+    from msgflux.runtime.service.http import AgentServiceHTTPError
+    from msgflux.runtime.service.records import AgentConfiguration, AgentInspection
+    from msgflux.tui.commands import register_commands
+    from msgflux.tui.extensions import Context, ExtensionAPI
+
+    from types import SimpleNamespace
+
+    client = AsyncMock()
+    client.thread_extensions.side_effect = AgentServiceHTTPError(
+        "missing", status_code=404
+    )
+    client.inspect_agent.return_value = AgentInspection(
+        "main", True, "default", AgentConfiguration(extensions=("audit", "memory"))
+    )
+    registry = ExtensionAPI()
+    register_commands(registry, SimpleNamespace(session=SimpleNamespace(client=client)))
+    context = Context(ServiceThread("thread", "main"), None, None, pytest.fail)
+    output = await registry.commands["extensions"].handler("", context)
+    assert output == "Extensions configured for main\naudit\nmemory"
+    client.inspect_agent.assert_awaited_once_with("main")
+
+    client.thread_extensions.side_effect = None
+    client.thread_extensions.return_value = ("runtime_only",)
+    assert await registry.commands["extensions"].handler("", context) == (
+        "Enabled extensions for main\nruntime_only"
+    )
+    assert client.inspect_agent.await_count == 1

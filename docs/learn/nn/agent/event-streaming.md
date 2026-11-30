@@ -320,6 +320,11 @@ them. All following events remain correlatable through `run_id` and
 | `run.paused` | Execution paused; the iterator raises the pause signal after this event |
 | `run.interrupted` | Execution was aborted, interrupted or cancelled; the iterator raises the control signal after this event |
 
+Local tool start and end events include `data.display_name` when the tool
+declares a friendly label different from `data.tool_name`. Use `tool_name` or
+`tool_call_id` for programmatic matching. A thread snapshot includes the same
+optional label for running tools.
+
 Terminal event types distinguish ordinary failures from control signals. A
 cooperative abort, task interruption or asyncio cancellation emits
 `run.interrupted`; a pause emits `run.paused`. The original exception still

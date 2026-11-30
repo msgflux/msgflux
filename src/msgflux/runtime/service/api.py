@@ -1256,6 +1256,11 @@ class AgentService:
             self._watch_attachments.discard(attachment)
             attachment.set()
 
+    async def thread_extensions(self, thread_id: str) -> tuple[str, ...]:
+        """Return the names of Agent extensions enabled for new runs on a thread."""
+        async with self._use_session(thread_id) as session:
+            return session.agent._enabled_extension_names()
+
     async def snapshot(self, thread_id: str):
         async with self.watch(thread_id) as watcher:
             return watcher.snapshot

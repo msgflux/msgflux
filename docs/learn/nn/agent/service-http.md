@@ -401,6 +401,18 @@ supported recovery claim is available. Raw
 checkpoints, invocation arguments, task results, progress metadata, and owner IDs
 are excluded.
 
+## List Enabled Agent Extensions
+
+```python
+extensions = await client.thread_extensions(thread_id)
+print(", ".join(extensions))
+```
+
+This reads extension names enabled for new runs on the selected thread. The
+service acquires the thread session and can load it if it is idle. The
+response contains names only. In-flight runs can retain the extension set they
+captured when they started.
+
 ## Poll Recent Activity
 
 ```python
@@ -1006,6 +1018,7 @@ All routes require `Authorization: Bearer <token>`.
 | GET | `/v1/agents` | Registered agent IDs |
 | GET / POST | `/v1/threads` | List bindings / open a thread |
 | GET | `/v1/threads/{thread_id}/snapshot` | Portable thread snapshot |
+| GET | `/v1/threads/{thread_id}/extensions` | Enabled Agent extension names for new runs |
 | GET | `/v1/threads/{thread_id}/runs` | Saved run metadata summaries |
 | GET | `/v1/threads/{thread_id}/result` | Status and final answer of the most recently admitted run |
 | GET | `/v1/threads/{thread_id}/runs/{run_id}/result` | Status and final answer of a specified run |
