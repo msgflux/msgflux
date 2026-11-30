@@ -1,6 +1,7 @@
 """Built-in commands registered through the same API as extensions."""
 
 from msgflux.runtime.service.http import AgentServiceHTTPError
+from msgflux.tui.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
 
 
@@ -33,19 +34,17 @@ def register_commands(registry, app):
 
     fold = _fold_command(app)
 
-    def copy_answer(context):
-        if answer := app.transcript.latest_answer():
-            app.surface.copy(answer)
-            context.notify("Sent the latest answer to the terminal clipboard.")
-        else:
-            context.notify("No answer to copy.")
+    async def copy_answer(_argument, _context):
+        await _copy_answer(app)
 
-    registry.register_shortcut("ctrl-o", copy_answer)
+    registry.register_shortcut("ctrl-o", lambda context: copy_answer("", context))
+    registry.register_shortcut("ctrl-t", lambda context: fold("", context))
     for name, handler, description in (
         ("help", help_command, "List commands"),
         ("status", status, "Show thread, model and workspace"),
         ("clear", clear, "Clear the visible transcript"),
         ("fold", fold, "Collapse or expand a turn, optionally by number"),
+        ("copy", copy_answer, "Copy the latest assistant response"),
         ("usage", usage, "Show tokens and cache for the latest model call"),
         ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),
@@ -53,6 +52,19 @@ def register_commands(registry, app):
         ("quit", quit_command, "Alias for /exit"),
     ):
         registry.register_command(name, handler, description=description)
+    resume = registry.commands["resume"].handler
+    registry.register_shortcut("ctrl-r", lambda context: resume("", context))
+
+
+async def _copy_answer(app):
+    answer = app.transcript.latest_answer()
+    if not answer:
+        app.flash("No answer to copy.")
+    elif await copy_to_system(answer):
+        app.flash("Copied the latest answer.")
+    else:
+        app.surface.copy(answer)
+        app.flash("Clipboard request sent to the terminal.")
 
 
 def _fold_command(app):

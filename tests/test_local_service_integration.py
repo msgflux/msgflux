@@ -624,7 +624,9 @@ def setup(mfx, *, label):
 import sys
 from msgflux import cli
 from msgflux.runtime.service.local import connect_local_service
-from msgflux.tui import app
+from msgflux.tui import app, clipboard
+
+clipboard._commands = lambda: ()
 
 async def connect(**options):
     return await connect_local_service("daemon_fixture:create_service", **options)
@@ -690,7 +692,7 @@ else:
                 await expect(b"other-mfx-ui")
                 screen.clear()
                 os.write(master, b"\x1b[B\r")
-                await expect(b"Ctrl+Q detach")
+                await expect(b"Ready")
                 os.write(master, b"/exit\r")
             else:
                 marker = "▾ Turn 1".encode()
@@ -704,10 +706,20 @@ else:
                 screen.clear()
                 os.write(master, click)
                 await expect(expected)
-                os.write(master, b"\x0f")  # Ctrl+O
-                await expect(b"\x1b]52;c;" + base64.b64encode(expected))
                 screen.clear()
-                os.write(master, b"/resume\r")
+                os.write(master, b"\x14")  # Ctrl+T
+                await expect("▸".encode())
+                screen.clear()
+                os.write(master, b"\x14")
+                await expect(expected)
+                os.write(master, b"\x0f")  # Ctrl+O
+                clipboard_request = b"\x1b]52;c;" + base64.b64encode(expected)
+                await expect(clipboard_request)
+                screen.clear()
+                os.write(master, b"/copy\r")
+                await expect(clipboard_request)
+                screen.clear()
+                os.write(master, b"\x12")  # Ctrl+R
                 await expect(b"Resume a thread")
                 await expect(b"block")
                 screen.clear()
@@ -740,7 +752,7 @@ else:
                 "main",
                 "--thread",
                 thread_id,
-                expected=b"Ctrl+Q detach",
+                expected=b"Ready",
                 exercise=True,
             )
             == "other-mfx-ui"

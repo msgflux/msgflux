@@ -430,3 +430,65 @@ def test_bash_preview_limits_large_output():
         }
     )
     assert bash.text.splitlines() == [*(f"line {i}" for i in range(5)), "…"]
+
+
+@pytest.mark.asyncio
+async def test_copy_status_expires_without_losing_run_status(monkeypatch):
+    from unittest.mock import AsyncMock, Mock
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+
+    native_copy = AsyncMock(return_value=True)
+    monkeypatch.setattr("msgflux.tui.commands.copy_to_system", native_copy)
+    app = App(TerminalSession(None, ServiceThread("thread", "main")), Mock())
+    app.notice = ""
+    app.transcript.run_status = "Running"
+    app.transcript.add("assistant", "Resposta")
+
+    await app.registry.commands["copy"].handler("", app.context)
+    native_copy.assert_awaited_once_with("Resposta")
+    app.surface.copy.assert_not_called()
+    assert app.status(app.flash_until - 1) == "Copied the latest answer."
+    assert app.status(app.flash_until) == "Running"
+
+
+def test_composer_grows_and_scrolls_with_the_cursor():
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from prompt_toolkit.document import Document
+
+    from msgflux.tui.surface import Surface
+
+    surface = Surface(StringIO(), "#ffc300")
+    thread = ServiceThread("thread", "main")
+    draft = "\n".join(f"draft-{index:02d}" for index in range(26))
+    surface.paint(Transcript(), Document(draft), thread, "Ready", (80, 24))
+    frame = surface.previous
+    visible = [frame.row_text(y) for y in range(frame.height)]
+    assert sum("draft-" in line for line in visible) == 20
+    assert not any("draft-05" in line for line in visible)
+    assert any("draft-06" in line for line in visible)
+    assert any("draft-25" in line for line in visible)
+
+
+@pytest.mark.asyncio
+async def test_system_clipboard_command_receives_unicode_without_using_desktop(
+    monkeypatch, tmp_path
+):
+    import sys
+
+    from msgflux.tui import clipboard
+
+    target = tmp_path / "clipboard"
+    code = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
+    candidates = (
+        ((str(tmp_path / "missing"),), "utf-8"),
+        ((sys.executable, "-c", code, str(target)), "utf-8"),
+    )
+    monkeypatch.setattr(clipboard, "_commands", lambda: candidates)
+    assert await clipboard.copy_to_system("Resposta com acentuação")
+    assert target.read_text() == "Resposta com acentuação"

@@ -45,6 +45,8 @@ class App:
         self.preview_task = None
         self.ready = False
         self.notice = "Connecting…"
+        self.flash_notice = ""
+        self.flash_until = inf
         self.pending = None
         self.submission = None
         self.closed = asyncio.Event()
@@ -63,6 +65,23 @@ class App:
     def notify(self, text):
         self.notice = text
         self.dirty = True
+
+    def flash(self, text):
+        self.flash_notice = text
+        self.flash_until = asyncio.get_running_loop().time() + 2.5
+        self.dirty = True
+
+    def status(self, now):
+        if now >= self.flash_until:
+            self.flash_notice = ""
+            self.flash_until = inf
+        if self.flash_notice:
+            return self.flash_notice
+        if self.notice or self.transcript.run_status:
+            return self.notice or self.transcript.run_status
+        if self.matches:
+            return "↑↓ select  ·  Enter choose  ·  Tab complete  ·  Esc close"
+        return "Ready" if self.ready else ""
 
     @property
     def context(self):
@@ -437,21 +456,13 @@ class App:
             if (
                 self.dirty
                 or size != self.surface.size
-                or now >= self.next_status_refresh
+                or now >= min(self.next_status_refresh, self.flash_until)
             ):
-                status = self.notice or self.transcript.run_status
-                if not status:
-                    status = (
-                        "↑↓ select  ·  Enter choose  ·  Tab complete  ·  Esc close"
-                        if self.matches
-                        else "Enter send  ·  / commands  ·  Ctrl+J newline  ·  "
-                        "Ctrl+Q detach"
-                    )
                 self.surface.paint(
                     self.transcript,
                     self.draft,
                     self.session.thread,
-                    status,
+                    self.status(now),
                     size,
                     matches=self.matches,
                     selection=self.selection,
