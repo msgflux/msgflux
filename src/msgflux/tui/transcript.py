@@ -20,7 +20,7 @@ class Message:
     turn: int | None = None
 
 
-def _text(content):
+def message_text(content):
     if isinstance(content, str):
         return content
     if isinstance(content, (list, tuple)):
@@ -61,6 +61,16 @@ class Transcript:
             self.turn_prompts.pop(oldest, None)
         self.messages.append(message)
         return message
+
+    def latest_answer(self):
+        return next(
+            (
+                entry.text
+                for entry in reversed(self.messages)
+                if entry.role == "assistant"
+            ),
+            "",
+        )
 
     def bind_run(self, run_id, turn):
         if run_id is not None and turn is not None:
@@ -105,7 +115,9 @@ class Transcript:
                     marker = "▸" if collapsed else "▾"
                     count = len(events)
                     label = "event" if count == 1 else "events"
-                    yield Message("fold", f"{marker} Turn {turn} · {count} {label}")
+                    yield Message(
+                        "fold", f"{marker} Turn {turn} · {count} {label}", turn
+                    )
                     if not collapsed:
                         yield from events
             elif turn not in self.turn_prompts:
@@ -157,7 +169,9 @@ class Transcript:
             )
         for run in record.active_runs:
             source = tuple(run.get("source_path", ()))
-            if len(source) <= 1 and (text := _text(run.get("streaming_message"))):
+            if len(source) <= 1 and (
+                text := message_text(run.get("streaming_message"))
+            ):
                 self.streaming[run.get("run_id"), source] = [text]
         for card in calls.values():
             card.status = "Recorded"
@@ -166,7 +180,9 @@ class Transcript:
     def history_message(self, message, calls):
         role = message.get("role")
         turn = self.turn_number or None
-        if role in {"user", "assistant"} and (text := _text(message.get("content"))):
+        if role in {"user", "assistant"} and (
+            text := message_text(message.get("content"))
+        ):
             self.add(role, text, turn=turn)
         if role == "assistant":
             for call in message.get("tool_calls") or ():
@@ -255,15 +271,15 @@ class Transcript:
         if kind == "run.start":
             self.run_status = "Running"
         elif kind == "message.delta":
-            if text := _text(record.data.get("delta")):
+            if text := message_text(record.data.get("delta")):
                 self.streaming.setdefault(key, []).append(text)
         elif kind == "message.end":
             chunks = self.streaming.pop(key, ())
-            if text := _text(record.data.get("content")) or "".join(chunks):
+            if text := message_text(record.data.get("content")) or "".join(chunks):
                 self.add("assistant", text, turn=turn)
         elif kind in _RUN_END:
             if text := "".join(self.streaming.pop(key, ())):
                 self.add("assistant", text, turn=turn)
             self.run_status = _RUN_END[kind]
-            if error := _text(record.data.get("error")):
+            if error := message_text(record.data.get("error")):
                 self.add("service", error, turn=turn)

@@ -672,7 +672,10 @@ async def create_hanging(runtime_dir):
 async def test_mfx_detaches_and_reattaches_in_a_terminal(daemon_workspace):
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
+    import base64
     import pty
+    import re
+    import termios
 
     project, _, _, runtime_dir = daemon_workspace
     config = project / "mfx.toml"
@@ -706,6 +709,7 @@ else:
 
     async def interact(*args, expected, exercise=False):
         master, slave = pty.openpty()
+        termios.tcsetwinsize(slave, (24, 80))
         process = None
         try:
             process = subprocess.Popen(  # noqa: S603 - controlled fixture code
@@ -750,20 +754,44 @@ else:
                 await expect(b"Extension command ran")
                 os.write(master, b"block\r")
                 await _until((runtime_dir / "model_calls").exists)
-                os.write(master, b"/thread other-mfx-ui\r")
+                os.write(master, b"/threads\r")
+                await expect(b"Resume a thread")
                 await expect(b"other-mfx-ui")
+                screen.clear()
+                os.write(master, b"\x1b[B\r")
+                await expect(b"Ctrl+Q detach")
+                os.write(master, b"/exit\r")
             else:
-                os.write(master, b"\x0f")  # Ctrl+O
+                marker = "▾ Turn 1".encode()
+                await expect(marker)
+                before = bytes(screen[: screen.index(marker)])
+                y, _ = re.findall(rb"\x1b\[(\d+);(\d+)H", before)[-1]
+                click = b"\x1b[<0;5;" + y + b"M"
+                screen.clear()
+                os.write(master, click)
                 await expect("▸".encode())
                 screen.clear()
-                os.write(master, b"\x0f")
+                os.write(master, click)
                 await expect(expected)
-            os.write(master, b"\x11")  # Ctrl+Q
+                os.write(master, b"\x0f")  # Ctrl+O
+                await expect(b"\x1b]52;c;" + base64.b64encode(expected))
+                screen.clear()
+                os.write(master, b"/resume\r")
+                await expect(b"Resume a thread")
+                await expect(b"block")
+                screen.clear()
+                os.write(master, b"\x1b")  # Escape closes the picker.
+                await expect(expected)
+                os.write(master, b"\x03")  # Ctrl+C
             _, stderr = await asyncio.to_thread(process.communicate, timeout=10)
             assert process.returncode == 0, stderr.decode()
             displayed(b"\x1b[?1049l")
             assert b"\x1b[?1049l" in screen
-            return stderr.decode().strip().removeprefix("Thread: ")
+            assert b"\x1b[?1006l" in screen
+            thread_line, resume = stderr.decode().strip().splitlines()
+            thread_id = thread_line.removeprefix("Thread: ")
+            assert resume.startswith(f"Resume: mfx --resume {thread_id} ")
+            return thread_id
         finally:
             if process is not None and process.poll() is None:
                 process.kill()
@@ -795,7 +823,7 @@ else:
 
         await asyncio.wait_for(settled(), 5)
         assert (
-            await interact("--thread", thread_id, expected=b"daemon response: block")
+            await interact("--resume", thread_id, expected=b"daemon response: block")
             == thread_id
         )
         assert (runtime_dir / "model_calls").read_text().splitlines() == ["call"]

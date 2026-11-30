@@ -30,7 +30,7 @@ from functools import lru_cache
 from shutil import get_terminal_size
 
 from prompt_toolkit.utils import get_cwidth
-from termflow.ansi import fg_color
+from termflow.ansi import fg_color, make_clipboard_copy
 from termflow.ansi.utils import wrap_ansi
 from termflow.live import DEFAULT, Rect, ScreenBuffer, render_diff
 from termflow.render import RenderStyle
@@ -40,8 +40,13 @@ from termflow.tui.layout import truncate
 from msgflux.tui.activity import ToolCard
 
 # The terminal modes below follow Pax's alternate-screen path.
-_ENTER = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>4;1m\x1b[>5u"
-_LEAVE = "\x1b[<u\x1b[>4;0m\x1b[?2004l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+_ENTER = (
+    "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>4;1m\x1b[>5u\x1b[?1000h\x1b[?1006h"
+)
+_LEAVE = (
+    "\x1b[?1006l\x1b[?1000l\x1b[<u\x1b[>4;0m\x1b[?2004l"
+    "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+)
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _TOOL_DOTS = {"Done": "#6ed391", "Failed": "#ff707a", "Running": None}
 
@@ -80,8 +85,13 @@ def _tool_rows(title, result, status, width, accent):
     dot = _TOOL_DOTS.get(status, "#909090") or accent
     prefix = f"{fg_color(dot)}●\x1b[0m "
     heading = wrap_ansi(prefix + _one_line(title), width, break_words=True)
-    body = wrap_ansi(_safe(result).expandtabs(), max(1, width - 2), break_words=True)
-    return (*heading, *(f"  {line}" for line in body), "")
+    body = (
+        wrap_ansi(_safe(result).expandtabs(), max(1, width - 4), break_words=True)
+        if result
+        else []
+    )
+    output = (f"  └ {body[0]}", *(f"    {line}" for line in body[1:])) if body else ()
+    return (*heading, *output, "")
 
 
 def _draft_rows(text, cursor, width):
@@ -121,6 +131,9 @@ class Surface:
         self.size = None
         self.scroll = 0
         self.page = 1
+        self.fold_rows = {}
+        self.fold_anchor = None
+        self.picker_rows = {}
 
     @contextmanager
     def opened(self):
@@ -149,8 +162,11 @@ class Surface:
         selection=0,
         widgets=(),
         status_bars=("", ""),
+        picker=None,
     ):
         self.size = size
+        self.fold_rows.clear()
+        self.picker_rows.clear()
         width, height = size
         if width < 4 or height < 3:
             self.previous = self.cursor = None
@@ -159,6 +175,10 @@ class Surface:
         margin = min(4, max(0, (width - 48) // 12))
         content_width = width - 2 * margin
         region = frame.region(Rect(margin, 0, content_width, height))
+        if picker is not None:
+            self.draw_picker(region, picker)
+            self.present(frame, None)
+            return
         rows, (cursor_row, cursor_column) = _draft_rows(
             draft.text, draft.cursor_position, content_width - 2
         )
@@ -177,7 +197,7 @@ class Surface:
 
         upper_status, lower_status = status_bars
         self.header(region, thread, decorated, upper_status)
-        self.history(region, transcript, header_rows, visible)
+        self.history(region, transcript, header_rows, visible, margin)
         below = header_rows + visible
         for row, line in enumerate(widgets[:widget_height], start=below):
             region.text(0, row, _one_line(line), fg=self.accent_color)
@@ -196,10 +216,56 @@ class Surface:
             top + cursor_row - start + 1,
             margin + min(content_width, cursor_column + 3),
         )
+        self.present(frame, cursor)
+
+    def present(self, frame, cursor):
         diff = render_diff(self.previous, frame)
         if diff or cursor != self.cursor:
-            self._write(f"\x1b[?25l{diff}\x1b[{cursor[0]};{cursor[1]}H\x1b[?25h")
+            caret = "" if cursor is None else f"\x1b[{cursor[0]};{cursor[1]}H\x1b[?25h"
+            self._write(f"\x1b[?25l{diff}{caret}")
         self.previous, self.cursor = frame, cursor
+
+    def copy(self, text):
+        self._write(make_clipboard_copy(text))
+
+    def draw_picker(self, region, picker):
+        compact = region.height < 7
+        start = 1 if compact else 2
+        end = region.height - (1 if compact else 3)
+        self.page = max(1, end - start)
+        region.text(0, 0, " Resume a thread ", fg=0x181818, bg=self.accent_color)
+        if not compact:
+            region.text(0, 1, _one_line(f"Filter: {picker.query}"))
+        matches = picker.matches
+        first = max(0, picker.index - self.page + 1)
+        for index, thread in enumerate(matches[first : first + self.page], start=first):
+            y = start + index - first
+            self.picker_rows[y] = index
+            label = f" {thread.agent_id} · {thread.thread_id}"
+            if thread.cwd:
+                label += f" · {thread.cwd}"
+            selected = index == picker.index
+            fg = 0x181818 if selected else DEFAULT
+            bg = self.accent_color if selected else DEFAULT
+            region.text(0, y, " " * region.width, bg=bg)
+            region.text(0, y, truncate(_one_line(label), region.width), fg=fg, bg=bg)
+        self.picker_preview(region, picker, end, compact)
+
+    def picker_preview(self, region, picker, y, compact):
+        thread = picker.selected
+        if thread is None:
+            region.text(0, y, "No matching threads")
+            return
+        preview = picker.previews.get(thread.thread_id, "Loading preview…")
+        preview = (
+            "Preview unavailable" if preview is None else preview or "No prompt yet"
+        )
+        region.text(0, y, truncate(_one_line(preview), region.width))
+        if not compact:
+            region.text(0, y + 1, truncate(_one_line(thread.cwd or ""), region.width))
+            region.text(
+                0, y + 2, "↑↓ select · Enter resume · Esc close · Type to filter"
+            )
 
     def header(self, region, thread, decorated, status):
         region.text(0, 0, " mfx ", fg=0x181818, bg=self.accent_color)
@@ -224,7 +290,7 @@ class Surface:
         text = truncate(_one_line(text), width) if width else ""
         region.text(left, y, text, fg=fg)
 
-    def history(self, region, transcript, start, height):
+    def history(self, region, transcript, start, height, margin):
         history = []
         for message in transcript.visible_messages():
             if isinstance(message, ToolCard):
@@ -235,7 +301,7 @@ class Surface:
                     region.width,
                     self.accent,
                 )
-                history.extend((line, False) for line in lines)
+                history.extend((line, False, None) for line in lines)
                 continue
             highlighted = message.role == "user"
             width = max(1, region.width - 4) if highlighted else region.width
@@ -244,17 +310,38 @@ class Surface:
                 if message.role == "streaming"
                 else _message_rows(message.role, message.text, width, self.accent)
             )
-            history.extend((line, highlighted and bool(line)) for line in lines)
+            turn = message.turn if message.role == "fold" else None
+            history.extend((line, highlighted and bool(line), turn) for line in lines)
+        self.anchor_fold(history, start, height)
         self.scroll = min(self.scroll, max(0, len(history) - height))
         end = len(history) - self.scroll
-        for y, (line, highlighted) in enumerate(
+        for y, (line, highlighted, turn) in enumerate(
             history[max(0, end - height) : end], start=start
         ):
+            if turn is not None:
+                self.fold_rows[y] = (margin, margin + region.width, turn)
             if highlighted:
                 region.text(0, y, " " * region.width, bg=self.user_panel)
                 region.ansi(2, y, line, bg=self.user_panel)
             else:
                 region.ansi(0, y, line)
+
+    def anchor_fold(self, history, start, height):
+        if self.fold_anchor is None:
+            return
+        turn, y = self.fold_anchor
+        self.fold_anchor = None
+        for index, (_, _, candidate) in enumerate(history):
+            if candidate == turn:
+                self.scroll = max(0, len(history) - height - index + y - start)
+                break
+
+    def turn_at(self, x, y):
+        if hit := self.fold_rows.get(y):
+            left, right, turn = hit
+            if left <= x < right:
+                return turn
+        return None
 
     def menu(self, region, matches, selection, start, height):
         first = max(0, selection - height + 1)

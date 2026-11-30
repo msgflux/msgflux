@@ -135,11 +135,14 @@ async def test_enter_executes_selected_commands_with_optional_or_no_arguments():
     await app.submission
     assert app.session.thread.thread_id == "new-thread"
 
-    for key in "/thread":
+    client.threads.return_value = (app.session.thread,)
+    for key in "/resume":
         app.key(key, key)
     app.key("enter", "")
-    assert app.draft.text == "/thread "
-    assert app.submission is None
+    await app.submission
+    assert app.picker.selected.thread_id == "new-thread"
+    app.key("escape", "")
+    assert app.picker is None
 
 
 @pytest.mark.asyncio
@@ -219,7 +222,7 @@ def test_tool_results_update_the_same_card_across_snapshot_and_live_events():
     card = transcript.messages[0]
     assert card.title == "Read(path='README.md')"
     assert card.status == "Done"
-    assert "Result: README text" in card.text
+    assert card.text == "README text"
     assert not transcript.running_tools
 
     transcript.event(
@@ -283,7 +286,7 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
         assert frame.bg[y * frame.width + 4] == surface.user_panel
     assert frame.bg[(start + 3) * frame.width + 4] != surface.user_panel
     assert all(row.strip() not in {"You", "Assistant"} for row in rows)
-    assert any("Result: Some output" in row for row in rows)
+    assert any("└ Some output" in row for row in rows)
     assert any("Cache 75%" in row for row in rows[2:])
 
     def dot_color(heading):
@@ -359,7 +362,7 @@ def test_folded_turns_keep_receiving_events_and_expand_independently():
     assert transcript.fold(first.turn)
     assert transcript.fold(second.turn)
     shown = [item.text for item in transcript.visible_messages()]
-    assert "Result: First tool result" in shown
+    assert "First tool result" in shown
     assert "Still running" in shown
     assert "Second answer" not in shown
 

@@ -5,6 +5,7 @@ import sys
 from inspect import isawaitable
 from math import inf
 from pathlib import Path
+from re import fullmatch
 from uuid import uuid4
 
 from prompt_toolkit.buffer import Buffer
@@ -18,6 +19,7 @@ from msgflux.tui.config import load_config
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
 from msgflux.tui.keys import PromptKeys
 from msgflux.tui.surface import Surface
+from msgflux.tui.thread_picker import ThreadPicker
 from msgflux.tui.transcript import Transcript
 from msgflux.utils.errors import exception_message
 
@@ -39,6 +41,8 @@ class App:
         self.surface = surface
         self.draft = Buffer(multiline=True)
         self.transcript = Transcript()
+        self.picker = None
+        self.preview_task = None
         self.ready = False
         self.notice = "Connecting…"
         self.pending = None
@@ -97,13 +101,112 @@ class App:
         self.notice = "Disconnected · reconnecting…"
         self.dirty = True
 
+    def show_threads(self, threads):
+        self.picker = ThreadPicker(threads, self.session.thread.thread_id)
+        self.refresh_preview()
+
+    def refresh_preview(self):
+        if self.preview_task is not None:
+            self.preview_task.cancel()
+            self.preview_task = None
+        picker = self.picker
+        if picker is None or (thread := picker.selected) is None:
+            return
+        if thread.thread_id in picker.previews:
+            return
+        snapshot = self.current_snapshot
+        if snapshot is not None and snapshot.thread_id == thread.thread_id:
+            picker.preview(snapshot)
+            if picker.previews[thread.thread_id]:
+                return
+            # The original snapshot can precede the first prompt of this session.
+            picker.previews.pop(thread.thread_id)
+        self.preview_task = asyncio.create_task(
+            self.load_preview(picker, thread, self.session.client)
+        )
+
+    async def load_preview(self, picker, thread, client):
+        # Let repeated navigation settle before asking the daemon for a snapshot.
+        await asyncio.sleep(0.12)
+        try:
+            snapshot = await client.snapshot(thread.thread_id)
+            picker.preview(snapshot)
+        except Exception:
+            picker.previews[thread.thread_id] = None
+        if self.picker is picker:
+            self.dirty = True
+
+    def close_picker(self):
+        self.picker = None
+        self.refresh_preview()
+
+    def resume_selection(self):
+        if self.submission is None and (thread := self.picker.selected):
+            self.close_picker()
+            self.submission = asyncio.create_task(
+                self.run_action(self.open_thread, thread_id=thread.thread_id)
+            )
+
+    def picker_key(self, key, data):
+        picker = self.picker
+        if key == "escape":
+            self.close_picker()
+        elif key == "enter":
+            self.resume_selection()
+        elif key in {"up", "down", "pageup", "pagedown"}:
+            amount = self.surface.page if key.startswith("page") else 1
+            picker.move(-amount if key.endswith("up") else amount)
+            self.refresh_preview()
+        elif key == "backspace":
+            picker.filter(picker.query[:-1])
+            self.refresh_preview()
+        elif key == "paste" or (len(key) == len(data) == 1 and data.isprintable()):
+            picker.filter(
+                picker.query + (" ".join(data.split()) if key == "paste" else data)
+            )
+            self.refresh_preview()
+
+    def mouse_key(self, data):
+        if not (
+            match := fullmatch(r"\x1b\[<(0|64|65);([0-9]{1,6});([0-9]{1,6})M", data)
+        ):
+            return
+        button, x, y = map(int, match.groups())
+        if button in {64, 65}:
+            if self.picker is not None:
+                self.picker_key("up" if button == 64 else "down", "")
+            else:
+                delta = 3 if button == 64 else -3
+                self.surface.scroll = max(0, self.surface.scroll + delta)
+            return
+        self.click(x - 1, y - 1)
+
+    def click(self, x, y):
+        if self.picker is not None:
+            index = self.surface.picker_rows.get(y)
+            if index is not None and index < len(self.picker.matches):
+                if index == self.picker.index:
+                    self.resume_selection()
+                else:
+                    self.picker.index = index
+                    self.refresh_preview()
+        elif (turn := self.surface.turn_at(x, y)) is not None:
+            if self.transcript.fold(turn):
+                self.surface.fold_anchor = (turn, y)
+
     def key(self, key, data):
         self.dirty = True
         if key in {"ctrl-q", "ctrl-c", "ctrl-d"}:
             self.closed.set()
-        elif self.menu_key(key):
-            return
-        elif key in self.registry.shortcuts:
+        elif key == "mouse":
+            self.mouse_key(data)
+        elif self.picker is not None:
+            self.picker_key(key, data)
+        elif not self.menu_key(key):
+            self.composer_key(key, data)
+
+    def composer_key(self, key, data):
+        if key in self.registry.shortcuts:
             if self.submission is None:
                 self.submission = asyncio.create_task(
                     self.run_action(self.registry.shortcuts[key], self.context)
@@ -177,9 +280,9 @@ class App:
         if execute and not self.registry.commands[name].requires_argument:
             self.send_draft()
 
-    async def run_action(self, handler, *args):
+    async def run_action(self, handler, *args, **kwargs):
         try:
-            result = handler(*args)
+            result = handler(*args, **kwargs)
             if isawaitable(result):
                 result = await result
             if result:
@@ -354,6 +457,7 @@ class App:
                     selection=self.selection,
                     widgets=self.widget_rows(size[0]),
                     status_bars=self.status_bars(now),
+                    picker=self.picker,
                 )
                 self.dirty = False
             try:
@@ -378,6 +482,8 @@ class App:
                 keys.stop()
                 if self.submission is not None:
                     tasks.append(self.submission)
+                if self.preview_task is not None:
+                    tasks.append(self.preview_task)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

@@ -81,7 +81,7 @@ class ToolCard:
         else:
             self.status = "Done"
             if "result" in data:
-                self.result = f"Result: {result_preview(data['result'])}"
+                self.result = result_preview(data["result"])
 
 
 @dataclass(frozen=True)
