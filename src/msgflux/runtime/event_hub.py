@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from dataclasses import dataclass, field, replace
+from traceback import clear_frames
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from msgflux.exceptions import EventBufferOverflowError
@@ -182,13 +184,53 @@ class ThreadWatcher:
             raise RuntimeError("A ThreadWatcher cannot be entered more than once.")
         self._buffer = _EventBuffer(self._event_buffer_limit)
         try:
-            self._snapshot = self._hub._subscribe(self)
+            snapshot = self._hub._subscribe(self)
+            if self._load_messages is not None or self._load_approvals is not None:
+                snapshot = await self._load_durable_snapshot(snapshot)
+            self._snapshot = snapshot
+        except BaseException:
+            await self.aclose()
+            raise
         finally:
             # Snapshot readers are single-use; retaining them would also keep
             # their Agent, stores, or approval policy alive while events drain.
             self._load_messages = None
             self._load_approvals = None
         return self
+
+    async def _load_durable_snapshot(self, snapshot: ThreadSnapshot) -> ThreadSnapshot:
+        load_messages, load_approvals = self._load_messages, self._load_approvals
+
+        def read():
+            nonlocal load_messages, load_approvals
+            try:
+                return replace(
+                    snapshot,
+                    messages=load_messages() if load_messages is not None else None,
+                    approvals=load_approvals() if load_approvals is not None else (),
+                )
+            except BaseException as error:
+                # Preserve the stack without retaining snapshot readers in
+                # completed frames while the executor still owns the error.
+                clear_frames(error.__traceback__)
+                raise
+            finally:
+                load_messages = load_approvals = None
+
+        worker = asyncio.create_task(asyncio.to_thread(read))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            await self.aclose()
+            # The service holds its session lease until the reader exits.
+            while not worker.done():
+                try:
+                    await asyncio.wait((worker,))
+                except asyncio.CancelledError:
+                    continue
+            if not worker.cancelled():
+                worker.exception()
+            raise
 
     async def __aexit__(self, _exc_type, _exc, _traceback) -> None:
         await self.aclose()
@@ -270,19 +312,12 @@ class EventHub:
 
     def _subscribe(self, watcher: ThreadWatcher) -> ThreadSnapshot:
         with self._lock:
-            messages = (
-                watcher._load_messages() if watcher._load_messages is not None else None
-            )
-            state = self._threads.get(watcher.thread_id)
+            # Capture the live cut and subscribe together. Slow checkpoint reads
+            # happen afterward while the normal watcher buffer collects deltas.
             snapshot = self._snapshot(
                 watcher.thread_id,
                 namespace=watcher.namespace,
-                messages=messages,
-                state=state,
-            )
-            snapshot = replace(
-                snapshot,
-                approvals=watcher._load_approvals() if watcher._load_approvals else (),
+                state=self._threads.get(watcher.thread_id),
             )
             self._watchers.setdefault(watcher.thread_id, set()).add(watcher)
             return snapshot
@@ -303,19 +338,16 @@ class EventHub:
         thread_id: str,
         *,
         namespace: str | None,
-        messages: Any,
         state: _ThreadLiveState | None,
     ) -> ThreadSnapshot:
         if state is None:
             return ThreadSnapshot(
                 thread_id=thread_id,
                 namespace=namespace,
-                messages=messages,
             )
         return ThreadSnapshot(
             thread_id=thread_id,
             namespace=namespace,
-            messages=messages,
             active_runs=tuple(run.snapshot() for run in state.runs.values()),
             running_tools=tuple(state.tools.values()),
             background_tasks=tuple(state.background_tasks.values()),

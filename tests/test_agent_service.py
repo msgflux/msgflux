@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing
 import os
+import threading
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -18,6 +19,7 @@ from msgflux.runtime.context import (
     get_execution_scope,
 )
 from msgflux.runtime import AgentApprovals, InMemoryApprovalStore
+from msgflux.runtime.event_hub import get_event_hub
 from msgflux.runtime.service import AgentService, AgentSession
 from msgflux.runtime.service.records import (
     ServiceThread,
@@ -259,6 +261,67 @@ async def test_observers_and_cancelled_waiter_do_not_own_the_run():
         assert agent.generator.aforward.await_count == 1
     finally:
         release.set()
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_attach", [False, True])
+async def test_watch_snapshot_allows_other_admissions_and_joins_reader_on_shutdown(
+    monkeypatch, cancel_attach
+):
+    started = asyncio.Event()
+    release = threading.Event()
+    resource_closed = threading.Event()
+    loop = asyncio.get_running_loop()
+    checkpoints = InMemoryCheckpointStore()
+    load_latest_run = checkpoints.load_latest_run
+
+    def load_snapshot(namespace, thread_id):
+        if thread_id == "slow-watch":
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(3), "snapshot load blocked unrelated service work"
+            assert not resource_closed.is_set()
+        return load_latest_run(namespace, thread_id)
+
+    def factory(binding):
+        agent = _agent()
+        if binding.thread_id == "slow-watch":
+            agent.checkpoint_store = checkpoints
+            return AgentSession(agent, on_close=resource_closed.set)
+        return AgentSession(agent)
+
+    monkeypatch.setattr(checkpoints, "load_latest_run", load_snapshot)
+    service = _service(factory)
+    await service.open_thread("main", thread_id="slow-watch")
+    await service.open_thread("main", thread_id="unrelated-prompt")
+    attaching = asyncio.create_task(service.snapshot("slow-watch"))
+    try:
+        await asyncio.wait_for(started.wait(), 4)
+        assert not attaching.done()
+        async with asyncio.timeout(2):
+            await service.prompt("unrelated-prompt", "hello", request_id="independent")
+            settled = await service.wait("unrelated-prompt", "independent")
+            assert settled.status == "completed"
+
+        if cancel_attach:
+            attaching.cancel()
+            await asyncio.sleep(0)
+            assert "slow-watch" not in get_event_hub()._watchers
+
+        shutdown = asyncio.create_task(service.aclose())
+        await asyncio.sleep(0)
+        assert not resource_closed.is_set()
+        assert not shutdown.done()
+        assert not attaching.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError if cancel_attach else RuntimeError):
+            await attaching
+        await asyncio.wait_for(shutdown, 2)
+        assert resource_closed.is_set()
+        assert "slow-watch" not in get_event_hub()._watchers
+    finally:
+        release.set()
+        await asyncio.gather(attaching, return_exceptions=True)
         await service.aclose()
 
 

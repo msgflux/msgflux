@@ -154,6 +154,17 @@ def test_local_enumeration_and_reads_do_not_leak_descriptors(tmp_path):
     descriptors = Path("/proc/self/fd")
     if not descriptors.exists():
         pytest.skip("Linux descriptor accounting required")
+
+    def open_descriptors():
+        opened = set()
+        for descriptor in descriptors.iterdir():
+            try:
+                opened.add((descriptor.name, descriptor.readlink()))
+            except FileNotFoundError:
+                # A descriptor can close between listing and reading its link.
+                continue
+        return opened
+
     root = tmp_path / "fds"
     root.mkdir()
     (root / "item").write_bytes(b"value")
@@ -161,12 +172,13 @@ def test_local_enumeration_and_reads_do_not_leak_descriptors(tmp_path):
     with _authorized(
         filesystem, ("/", "filesystem.list"), ("/item", "filesystem.read")
     ):
-        before = len(list(descriptors.iterdir()))
+        before = open_descriptors()
         for _ in range(30):
             filesystem.scandir("/")
             filesystem.read_prefix("/item", max_bytes=2)
             filesystem.read_lines("/item")
-        assert len(list(descriptors.iterdir())) == before
+        leaked = open_descriptors() - before
+        assert not leaked
 
 
 @pytest.mark.asyncio
