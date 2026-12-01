@@ -34,6 +34,7 @@ from prompt_toolkit.utils import get_cwidth
 from termflow.ansi import fg_color, make_clipboard_copy, visible_length
 from termflow.ansi.utils import wrap_ansi
 from termflow.live import DEFAULT, Rect, ScreenBuffer, render_diff
+from termflow.live.buffer import BOLD
 from termflow.render import RenderStyle
 from termflow.render.document import render_markdown_lines
 from termflow.tui.layout import truncate
@@ -140,7 +141,6 @@ class Surface:
         self.writer = TerminalOutput(output)
         self.accent = accent
         self.accent_color = int(accent[1:], 16)
-        self.border = 0x555555
         self.panel = 0x212121
         self.user_panel = 0x3E3E3E
         self.paper = 0xEEEEEE
@@ -242,7 +242,7 @@ class Surface:
         for index, line in enumerate(rows[start : start + composer_height]):
             y = top + index
             if index + start == 0:
-                region.text(0, y, ">", fg=self.accent_color)
+                region.text(0, y, "➤", fg=self.accent_color)
             region.text(2, y, line)
         if footer_rows:
             self.status_line(region, height - 1, footer_status, lower_status)
@@ -311,11 +311,11 @@ class Surface:
         self.status_line(region, 0, model, status, left=left)
 
     def prompt_separator(self, region, y, status):
-        region.text(0, y, "─" * region.width, fg=self.border)
+        region.text(0, y, "━" * region.width, fg=0xFFFFFF)
         if status:
             left = min(4, (region.width - len(status) - 2) // 2)
             color = self.accent_color if status == "Running" else DEFAULT
-            region.text(left, y, f" {status} ", fg=color)
+            region.text(left, y, f" {status} ", fg=color, attrs=BOLD)
 
     def status_line(self, region, y, text, fields, *, left=0, fg=DEFAULT):
         width = max(0, region.width - left)
