@@ -1,9 +1,6 @@
 """Service operations used by the terminal frontend."""
 
 import asyncio
-import json
-import sys
-from contextlib import suppress
 
 import httpx2
 
@@ -14,43 +11,6 @@ _TRANSPORT_ERRORS = (httpx2.TransportError, OSError)
 
 class AdmissionUnconfirmedError(RuntimeError):
     """A lost admission response could not be recovered by request ID."""
-
-
-async def login_account(provider, account, accounts_dir):
-    """Run the managed account CLI while it owns the interactive terminal."""
-    args = [
-        sys.executable,
-        "-m",
-        "msgflux.cli",
-        "accounts",
-        "login",
-        provider,
-        "--account-name",
-        account,
-        "--json",
-    ]
-    if accounts_dir is not None:
-        args.extend(("--accounts-dir", accounts_dir))
-    child = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE)
-    try:
-        output, _ = await child.communicate()
-    except asyncio.CancelledError:
-        with suppress(ProcessLookupError):
-            child.terminate()
-        try:
-            await asyncio.wait_for(child.wait(), timeout=5)
-        except TimeoutError:
-            with suppress(ProcessLookupError):
-                child.kill()
-            await child.wait()
-        raise
-    if output:
-        result = json.loads(output)
-        if result.get("error"):
-            raise RuntimeError(result["error"])
-    if child.returncode:
-        raise RuntimeError(f"Account login ended with exit status {child.returncode}")
-    return f"Configured {provider} in account {account}"
 
 
 class TerminalSession:

@@ -11,25 +11,25 @@ from uuid import uuid4
 from prompt_toolkit.buffer import Buffer
 from prompt_toolkit.input import create_input
 
+from msgflux.accounts import Accounts
+from msgflux.accounts.providers import api_key_providers, oauth_providers
 from msgflux.coding.config import validate_model_path
 from msgflux.runtime.service.local import connect_local_service
 from msgflux.runtime.service.local.manifest import (
     default_service_config_path,
     load_service_manifest,
 )
-from msgflux.tui.backend import (
-    AdmissionUnconfirmedError,
-    TerminalSession,
-    login_account,
-)
+from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
 from msgflux.tui.commands import register_commands, suggestions
 from msgflux.tui.config import load_config
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
 from msgflux.tui.keys import PromptKeys
+from msgflux.tui.login import LoginDialog
 from msgflux.tui.surface import Surface
 from msgflux.tui.thread_picker import ThreadPicker
 from msgflux.tui.transcript import Transcript
 from msgflux.utils.errors import exception_message
+from msgflux.utils.validation import is_valid_account_name
 
 _ANIMATION = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
@@ -51,10 +51,9 @@ class App:
         self.surface = surface
         self.service_config = service_config
         self.service_cwd = service_cwd
-        self.keys = None
-        self.terminal_lock = asyncio.Lock()
         self.draft = Buffer(multiline=True)
         self.transcript = Transcript()
+        self.login_dialog = None
         self.picker = None
         self.preview_task = None
         self.ready = False
@@ -244,6 +243,8 @@ class App:
         if key == "focus-in":
             # The terminal may have resized or changed its viewport in another tab.
             self.surface.invalidate()
+        elif self.login_dialog is not None and key != "ctrl-q":
+            self.login_key(key, data)
         elif key in {"ctrl-q", "ctrl-c", "ctrl-d"}:
             self.closed.set()
         elif key == "mouse":
@@ -419,31 +420,93 @@ class App:
         self.notify("Connecting…")
         self.session_changed.set()
 
-    async def login(self, provider, account=None):
-        if self.keys is None:
-            raise RuntimeError("Account login requires an interactive terminal")
+    def open_login(self, argument):
+        parts = argument.split()
+        if len(parts) > 2:
+            return "Usage: /login [PROVIDER [ACCOUNT]]"
         defaults = None
         if self.service_config is not None:
             defaults = load_service_manifest(
                 self.service_config, cwd=self.service_cwd
             ).defaults
         account = (
-            account
-            or self.session.account_name
+            parts[1]
+            if len(parts) == 2
+            else self.session.account_name
             or (defaults.account if defaults else "default")
         )
-        keys = self.keys
-        async with self.terminal_lock:
-            keys.stop()
-            try:
-                async with self.surface.suspended():
-                    return await login_account(
-                        provider, account, defaults.accounts_dir if defaults else None
-                    )
-            finally:
-                if self.keys is keys and not self.closed.is_set():
-                    keys.start()
-                    self.dirty = True
+        if not is_valid_account_name(account):
+            return "Enter a valid account name."
+        provider = (
+            parts[0].lower()
+            if parts
+            else (self.session.thread.model or "").split("/", 1)[0]
+        )
+        providers = api_key_providers() | oauth_providers()
+        if parts and provider not in providers:
+            return f"Unsupported account provider: {provider}"
+        accounts = Accounts(defaults.accounts_dir if defaults else None)
+        self.login_dialog = LoginDialog(accounts, providers, account, provider)
+
+    def login_key(self, key, data):
+        dialog = self.login_dialog
+        if key in {"escape", "ctrl-c", "ctrl-d"}:
+            self.back_from_login(dialog, close=key != "escape")
+        elif key == "ctrl-o" and dialog.step == "oauth" and dialog.url:
+            self.surface.copy(dialog.url)
+        elif self.submission is not None:
+            return
+        elif key == "enter":
+            if dialog.advance():
+                task = asyncio.create_task(self.authenticate(dialog, dialog.take_key()))
+                self.submission = task
+                task.add_done_callback(self.login_finished)
+        elif dialog.step in {"account", "provider"} and key in {"up", "down"}:
+            dialog.move(-1 if key == "up" else 1)
+        elif dialog.step != "oauth":
+            dialog.edit(key, data)
+
+    def back_from_login(self, dialog, *, close):
+        if dialog.busy:
+            if dialog.step == "api_key":
+                return
+            self.submission.cancel()
+            dialog.busy = False
+        if close or not dialog.back():
+            dialog.take_key()
+            self.login_dialog = None
+
+    async def authenticate(self, dialog, secret):
+        provider = dialog.provider.provider
+        try:
+            if dialog.step == "api_key":
+                await asyncio.to_thread(
+                    dialog.accounts.set_api_key, provider, secret, dialog.account
+                )
+            else:
+                await dialog.accounts.login(
+                    provider,
+                    account_name=dialog.account,
+                    on_message=lambda line: self.login_output(dialog, line),
+                )
+        except Exception as error:
+            dialog.error = exception_message(error)
+            dialog.busy = False
+        else:
+            self.login_dialog = None
+            self.transcript.add(
+                "/login", f"Configured {provider} in account {dialog.account}"
+            )
+            self.surface.scroll = 0
+
+    def login_output(self, dialog, line):
+        dialog.add_output(line)
+        self.dirty = True
+
+    def login_finished(self, task):
+        if self.submission is task:
+            self.submission = None
+        self.dirty = True
 
     async def observe(self):
         while True:
@@ -512,40 +575,39 @@ class App:
         loop = asyncio.get_running_loop()
         previous_animation = ""
         while not self.closed.is_set():
-            async with self.terminal_lock:
-                size = self.surface.dimensions()
-                now = loop.time()
-                active = (
-                    self.transcript.run_status == "Running"
-                    or self.notice == "Submitting…"
+            size = self.surface.dimensions()
+            now = loop.time()
+            active = (
+                self.transcript.run_status == "Running" or self.notice == "Submitting…"
+            )
+            animation = (
+                _ANIMATION[int(now * 10) % len(_ANIMATION)]
+                if active and self.picker is None
+                else ""
+            )
+            if (
+                self.dirty
+                or animation != previous_animation
+                or size != self.surface.size
+                or now >= min(self.next_status_refresh, self.flash_until)
+            ):
+                self.surface.paint(
+                    self.transcript,
+                    self.draft,
+                    self.session.thread,
+                    self.status(now),
+                    size,
+                    matches=self.matches,
+                    selection=self.selection,
+                    widgets=self.widget_rows(size[0]),
+                    status_bars=self.status_bars(now),
+                    picker=self.picker,
+                    login=self.login_dialog,
+                    animation=animation,
                 )
-                animation = (
-                    _ANIMATION[int(now * 10) % len(_ANIMATION)]
-                    if active and self.picker is None
-                    else ""
-                )
-                if (
-                    self.dirty
-                    or animation != previous_animation
-                    or size != self.surface.size
-                    or now >= min(self.next_status_refresh, self.flash_until)
-                ):
-                    self.surface.paint(
-                        self.transcript,
-                        self.draft,
-                        self.session.thread,
-                        self.status(now),
-                        size,
-                        matches=self.matches,
-                        selection=self.selection,
-                        widgets=self.widget_rows(size[0]),
-                        status_bars=self.status_bars(now),
-                        picker=self.picker,
-                        animation=animation,
-                    )
-                    previous_animation = animation
-                    self.dirty = False
-                    await self.surface.drain()
+                previous_animation = animation
+                self.dirty = False
+                await self.surface.drain()
             try:
                 await asyncio.wait_for(self.closed.wait(), timeout=1 / 30)
             except TimeoutError:
@@ -556,7 +618,6 @@ class App:
         async with self.surface.opened():
             tasks = []
             try:
-                self.keys = keys
                 keys.start()
                 tasks = [
                     asyncio.create_task(self.paint()),
@@ -566,7 +627,6 @@ class App:
                 for task in done:
                     task.result()
             finally:
-                self.keys = None
                 keys.stop()
                 if self.submission is not None:
                     tasks.append(self.submission)

@@ -678,7 +678,26 @@ async def test_mfx_detaches_and_reattaches_in_a_terminal(daemon_workspace):
     import shlex
     import termios
 
+    from msgflux.accounts import Accounts
+
     project, _, _, runtime_dir = daemon_workspace
+    accounts = Accounts(project / "accounts")
+    accounts.account_dir("work")
+    backend_config = project / "mfx-backend.toml"
+    backend_config.write_text(
+        '[defaults]\nagent = "main"\naccounts_dir = "accounts"\n'
+        '[agents.main]\npreset = "coding"\nmodel = "openai/gpt-4.1"\n'
+    )
+    executables = project / "bin"
+    executables.mkdir()
+    codex = executables / "codex"
+    codex.write_text(
+        f"#!{sys.executable}\n"
+        "import time\n"
+        "print('https://example.test/authorize', flush=True)\n"
+        "time.sleep(30)\n"
+    )
+    codex.chmod(0o700)
     config = project / "mfx.toml"
     config.write_text(
         '[extensions.test]\nfactory = "test_mfx_extension:setup"\n'
@@ -699,6 +718,7 @@ from msgflux.tui import app, clipboard
 clipboard._commands = lambda: ()
 
 async def connect(**options):
+    options.pop("config", None)
     return await connect_local_service("daemon_fixture:create_service", **options)
 
 app.connect_local_service = connect
@@ -721,11 +741,17 @@ else:
                     "-c",
                     code,
                     str(runtime_dir),
+                    "--config",
+                    str(backend_config),
                     "--mfx-config",
                     str(config),
                     *args,
                 ],
                 cwd=project,
+                env={
+                    **os.environ,
+                    "PATH": f"{executables}{os.pathsep}{os.environ['PATH']}",
+                },
                 stdin=slave,
                 stdout=slave,
                 stderr=subprocess.PIPE,
@@ -751,6 +777,37 @@ else:
             assert b"Extension widget" in screen
             assert b"38;2;255;195;0" in screen
             if exercise:
+                os.write(master, b"/login\r")
+                await expect("Login · Account".encode())
+                await expect(b"work")
+                os.write(master, b"work\r")
+                await expect(b"Provider")
+                os.write(master, b"openai\r")
+                await expect(b"Enter or paste the API key")
+                secret = "synthetic-secret-key"
+                os.write(master, secret.encode())
+                await expect("•••".encode())
+                os.write(master, b"\r")
+                await expect(b"Configured openai in account work")
+                assert secret.encode() not in screen
+                assert b"\x1b[?1049l" not in screen
+                assert accounts.get("openai", "work").value == secret
+
+                os.write(master, b"/login\r")
+                screen.clear()
+                await expect("Login · Account".encode())
+                os.write(master, b"work\r")
+                await expect(b"Provider")
+                os.write(master, b"openai-codex\r")
+                await expect(b"https://example.test/authorize")
+                os.write(master, b"\x03")  # Ctrl+C dismisses the login dialog.
+                await _until(
+                    lambda: not list((accounts.root / "work").glob(".codex-login-*")),
+                    timeout=5,
+                )
+                assert b"\x1b[?1049l" not in screen
+                assert "openai-codex" not in accounts.info("work")
+
                 os.write(master, b"/ma")
                 await expect(b"Mark workspace")
                 os.write(master, b"\t\r")

@@ -88,19 +88,30 @@ and `/model PROVIDER/MODEL` opens a fresh thread for the current agent with
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
 
-Use `/login` to authenticate the current model's provider. Pass a provider
-to authenticate another one and optionally name the credential bundle.
+Run `/login` to open the login dialog. Select an existing account with the
+arrow keys or use the **Type a new account name** field. As you type, the
+hint disappears and **Create** appears with the new name. Press Enter to
+continue. The service's default account is selected initially, or the
+account passed with `--account-name`.
+Then choose a provider. The list shows the authentication method next to each
+supported provider and can be filtered by typing.
+
+For an API-key provider, enter or paste the key into the masked field and
+press Enter to save it. For an OAuth provider, follow the sign-in instructions
+in the dialog. Ctrl+O copies the sign-in link when one is available. Esc goes
+back a step, and Ctrl+C dismisses the dialog.
+
+You can preselect the provider and account from the command line inside mfx.
 
 ```text
 /login opencode-go work
 /login openai-codex
 ```
 
-The first command securely prompts for an OpenCode Go API key and saves it
-in `work`. The second opens the Codex OAuth flow for the current account.
-mfx returns to the transcript when login finishes. Without an account
-argument, mfx uses `--account-name` if supplied or the service's default
-account. To run with another saved account, launch mfx with its name.
+The first command preselects `work` and OpenCode Go. The second preselects
+OpenAI Codex. The dialog saves credentials to the account you select and
+returns to the transcript. To run with another saved account, launch mfx
+with its name.
 
 ## Tool Activity And Token Usage
 

@@ -191,18 +191,6 @@ class Surface:
     async def drain(self):
         await self.writer.drain()
 
-    @asynccontextmanager
-    async def suspended(self):
-        self._write(_LEAVE)
-        try:
-            await self.drain()
-            with self.writer.blocking():
-                yield
-        finally:
-            self._write(_ENTER)
-            self.invalidate()
-            await self.drain()
-
     def dimensions(self):
         with suppress(OSError, ValueError):
             size = os.get_terminal_size(self.output.fileno())
@@ -223,6 +211,7 @@ class Surface:
         widgets=(),
         status_bars=("", ""),
         picker=None,
+        login=None,
         animation="",
     ):
         self.size = size
@@ -284,7 +273,95 @@ class Surface:
             top + cursor_row - start + 1,
             margin + min(content_width, cursor_column + 3),
         )
+        if login is not None:
+            cursor = self.draw_login(frame, login)
         self.present(frame, cursor)
+
+    def draw_login(self, frame, login):
+        width, height = min(frame.width, 76), min(frame.height, 14)
+        left, top = (frame.width - width) // 2, (frame.height - height) // 2
+        box = frame.region(Rect(left, top, width, height))
+        box.fill(bg=self.panel)
+        stage = {
+            "account": "Account",
+            "provider": "Provider",
+            "api_key": "API key",
+            "oauth": "OAuth",
+        }[login.step]
+        title = f" Login · {stage} "
+        if login.step != "account":
+            title += f"· {login.account} "
+        box.sub(Rect(0, 0, width, 1)).fill(bg=self.accent_color)
+        box.text(0, 0, _one_line(title), fg=0x181818, bg=self.accent_color, attrs=BOLD)
+        cursor = None
+        if login.step in {"account", "provider"}:
+            column = self.draw_login_choices(box, login)
+            cursor = top + 2, left + column + 1
+            if height == 3:
+                return cursor
+            escape = "close" if login.step == "account" else "back"
+            help_text = f"↑↓ select · Enter continue · Esc {escape}"
+        else:
+            help_text = self.draw_login_auth(box, login)
+        note = login.error or help_text
+        fg = 0xFF707A if login.error else 0xB0B0B0
+        box.text(1, height - 1, _one_line(note), fg=fg, bg=self.panel)
+        return cursor
+
+    def draw_login_choices(self, box, login):
+        placeholder = (
+            "Type a new account name" if login.step == "account" else "Type to filter"
+        )
+        field = box.sub(Rect(1, 1, box.width - 2, 1))
+        field.fill(bg=self.user_panel)
+        query = _one_line(login.query)
+        field.text(
+            1,
+            0,
+            query or placeholder,
+            fg=self.paper if query else 0x909090,
+            bg=self.user_panel,
+        )
+        start = 3 if box.height >= 6 else 2
+        limit = box.height - start - int(box.height > 3)
+        first = max(0, login.index - limit + 1)
+        for index, choice in enumerate(
+            login.choices[first : first + limit], start=first
+        ):
+            y = start + index - first
+            selected = index == login.index
+            bg = self.user_panel if selected else self.panel
+            fg = self.accent_color if selected else self.paper
+            prefix = "➤ " if selected else "  "
+            box.sub(Rect(0, y, box.width, 1)).fill(bg=bg)
+            box.text(1, y, _one_line(prefix + login.label(choice)), fg=fg, bg=bg)
+        if not login.choices:
+            box.text(1, start, "No matches", fg=self.paper, bg=self.panel)
+        return min(2 + get_cwidth(query), box.width - 2)
+
+    def draw_login_auth(self, box, login):
+        if box.height > 3:
+            box.text(1, 1, login.provider.provider, fg=self.paper, bg=self.panel)
+        row = 2 if box.height > 3 else 1
+        if login.step == "api_key":
+            field = (
+                "Saving…"
+                if login.busy
+                else (login.mask or "Enter or paste the API key")
+            )
+            box.text(1, row, field, fg=self.paper, bg=self.user_panel)
+            return "Enter save · Esc back"
+        if login.output:
+            lines = [
+                part
+                for line in login.output
+                for part in _plain_rows(line, max(1, box.width - 2))
+            ]
+        else:
+            lines = ["Complete sign-in in your browser."]
+        for y, line in enumerate(lines[-(box.height - row - 1) :], start=row):
+            box.text(1, y, line, fg=self.paper, bg=self.panel)
+        return "Ctrl+O copy link · Esc back" if login.url else "Esc back"
 
     def present(self, frame, cursor):
         diff = render_diff(self.previous, frame)
