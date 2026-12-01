@@ -108,8 +108,9 @@ async def test_watcher_drops_snapshot_readers_after_attach_or_close(action):
             await watcher.__aenter__()
             assert watcher.snapshot.messages == ["saved history"]
         elif action == "failed_attach":
-            with pytest.raises(ValueError, match="snapshot unavailable"):
+            with pytest.raises(ValueError, match="snapshot unavailable") as failure:
                 await watcher.__aenter__()
+            assert failure.traceback
             assert not watcher._hub._watchers
         else:
             await watcher.aclose()
