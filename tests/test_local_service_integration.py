@@ -688,11 +688,13 @@ else:
                 await expect(b"Extension command ran")
                 os.write(master, b"block\r")
                 await _until((runtime_dir / "model_calls").exists)
-                os.write(master, b"/threads\r")
-                await expect(b"Resume a thread")
-                await expect(b"other-mfx-ui")
+                os.write(master, b"/resume\r")
+                await expect(b"Resume by directory")
                 screen.clear()
                 os.write(master, b"\x1b[B\r")
+                await expect(b"other-mfx-ui")
+                screen.clear()
+                os.write(master, b"\r")
                 await expect(b"Ready")
                 os.write(master, b"/exit\r")
             else:
@@ -721,10 +723,14 @@ else:
                 await expect(clipboard_request)
                 screen.clear()
                 os.write(master, b"\x12")  # Ctrl+R
-                await expect(b"Resume a thread")
+                await expect(b"Resume by directory")
+                os.write(master, b"\r")
                 await expect(b"block")
                 screen.clear()
-                os.write(master, b"\x1b")  # Escape closes the picker.
+                os.write(master, b"\x1b")  # Escape goes back to the directories.
+                await expect(b"Resume by directory")
+                screen.clear()
+                os.write(master, b"\x1b")
                 await expect(expected)
                 os.write(master, b"\x03")  # Ctrl+C
             _, stderr = await asyncio.to_thread(process.communicate, timeout=10)
@@ -747,6 +753,7 @@ else:
     client = await connect_local_service(FACTORY, runtime_dir=runtime_dir, cwd=project)
     try:
         thread_id = "mfx-source"
+        await client.open_thread("main", thread_id=thread_id, cwd=project)
         await client.open_thread("main", thread_id="other-mfx-ui")
         assert (
             await interact(

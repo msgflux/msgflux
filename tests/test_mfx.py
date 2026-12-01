@@ -191,10 +191,12 @@ async def test_enter_executes_selected_commands_with_optional_or_no_arguments():
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
+    from msgflux.runtime.service.http.records import ThreadPreviewsResponse
 
     client = AsyncMock()
     client.open_thread.return_value = ServiceThread("new-thread", "main")
     app = App(TerminalSession(client, ServiceThread("thread", "main")), AsyncMock())
+    assert {"thread", "threads"}.isdisjoint(app.registry.commands)
     app.transcript.add("assistant", "previous message")
 
     app.key("/", "/")
@@ -211,14 +213,43 @@ async def test_enter_executes_selected_commands_with_optional_or_no_arguments():
     await app.submission
     assert app.session.thread.thread_id == "new-thread"
 
-    client.threads.return_value = (app.session.thread,)
+    client.thread_previews.return_value = ThreadPreviewsResponse((app.session.thread,))
     for key in "/resume":
         app.key(key, key)
     app.key("enter", "")
     await app.submission
-    assert app.picker.selected.thread_id == "new-thread"
+    assert app.picker.selected.threads == (app.session.thread,)
+    app.key("enter", "")
+    assert app.picker.selected is app.session.thread
+    app.key("escape", "")
+    assert app.picker.directory is None
     app.key("escape", "")
     assert app.picker is None
+
+
+def test_thread_picker_groups_by_cwd_and_keeps_recent_order_with_prompt_previews():
+    from msgflux.tui.thread_picker import ThreadPicker
+
+    newest = ServiceThread("new", "coding", "/work/msgflux")
+    different = ServiceThread("other", "coding", "/work/another")
+    older = ServiceThread("old", "explorer", "/work/msgflux")
+    no_workspace = ServiceThread("legacy", "coding")
+    picker = ThreadPicker(
+        (newest, different, older, no_workspace),
+        newest.thread_id,
+        {"new": "Inspect\n the stream", "old": "Audit cache usage"},
+    )
+    assert [item.cwd for item in picker.matches] == [newest.cwd, different.cwd, None]
+    picker.filter("cache")
+    assert picker.selected.cwd == newest.cwd
+    picker.enter()
+    assert picker.matches == (newest, older)
+    assert picker.previews["new"] == "Inspect the stream"
+    picker.filter("explorer")
+    assert picker.selected is older
+    picker.back()
+    assert picker.query == "cache"
+    assert picker.selected.cwd == newest.cwd
 
 
 @pytest.mark.asyncio

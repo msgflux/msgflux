@@ -85,6 +85,41 @@ async def test_auth_runs_before_body_validation_or_agent_factory():
 
 
 @pytest.mark.asyncio
+async def test_thread_listing_can_include_bounded_first_prompts_in_admission_order():
+    service, calls = _service()
+    try:
+        first = await service.open_thread("agent", thread_id="z-first")
+        latest = await service.open_thread("agent", thread_id="a-latest")
+        empty = await service.open_thread("agent", thread_id="m-empty")
+        prompt = "first prompt " + "x" * 300
+        admission = service.store.admit(first.thread_id, "first", prompt, "agent")
+        assert service.store.claim(admission, "worker")
+        receipt = service.store.get(first.thread_id, "first").receipt
+        service.store.finish(receipt, "worker", "completed")
+        service.store.admit(first.thread_id, "second", "another prompt", "agent")
+        service.store.admit(latest.thread_id, "third", "most recent prompt", "agent")
+
+        transport = httpx2.ASGITransport(
+            app=create_service_app(service, token="secret")
+        )
+        async with httpx2.AsyncClient(transport=transport) as http:
+            client = AgentServiceClient(
+                "http://testserver", token="secret", client=http
+            )
+            assert await client.threads() == (latest, empty, first)
+            listing = await client.thread_previews()
+            assert listing.threads == (latest, first, empty)
+            assert listing.previews == {
+                first.thread_id: prompt[:241],
+                latest.thread_id: "most recent prompt",
+            }
+        assert calls == []
+    finally:
+        await service.aclose()
+        service.store.close()
+
+
+@pytest.mark.asyncio
 async def test_routes_use_strict_json_and_service_scope_error_mapping():
     service, _ = _service()
     app = create_service_app(service, token="secret")

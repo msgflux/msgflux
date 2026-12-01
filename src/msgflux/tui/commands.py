@@ -114,12 +114,13 @@ def _service_commands(app):
         return "\n".join(await app.session.client.agents())
 
     async def resume(argument, _context):
-        available = await app.session.client.threads(recent=not argument)
         if not argument:
-            if not available:
+            listing = await app.session.client.thread_previews()
+            if not listing.threads:
                 return "No threads"
-            app.show_threads(available)
+            app.show_threads(listing.threads, listing.previews)
             return None
+        available = await app.session.client.threads()
         if not any(item.thread_id == argument for item in available):
             return f"Unknown thread {argument}"
         await app.open_thread(thread_id=argument)
@@ -143,8 +144,6 @@ def _service_commands(app):
 
     return (
         ("resume", resume, "Browse or reopen a thread"),
-        ("threads", resume, "Browse service threads"),
-        ("thread", resume, "Alias for /resume"),
         ("agents", agents, "List configured agents"),
         ("new", new, "Start a new thread, optionally with an agent"),
         ("model", model, "Show the model or start a thread with another model"),
