@@ -81,11 +81,26 @@ Enter on a selected command like `/clear` or `/new` to run it immediately.
 When a command requires an argument, Enter fills in the command so you can
 supply that argument. Extension authors can declare a required argument with
 `register_command(..., requires_argument=True)`.
-`/status` shows the current binding. `/resume THREAD_ID` attaches directly to a thread.
+Command output is headed by the command that produced it. `/status` shows
+the current binding. `/resume THREAD_ID` attaches directly to a thread.
 `/new [AGENT]` opens a fresh thread,
 and `/model PROVIDER/MODEL` opens a fresh thread for the current agent with
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
+
+Use `/login` to authenticate the current model's provider. Pass a provider
+to authenticate another one and optionally name the credential bundle.
+
+```text
+/login opencode-go work
+/login openai-codex
+```
+
+The first command securely prompts for an OpenCode Go API key and saves it
+in `work`. The second opens the Codex OAuth flow for the current account.
+mfx returns to the transcript when login finishes. Without an account
+argument, mfx uses `--account-name` if supplied or the service's default
+account. To run with another saved account, launch mfx with its name.
 
 ## Tool Activity And Token Usage
 

@@ -13,7 +13,15 @@ from prompt_toolkit.input import create_input
 
 from msgflux.coding.config import validate_model_path
 from msgflux.runtime.service.local import connect_local_service
-from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
+from msgflux.runtime.service.local.manifest import (
+    default_service_config_path,
+    load_service_manifest,
+)
+from msgflux.tui.backend import (
+    AdmissionUnconfirmedError,
+    TerminalSession,
+    login_account,
+)
 from msgflux.tui.commands import register_commands, suggestions
 from msgflux.tui.config import load_config
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
@@ -38,9 +46,13 @@ _EDIT_KEYS = {
 
 
 class App:
-    def __init__(self, session, surface):
+    def __init__(self, session, surface, *, service_config=None, service_cwd=None):
         self.session = session
         self.surface = surface
+        self.service_config = service_config
+        self.service_cwd = service_cwd
+        self.keys = None
+        self.terminal_lock = asyncio.Lock()
         self.draft = Buffer(multiline=True)
         self.transcript = Transcript()
         self.picker = None
@@ -316,13 +328,13 @@ class App:
         if execute and not self.registry.commands[name].requires_argument:
             self.send_draft()
 
-    async def run_action(self, handler, *args, **kwargs):
+    async def run_action(self, handler, *args, label=None, **kwargs):
         try:
             result = handler(*args, **kwargs)
             if isawaitable(result):
                 result = await result
             if result:
-                self.transcript.add("service", result)
+                self.transcript.add(label or "service", result)
                 self.surface.scroll = 0
         except Exception as error:
             self.notify(exception_message(error))
@@ -340,7 +352,12 @@ class App:
                 self.draft.reset()
                 self.update_menu()
                 self.submission = asyncio.create_task(
-                    self.run_action(command.handler, argument.strip(), self.context)
+                    self.run_action(
+                        command.handler,
+                        argument.strip(),
+                        self.context,
+                        label=f"/{name}",
+                    )
                 )
             else:
                 self.notify(f"Unknown command /{name}. Use /help.")
@@ -401,6 +418,32 @@ class App:
         self.surface.scroll = 0
         self.notify("Connecting…")
         self.session_changed.set()
+
+    async def login(self, provider, account=None):
+        if self.keys is None:
+            raise RuntimeError("Account login requires an interactive terminal")
+        defaults = None
+        if self.service_config is not None:
+            defaults = load_service_manifest(
+                self.service_config, cwd=self.service_cwd
+            ).defaults
+        account = (
+            account
+            or self.session.account_name
+            or (defaults.account if defaults else "default")
+        )
+        keys = self.keys
+        async with self.terminal_lock:
+            keys.stop()
+            try:
+                async with self.surface.suspended():
+                    return await login_account(
+                        provider, account, defaults.accounts_dir if defaults else None
+                    )
+            finally:
+                if self.keys is keys and not self.closed.is_set():
+                    keys.start()
+                    self.dirty = True
 
     async def observe(self):
         while True:
@@ -469,38 +512,40 @@ class App:
         loop = asyncio.get_running_loop()
         previous_animation = ""
         while not self.closed.is_set():
-            size = self.surface.dimensions()
-            now = loop.time()
-            active = (
-                self.transcript.run_status == "Running" or self.notice == "Submitting…"
-            )
-            animation = (
-                _ANIMATION[int(now * 10) % len(_ANIMATION)]
-                if active and self.picker is None
-                else ""
-            )
-            if (
-                self.dirty
-                or animation != previous_animation
-                or size != self.surface.size
-                or now >= min(self.next_status_refresh, self.flash_until)
-            ):
-                self.surface.paint(
-                    self.transcript,
-                    self.draft,
-                    self.session.thread,
-                    self.status(now),
-                    size,
-                    matches=self.matches,
-                    selection=self.selection,
-                    widgets=self.widget_rows(size[0]),
-                    status_bars=self.status_bars(now),
-                    picker=self.picker,
-                    animation=animation,
+            async with self.terminal_lock:
+                size = self.surface.dimensions()
+                now = loop.time()
+                active = (
+                    self.transcript.run_status == "Running"
+                    or self.notice == "Submitting…"
                 )
-                previous_animation = animation
-                self.dirty = False
-                await self.surface.drain()
+                animation = (
+                    _ANIMATION[int(now * 10) % len(_ANIMATION)]
+                    if active and self.picker is None
+                    else ""
+                )
+                if (
+                    self.dirty
+                    or animation != previous_animation
+                    or size != self.surface.size
+                    or now >= min(self.next_status_refresh, self.flash_until)
+                ):
+                    self.surface.paint(
+                        self.transcript,
+                        self.draft,
+                        self.session.thread,
+                        self.status(now),
+                        size,
+                        matches=self.matches,
+                        selection=self.selection,
+                        widgets=self.widget_rows(size[0]),
+                        status_bars=self.status_bars(now),
+                        picker=self.picker,
+                        animation=animation,
+                    )
+                    previous_animation = animation
+                    self.dirty = False
+                    await self.surface.drain()
             try:
                 await asyncio.wait_for(self.closed.wait(), timeout=1 / 30)
             except TimeoutError:
@@ -511,6 +556,7 @@ class App:
         async with self.surface.opened():
             tasks = []
             try:
+                self.keys = keys
                 keys.start()
                 tasks = [
                     asyncio.create_task(self.paint()),
@@ -520,6 +566,7 @@ class App:
                 for task in done:
                     task.result()
             finally:
+                self.keys = None
                 keys.stop()
                 if self.submission is not None:
                     tasks.append(self.submission)
@@ -546,7 +593,12 @@ async def run(options):
             model=options.model,
         )
         session = TerminalSession(client, thread, account_name=options.account_name)
-        app = App(session, Surface(sys.stdout, preferences.accent))
+        app = App(
+            session,
+            Surface(sys.stdout, preferences.accent),
+            service_config=options.config or default_service_config_path(),
+            service_cwd=cwd or Path.cwd(),
+        )
         await load_extensions(app.registry, preferences.extensions)
         source = create_input()
         try:

@@ -1,6 +1,6 @@
 """Regression coverage for mfx's service-facing state."""
 
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx2
 import pytest
@@ -250,6 +250,56 @@ def test_thread_picker_groups_by_cwd_and_keeps_recent_order_with_prompt_previews
     picker.back()
     assert picker.query == "cache"
     assert picker.selected.cwd == newest.cwd
+
+
+@pytest.mark.asyncio
+async def test_slash_output_uses_command_label_and_login_restores_input(monkeypatch):
+    from contextlib import asynccontextmanager
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.surface import Surface, _message_rows
+
+    app = App(
+        TerminalSession(
+            AsyncMock(),
+            ServiceThread("thread", "main", model="openai/gpt-4.1"),
+            account_name="work",
+        ),
+        Surface(StringIO(), "#ffc300"),
+    )
+    app.keys = Mock()
+    calls = []
+
+    @asynccontextmanager
+    async def suspended():
+        app.keys.stop.assert_called_once()
+        yield
+        calls.append("restored")
+
+    async def login(provider, account, accounts_dir):
+        calls.append((provider, account, accounts_dir))
+        assert app.terminal_lock.locked()
+        return "Signed in"
+
+    monkeypatch.setattr(app.surface, "suspended", suspended)
+    monkeypatch.setattr("msgflux.tui.app.login_account", login)
+    for text in ("/status", "/model", "/login"):
+        app.draft.text = text
+        app.send_draft()
+        await app.submission
+
+    status, model, signed_in = app.transcript.messages
+    assert status.role == "/status"
+    assert "/status" in _message_rows(status.role, status.text, 70, "#ffc300")[0]
+    assert model.role == "/model"
+    assert "Use /model PROVIDER/MODEL" in model.text
+    assert signed_in.role == "/login"
+    assert signed_in.text == "Signed in"
+    assert calls == [("openai", "work", None), "restored"]
+    app.keys.start.assert_called_once()
 
 
 @pytest.mark.asyncio
