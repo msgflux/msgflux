@@ -328,6 +328,9 @@ IDs deduplicate repeated inputs within a thread. `watch()` exposes a portable
 message dictionaries, and live tools/tasks/approvals are JSON dictionaries; the
 client does not reconstruct executable resources from serialized objects.
 
+An assistant message can include `usage` from its durable checkpoint. The
+optional counters are `input_tokens`, `output_tokens`, and `cached_input_tokens`.
+
 Saved run discovery uses `await client.runs(thread_id)`, which returns a tuple
 of typed `RunSummary` records containing only `run_id`, `status`, and
 `updated_at` metadata, newest first. This includes checkpoints created before

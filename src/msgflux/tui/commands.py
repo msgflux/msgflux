@@ -82,11 +82,13 @@ def _fold_command(app):
 
 def _usage_text(usage):
     if usage is None:
-        return "No token usage reported for the latest observed model call."
+        return "Token usage is unavailable for this thread."
     summary = usage.summary()
     if usage.cached_tokens is not None:
         summary += f" · Cached input {usage.cached_tokens:,}"
-    return f"Latest observed model call\n{summary}"
+    else:
+        summary += " · Cache unavailable"
+    return f"Latest reported model usage\n{summary}"
 
 
 async def _extensions_text(client, thread):
