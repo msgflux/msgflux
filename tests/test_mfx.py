@@ -564,8 +564,8 @@ def test_header_shows_model_and_activity_and_composer_uses_terminal_background()
     assert "mfx" in title and "⠋" in title and "provider/model" in title
     assert "hidden" not in title
     row = next(y for y in range(frame.height) if "draft" in frame.row_text(y))
-    assert "─" in frame.row_text(row - 1)
-    assert "─" not in frame.row_text(row + 1)
+    assert "━" in frame.row_text(row - 1)
+    assert "━" not in frame.row_text(row + 1)
     assert set(frame.bg[row * frame.width : (row + 1) * frame.width]) == {DEFAULT}
 
 
@@ -690,6 +690,7 @@ def test_run_status_is_embedded_in_the_prompt_separator(status):
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from prompt_toolkit.document import Document
+    from termflow.live.buffer import BOLD
 
     from msgflux.tui.surface import Surface
 
@@ -697,8 +698,12 @@ def test_run_status_is_embedded_in_the_prompt_separator(status):
     thread = ServiceThread("thread", "main")
     surface.paint(Transcript(), Document("draft"), thread, status, (70, 12))
     frame = surface.previous
-    assert f"─ {status} ─" in frame.row_text(10)
-    assert "draft" in frame.row_text(11)
+    assert f"━ {status} ━" in frame.row_text(10)
+    start = frame.row_text(10).index("━")
+    assert frame.fg[10 * frame.width + start] == 0xFFFFFF
+    label = 10 * frame.width + frame.row_text(10).index(status)
+    assert all(attrs & BOLD for attrs in frame.attrs[label : label + len(status)])
+    assert "➤ draft" in frame.row_text(11)
 
     surface.paint(
         Transcript(),
@@ -709,6 +714,6 @@ def test_run_status_is_embedded_in_the_prompt_separator(status):
         status_bars=("", "extension"),
     )
     frame = surface.previous
-    assert f"─ {status} ─" in frame.row_text(9)
+    assert f"━ {status} ━" in frame.row_text(9)
     assert "draft" in frame.row_text(10)
     assert "extension" in frame.row_text(11)
