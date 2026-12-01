@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -329,8 +330,15 @@ class Accounts:
         return AccountCredentialResolver(self, provider, account_name=account_name)
 
     async def login(
-        self, provider: str, account_name: str = "default"
+        self,
+        provider: str,
+        account_name: str = "default",
+        *,
+        on_message: Callable[[str], None] | None = None,
     ) -> AccountCredential | OAuthCredential:
+        """Authenticate a provider and optionally deliver OAuth instructions to a UI."""
         from msgflux.accounts.oauth import login  # noqa: PLC0415
 
-        return await login(self, provider, account_name=account_name)
+        return await login(
+            self, provider, account_name=account_name, on_message=on_message
+        )

@@ -160,6 +160,21 @@ provider registry. The managed native OAuth adapter currently supports
 `openai-codex`; registering an API-compatible provider does not imply that its
 OAuth login is supported.
 
+An interactive client can receive the OAuth instructions as the provider
+prints them. Pass a synchronous callback to `Accounts.login()`.
+
+```python
+from msgflux.accounts import Accounts
+
+await Accounts().login(
+    "openai-codex", account_name="work", on_message=show_login_line
+)
+```
+
+Here `show_login_line` displays each line in the active login view. Treat the
+instructions as temporary because they can include a sign-in URL. The managed
+account is updated after authentication succeeds.
+
 This automatic resolver setup applies to coding harness entries. A custom
 `factory` entry owns its model construction and must attach `Accounts.resolver()`
 to models that should use managed credentials.
