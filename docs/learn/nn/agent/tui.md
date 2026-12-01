@@ -21,8 +21,9 @@ project directory.
 mfx
 ```
 
-This opens a thread bound to the current project and displays the thread ID
-above the transcript. Run `mfx --agent explorer --account-name work` to select
+This opens a thread bound to the current project. The header shows the
+thread's model beside mfx and animates during a run. Use `/status` to see
+the full binding, including the thread ID and workspace. Run `mfx --agent explorer --account-name work` to select
 a configured agent and credential bundle. Use `--cwd PATH` to select another
 project and `--model PROVIDER/MODEL` to request a model for a new thread. The
 agent factory must support model overrides.
@@ -41,7 +42,8 @@ agent factory must support model overrides.
 | Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
 
 The composer grows as you type, up to 20 visible lines when the terminal has
-room. Longer drafts scroll inside the composer with the cursor.
+room. A line above the composer separates it from the transcript. Longer
+drafts scroll inside the composer with the cursor.
 
 ## Reopen A Thread
 
@@ -52,7 +54,8 @@ focused thread's first saved user prompt. Press Enter to reopen the thread
 or Esc to close the picker.
 
 Ctrl+C, Ctrl+Q, `/exit` and its alias `/quit` display a command you can run
-from your shell to reopen the thread.
+from your shell to reopen the thread. The terminal prints the command below
+`Resume this session with:`.
 
 ```bash
 mfx --resume THREAD_ID
@@ -97,6 +100,10 @@ Ctrl+O and `/copy` copy the latest assistant response. mfx first tries an
 installed desktop clipboard command. In an SSH session, or if no local
 clipboard command succeeds, it sends an OSC 52 request to the terminal.
 The copy notification clears after a short delay.
+
+Markdown tables wrap when their rendered rows exceed the terminal width.
+If Markdown rendering fails, mfx displays the affected answer as text so
+the thread stays accessible.
 
 The transcript shows input tokens, output tokens and cache hit for each
 observed model response that reports those counters. `/usage` also shows the

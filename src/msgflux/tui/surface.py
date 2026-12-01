@@ -23,14 +23,15 @@
 
 """Draw a pinned composer and scrollable transcript with termflow."""
 
+import asyncio
 import os
 import re
-from contextlib import contextmanager, suppress
+from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from shutil import get_terminal_size
 
 from prompt_toolkit.utils import get_cwidth
-from termflow.ansi import fg_color, make_clipboard_copy
+from termflow.ansi import fg_color, make_clipboard_copy, visible_length
 from termflow.ansi.utils import wrap_ansi
 from termflow.live import DEFAULT, Rect, ScreenBuffer, render_diff
 from termflow.render import RenderStyle
@@ -38,6 +39,7 @@ from termflow.render.document import render_markdown_lines
 from termflow.tui.layout import truncate
 
 from msgflux.tui.activity import ToolCard
+from msgflux.tui.terminal_output import TerminalOutput
 
 # The terminal modes below follow Pax's alternate-screen path.
 _ENTER = (
@@ -59,9 +61,24 @@ def _one_line(text):
     return _safe(text).replace("\n", " ").expandtabs()
 
 
+@lru_cache(maxsize=1)
 def _assistant_rows(text, width, accent):
+    text = _safe(text)
+    try:
+        rows = render_markdown_lines(text, width, style=RenderStyle(bright=accent))
+    except Exception:
+        # Renderer errors are local to one answer, including saved answers.
+        rows = text.expandtabs().split("\n")
     return (
-        *render_markdown_lines(_safe(text), width, style=RenderStyle(bright=accent)),
+        *(
+            part
+            for row in rows
+            for part in (
+                wrap_ansi(row, width, break_words=True)
+                if visible_length(row) > width
+                else (row,)
+            )
+        ),
         "",
     )
 
@@ -120,6 +137,7 @@ def _draft_rows(text, cursor, width):
 class Surface:
     def __init__(self, output, accent):
         self.output = output
+        self.writer = TerminalOutput(output)
         self.accent = accent
         self.accent_color = int(accent[1:], 16)
         self.border = 0x555555
@@ -135,13 +153,22 @@ class Surface:
         self.fold_anchor = None
         self.picker_rows = {}
 
-    @contextmanager
-    def opened(self):
-        try:
-            self._write(_ENTER)
-            yield
-        finally:
-            self._write(_LEAVE)
+    @asynccontextmanager
+    async def opened(self):
+        with self.writer.opened():
+            try:
+                self._write(_ENTER)
+                await self.drain()
+                yield
+            finally:
+                # Finish any partial frame before changing terminal modes again.
+                self._write(_LEAVE)
+                with suppress(TimeoutError):
+                    async with asyncio.timeout(1):
+                        await self.drain()
+
+    async def drain(self):
+        await self.writer.drain()
 
     def dimensions(self):
         with suppress(OSError, ValueError):
@@ -163,6 +190,7 @@ class Surface:
         widgets=(),
         status_bars=("", ""),
         picker=None,
+        animation="",
     ):
         self.size = size
         self.fold_rows.clear()
@@ -185,31 +213,28 @@ class Surface:
         composer_height = min(len(rows), 20, max(1, height - 4))
         start = max(0, min(cursor_row, len(rows) - composer_height))
         top = height - composer_height - 1
-        decorated = top >= 4
-        header_rows = 3 if decorated else 1
-        menu_height = min(len(matches), 5, max(0, top - header_rows - 2))
-        widget_height = min(
-            len(widgets), 3, max(0, top - header_rows - menu_height - 2)
-        )
-        separator = int(decorated)
-        visible = top - header_rows - separator - menu_height - widget_height
+        header_rows = 1
+        separator = int(top > header_rows)
+        available = top - header_rows - separator
+        menu_height = min(len(matches), 5, max(0, available - 1))
+        widget_height = min(len(widgets), 3, max(0, available - menu_height - 1))
+        visible = available - menu_height - widget_height
         self.page = max(1, visible)
 
         upper_status, lower_status = status_bars
-        self.header(region, thread, decorated, upper_status)
+        self.header(region, thread.model or "default model", upper_status, animation)
         self.history(region, transcript, header_rows, visible, margin)
         below = header_rows + visible
         for row, line in enumerate(widgets[:widget_height], start=below):
             region.text(0, row, _one_line(line), fg=self.accent_color)
         self.menu(region, matches, selection, below + widget_height, menu_height)
-        if decorated:
+        if separator:
             region.text(0, top - 1, "─" * content_width, fg=self.border)
         for index, line in enumerate(rows[start : start + composer_height]):
             y = top + index
-            region.text(0, y, " " * content_width, bg=self.panel)
-            prefix = "> " if index + start == 0 else "  "
-            region.text(0, y, prefix, fg=self.accent_color, bg=self.panel)
-            region.text(2, y, line, fg=self.paper, bg=self.panel)
+            if index + start == 0:
+                region.text(0, y, ">", fg=self.accent_color)
+            region.text(2, y, line)
         self.status_line(region, height - 1, status, lower_status)
 
         cursor = (
@@ -267,18 +292,13 @@ class Surface:
                 0, y + 2, "↑↓ select · Enter resume · Esc close · Type to filter"
             )
 
-    def header(self, region, thread, decorated, status):
-        region.text(0, 0, " mfx ", fg=0x181818, bg=self.accent_color)
-        title = f"{thread.agent_id}  ·  {thread.model or 'default model'}"
-        workspace = f"  ·  {_one_line(thread.cwd)}" if thread.cwd else ""
-        if decorated and get_cwidth(title + workspace) <= region.width - 7:
-            title += workspace
-        if decorated:
-            region.text(7, 0, _one_line(title))
-            self.status_line(region, 1, thread.thread_id, status, fg=self.accent_color)
-            region.text(0, 2, "─" * region.width, fg=self.border)
-        else:
-            self.status_line(region, 0, title, status, left=7)
+    def header(self, region, model, status, animation):
+        region.text(0, 0, "mfx", fg=self.accent_color)
+        left = 5
+        if animation:
+            region.text(left, 0, animation, fg=self.accent_color)
+            left += 2
+        self.status_line(region, 0, model, status, left=left)
 
     def status_line(self, region, y, text, fields, *, left=0, fg=DEFAULT):
         width = max(0, region.width - left)
@@ -364,5 +384,4 @@ class Surface:
             )
 
     def _write(self, text):
-        self.output.write(text)
-        self.output.flush()
+        self.writer.write(text)

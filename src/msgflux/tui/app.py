@@ -23,6 +23,8 @@ from msgflux.tui.thread_picker import ThreadPicker
 from msgflux.tui.transcript import Transcript
 from msgflux.utils.errors import exception_message
 
+_ANIMATION = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
 _EDIT_KEYS = {
     "left": Buffer.cursor_left,
     "right": Buffer.cursor_right,
@@ -450,11 +452,21 @@ class App:
 
     async def paint(self):
         loop = asyncio.get_running_loop()
+        previous_animation = ""
         while not self.closed.is_set():
             size = self.surface.dimensions()
             now = loop.time()
+            active = (
+                self.transcript.run_status == "Running" or self.notice == "Submitting…"
+            )
+            animation = (
+                _ANIMATION[int(now * 10) % len(_ANIMATION)]
+                if active and self.picker is None
+                else ""
+            )
             if (
                 self.dirty
+                or animation != previous_animation
                 or size != self.surface.size
                 or now >= min(self.next_status_refresh, self.flash_until)
             ):
@@ -469,8 +481,11 @@ class App:
                     widgets=self.widget_rows(size[0]),
                     status_bars=self.status_bars(now),
                     picker=self.picker,
+                    animation=animation,
                 )
+                previous_animation = animation
                 self.dirty = False
+                await self.surface.drain()
             try:
                 await asyncio.wait_for(self.closed.wait(), timeout=1 / 30)
             except TimeoutError:
@@ -478,7 +493,7 @@ class App:
 
     async def run(self, source):
         keys = PromptKeys(source=source, feed=self.key, eof=self.closed.set)
-        with self.surface.opened():
+        async with self.surface.opened():
             tasks = []
             try:
                 keys.start()

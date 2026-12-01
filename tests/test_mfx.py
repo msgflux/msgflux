@@ -171,12 +171,12 @@ async def test_status_bars_refresh_while_the_terminal_is_idle():
     try:
         async with asyncio.timeout(2):
             while surface.previous is None or "Omega" not in surface.previous.row_text(
-                1
+                0
             ):
                 await asyncio.sleep(0.01)
         assert "Alpha" in output.getvalue()
         assert "Agent main" in surface.previous.row_text(surface.previous.height - 1)
-        assert "Omega" in surface.previous.row_text(1)
+        assert "Omega" in surface.previous.row_text(0)
     finally:
         app.closed.set()
         await painter
@@ -492,3 +492,192 @@ async def test_system_clipboard_command_receives_unicode_without_using_desktop(
     monkeypatch.setattr(clipboard, "_commands", lambda: candidates)
     assert await clipboard.copy_to_system("Resposta com acentuação")
     assert target.read_text() == "Resposta com acentuação"
+
+
+def test_wide_markdown_table_keeps_the_rightmost_column():
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from termflow.ansi import visible_length
+
+    from msgflux.tui.surface import _assistant_rows
+
+    markdown = (
+        "| Alpha | Beta | Gamma | Delta |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Long value in first cell | B | C | Last value |"
+    )
+    rows = _assistant_rows(markdown, 22, "#ffc300")
+    assert all(visible_length(row) <= 22 for row in rows)
+    assert any("Last" in row for row in rows)
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_render_failure_keeps_table_text_visible(streaming, monkeypatch):
+    from io import StringIO
+    from unittest.mock import Mock
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from prompt_toolkit.document import Document
+
+    from msgflux.tui.surface import Surface
+
+    renderer = Mock(side_effect=ValueError("invalid renderer state"))
+    monkeypatch.setattr("msgflux.tui.surface.render_markdown_lines", renderer)
+    transcript = Transcript()
+    text = f"| Header {streaming} | Other |\n| --- | --- |\n| Saved cell | Value |"
+    if streaming:
+        transcript.event(EventRecord("message.delta", "", {"delta": text}, "run"))
+    else:
+        transcript.snapshot(
+            SnapshotRecord("thread", messages=({"role": "assistant", "content": text},))
+        )
+    surface = Surface(StringIO(), "#ffc300")
+    surface.paint(
+        transcript, Document(), ServiceThread("thread", "main"), "Ready", (80, 15)
+    )
+
+    assert any(
+        "Saved cell" in surface.previous.row_text(y)
+        for y in range(surface.previous.height)
+    )
+    renderer.assert_called_once()
+
+
+def test_header_shows_model_and_activity_and_composer_uses_terminal_background():
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from prompt_toolkit.document import Document
+    from termflow.live import DEFAULT
+
+    from msgflux.tui.surface import Surface
+
+    surface = Surface(StringIO(), "#ffc300")
+    thread = ServiceThread(
+        "hidden-thread", "hidden-agent", "/hidden", model="provider/model"
+    )
+    surface.paint(Transcript(), Document("draft"), thread, "", (64, 12), animation="⠋")
+    frame = surface.previous
+    title = frame.row_text(0)
+    assert "mfx" in title and "⠋" in title and "provider/model" in title
+    assert "hidden" not in title
+    row = next(y for y in range(frame.height) if "draft" in frame.row_text(y))
+    assert "─" in frame.row_text(row - 1)
+    assert "─" not in frame.row_text(row + 1)
+    assert set(frame.bg[row * frame.width : (row + 1) * frame.width]) == {DEFAULT}
+
+
+@pytest.mark.asyncio
+async def test_header_animates_while_the_agent_is_running():
+    import asyncio
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.surface import Surface
+
+    surface = Surface(StringIO(), "#ffc300")
+    app = App(TerminalSession(None, ServiceThread("thread", "main")), surface)
+    app.notice = ""
+    app.transcript.run_status = "Running"
+    frames = set()
+    painter = asyncio.create_task(app.paint())
+    try:
+        async with asyncio.timeout(2):
+            while len(frames) < 2:
+                if surface.previous is not None:
+                    frames.add(surface.previous.row_text(0))
+                await asyncio.sleep(0.02)
+            app.transcript.run_status = ""
+            app.dirty = True
+            while "mfx  default model" not in surface.previous.row_text(0):
+                await asyncio.sleep(0.02)
+    finally:
+        app.closed.set()
+        await painter
+
+
+@pytest.mark.asyncio
+async def test_scroll_waits_for_a_nonblocking_terminal_without_losing_frame_bytes():
+    import asyncio
+    import os
+    import random
+    from contextlib import suppress
+    from io import StringIO
+
+    if os.name != "posix":
+        pytest.skip("The terminal writer uses POSIX descriptor readiness")
+    import pty
+    import tty
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from prompt_toolkit.document import Document
+
+    from msgflux.tui.surface import Surface
+
+    transcript = Transcript()
+    rng = random.Random(1)  # noqa: S311 - deterministic transcript fixture
+    for _ in range(240):
+        transcript.add(
+            "assistant", "".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=235))
+        )
+    thread = ServiceThread("thread", "main")
+
+    def draw(surface):
+        surface.paint(transcript, Document(), thread, "", (260, 160))
+
+    expected = StringIO()
+    reference = Surface(expected, "#ffc300")
+    async with reference.opened():
+        draw(reference)
+        reference.scroll += reference.page
+        draw(reference)
+
+    master, slave = pty.openpty()
+    actual = bytearray()
+    os.set_blocking(master, False)
+    os.set_blocking(slave, False)
+    tty.setraw(slave)
+
+    def collect():
+        while True:
+            try:
+                actual.extend(os.read(master, 65536))
+            except BlockingIOError:
+                return
+
+    async def drain_with_reader(task):
+        try:
+            async with asyncio.timeout(5):
+                while not task.done():
+                    collect()
+                    await asyncio.sleep(0)
+                await task
+                collect()
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
+    try:
+        with os.fdopen(slave, "w", encoding="utf-8") as terminal:
+            surface = Surface(terminal, "#ffc300")
+            async with surface.opened():
+                draw(surface)
+                await drain_with_reader(asyncio.create_task(surface.drain()))
+                surface.scroll += surface.page
+                draw(surface)
+                writer = asyncio.create_task(surface.drain())
+                await asyncio.sleep(0)
+                assert not writer.done()
+                await drain_with_reader(writer)
+            assert not os.get_blocking(terminal.fileno())
+            collect()
+            assert actual == expected.getvalue().encode()
+    finally:
+        os.close(master)

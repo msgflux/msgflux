@@ -47,7 +47,6 @@ def main(argv=None):
     except Exception as error:
         parser.exit(1, f"mfx: {escape_human_text(exception_message(error))}\n")
     if thread_id:
-        sys.stderr.write(f"Thread: {escape_human_text(thread_id)}\n")
         command = ["mfx", "--resume", thread_id]
         for flag, path in (
             ("--config", options.config),
@@ -58,4 +57,6 @@ def main(argv=None):
                 command.extend((flag, str(path.expanduser().resolve())))
         if options.account_name:
             command.extend(("--account-name", options.account_name))
-        sys.stderr.write(f"Resume: {escape_human_text(join(command))}\n")
+        sys.stderr.write(
+            f"Resume this session with:\n{escape_human_text(join(command))}\n"
+        )
