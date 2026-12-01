@@ -348,6 +348,41 @@ def test_login_publication_waits_for_account_lock(monkeypatch, tmp_path):
     assert accounts.payload["tokens"]["refresh_token"] == "new"
 
 
+@pytest.mark.asyncio
+async def test_login_can_stream_instructions_without_owning_stdin(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "accounts"
+    accounts = Accounts(path)
+    monkeypatch.setattr(oauth.shutil, "which", lambda _cmd: "/usr/bin/codex")
+    lines = []
+
+    async def output():
+        yield b"Open the browser to continue.\r\n"
+        yield b"https://example.test/login\n"
+
+    async def fake_exec(*_args, env, stdout, stderr, stdin):
+        assert stdout == asyncio.subprocess.PIPE
+        assert stderr == asyncio.subprocess.STDOUT
+        assert stdin == asyncio.subprocess.DEVNULL
+
+        async def wait():
+            assert lines == [
+                "Open the browser to continue.",
+                "https://example.test/login",
+            ]
+            (Path(env["CODEX_HOME"]) / "auth.json").write_text(
+                json.dumps(native_payload(int(time.time()) + 3600))
+            )
+            return 0
+
+        return SimpleNamespace(stdout=output(), wait=wait)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    await accounts.login("openai-codex", account_name="work", on_message=lines.append)
+    assert accounts.info("work")["openai-codex"]["status"] == "configured"
+
+
 def test_failed_login_does_not_replace_existing_credentials(monkeypatch, tmp_path):
     old = native_payload(int(time.time()) + 3600)
     accounts = MemoryAccounts(old, tmp_path / "managed")
