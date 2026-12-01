@@ -50,6 +50,42 @@ def test_snapshot_replaces_live_preview_and_final_message_appears_once():
     assert not transcript.streaming
 
 
+def test_reasoning_resumes_and_keeps_separate_model_calls_in_the_transcript():
+    transcript = Transcript()
+    source = ("agent:main",)
+    transcript.snapshot(
+        SnapshotRecord(
+            "thread",
+            messages=({"role": "user", "content": "Question"},),
+            active_runs=(
+                {
+                    "run_id": "run",
+                    "source_path": source,
+                    "reasoning_summary": "Checking",
+                },
+            ),
+        )
+    )
+    for kind, data in (
+        ("reasoning_summary.delta", {"delta": " files"}),
+        ("model.response", {}),
+        ("reasoning.delta", {"delta": "Comparing results"}),
+        ("run.end", {}),
+    ):
+        transcript.event(EventRecord(kind, "", data, "run", source))
+
+    assert [
+        (item.text, item.turn)
+        for item in transcript.messages
+        if item.role == "reasoning"
+    ] == [
+        ("Checking files", 1),
+        ("Comparing results", 1),
+    ]
+    assert not transcript.reasoning
+    assert transcript.latest_answer() == ""
+
+
 def test_resumed_transcript_distinguishes_zero_cache_from_missing_usage():
     from msgflux.tui.commands import _usage_text
 
@@ -615,8 +651,7 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
     assert any("Last" in row for row in rows)
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_render_failure_keeps_table_text_visible(streaming, monkeypatch):
+def test_render_failure_keeps_table_text_visible(monkeypatch):
     from io import StringIO
     from unittest.mock import Mock
 
@@ -629,13 +664,10 @@ def test_render_failure_keeps_table_text_visible(streaming, monkeypatch):
     renderer = Mock(side_effect=ValueError("invalid renderer state"))
     monkeypatch.setattr("msgflux.tui.surface.render_markdown_lines", renderer)
     transcript = Transcript()
-    text = f"| Header {streaming} | Other |\n| --- | --- |\n| Saved cell | Value |"
-    if streaming:
-        transcript.event(EventRecord("message.delta", "", {"delta": text}, "run"))
-    else:
-        transcript.snapshot(
-            SnapshotRecord("thread", messages=({"role": "assistant", "content": text},))
-        )
+    text = "| Header | Other |\n| --- | --- |\n| Saved cell | Value |"
+    transcript.snapshot(
+        SnapshotRecord("thread", messages=({"role": "assistant", "content": text},))
+    )
     surface = Surface(StringIO(), "#ffc300")
     surface.paint(
         transcript, Document(), ServiceThread("thread", "main"), "Ready", (80, 15)
@@ -646,6 +678,69 @@ def test_render_failure_keeps_table_text_visible(streaming, monkeypatch):
         for y in range(surface.previous.height)
     )
     renderer.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_painter_displays_each_answer_delta_and_formats_after_message_end(
+    monkeypatch,
+):
+    import asyncio
+    from io import StringIO
+    from unittest.mock import Mock
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.surface import Surface, render_markdown_lines
+
+    output = StringIO()
+    surface = Surface(output, "#ffc300")
+    monkeypatch.setattr(surface, "dimensions", lambda: (80, 24))
+    renderer = Mock(wraps=render_markdown_lines)
+    monkeypatch.setattr("msgflux.tui.surface.render_markdown_lines", renderer)
+    app = App(TerminalSession(None, ServiceThread("thread", "main")), surface)
+    app.snapshot(SnapshotRecord("thread"))
+
+    def send(kind, data):
+        app.event(EventRecord(kind, "", data, "run", ("agent:main",)))
+
+    async def wait_for_output(marker):
+        async with asyncio.timeout(2):
+            while marker not in output.getvalue():
+                await asyncio.sleep(0.01)
+
+    painter = asyncio.create_task(app.paint())
+    try:
+        send("run.start", {})
+        send("reasoning.delta", {"delta": "Checking alternatives"})
+        await wait_for_output("◇ Checking alternatives")
+        frame = surface.previous
+        row = next(
+            y
+            for y in range(frame.height)
+            if "Checking alternatives" in frame.row_text(y)
+        )
+        glyph = frame.row_text(row).index("◇")
+        assert frame.fg[row * frame.width + glyph] == 0x909090
+
+        send("message.delta", {"delta": "**Opening chunk**"})
+        await wait_for_output("**Opening chunk**")
+        send("message.delta", {"delta": "\n\nSecond paragraph"})
+        await wait_for_output("Second paragraph")
+        renderer.assert_not_called()
+
+        send("message.end", {"content": "**Opening chunk**\n\nSecond paragraph"})
+        async with asyncio.timeout(2):
+            while not renderer.called:
+                await asyncio.sleep(0.01)
+        renderer.assert_called_once()
+        assert not any(
+            "**Opening chunk**" in surface.previous.row_text(y) for y in range(24)
+        )
+        assert app.transcript.latest_answer() == "**Opening chunk**\n\nSecond paragraph"
+    finally:
+        app.closed.set()
+        await painter
 
 
 def test_header_shows_model_and_activity_and_composer_uses_terminal_background():

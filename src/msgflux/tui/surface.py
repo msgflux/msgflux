@@ -89,7 +89,17 @@ def _assistant_rows(text, width, accent):
 def _message_rows(role, text, width, accent):
     if role == "assistant":
         return _assistant_rows(text, width, accent)
-    rows = wrap_ansi(_safe(text).expandtabs(), width, break_words=True)
+    if role == "reasoning":
+        color = fg_color("#909090")
+        rows = _plain_rows(text, max(1, width - 2))
+        return (
+            *(
+                f"{color}{'◇ ' if index == 0 else '  '}{row}"
+                for index, row in enumerate(rows)
+            ),
+            "",
+        )
+    rows = _plain_rows(text, width)
     if role == "user":
         rows = [f"{fg_color('#eeeeee')}{row}" for row in rows]
     elif role in {"fold", "usage"}:
@@ -97,6 +107,15 @@ def _message_rows(role, text, width, accent):
     elif role == "service":
         return (f"{fg_color(accent)}Service\x1b[0m", *rows, "")
     return (*rows, "")
+
+
+def _plain_rows(text, width):
+    return wrap_ansi(_safe(text).expandtabs(), width, break_words=True)
+
+
+@lru_cache(maxsize=1)
+def _streaming_rows(text, width):
+    return (*_plain_rows(text, width), "")
 
 
 @lru_cache(maxsize=300)
@@ -347,7 +366,7 @@ class Surface:
             highlighted = message.role == "user"
             width = max(1, region.width - 4) if highlighted else region.width
             lines = (
-                _assistant_rows(message.text, width, self.accent)
+                _streaming_rows(message.text, width)
                 if message.role == "streaming"
                 else _message_rows(message.role, message.text, width, self.accent)
             )

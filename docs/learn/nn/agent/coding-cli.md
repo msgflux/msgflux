@@ -43,6 +43,26 @@ daemon. Add `--json` to `service status` for machine-readable diagnostics.
 uses `defaults.agent`. Declare the Explorer preset before selecting it.
 The former `msgflux-service` console entry has been replaced by `msgflux service`.
 
+## Use The Terminal UI
+
+Install `msgflux[mfx]` to start the MFX terminal interface. `msgflux tui` opens
+the same interface.
+
+```bash
+mfx
+mfx --resume THREAD_ID
+```
+
+The first command opens a new conversation and the second reopens a saved one.
+MFX displays assistant text as its deltas arrive and formats Markdown when the
+message ends. A muted `◇` marks reasoning events as they arrive from the service.
+Use `/usage` to see input and output tokens and the cache hit rate for the latest
+model call.
+Earlier rates remain alongside their calls in the transcript, including after
+resuming when the checkpoint contains usage. `Cache 0%` means the provider
+reported zero cached input tokens. `Cache unavailable` means the counter is
+missing. The cache hit rate divides cached input tokens by total input tokens.
+
 ## Edit Configuration
 
 Read or change stored settings without opening the TOML manually:
