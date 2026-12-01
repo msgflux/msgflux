@@ -291,17 +291,28 @@ class Surface:
         start = 1 if compact else 2
         end = region.height - (1 if compact else 3)
         self.page = max(1, end - start)
-        region.text(0, 0, " Resume a thread ", fg=0x181818, bg=self.accent_color)
+        title = picker.directory.label if picker.directory else "Resume by directory"
+        region.text(
+            0,
+            0,
+            truncate(_one_line(f" {title} "), region.width),
+            fg=0x181818,
+            bg=self.accent_color,
+        )
         if not compact:
             region.text(0, 1, _one_line(f"Filter: {picker.query}"))
         matches = picker.matches
         first = max(0, picker.index - self.page + 1)
-        for index, thread in enumerate(matches[first : first + self.page], start=first):
+        for index, entry in enumerate(matches[first : first + self.page], start=first):
             y = start + index - first
             self.picker_rows[y] = index
-            label = f" {thread.agent_id} · {thread.thread_id}"
-            if thread.cwd:
-                label += f" · {thread.cwd}"
+            if picker.directory is None:
+                count = len(entry.threads)
+                noun = "thread" if count == 1 else "threads"
+                label = f" ▸ {entry.label} · {count} {noun}"
+            else:
+                preview = picker.previews.get(entry.thread_id)
+                label = " " + (preview or f"{entry.agent_id} · {entry.thread_id}")
             selected = index == picker.index
             fg = 0x181818 if selected else DEFAULT
             bg = self.accent_color if selected else DEFAULT
@@ -310,6 +321,14 @@ class Surface:
         self.picker_preview(region, picker, end, compact)
 
     def picker_preview(self, region, picker, y, compact):
+        if picker.directory is None:
+            message = (
+                "Enter open directory · Esc close · Type to filter"
+                if picker.matches
+                else "No matching directories"
+            )
+            region.text(0, y, truncate(message, region.width))
+            return
         thread = picker.selected
         if thread is None:
             region.text(0, y, "No matching threads")
@@ -320,9 +339,10 @@ class Surface:
         )
         region.text(0, y, truncate(_one_line(preview), region.width))
         if not compact:
-            region.text(0, y + 1, truncate(_one_line(thread.cwd or ""), region.width))
+            binding = _one_line(f"{thread.agent_id} · {thread.thread_id}")
+            region.text(0, y + 1, truncate(binding, region.width))
             region.text(
-                0, y + 2, "↑↓ select · Enter resume · Esc close · Type to filter"
+                0, y + 2, "↑↓ select · Enter resume · Esc directories · Type to filter"
             )
 
     def header(self, region, model, status, animation):

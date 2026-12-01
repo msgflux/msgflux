@@ -47,12 +47,18 @@ drafts scroll inside the composer with the cursor.
 
 ## Reopen A Thread
 
-Press Ctrl+R or run `/resume` or `/threads` to open the picker. Type to filter by agent,
-thread ID or workspace. Move the selection with the arrow keys, Page Up /
-Page Down or the mouse wheel. The picker shows a short preview of the
-focused thread's first saved user prompt. With an updated daemon, the latest
-admitted runs come first, followed by threads without runs. Press Enter to
-reopen the thread or Esc to close the picker.
+Press Ctrl+R or run `/resume` to open the directory picker. Each
+directory is the working directory saved when the thread was opened. Press
+Enter on a directory to see its threads and press Enter again to reopen the
+selected thread. Esc goes back to the directory list and closes the picker
+from there.
+
+Directories and their threads are ordered by the most recent admitted run.
+Threads without runs appear after those with runs. Each row shows an excerpt
+of the first prompt when available. With an older daemon, mfx loads the
+focused preview on demand. Use the arrow keys, Page Up / Page Down or the
+mouse wheel to move. Type to filter by directory, agent, thread ID or an
+available preview.
 
 Ctrl+C, Ctrl+Q, `/exit` and its alias `/quit` display a command you can run
 from your shell to reopen the thread. The terminal prints the command below
@@ -75,8 +81,8 @@ Enter on a selected command like `/clear` or `/new` to run it immediately.
 When a command requires an argument, Enter fills in the command so you can
 supply that argument. Extension authors can declare a required argument with
 `register_command(..., requires_argument=True)`.
-`/status` shows the current binding. `/resume THREAD_ID` attaches directly
-to a thread, and `/thread` is an alias for `/resume`. `/new [AGENT]` opens a fresh thread,
+`/status` shows the current binding. `/resume THREAD_ID` attaches directly to a thread.
+`/new [AGENT]` opens a fresh thread,
 and `/model PROVIDER/MODEL` opens a fresh thread for the current agent with
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.

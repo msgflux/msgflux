@@ -263,6 +263,10 @@ class SQLiteServiceStore:
             raise KeyError(thread_id)
         if row["deleted_at"] is not None:
             raise DeletedThreadError(thread_id)
+        return self._thread(row)
+
+    @staticmethod
+    def _thread(row: sqlite3.Row) -> ServiceThread:
         return ServiceThread(
             row["thread_id"],
             row["agent_id"],
@@ -272,33 +276,41 @@ class SQLiteServiceStore:
         )
 
     def threads(self, *, recent: bool = False) -> tuple[ServiceThread, ...]:
-        if recent:
+        return tuple(self._thread(row) for row in self._thread_rows(recent=recent))
+
+    def thread_previews(self) -> tuple[tuple[ServiceThread, ...], dict[str, str]]:
+        rows = self._thread_rows(recent=True, previews=True)
+        return (
+            tuple(self._thread(row) for row in rows),
+            {row["thread_id"]: row["preview"] for row in rows if row["preview"]},
+        )
+
+    def _thread_rows(self, *, recent: bool, previews: bool = False):
+        with self._lock:
+            if not recent:
+                return self._connection.execute(
+                    "SELECT * FROM service_threads "
+                    "WHERE deleted_at IS NULL ORDER BY thread_id"
+                ).fetchall()
             # Row order is the same durable admission order used by latest_admission.
-            query = """
-                SELECT thread.* FROM service_threads AS thread
+            return self._connection.execute(
+                """
+                SELECT thread.*, CASE WHEN ? THEN (
+                    SELECT substr(ltrim(admission.prompt, char(9, 10, 13, 32)), 1, 241)
+                    FROM service_admissions AS admission
+                    WHERE admission.thread_id = thread.thread_id
+                      AND ltrim(admission.prompt, char(9, 10, 13, 32)) != ''
+                    ORDER BY admission.rowid LIMIT 1
+                ) END AS preview
+                FROM service_threads AS thread
                 WHERE thread.deleted_at IS NULL
                 ORDER BY (
                     SELECT MAX(admission.rowid) FROM service_admissions AS admission
                     WHERE admission.thread_id = thread.thread_id
                 ) DESC, thread.rowid DESC
-            """
-        else:
-            query = (
-                "SELECT * FROM service_threads "
-                "WHERE deleted_at IS NULL ORDER BY thread_id"
-            )
-        with self._lock:
-            rows = self._connection.execute(query).fetchall()
-        return tuple(
-            ServiceThread(
-                row["thread_id"],
-                row["agent_id"],
-                row["cwd"],
-                bool(row["interactive"]),
-                row["model"],
-            )
-            for row in rows
-        )
+                """,
+                (previews,),
+            ).fetchall()
 
     @staticmethod
     def _policy_values(policy: WorkspacePolicy) -> tuple[str, str, str]:

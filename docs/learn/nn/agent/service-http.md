@@ -1050,6 +1050,19 @@ Unused threads follow in reverse creation order. Reattaching or retrying the
 same admission preserves its position. The default listing is ordered by ID.
 The recent ordering requires an updated service daemon.
 
+Use `GET /v1/threads?recent=true&previews=true` or `client.thread_previews()`
+to request short excerpts of first admitted prompts alongside recent bindings.
+
+```python
+listing = await client.thread_previews()
+previews = listing.previews or {}
+for thread in listing.threads:
+    print(thread.cwd, previews.get(thread.thread_id, thread.thread_id))
+```
+
+This prints each working directory and its thread's prompt excerpt when one
+is available. Older daemons still return bindings and leave `previews` unset.
+
 Thread-open bodies contain `agent_id` and may include `thread_id` and an absolute
 `cwd`. Prompt bodies contain `prompt` and `request_id`; steer bodies contain
 `content`; resume bodies are empty JSON objects. Unknown fields are rejected.

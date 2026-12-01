@@ -135,6 +135,9 @@ async def test_http_methods_encode_requests_and_decode_records():
         runs = await client.runs("t")
         assert runs == (RunSummary("r1", "completed", 12.0),)
         assert await client.threads() == (ServiceThread("t", "assistant"),)
+        older_listing = await client.thread_previews()
+        assert older_listing.threads == (ServiceThread("t", "assistant"),)
+        assert older_listing.previews is None
         assert await client.open_thread("assistant", thread_id="t") == ServiceThread(
             "t", "assistant"
         )

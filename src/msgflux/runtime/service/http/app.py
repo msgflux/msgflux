@@ -41,6 +41,7 @@ from msgflux.runtime.service.http.records import (
     ShutdownResponse,
     SteerRequest,
     ThreadExtensionsResponse,
+    ThreadPreviewsResponse,
     ThreadsResponse,
     WorkspacePolicyRequest,
 )
@@ -186,7 +187,12 @@ def create_service_app(  # noqa: C901
         return _response(ActiveRunsResponse(runs=await service.active_runs()))
 
     @get("/v1/threads")
-    async def list_threads(*, recent: FromQuery[bool] = False) -> Response:
+    async def list_threads(
+        *, recent: FromQuery[bool] = False, previews: FromQuery[bool] = False
+    ) -> Response:
+        if previews:
+            threads, prompts = service.thread_previews()
+            return _response(ThreadPreviewsResponse(threads, prompts))
         return _response(ThreadsResponse(threads=service.threads(recent=recent)))
 
     @post("/v1/threads")

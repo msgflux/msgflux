@@ -122,8 +122,8 @@ class App:
         self.notice = "Disconnected · reconnecting…"
         self.dirty = True
 
-    def show_threads(self, threads):
-        self.picker = ThreadPicker(threads, self.session.thread.thread_id)
+    def show_threads(self, threads, previews=None):
+        self.picker = ThreadPicker(threads, self.session.thread.thread_id, previews)
         self.refresh_preview()
 
     def refresh_preview(self):
@@ -131,7 +131,11 @@ class App:
             self.preview_task.cancel()
             self.preview_task = None
         picker = self.picker
-        if picker is None or (thread := picker.selected) is None:
+        if (
+            picker is None
+            or picker.directory is None
+            or (thread := picker.selected) is None
+        ):
             return
         if thread.thread_id in picker.previews:
             return
@@ -162,7 +166,10 @@ class App:
         self.refresh_preview()
 
     def resume_selection(self):
-        if self.submission is None and (thread := self.picker.selected):
+        if self.picker.directory is None:
+            self.picker.enter()
+            self.refresh_preview()
+        elif self.submission is None and (thread := self.picker.selected):
             self.close_picker()
             self.submission = asyncio.create_task(
                 self.run_action(self.open_thread, thread_id=thread.thread_id)
@@ -170,7 +177,10 @@ class App:
 
     def picker_key(self, key, data):
         picker = self.picker
-        if key == "escape":
+        if key in {"escape", "left"} and picker.directory is not None:
+            picker.back()
+            self.refresh_preview()
+        elif key == "escape":
             self.close_picker()
         elif key == "enter":
             self.resume_selection()

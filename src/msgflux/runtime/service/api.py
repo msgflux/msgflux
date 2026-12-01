@@ -330,6 +330,11 @@ class AgentService:
         self._require_open()
         return self.store.threads(recent=recent)
 
+    def thread_previews(self) -> tuple[tuple[ServiceThread, ...], dict[str, str]]:
+        """List recent bindings and bounded excerpts of their first admitted prompts."""
+        self._require_open()
+        return self.store.thread_previews()
+
     def _select_thread_agent(
         self, agent_id: str | None, thread_id: str | None
     ) -> tuple[str, ServiceThread | None]:

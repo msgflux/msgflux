@@ -109,6 +109,10 @@ class ThreadsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     threads: tuple[ServiceThread, ...]
 
 
+class ThreadPreviewsResponse(ThreadsResponse):
+    previews: dict[str, str] | None = None
+
+
 class ThreadExtensionsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     extensions: tuple[str, ...]
 

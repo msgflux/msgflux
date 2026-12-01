@@ -51,6 +51,7 @@ from msgflux.runtime.service.http.records import (
     SnapshotRecord,
     SteerRequest,
     ThreadExtensionsResponse,
+    ThreadPreviewsResponse,
     ThreadsResponse,
     WorkspacePolicyRequest,
 )
@@ -318,6 +319,12 @@ class AgentServiceClient:
         path = "/v1/threads?recent=true" if recent else "/v1/threads"
         result = await self._json("GET", path, ThreadsResponse)
         return result.threads
+
+    async def thread_previews(self) -> ThreadPreviewsResponse:
+        """List recent threads, with previews on services that support them."""
+        return await self._json(
+            "GET", "/v1/threads?recent=true&previews=true", ThreadPreviewsResponse
+        )
 
     async def open_thread(
         self,
