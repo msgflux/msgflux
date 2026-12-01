@@ -38,6 +38,7 @@ _MODIFIED_KEY = re.compile(
     r"\x1b\[(?:(\d+)(?::\d*)?(?::(\d+))?(?:;(\d+))?u|27;(\d+);(\d+)~)"
 )
 _CSI_KEY = re.compile(r"\x1b\[(\d+);(\d+)([A-Z~])")
+_FOCUS_REPORTS = {"\x1b[I": "focus-in", "\x1b[O": "focus-out"}
 # Kitty omits empty parameters; prompt-toolkit knows only the SS3 forms.
 _CSI_FUNCTION_KEYS: dict[str, str] = {"\x1b[Q": "f2", "\x1b[S": "f4"}
 _LOCK_MODIFIERS = 64 | 128  # Caps Lock, Num Lock.
@@ -91,8 +92,10 @@ def _modifiers(value: str) -> int | None:
     return None if modifiers & ~_SUPPORTED_MODIFIERS else modifiers
 
 
-def _modified_key(sequence: str) -> str | None:
-    """Normalize the CSI-u and xterm reports requested by the editor."""
+def _terminal_event(sequence: str) -> str | None:
+    """Normalize focus reports and modified keys requested by the editor."""
+    if sequence in _FOCUS_REPORTS:
+        return _FOCUS_REPORTS[sequence]
     if sequence in _CSI_FUNCTION_KEYS:
         return _CSI_FUNCTION_KEYS[sequence]
     # Known Alt reports become two decoder tokens; leave both on the legacy path.
@@ -229,7 +232,7 @@ class PromptKeys:
             self._csi = ""
             self.feed("paste", key.data)
             return
-        if (name := _modified_key(key.data)) is not None:
+        if (name := _terminal_event(key.data)) is not None:
             self._escape = False
             self._csi = ""
             self.feed(name, key.data)
@@ -254,12 +257,11 @@ class PromptKeys:
 
     def _extend_csi(self, key: KeyPress) -> None:
         """Buffer CSI tokens and emit the key when the sequence ends."""
-        # The installed decoder splits unrecognized modified keys into individual
-        # keys. Reassemble it here, without modifying its global key table.
+        # Reassemble reports the decoder splits without modifying its key table.
         self._csi += key.data
         if len(self._csi) > 32 or len(key.data) != 1 or "@" <= key.data <= "~":
             sequence, self._csi = self._csi, ""
-            if (name := _modified_key(sequence)) is not None:
+            if (name := _terminal_event(sequence)) is not None:
                 self.feed(name, sequence)
             else:
                 self.unknown(sequence)

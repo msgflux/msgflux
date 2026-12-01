@@ -44,10 +44,11 @@ from msgflux.tui.terminal_output import TerminalOutput
 
 # The terminal modes below follow Pax's alternate-screen path.
 _ENTER = (
-    "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>4;1m\x1b[>5u\x1b[?1000h\x1b[?1006h"
+    "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>4;1m\x1b[>5u"
+    "\x1b[?1000h\x1b[?1006h\x1b[?1004h"
 )
 _LEAVE = (
-    "\x1b[?1006l\x1b[?1000l\x1b[<u\x1b[>4;0m\x1b[?2004l"
+    "\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[<u\x1b[>4;0m\x1b[?2004l"
     "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 )
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -259,6 +260,9 @@ class Surface:
             caret = "" if cursor is None else f"\x1b[{cursor[0]};{cursor[1]}H\x1b[?25h"
             self._write(f"\x1b[?25l{diff}{caret}")
         self.previous, self.cursor = frame, cursor
+
+    def invalidate(self):
+        self.previous = self.cursor = None
 
     def copy(self, text):
         self._write(make_clipboard_copy(text))

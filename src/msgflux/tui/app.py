@@ -216,8 +216,13 @@ class App:
                 self.surface.fold_anchor = (turn, y)
 
     def key(self, key, data):
+        if key == "focus-out":
+            return
         self.dirty = True
-        if key in {"ctrl-q", "ctrl-c", "ctrl-d"}:
+        if key == "focus-in":
+            # The terminal may have resized or changed its viewport in another tab.
+            self.surface.invalidate()
+        elif key in {"ctrl-q", "ctrl-c", "ctrl-d"}:
             self.closed.set()
         elif key == "mouse":
             self.mouse_key(data)
