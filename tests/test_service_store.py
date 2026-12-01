@@ -385,3 +385,39 @@ def test_paused_owner_transfer_fences_competing_recovery(tmp_path: Path) -> None
     finally:
         competitor.close()
         store.close()
+
+
+def test_recent_threads_follow_durable_admission_order(tmp_path: Path) -> None:
+    path = tmp_path / "service.sqlite3"
+    store = SQLiteServiceStore(path)
+    try:
+        for name in ("older-empty", "second-run", "first-run", "newer-empty"):
+            store.bind_thread(ServiceThread(name, "main"))
+        first = store.admit("first-run", "first", "hello", "main")
+        store.admit("second-run", "first", "hello", "main")
+        assert store.admit("first-run", "first", "hello", "main") == first
+        assert [thread.thread_id for thread in store.threads(recent=True)] == [
+            "second-run",
+            "first-run",
+            "newer-empty",
+            "older-empty",
+        ]
+        assert store.claim(first, "worker")
+        receipt = store.get("first-run", "first").receipt
+        store.finish(receipt, "worker", "completed")
+        store.admit("first-run", "next", "another prompt", "main")
+    finally:
+        store.close()
+
+    reopened = SQLiteServiceStore(path)
+    try:
+        assert [thread.thread_id for thread in reopened.threads(recent=True)] == [
+            "first-run",
+            "second-run",
+            "newer-empty",
+            "older-empty",
+        ]
+        names = [thread.thread_id for thread in reopened.threads()]
+        assert names == sorted(names)
+    finally:
+        reopened.close()

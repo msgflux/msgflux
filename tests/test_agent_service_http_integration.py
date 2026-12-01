@@ -923,3 +923,27 @@ async def test_thread_extensions_include_factory_registrations_and_live_changes(
             assert await client.thread_extensions(thread.thread_id) == defaults
         finally:
             await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_http_thread_listing_can_order_by_latest_admission():
+    async with _server(
+        lambda _thread: AgentSession(_agent(lambda **_: _response("ok")))
+    ) as (_, url):
+        client = AgentServiceClient(url, token=TOKEN)
+        try:
+            for name in ("aaa", "zzz"):
+                await client.open_thread("main", thread_id=name)
+            await client.prompt("zzz", "first prompt", request_id="first")
+            assert [
+                thread.thread_id for thread in await client.threads(recent=True)
+            ] == [
+                "zzz",
+                "aaa",
+            ]
+            assert [thread.thread_id for thread in await client.threads()] == [
+                "aaa",
+                "zzz",
+            ]
+        finally:
+            await client.aclose()

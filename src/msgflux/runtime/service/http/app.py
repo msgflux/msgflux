@@ -186,8 +186,8 @@ def create_service_app(  # noqa: C901
         return _response(ActiveRunsResponse(runs=await service.active_runs()))
 
     @get("/v1/threads")
-    async def list_threads() -> Response:
-        return _response(ThreadsResponse(threads=service.threads()))
+    async def list_threads(*, recent: FromQuery[bool] = False) -> Response:
+        return _response(ThreadsResponse(threads=service.threads(recent=recent)))
 
     @post("/v1/threads")
     async def open_thread(data: OpenThreadRequest) -> Response:

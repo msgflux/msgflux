@@ -313,8 +313,10 @@ class AgentServiceClient:
             raise
         return result.runs
 
-    async def threads(self) -> tuple[ServiceThread, ...]:
-        result = await self._json("GET", "/v1/threads", ThreadsResponse)
+    async def threads(self, *, recent: bool = False) -> tuple[ServiceThread, ...]:
+        """List bindings by ID or by their most recent admitted run."""
+        path = "/v1/threads?recent=true" if recent else "/v1/threads"
+        result = await self._json("GET", path, ThreadsResponse)
         return result.threads
 
     async def open_thread(

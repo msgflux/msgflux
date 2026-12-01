@@ -325,9 +325,10 @@ class AgentService:
     def agents(self) -> tuple[str, ...]:
         return tuple(self._factories)
 
-    def threads(self) -> tuple[ServiceThread, ...]:
+    def threads(self, *, recent: bool = False) -> tuple[ServiceThread, ...]:
+        """List bindings by ID or by their most recent admitted run."""
         self._require_open()
-        return self.store.threads()
+        return self.store.threads(recent=recent)
 
     def _select_thread_agent(
         self, agent_id: str | None, thread_id: str | None
