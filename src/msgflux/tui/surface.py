@@ -104,8 +104,9 @@ def _message_rows(role, text, width, accent):
         rows = [f"{fg_color('#eeeeee')}{row}" for row in rows]
     elif role in {"fold", "usage"}:
         return tuple(f"{fg_color('#909090')}{row}" for row in rows)
-    elif role == "service":
-        return (f"{fg_color(accent)}Service\x1b[0m", *rows, "")
+    elif role == "service" or role.startswith("/"):
+        title = "Service" if role == "service" else role
+        return (f"{fg_color(accent)}{title}\x1b[0m", *rows, "")
     return (*rows, "")
 
 
@@ -189,6 +190,18 @@ class Surface:
 
     async def drain(self):
         await self.writer.drain()
+
+    @asynccontextmanager
+    async def suspended(self):
+        self._write(_LEAVE)
+        try:
+            await self.drain()
+            with self.writer.blocking():
+                yield
+        finally:
+            self._write(_ENTER)
+            self.invalidate()
+            await self.drain()
 
     def dimensions(self):
         with suppress(OSError, ValueError):

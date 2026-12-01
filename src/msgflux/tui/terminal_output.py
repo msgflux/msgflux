@@ -47,6 +47,18 @@ class TerminalOutput:
             errors = self.stream.errors or "strict"
             self.pending.append(text.encode(encoding, errors))
 
+    @contextmanager
+    def blocking(self):
+        fd = self.fd
+        if fd is None:
+            yield
+            return
+        os.set_blocking(fd, True)
+        try:
+            yield
+        finally:
+            os.set_blocking(fd, False)
+
     async def drain(self):
         fd = self.fd
         while self.pending:
