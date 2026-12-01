@@ -112,7 +112,7 @@ def _service_commands(app):
         return "\n".join(await app.session.client.agents())
 
     async def resume(argument, _context):
-        available = await app.session.client.threads()
+        available = await app.session.client.threads(recent=not argument)
         if not argument:
             if not available:
                 return "No threads"

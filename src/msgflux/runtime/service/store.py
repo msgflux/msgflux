@@ -234,11 +234,20 @@ class SQLiteServiceStore:
             row["model"],
         )
 
-    def threads(self) -> tuple[ServiceThread, ...]:
+    def threads(self, *, recent: bool = False) -> tuple[ServiceThread, ...]:
+        if recent:
+            # Row order is the same durable admission order used by latest_admission.
+            query = """
+                SELECT thread.* FROM service_threads AS thread
+                ORDER BY (
+                    SELECT MAX(admission.rowid) FROM service_admissions AS admission
+                    WHERE admission.thread_id = thread.thread_id
+                ) DESC, thread.rowid DESC
+            """
+        else:
+            query = "SELECT * FROM service_threads ORDER BY thread_id"
         with self._lock:
-            rows = self._connection.execute(
-                "SELECT * FROM service_threads ORDER BY thread_id"
-            ).fetchall()
+            rows = self._connection.execute(query).fetchall()
         return tuple(
             ServiceThread(
                 row["thread_id"],

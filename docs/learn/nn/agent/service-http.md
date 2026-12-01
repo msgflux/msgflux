@@ -1016,6 +1016,12 @@ omitting the ID preserves its original binding. Without a configured default,
 a new thread needs an explicit ID. Authentication and workspace permissions
 remain governed by the existing service policies.
 
+List threads by most recent admission with `await client.threads(recent=True)`
+or `GET /v1/threads?recent=true`. Threads with admissions appear newest first.
+Unused threads follow in reverse creation order. Reattaching or retrying the
+same admission preserves its position. The default listing is ordered by ID.
+The recent ordering requires an updated service daemon.
+
 Thread-open bodies contain `agent_id` and may include `thread_id` and an absolute
 `cwd`. Prompt bodies contain `prompt` and `request_id`; steer bodies contain
 `content`; resume bodies are empty JSON objects. Unknown fields are rejected.

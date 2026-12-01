@@ -50,8 +50,9 @@ drafts scroll inside the composer with the cursor.
 Press Ctrl+R or run `/resume` or `/threads` to open the picker. Type to filter by agent,
 thread ID or workspace. Move the selection with the arrow keys, Page Up /
 Page Down or the mouse wheel. The picker shows a short preview of the
-focused thread's first saved user prompt. Press Enter to reopen the thread
-or Esc to close the picker.
+focused thread's first saved user prompt. With an updated daemon, the latest
+admitted runs come first, followed by threads without runs. Press Enter to
+reopen the thread or Esc to close the picker.
 
 Ctrl+C, Ctrl+Q, `/exit` and its alias `/quit` display a command you can run
 from your shell to reopen the thread. The terminal prints the command below
