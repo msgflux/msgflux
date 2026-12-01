@@ -210,9 +210,19 @@ class Surface:
         rows, (cursor_row, cursor_column) = _draft_rows(
             draft.text, draft.cursor_position, content_width - 2
         )
-        composer_height = min(len(rows), 20, max(1, height - 4))
+        upper_status, lower_status = status_bars
+        inline_status = (
+            status
+            if status in {"Ready", "Running"}
+            and content_width >= len(status) + 4
+            and height >= 3 + bool(lower_status)
+            else ""
+        )
+        footer_status = "" if inline_status else status
+        footer_rows = int(bool(footer_status or lower_status))
+        composer_height = min(len(rows), 20, max(1, height - 3 - footer_rows))
         start = max(0, min(cursor_row, len(rows) - composer_height))
-        top = height - composer_height - 1
+        top = height - composer_height - footer_rows
         header_rows = 1
         separator = int(top > header_rows)
         available = top - header_rows - separator
@@ -221,7 +231,6 @@ class Surface:
         visible = available - menu_height - widget_height
         self.page = max(1, visible)
 
-        upper_status, lower_status = status_bars
         self.header(region, thread.model or "default model", upper_status, animation)
         self.history(region, transcript, header_rows, visible, margin)
         below = header_rows + visible
@@ -229,13 +238,14 @@ class Surface:
             region.text(0, row, _one_line(line), fg=self.accent_color)
         self.menu(region, matches, selection, below + widget_height, menu_height)
         if separator:
-            region.text(0, top - 1, "─" * content_width, fg=self.border)
+            self.prompt_separator(region, top - 1, inline_status)
         for index, line in enumerate(rows[start : start + composer_height]):
             y = top + index
             if index + start == 0:
                 region.text(0, y, ">", fg=self.accent_color)
             region.text(2, y, line)
-        self.status_line(region, height - 1, status, lower_status)
+        if footer_rows:
+            self.status_line(region, height - 1, footer_status, lower_status)
 
         cursor = (
             top + cursor_row - start + 1,
@@ -299,6 +309,13 @@ class Surface:
             region.text(left, 0, animation, fg=self.accent_color)
             left += 2
         self.status_line(region, 0, model, status, left=left)
+
+    def prompt_separator(self, region, y, status):
+        region.text(0, y, "─" * region.width, fg=self.border)
+        if status:
+            left = min(4, (region.width - len(status) - 2) // 2)
+            color = self.accent_color if status == "Running" else DEFAULT
+            region.text(left, y, f" {status} ", fg=color)
 
     def status_line(self, region, y, text, fields, *, left=0, fg=DEFAULT):
         width = max(0, region.width - left)

@@ -42,7 +42,7 @@ agent factory must support model overrides.
 | Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
 
 The composer grows as you type, up to 20 visible lines when the terminal has
-room. A line above the composer separates it from the transcript. Longer
+room. The line above the composer shows `Ready` or `Running`. Longer
 drafts scroll inside the composer with the cursor.
 
 ## Reopen A Thread

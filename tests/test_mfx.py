@@ -681,3 +681,34 @@ async def test_scroll_waits_for_a_nonblocking_terminal_without_losing_frame_byte
             assert actual == expected.getvalue().encode()
     finally:
         os.close(master)
+
+
+@pytest.mark.parametrize("status", ["Ready", "Running"])
+def test_run_status_is_embedded_in_the_prompt_separator(status):
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from prompt_toolkit.document import Document
+
+    from msgflux.tui.surface import Surface
+
+    surface = Surface(StringIO(), "#ffc300")
+    thread = ServiceThread("thread", "main")
+    surface.paint(Transcript(), Document("draft"), thread, status, (70, 12))
+    frame = surface.previous
+    assert f"─ {status} ─" in frame.row_text(10)
+    assert "draft" in frame.row_text(11)
+
+    surface.paint(
+        Transcript(),
+        Document("draft"),
+        thread,
+        status,
+        (70, 12),
+        status_bars=("", "extension"),
+    )
+    frame = surface.previous
+    assert f"─ {status} ─" in frame.row_text(9)
+    assert "draft" in frame.row_text(10)
+    assert "extension" in frame.row_text(11)
