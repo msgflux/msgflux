@@ -476,6 +476,70 @@ def test_composer_grows_and_scrolls_with_the_cursor():
 
 
 @pytest.mark.asyncio
+async def test_refocusing_repaints_the_transcript_and_editable_composer(monkeypatch):
+    import asyncio
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from prompt_toolkit.input import create_pipe_input
+
+    from msgflux.tui.app import App
+    from msgflux.tui.keys import PromptKeys
+    from msgflux.tui.surface import Surface
+
+    output = StringIO()
+    surface = Surface(output, "#ffc300")
+    monkeypatch.setattr(surface, "dimensions", lambda: (80, 24))
+    app = App(TerminalSession(None, ServiceThread("thread", "main")), surface)
+    app.ready = True
+    app.notice = ""
+    app.transcript.add("assistant", "\n\n".join(f"Line {i}" for i in range(50)))
+
+    async def wait_for_output(marker, start=0):
+        async with asyncio.timeout(2):
+            while marker not in output.getvalue()[start:]:
+                await asyncio.sleep(0.01)
+
+    with create_pipe_input() as source:
+        keys = PromptKeys(source=source, feed=app.key, eof=app.closed.set)
+        async with surface.opened():
+            keys.start()
+            painter = asyncio.create_task(app.paint())
+            try:
+                await wait_for_output("Ready")
+                source.send_bytes(b"\x1b[5~/cop")
+                await wait_for_output("Esc close")
+                scroll = surface.scroll
+                assert scroll > 0
+                assert "➤ /cop" in surface.previous.row_text(22)
+
+                start = output.tell()
+                source.send_bytes(b"\x1b[O\x1b[I")
+                await wait_for_output("\x1b[2J", start)
+                assert "Esc close" in output.getvalue()[start:]
+                assert "➤ /cop" in surface.previous.row_text(22)
+                assert surface.scroll == scroll
+                assert app.draft.text == "/cop"
+
+                start = output.tell()
+                source.send_bytes(b"\x7f\x7f\x7f\x7frascunho")
+                await wait_for_output("rascunho", start)
+                assert "━ Ready ━" in surface.previous.row_text(22)
+                assert "➤ rascunho" in surface.previous.row_text(23)
+                assert not any(
+                    "/cop" in surface.previous.row_text(y) for y in range(24)
+                )
+            finally:
+                keys.stop()
+                app.closed.set()
+                await painter
+
+    assert "\x1b[?1004h" in output.getvalue()
+    assert "\x1b[?1004l" in output.getvalue()
+
+
+@pytest.mark.asyncio
 async def test_system_clipboard_command_receives_unicode_without_using_desktop(
     monkeypatch, tmp_path
 ):
