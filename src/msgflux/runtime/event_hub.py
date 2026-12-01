@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import threading
 from dataclasses import dataclass, field, replace
+from traceback import clear_frames
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
 from msgflux.exceptions import EventBufferOverflowError
@@ -201,11 +202,20 @@ class ThreadWatcher:
         load_messages, load_approvals = self._load_messages, self._load_approvals
 
         def read():
-            return replace(
-                snapshot,
-                messages=load_messages() if load_messages is not None else None,
-                approvals=load_approvals() if load_approvals is not None else (),
-            )
+            nonlocal load_messages, load_approvals
+            try:
+                return replace(
+                    snapshot,
+                    messages=load_messages() if load_messages is not None else None,
+                    approvals=load_approvals() if load_approvals is not None else (),
+                )
+            except BaseException as error:
+                # Preserve the stack without retaining snapshot readers in
+                # completed frames while the executor still owns the error.
+                clear_frames(error.__traceback__)
+                raise
+            finally:
+                load_messages = load_approvals = None
 
         worker = asyncio.create_task(asyncio.to_thread(read))
         try:
