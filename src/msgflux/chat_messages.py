@@ -837,6 +837,7 @@ class ChatMessages:
         reasoning_codec: ReasoningCodec | None = None,
         include_commentary: bool = False,
         include_message_ids: bool = False,
+        include_usage: bool = False,
     ) -> List[dict[str, Any]]:
         messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
@@ -846,6 +847,7 @@ class ChatMessages:
         ):
             item = stored_item
             item_type = item.get("type")
+            usage = self._chatml_usage(item) if include_usage else None
             adapter = history_adapter(item)
             if adapter is not None:
                 item = adapter.project_history(item)
@@ -915,6 +917,8 @@ class ChatMessages:
                     messages[-1]["tool_calls"].extend(converted_call["tool_calls"])
                 else:
                     messages.append(converted_call)
+                if usage is not None:
+                    messages[-1]["usage"] = usage
                 continue
             if item_type == "function_call_output":
                 if pending_reasoning:
@@ -980,6 +984,8 @@ class ChatMessages:
                     if include_message_ids and converted.get("role") == "assistant":
                         if message_id := stored_item.get("item_id"):
                             converted["message_id"] = message_id
+                    if usage is not None and converted.get("role") == "assistant":
+                        converted["usage"] = usage
                     messages.append(converted)
                 continue
 
@@ -1017,6 +1023,18 @@ class ChatMessages:
             if converted_reasoning is not None:
                 messages.append(converted_reasoning)
         return messages
+
+    @staticmethod
+    def _chatml_usage(item: Mapping[str, Any]) -> dict[str, int] | None:
+        metadata = item.get("metadata")
+        usage = metadata.get("usage") if isinstance(metadata, Mapping) else None
+        if isinstance(usage, Mapping):
+            return {
+                key: usage[key]
+                for key in ("input_tokens", "output_tokens", "cached_input_tokens")
+                if type(usage.get(key)) is int and usage[key] >= 0
+            } or None
+        return None
 
     def to_responses_input(  # noqa: C901
         self,

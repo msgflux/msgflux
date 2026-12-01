@@ -50,6 +50,46 @@ def test_snapshot_replaces_live_preview_and_final_message_appears_once():
     assert not transcript.streaming
 
 
+def test_resumed_transcript_distinguishes_zero_cache_from_missing_usage():
+    from msgflux.tui.commands import _usage_text
+
+    transcript = Transcript()
+    messages = (
+        {"role": "user", "content": "Question"},
+        {
+            "role": "assistant",
+            "content": "First answer",
+            "usage": {"input_tokens": 5056, "cached_input_tokens": 4096},
+        },
+        {"role": "user", "content": "Follow-up"},
+        {
+            "role": "assistant",
+            "content": "Second answer",
+            "usage": {"input_tokens": 5339, "cached_input_tokens": 0},
+        },
+    )
+    snapshot = SnapshotRecord("thread", messages=messages)
+    transcript.snapshot(snapshot)
+    transcript.snapshot(snapshot)
+    assert [row.text for row in transcript.messages if row.role == "usage"] == [
+        "In 5,056 · Cache 81%",
+        "In 5,339 · Cache 0%",
+    ]
+    assert "Cache 0% · Cached input 0" in _usage_text(transcript.usage)
+
+    transcript.event(
+        EventRecord(
+            "model.response",
+            "",
+            {"usage": {"input_tokens": 1000, "cached_input_tokens": 1}},
+        )
+    )
+    assert "Cache <1% · Cached input 1" in _usage_text(transcript.usage)
+
+    transcript.event(EventRecord("model.response", "", {"usage": {"input_tokens": 3}}))
+    assert "Cache unavailable" in _usage_text(transcript.usage)
+
+
 @pytest.mark.asyncio
 async def test_lost_admission_response_reads_original_receipt():
     receipt = AdmissionReceipt("thread", "request", "run", "running")

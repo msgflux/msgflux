@@ -190,6 +190,10 @@ class Usage:
         )
 
     def summary(self):
+        hit = self.cache_hit
+        cache = f"{hit:.0%}" if hit is not None else ""
+        if hit and hit < 0.01:
+            cache = "<1%"
         return " · ".join(
             f"{name} {value}"
             for name, value in (
@@ -201,10 +205,7 @@ class Usage:
                     "Out",
                     f"{self.output_tokens:,}" if self.output_tokens is not None else "",
                 ),
-                (
-                    "Cache",
-                    f"{self.cache_hit:.0%}" if self.cache_hit is not None else "",
-                ),
+                ("Cache", cache),
             )
             if value
         )

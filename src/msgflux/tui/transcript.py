@@ -143,6 +143,7 @@ class Transcript:
         self.messages.clear()
         self.turn_prompts.clear()
         self.streaming.clear()
+        self.usage = None
         self.running_tools.clear()
         self.turn_number = 0
         self.run_turns.clear()
@@ -202,6 +203,14 @@ class Transcript:
                 card = self.tool_card({"tool_name": message.get("name")}, turn=turn)
             card.finish({"result": message.get("content")})
 
+        if usage := Usage.from_data(message.get("usage")):
+            self.record_usage(usage, turn)
+
+    def record_usage(self, usage, turn):
+        self.usage = usage
+        if summary := usage.summary():
+            self.add("usage", summary, turn=turn)
+
     def tool_card(self, data, card=None, *, turn=None):
         name = data.get("tool_name") or data.get("name")
         display = data.get("display_name")
@@ -246,8 +255,7 @@ class Transcript:
             self.usage = Usage.from_data(record.data.get("usage"))
             if self.usage is not None:
                 self.reported_usage = self.reported_usage.add(self.usage)
-                if summary := self.usage.summary():
-                    self.add("usage", summary, turn=self.run_turns.get(record.run_id))
+                self.record_usage(self.usage, self.run_turns.get(record.run_id))
         else:
             if record.type in _RUN_END:
                 self.settle_tools(record)
