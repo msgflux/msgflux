@@ -364,7 +364,7 @@ def create_service_app(  # noqa: C901
 
         try:
             # Resolve the thread and trusted session before sending SSE headers.
-            # The watcher still captures the snapshot atomically with attach.
+            # The watcher captures the live projection atomically with attach.
             lease = await service.acquire_session(thread_id)
             await lease.aclose()
         except Exception as exc:
@@ -374,8 +374,7 @@ def create_service_app(  # noqa: C901
             async with service.watch(
                 thread_id, event_buffer_limit=event_buffer_limit
             ) as watcher:
-                # AgentService.watch attaches the observer and captures its
-                # initial snapshot atomically, avoiding a gap before event 1.
+                # Live events are queued at attach, while durable history loads.
                 initial = ServerSentEventMessage(
                     event="snapshot",
                     data=encode_snapshot(watcher.snapshot).decode(),

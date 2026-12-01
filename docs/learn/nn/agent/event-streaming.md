@@ -170,10 +170,13 @@ valid. Omit the release if your application needs to read the property later.
 The HTTP service releases its server-side snapshot after serializing the first
 SSE frame.
 
-Entering the async context atomically captures a `ThreadSnapshot` and subscribes
-to later events. Events produced after the capture are buffered until iteration
-starts, so there is no gap between reading the snapshot and receiving live
-updates.
+Entering the async context atomically captures the live projection and subscribes
+to later events. Durable history and approvals are read for the initial
+`ThreadSnapshot` while the subscriber buffers live events. The snapshot is
+available first, followed by the events published after the live capture. A
+slow durable read can delay the initial snapshot for that watcher while other
+threads continue publishing. The live projection and the durable store have
+separate read boundaries.
 
 The snapshot contains:
 
@@ -202,7 +205,7 @@ come from the checkpoint store.
 
 `watch()` observes but does not start, resume, or cancel a run. Leaving its
 context only unsubscribes that watcher. It also does not replay events that
-occurred before the snapshot; their current effects are represented by the
+occurred before the live capture; their current effects are represented by the
 snapshot instead.
 
 When the model itself streams, the event iterator owns and consumes that model

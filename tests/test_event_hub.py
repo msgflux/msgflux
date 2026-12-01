@@ -155,6 +155,47 @@ async def test_watch_closes_snapshot_subscription_race():
     publisher.join(timeout=1)
 
 
+@pytest.mark.asyncio
+async def test_slow_snapshot_does_not_block_publication_or_move_the_live_cut():
+    hub = EventHub()
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def load_messages():
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(2), "snapshot load blocked the event loop"
+        return ["saved history"]
+
+    hub.publish("a", make_event(EventType.MESSAGE_DELTA, {"delta": "before"}))
+    watcher = hub.watch("a", load_messages=load_messages)
+    async with hub.watch("b") as other:
+        attach = asyncio.create_task(watcher.__aenter__())
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            assert not attach.done()
+            other_event = make_event(EventType.RUN_START)
+            hub.publish("b", other_event)
+            assert await asyncio.wait_for(anext(other), 1) == other_event
+
+            future = [
+                make_event(EventType.MESSAGE_DELTA, {"delta": text})
+                for text in (" during", " later")
+            ]
+            hub.publish("a", future[0])
+            release.set()
+            await asyncio.wait_for(attach, 2)
+            hub.publish("a", future[1])
+
+            assert watcher.snapshot.messages == ["saved history"]
+            assert watcher.snapshot.streaming_message == "before"
+            assert [await asyncio.wait_for(anext(watcher), 1) for _ in future] == future
+        finally:
+            release.set()
+            await asyncio.gather(attach, return_exceptions=True)
+            await watcher.aclose()
+
+
 def test_hub_keeps_only_active_projection_without_event_log():
     hub = EventHub()
     thread_id = "thread_cleanup"
