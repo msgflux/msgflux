@@ -142,6 +142,20 @@ def test_usage_codec_keeps_missing_detail_counters_unknown():
     assert usage.cache_hit_percentage is None
 
 
+@pytest.mark.parametrize("cached", [0, 80])
+def test_usage_codec_preserves_deepseek_native_cache_hits(cached):
+    usage = UsageCodec().normalize(
+        {
+            "prompt_tokens": 100,
+            "completion_tokens": 10,
+            "prompt_cache_hit_tokens": cached,
+        }
+    )
+
+    assert usage.input_tokens_details.cached_tokens == cached
+    assert usage.cache_hit_percentage == cached
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [
