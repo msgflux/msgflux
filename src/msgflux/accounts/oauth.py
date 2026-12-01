@@ -17,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -45,15 +46,24 @@ _AUTH_OVERRIDES = (
 
 
 async def login(
-    accounts: Any, provider: str, *, account_name: str = "default"
+    accounts: Any,
+    provider: str,
+    *,
+    account_name: str = "default",
+    on_message: Callable[[str], None] | None = None,
 ) -> OAuthCredential:
     """Run Codex CLI login in an isolated home and publish its OAuth grant."""
     if provider != "openai-codex":
         raise ValueError(f"OAuth login is not supported for provider {provider!r}")
-    return await login_codex(accounts, account_name)
+    return await login_codex(accounts, account_name, on_message=on_message)
 
 
-async def login_codex(accounts: Any, account_name: str = "default") -> OAuthCredential:
+async def login_codex(
+    accounts: Any,
+    account_name: str = "default",
+    *,
+    on_message: Callable[[str], None] | None = None,
+) -> OAuthCredential:
     """Authenticate an account through Codex CLI without touching user Codex data."""
     executable = shutil.which("codex")
     if executable is None:
@@ -74,32 +84,7 @@ async def login_codex(accounts: Any, account_name: str = "default") -> OAuthCred
             env.pop(name, None)
         # Never let inherited settings redirect the child to a keychain or the
         # user's normal Codex home. The config override is scoped to this child.
-        try:
-            process = await asyncio.create_subprocess_exec(
-                executable,
-                "-c",
-                "cli_auth_credentials_store=file",
-                "login",
-                env=env,
-                stdout=sys.stderr,
-            )
-        except OSError:
-            raise RuntimeError(
-                "Could not start Codex CLI; verify the installation"
-            ) from None
-        try:
-            return_code = await process.wait()
-        except asyncio.CancelledError:
-            try:
-                process.terminate()
-            except ProcessLookupError:
-                pass
-            try:
-                await asyncio.wait_for(process.wait(), timeout=5)
-            except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
-            raise
+        return_code = await _run_login(executable, env, on_message)
         if return_code != 0:
             raise RuntimeError(
                 f"Codex CLI login did not complete (exit status {return_code}); "
@@ -130,6 +115,46 @@ async def login_codex(accounts: Any, account_name: str = "default") -> OAuthCred
             raise
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+async def _run_login(executable, env, on_message):
+    capture = on_message is not None
+    streams = (
+        {"stdin": asyncio.subprocess.DEVNULL, "stderr": asyncio.subprocess.STDOUT}
+        if capture
+        else {}
+    )
+    try:
+        process = await asyncio.create_subprocess_exec(
+            executable,
+            "-c",
+            "cli_auth_credentials_store=file",
+            "login",
+            env=env,
+            stdout=asyncio.subprocess.PIPE if capture else sys.stderr,
+            **streams,
+        )
+    except OSError:
+        raise RuntimeError(
+            "Could not start Codex CLI; verify the installation"
+        ) from None
+    try:
+        if capture:
+            async for line in process.stdout:
+                on_message(line.decode("utf-8", errors="replace").rstrip("\r\n"))
+        return await process.wait()
+    except BaseException:
+        # Drain captured output while waiting for the child to close its pipes.
+        finish = process.communicate if capture else process.wait
+        with suppress(ProcessLookupError):
+            process.terminate()
+        try:
+            await asyncio.wait_for(finish(), timeout=5)
+        except TimeoutError:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await finish()
+        raise
 
 
 def _publish_login(accounts, payload: dict, account_name: str):
