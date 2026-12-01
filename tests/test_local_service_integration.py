@@ -606,6 +606,7 @@ async def test_mfx_detaches_and_reattaches_in_a_terminal(daemon_workspace):
     import base64
     import pty
     import re
+    import shlex
     import termios
 
     project, _, _, runtime_dir = daemon_workspace
@@ -679,7 +680,7 @@ else:
 
             await expect(expected)
             assert b"Extension widget" in screen
-            assert b"48;2;255;195;0" in screen
+            assert b"38;2;255;195;0" in screen
             if exercise:
                 os.write(master, b"/ma")
                 await expect(b"Mark workspace")
@@ -731,10 +732,11 @@ else:
             displayed(b"\x1b[?1049l")
             assert b"\x1b[?1049l" in screen
             assert b"\x1b[?1006l" in screen
-            thread_line, resume = stderr.decode().strip().splitlines()
-            thread_id = thread_line.removeprefix("Thread: ")
-            assert resume.startswith(f"Resume: mfx --resume {thread_id} ")
-            return thread_id
+            heading, resume = stderr.decode().strip().splitlines()
+            assert heading == "Resume this session with:"
+            command = shlex.split(resume)
+            assert command[:2] == ["mfx", "--resume"]
+            return command[2]
         finally:
             if process is not None and process.poll() is None:
                 process.kill()
