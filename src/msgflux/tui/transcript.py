@@ -11,6 +11,10 @@ _RUN_END = {
     "run.paused": "Run paused",
     "run.interrupted": "Run interrupted",
 }
+_REASONING_EVENTS = {
+    "reasoning.delta": "reasoning",
+    "reasoning_summary.delta": "reasoning_summary",
+}
 
 
 @dataclass(eq=False)
@@ -36,6 +40,7 @@ class Transcript:
     def __init__(self):
         self.messages = deque(maxlen=300)
         self.streaming = {}
+        self.reasoning = {}
         self.run_status = ""
         self.running_tools = {}
         self.usage = None
@@ -136,6 +141,7 @@ class Transcript:
 
     def clear(self):
         self.messages.clear()
+        self.reasoning.clear()
         self.turn_prompts.clear()
         self.folded.clear()
 
@@ -143,6 +149,7 @@ class Transcript:
         self.messages.clear()
         self.turn_prompts.clear()
         self.streaming.clear()
+        self.reasoning.clear()
         self.usage = None
         self.running_tools.clear()
         self.turn_number = 0
@@ -168,15 +175,21 @@ class Transcript:
             self.running_tools[key] = self.tool_card(
                 state, card, turn=self.run_turns.get(key[0])
             )
-        for run in record.active_runs:
-            source = tuple(run.get("source_path", ()))
-            if len(source) <= 1 and (
-                text := message_text(run.get("streaming_message"))
-            ):
-                self.streaming[run.get("run_id"), source] = [text]
+        self.restore_run_output(record.active_runs)
         for card in calls.values():
             card.status = "Recorded"
         self.run_status = "Running" if record.active_runs else ""
+
+    def restore_run_output(self, runs):
+        for run in runs:
+            source = tuple(run.get("source_path", ()))
+            if len(source) <= 1:
+                key = (run.get("run_id"), source)
+                if text := message_text(run.get("streaming_message")):
+                    self.streaming[key] = [text]
+                for field in _REASONING_EVENTS.values():
+                    if text := message_text(run.get(field)):
+                        self.add_reasoning((*key, field), text)
 
     def history_message(self, message, calls):
         role = message.get("role")
@@ -202,7 +215,6 @@ class Transcript:
             if card is None:
                 card = self.tool_card({"tool_name": message.get("name")}, turn=turn)
             card.finish({"result": message.get("content")})
-
         if usage := Usage.from_data(message.get("usage")):
             self.record_usage(usage, turn)
 
@@ -251,7 +263,10 @@ class Transcript:
                 self.bind_run(record.run_id, self.run_turns.get(root_id))
         if record.type in {"tool.start", "tool.end"}:
             self.tool_event(record)
+        elif record.type in _REASONING_EVENTS:
+            self.reasoning_event(record)
         elif record.type == "model.response":
+            self.settle_reasoning(record)
             self.usage = Usage.from_data(record.data.get("usage"))
             if self.usage is not None:
                 self.reported_usage = self.reported_usage.add(self.usage)
@@ -259,6 +274,7 @@ class Transcript:
         else:
             if record.type in _RUN_END:
                 self.settle_tools(record)
+                self.settle_reasoning(record)
             self.run_event(record)
 
     def settle_tools(self, record):
@@ -269,6 +285,27 @@ class Transcript:
                 and path[: len(record.source_path)] == record.source_path
             ):
                 self.running_tools.pop(key).status = "Ended"
+
+    def reasoning_event(self, record):
+        if len(record.source_path) <= 1 and (
+            text := message_text(record.data.get("delta"))
+        ):
+            self.add_reasoning(
+                (record.run_id, record.source_path, _REASONING_EVENTS[record.type]),
+                text,
+            )
+
+    def add_reasoning(self, key, text):
+        if (entry := self.reasoning.get(key)) is not None:
+            entry.text += text
+        else:
+            self.reasoning[key] = self.add(
+                "reasoning", text, turn=self.run_turns.get(key[0])
+            )
+
+    def settle_reasoning(self, record):
+        for field in _REASONING_EVENTS.values():
+            self.reasoning.pop((record.run_id, record.source_path, field), None)
 
     def run_event(self, record):
         if len(record.source_path) > 1:
