@@ -1,6 +1,6 @@
 """Regression coverage for mfx's service-facing state."""
 
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
@@ -253,53 +253,138 @@ def test_thread_picker_groups_by_cwd_and_keeps_recent_order_with_prompt_previews
 
 
 @pytest.mark.asyncio
-async def test_slash_output_uses_command_label_and_login_restores_input(monkeypatch):
-    from contextlib import asynccontextmanager
+async def test_slash_output_uses_command_label_and_masks_managed_login(
+    monkeypatch, tmp_path
+):
     from io import StringIO
 
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
+    from msgflux.accounts import Accounts
     from msgflux.tui.app import App
     from msgflux.tui.surface import Surface, _message_rows
 
+    accounts = Accounts(tmp_path / "accounts")
+    accounts.account_dir("work")
+    monkeypatch.setattr("msgflux.tui.app.Accounts", lambda _root: accounts)
+    output = StringIO()
     app = App(
         TerminalSession(
             AsyncMock(),
             ServiceThread("thread", "main", model="openai/gpt-4.1"),
-            account_name="work",
         ),
-        Surface(StringIO(), "#ffc300"),
+        Surface(output, "#ffc300"),
     )
-    app.keys = Mock()
-    calls = []
 
-    @asynccontextmanager
-    async def suspended():
-        app.keys.stop.assert_called_once()
-        yield
-        calls.append("restored")
-
-    async def login(provider, account, accounts_dir):
-        calls.append((provider, account, accounts_dir))
-        assert app.terminal_lock.locked()
-        return "Signed in"
-
-    monkeypatch.setattr(app.surface, "suspended", suspended)
-    monkeypatch.setattr("msgflux.tui.app.login_account", login)
     for text in ("/status", "/model", "/login"):
         app.draft.text = text
         app.send_draft()
         await app.submission
 
-    status, model, signed_in = app.transcript.messages
+    status, model = app.transcript.messages
     assert status.role == "/status"
     assert "/status" in _message_rows(status.role, status.text, 70, "#ffc300")[0]
     assert model.role == "/model"
     assert "Use /model PROVIDER/MODEL" in model.text
-    assert signed_in.role == "/login"
-    assert signed_in.text == "Signed in"
-    assert calls == [("openai", "work", None), "restored"]
-    app.keys.start.assert_called_once()
+
+    dialog = app.login_dialog
+    assert dialog.choices == ("default", "work")
+    assert dialog.selected == "default"
+
+    def render_login(size=(80, 24)):
+        app.surface.paint(
+            app.transcript, app.draft, app.session.thread, "Ready", size, login=dialog
+        )
+        frame = app.surface.previous
+        return "\n".join(frame.row_text(row) for row in range(frame.height))
+
+    hint = "Type a new account name"
+    assert hint in render_login((80, 3))
+    assert hint in render_login()
+    row, column = app.surface.cursor
+    app.key("n", "n")
+    content = render_login()
+    assert hint not in content
+    assert "Create n" in content
+    assert app.surface.cursor == (row, column + 1)
+    app.key("backspace", "")
+    assert hint in render_login()
+    assert dialog.choices == ("default", "work")
+
+    app.key("down", "")
+    app.key("enter", "")
+    assert dialog.step == "provider"
+    assert dialog.account == "work"
+    assert dialog.selected == "openai"
+    app.key("enter", "")
+    assert dialog.step == "api_key"
+
+    secret = "synthetic-api-key"
+    app.key("paste", secret + "\n")
+    render_login()
+    assert "•••" in output.getvalue()
+    assert secret not in output.getvalue()
+    assert not app.draft.text
+    app.key("enter", "")
+    await app.submission
+    assert dialog.mask == ""
+    assert app.login_dialog is None
+    assert not app.closed.is_set()
+    assert accounts.get("openai", "work").value == secret
+    assert app.transcript.messages[-1].role == "/login"
+    assert app.transcript.messages[-1].text == "Configured openai in account work"
+
+
+@pytest.mark.asyncio
+async def test_oauth_login_can_be_cancelled_inside_the_dialog(monkeypatch, tmp_path):
+    import asyncio
+    from io import StringIO
+    from msgflux.accounts import Accounts
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.surface import Surface
+
+    accounts = Accounts(tmp_path / "accounts")
+    monkeypatch.setattr("msgflux.tui.app.Accounts", lambda _root: accounts)
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def login(provider, account_name, *, on_message):
+        assert provider == "openai-codex"
+        assert account_name == "new-work"
+        on_message("https://example.test/authorize")
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(accounts, "login", login)
+    app = App(
+        TerminalSession(AsyncMock(), ServiceThread("thread", "main")),
+        Surface(StringIO(), "#ffc300"),
+    )
+    app.open_login("")
+    app.key("paste", "new-work")
+    assert app.login_dialog.label(app.login_dialog.selected) == "Create new-work"
+    app.key("enter", "")
+    app.key("paste", "openai-codex")
+    app.key("enter", "")
+    await asyncio.wait_for(started.wait(), 1)
+    task = app.submission
+    assert app.login_dialog.url == "https://example.test/authorize"
+
+    app.key("escape", "")
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled.is_set()
+    assert app.login_dialog.step == "provider"
+    assert app.submission is None
+    app.key("ctrl-c", "")
+    assert app.login_dialog is None
+    assert not app.closed.is_set()
 
 
 @pytest.mark.asyncio

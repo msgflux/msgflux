@@ -1,8 +1,5 @@
 """Built-in commands registered through the same API as extensions."""
 
-from functools import partial
-
-from msgflux.accounts.providers import get_provider_auth
 from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.tui.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
@@ -35,6 +32,9 @@ def register_commands(registry, app):
     async def extensions(_argument, context):
         return await _extensions_text(app.session.client, context.thread)
 
+    def login(argument, _context):
+        return app.open_login(argument)
+
     fold = _fold_command(app)
 
     async def copy_answer(_argument, _context):
@@ -51,7 +51,7 @@ def register_commands(registry, app):
         ("usage", usage, "Show tokens and cache for the latest model call"),
         ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),
-        ("login", partial(_login, app), "Authenticate a provider in a local account"),
+        ("login", login, "Authenticate a provider in a local account"),
         ("exit", quit_command, "Detach from the service (quit)"),
         ("quit", quit_command, "Alias for /exit"),
     ):
@@ -111,16 +111,6 @@ async def _extensions_text(client, thread):
         return f"{agent.agent_id}: extension configuration is unavailable."
     names = "\n".join(configuration.extensions)
     return f"Extensions configured for {agent.agent_id}\n{names or 'None'}"
-
-
-async def _login(app, argument, context):
-    parts = argument.split()
-    model = context.thread.model or ""
-    current_provider, separator, _ = model.partition("/")
-    if len(parts) > 2 or (not parts and not separator):
-        return "Usage: /login PROVIDER [ACCOUNT]"
-    provider = get_provider_auth(parts[0] if parts else current_provider).provider
-    return await app.login(provider, *parts[1:])
 
 
 def _service_commands(app):
