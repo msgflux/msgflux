@@ -69,6 +69,7 @@ class UsageCodec:
             input_details,
             (
                 "cached_tokens",
+                "prompt_cache_hit_tokens",
                 "cache_read_input_tokens",
                 "cached_content_token_count",
                 "total_cached_tokens",
