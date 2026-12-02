@@ -835,6 +835,7 @@ class ChatMessages:
         provider: str | None = None,
         api_mode: str = "chat_completions",
         reasoning_codec: ReasoningCodec | None = None,
+        include_commentary: bool = False,
     ) -> List[dict[str, Any]]:
         messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
@@ -966,6 +967,15 @@ class ChatMessages:
                         item.get("visibility") == "commentary"
                         and api_mode == "chat_completions"
                     )
+                    if (
+                        include_commentary
+                        and converted.get("role") == "assistant"
+                        and (
+                            item.get("phase") == "commentary"
+                            or item.get("visibility") == "commentary"
+                        )
+                    ):
+                        converted["phase"] = "commentary"
                     messages.append(converted)
                 continue
 
