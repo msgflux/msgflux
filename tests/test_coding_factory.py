@@ -502,10 +502,16 @@ def test_factory_enables_read_vision_from_model_input_modalities(tmp_path, monke
     assert session.agent.tool_library.library["read"].impl.supports_vision is True
 
 
-def test_factory_adds_progress_tool_only_to_interactive_parent(tmp_path, monkeypatch):
+@pytest.mark.asyncio
+async def test_factory_adds_progress_tool_only_to_interactive_parent(
+    tmp_path, monkeypatch
+):
     import msgflux.coding.factory as factory_module
     from types import SimpleNamespace
     from msgflux.tools.builtin import SendUserMessageTool
+    from msgflux.tui.builtin.progress import setup
+    from msgflux.tui.extensions import ExtensionAPI
+    from msgflux.tui.transcript import Transcript
 
     def create_model(_options):
         model = _FakeModel()
@@ -531,14 +537,15 @@ def test_factory_adds_progress_tool_only_to_interactive_parent(tmp_path, monkeyp
             tools_active=("read",),
         )
     )
-    session = asyncio.run(
-        create_coding_session_factory(
-            options=parent,
-            catalog=CodingAgentCatalog(agents={"coding": parent, "lite-coding": child}),
-            config_path=tmp_path / "config.toml",
-            runtime_dir=tmp_path / "runtime",
-            agent_dir=tmp_path / "agent-state",
-        )(ServiceThread("interactive-thread", "coding", str(tmp_path)))
+    session_factory = create_coding_session_factory(
+        options=parent,
+        catalog=CodingAgentCatalog(agents={"coding": parent, "lite-coding": child}),
+        config_path=tmp_path / "config.toml",
+        runtime_dir=tmp_path / "runtime",
+        agent_dir=tmp_path / "agent-state",
+    )
+    session = await session_factory(
+        ServiceThread("interactive-thread", "coding", str(tmp_path))
     )
     parent_tools = session.agent.tool_library.library
     child_agent = session.agent.tool_library.get_tool_definition(
@@ -549,6 +556,47 @@ def test_factory_adds_progress_tool_only_to_interactive_parent(tmp_path, monkeyp
     assert isinstance(parent_tools["send_user_message"].impl, SendUserMessageTool)
     assert "send_user_message" not in child_tools
     assert "This is a noninteractive print run." in child_agent.system_prompt.data
+
+    calls = ToolCallAggregator()
+    calls.process(0, "call_progress", "send_user_message", '{"message":"Checking."}')
+    response = ModelResponse()
+    response.set_response_type("tool_call")
+    response.add(calls)
+    session.agent.generator.aforward = AsyncMock(
+        side_effect=[response, _text_response("Done.")]
+    )
+    service = AgentService(store=SQLiteServiceStore(tmp_path / "service.sqlite3"))
+    service.register("coding", lambda _thread: session)
+    thread = await service.open_thread(
+        "coding", thread_id="interactive-thread", cwd=tmp_path
+    )
+    extensions = ExtensionAPI()
+    setup(extensions)
+    transcript = Transcript(tool_presenters=extensions.tool_presenters)
+    try:
+        async with service.watch(thread.thread_id) as watcher:
+            transcript.snapshot(snapshot_record(watcher.snapshot))
+            transcript.pending_turn = transcript.add("user", "Check.").turn
+            receipt = await service.prompt(
+                thread.thread_id, "Check.", request_id="check"
+            )
+            settled = await service.wait(thread.thread_id, "check")
+            assert settled.status == "completed", settled.error
+            async for event in watcher:
+                transcript.event(event_record(event))
+                if event.type == "run.end" and event.run_id == receipt.run_id:
+                    break
+
+        expected = [
+            ("user", "Check."),
+            ("commentary", "Checking."),
+            ("assistant", "Done."),
+        ]
+        assert [(item.role, item.text) for item in transcript.messages] == expected
+        transcript.snapshot(snapshot_record(await service.snapshot(thread.thread_id)))
+        assert [(item.role, item.text) for item in transcript.messages] == expected
+    finally:
+        await service.aclose()
 
 
 def _text_response(text: str) -> ModelResponse:

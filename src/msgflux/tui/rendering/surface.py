@@ -56,7 +56,7 @@ _TOOL_DOTS = {"Done": "#6ed391", "Failed": "#ff707a", "Running": None}
 
 @lru_cache(maxsize=300)
 def _message_rows(role, text, width, accent):
-    if role == "assistant":
+    if role in {"assistant", "commentary"}:
         return markdown_rows(text, width, accent)
     if role == "reasoning":
         color = fg_color("#909090")

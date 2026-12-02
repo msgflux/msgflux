@@ -86,6 +86,174 @@ def test_reasoning_resumes_and_keeps_separate_model_calls_in_the_transcript():
     assert transcript.latest_answer() == ""
 
 
+def test_commentary_is_shown_once_live_and_from_the_service_snapshot():
+    import msgspec
+
+    from msgflux.chat_messages import ChatMessages
+    from msgflux.runtime.event_hub import ThreadSnapshot
+    from msgflux.runtime.service.serialization import encode_snapshot
+    from msgflux.tools.builtin.send_user_message import SEND_USER_MESSAGE_ACK
+    from msgflux.tui.builtin.progress import setup
+    from msgflux.tui.extensions import ExtensionAPI
+
+    extensions = ExtensionAPI()
+    setup(extensions)
+    transcript = Transcript(tool_presenters=extensions.tool_presenters)
+    source = ("agent:main",)
+    tool_source = (*source, "tool:send_user_message")
+    arguments = {"message": "I found the config."}
+    call = {
+        "tool_name": "send_user_message",
+        "tool_call_id": "progress",
+        "arguments": arguments,
+    }
+    transcript.pending_turn = transcript.add("user", "Find it").turn
+    for kind, data, path in (
+        ("run.start", {}, source),
+        ("commentary.delta", {"delta": "Checking "}, source),
+        ("commentary.delta", {"delta": "the workspace."}, source),
+        ("model.response", {}, source),
+        ("tool.start", call, tool_source),
+        ("tool.end", {**call, "result": SEND_USER_MESSAGE_ACK}, tool_source),
+        ("message.end", {"content": "Done."}, source),
+        ("run.end", {}, source),
+    ):
+        transcript.event(EventRecord(kind, "", data, "run", path))
+
+    expected = [
+        ("user", "Find it", 1),
+        ("commentary", "Checking the workspace.", 1),
+        ("commentary", "I found the config.", 1),
+        ("assistant", "Done.", 1),
+    ]
+    assert [
+        (item.role, item.text, item.turn) for item in transcript.messages
+    ] == expected
+    assert transcript.latest_answer() == "Done."
+
+    history = ChatMessages()
+    history.add_user("Find it")
+    history.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "visibility": "commentary",
+            "content": "Checking the workspace.",
+        }
+    )
+    history.append(
+        {
+            "type": "function_call",
+            "call_id": "progress",
+            "name": call["tool_name"],
+            "arguments": msgspec.json.encode(arguments).decode(),
+        }
+    )
+    history.add_tool("progress", SEND_USER_MESSAGE_ACK)
+    history.add_assistant("Done.")
+    assert all("phase" not in message for message in history.to_chatml())
+    encoded = encode_snapshot(ThreadSnapshot("thread", messages=history))
+    snapshot = msgspec.json.decode(encoded, type=SnapshotRecord)
+    transcript.snapshot(snapshot)
+    assert [
+        (item.role, item.text, item.turn) for item in transcript.messages
+    ] == expected
+
+
+def test_tool_formatters_use_tool_names_live_and_in_snapshots():
+    from msgflux.tui.extensions import ExtensionAPI
+
+    registry = ExtensionAPI()
+    registry.register_tool_formatter(
+        "read", arguments=lambda args: args["path"], result=lambda value: value.upper()
+    )
+    transcript = Transcript(registry.tool_formatters)
+    call = {"tool_name": "read", "tool_call_id": "call", "arguments": {"path": "a.py"}}
+    transcript.event(EventRecord("tool.start", "", {**call, "display_name": "Read"}))
+    transcript.event(EventRecord("tool.end", "", {**call, "result": "source"}))
+    (card,) = transcript.messages
+    assert (card.title, card.text, card.status) == ("Read(a.py)", "SOURCE", "Done")
+
+    transcript.snapshot(
+        SnapshotRecord(
+            "thread",
+            messages=(
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {
+                            "id": "call",
+                            "function": {
+                                "name": "read",
+                                "arguments": '{"path":"a.py"}',
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call", "content": "source"},
+            ),
+        )
+    )
+    (card,) = transcript.messages
+    assert (card.title, card.text, card.status) == ("read(a.py)", "SOURCE", "Done")
+
+
+@pytest.mark.parametrize("show_pending", [True, False])
+def test_tool_presenters_replace_or_hide_calls_live_and_in_snapshots(show_pending):
+    from msgflux.tui.extensions import ExtensionAPI, ToolMessage
+
+    extensions = ExtensionAPI()
+
+    def present(outcome):
+        if outcome.error is not None:
+            return None
+        if outcome.result == "ok":
+            return ToolMessage(outcome.arguments.get("text"))
+        return None
+
+    extensions.register_tool_presenter("report", present, show_pending=show_pending)
+    transcript = Transcript(tool_presenters=extensions.tool_presenters)
+    call = {"tool_name": "report", "tool_call_id": "call"}
+    transcript.event(
+        EventRecord("tool.start", "", {**call, "arguments": {"text": "Found it"}})
+    )
+    assert bool(transcript.messages) is show_pending
+    transcript.event(EventRecord("tool.end", "", {**call, "result": "ok"}))
+    hidden = {**call, "tool_call_id": "hidden", "arguments": {}}
+    transcript.event(EventRecord("tool.start", "", hidden))
+    transcript.event(EventRecord("tool.end", "", {**hidden, "result": "ok"}))
+    transcript.event(
+        EventRecord(
+            "tool.end", "", {**call, "tool_call_id": "failed", "error": "Unavailable"}
+        )
+    )
+    assert [(entry.role, entry.text) for entry in transcript.messages] == [
+        ("commentary", "Found it"),
+        ("tool", "Error: Unavailable"),
+    ]
+    assert transcript.latest_answer() == ""
+
+    messages = (
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call",
+                    "function": {"name": "report", "arguments": '{"text":"Found it"}'},
+                },
+                {"id": "hidden", "function": {"name": "report", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call", "content": "ok"},
+        {"role": "tool", "tool_call_id": "hidden", "content": "ok"},
+    )
+    transcript.snapshot(SnapshotRecord("thread", messages=messages))
+    assert [(entry.role, entry.text) for entry in transcript.messages] == [
+        ("commentary", "Found it"),
+    ]
+
+
 def test_resumed_transcript_distinguishes_zero_cache_from_missing_usage():
     from msgflux.tui.commands import _usage_text
 

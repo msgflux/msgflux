@@ -21,6 +21,7 @@ from msgflux.runtime.service.local.manifest import (
 )
 from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
+from msgflux.tui.builtin.progress import setup as setup_progress
 from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
 from msgflux.tui.dialogs.login import LoginDialog
@@ -55,7 +56,11 @@ class App:
         self.service_config = service_config
         self.service_cwd = service_cwd
         self.draft = Buffer(multiline=True)
-        self.transcript = Transcript()
+        self.registry = ExtensionAPI()
+        setup_progress(self.registry)
+        self.transcript = Transcript(
+            self.registry.tool_formatters, tool_presenters=self.registry.tool_presenters
+        )
         self.login_dialog = None
         self.picker = None
         self.preview_task = None
@@ -67,7 +72,6 @@ class App:
         self.submission = None
         self.closed = asyncio.Event()
         self.dirty = True
-        self.registry = ExtensionAPI()
         register_commands(self.registry, self)
         setup_file_preview(self.registry)
         self.session_changed = asyncio.Event()
@@ -570,7 +574,9 @@ class App:
         self.pending = None
         self.status_values.clear()
         self.current_snapshot = self.latest_event = None
-        self.transcript = Transcript()
+        self.transcript = Transcript(
+            self.registry.tool_formatters, tool_presenters=self.registry.tool_presenters
+        )
         self.surface.scroll = 0
         self.notify("Connecting…")
         self.session_changed.set()

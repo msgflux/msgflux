@@ -3,7 +3,7 @@
 from collections import deque
 from dataclasses import dataclass
 
-from msgflux.tui.activity import ToolCard, Usage, format_arguments
+from msgflux.tui.activity import ToolCard, ToolFailure, ToolMessage, Usage
 
 _RUN_END = {
     "run.end": "",
@@ -37,10 +37,13 @@ def message_text(content):
 
 
 class Transcript:
-    def __init__(self):
+    def __init__(self, tool_formatters=None, *, tool_presenters=None):
         self.messages = deque(maxlen=300)
+        self.tool_formatters = {} if tool_formatters is None else tool_formatters
+        self.tool_presenters = {} if tool_presenters is None else tool_presenters
         self.streaming = {}
         self.reasoning = {}
+        self.commentary = {}
         self.run_status = ""
         self.running_tools = {}
         self.usage = None
@@ -142,6 +145,7 @@ class Transcript:
     def clear(self):
         self.messages.clear()
         self.reasoning.clear()
+        self.commentary.clear()
         self.turn_prompts.clear()
         self.folded.clear()
 
@@ -150,6 +154,7 @@ class Transcript:
         self.turn_prompts.clear()
         self.streaming.clear()
         self.reasoning.clear()
+        self.commentary.clear()
         self.usage = None
         self.running_tools.clear()
         self.turn_number = 0
@@ -172,9 +177,9 @@ class Transcript:
                 state.get("tool_call_id") or state.get("tool_name"),
             )
             card = calls.pop(key[2], None)
-            self.running_tools[key] = self.tool_card(
-                state, card, turn=self.run_turns.get(key[0])
-            )
+            card = self.tool_card(state, card, turn=self.run_turns.get(key[0]))
+            self.running_tools[key] = card
+            self.show_pending_tool(card)
         self.restore_run_output(record.active_runs)
         for card in calls.values():
             card.status = "Recorded"
@@ -197,24 +202,32 @@ class Transcript:
         if role in {"user", "assistant"} and (
             text := message_text(message.get("content"))
         ):
-            self.add(role, text, turn=turn)
+            presentation = (
+                "commentary"
+                if role == "assistant" and message.get("phase") == "commentary"
+                else role
+            )
+            self.add(presentation, text, turn=turn)
         if role == "assistant":
             for call in message.get("tool_calls") or ():
                 function = call.get("function") or {}
                 name = function.get("name")
+                arguments = function.get("arguments")
+                call_id = call.get("id")
                 card = self.tool_card(
-                    {"tool_name": name, "arguments": function.get("arguments")},
+                    {"tool_name": name, "arguments": arguments},
                     turn=turn,
                 )
-                if call_id := call.get("id"):
+                if call_id:
                     calls[call_id] = card
                 else:
                     card.status = "Recorded"
+                self.show_pending_tool(card)
         elif role == "tool":
             card = calls.pop(message.get("tool_call_id"), None)
             if card is None:
                 card = self.tool_card({"tool_name": message.get("name")}, turn=turn)
-            card.finish({"result": message.get("content")})
+            self.finish_tool(card, {"result": message.get("content")})
         if usage := Usage.from_data(message.get("usage")):
             self.record_usage(usage, turn)
 
@@ -227,30 +240,58 @@ class Transcript:
         name = data.get("tool_name") or data.get("name")
         display = data.get("display_name")
         if card is None:
-            card = ToolCard.from_call(display or name or "Tool", data.get("arguments"))
+            card = ToolCard.from_call(
+                display or name or "Tool",
+                data.get("arguments"),
+                formatter=self.tool_formatters.get(name),
+                presenter=self.tool_presenters.get(name),
+            )
         else:
             if display:
                 card.name = display
             if data.get("arguments") is not None:
-                card.arguments = format_arguments(data["arguments"])
+                card.set_arguments(data["arguments"])
         if card.turn is None:
             card.turn = turn
+        return card
+
+    def show_pending_tool(self, card):
+        if card.show_pending and card not in self.messages:
+            self.messages.append(card)
+
+    def finish_tool(self, card, data):
+        presentation = card.presentation(data)
+        if isinstance(presentation, ToolMessage):
+            if presentation.text is None:
+                self.discard(card)
+                return
+            if isinstance(presentation.text, str):
+                if card in self.messages:
+                    position = self.messages.index(card)
+                    self.messages[position] = Message(
+                        "commentary", presentation.text, card.turn
+                    )
+                else:
+                    self.add("commentary", presentation.text, turn=card.turn)
+                return
+        if isinstance(presentation, ToolFailure):
+            data = {**data, "error": presentation.error}
+        card.finish(data)
         if card not in self.messages:
             self.messages.append(card)
-        return card
 
     def tool_event(self, record):
         data = record.data
+        turn = self.run_turns.get(record.run_id)
         identity = data.get("tool_call_id") or data.get("tool_name") or data.get("name")
         key = (record.run_id, record.source_path, identity)
-        card = self.tool_card(
-            data, self.running_tools.get(key), turn=self.run_turns.get(record.run_id)
-        )
+        card = self.tool_card(data, self.running_tools.get(key), turn=turn)
         if record.type == "tool.end":
             self.running_tools.pop(key, None)
-            card.finish(data)
+            self.finish_tool(card, data)
         else:
             self.running_tools[key] = card
+            self.show_pending_tool(card)
 
     def event(self, record):
         if record.type == "run.start":
@@ -265,8 +306,10 @@ class Transcript:
             self.tool_event(record)
         elif record.type in _REASONING_EVENTS:
             self.reasoning_event(record)
+        elif record.type == "commentary.delta":
+            self.commentary_event(record)
         elif record.type == "model.response":
-            self.settle_reasoning(record)
+            self.settle_model_output(record)
             self.usage = Usage.from_data(record.data.get("usage"))
             if self.usage is not None:
                 self.reported_usage = self.reported_usage.add(self.usage)
@@ -274,7 +317,7 @@ class Transcript:
         else:
             if record.type in _RUN_END:
                 self.settle_tools(record)
-                self.settle_reasoning(record)
+                self.settle_model_output(record)
             self.run_event(record)
 
     def settle_tools(self, record):
@@ -303,7 +346,20 @@ class Transcript:
                 "reasoning", text, turn=self.run_turns.get(key[0])
             )
 
-    def settle_reasoning(self, record):
+    def commentary_event(self, record):
+        source = record.source_path
+        if len(source) > 1 or not (text := message_text(record.data.get("delta"))):
+            return
+        key = (record.run_id, source)
+        if (entry := self.commentary.get(key)) is None:
+            self.commentary[key] = self.add(
+                "commentary", text, turn=self.run_turns.get(record.run_id)
+            )
+        else:
+            entry.text += text
+
+    def settle_model_output(self, record):
+        self.commentary.pop((record.run_id, record.source_path), None)
         for field in _REASONING_EVENTS.values():
             self.reasoning.pop((record.run_id, record.source_path, field), None)
 

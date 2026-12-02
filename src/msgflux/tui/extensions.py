@@ -9,7 +9,14 @@ from re import fullmatch
 from typing import Literal
 
 from msgflux.runtime.service.records import EventRecord, ServiceThread, SnapshotRecord
-from msgflux.tui.activity import Usage
+from msgflux.tui.activity import (
+    ToolFailure,
+    ToolFormatter,
+    ToolMessage,
+    ToolOutcome,
+    ToolPresenter,
+    Usage,
+)
 from msgflux.tui.panels import PanelTab
 from msgflux.utils.imports import load_factory
 
@@ -58,6 +65,8 @@ class ExtensionAPI:
         self.status_fields: dict[str, StatusField] = {}
         self.observers: list[Callable[[Context], None]] = []
         self.panels: dict[str, PanelHandler] = {}
+        self.tool_formatters: dict[str, ToolFormatter] = {}
+        self.tool_presenters: dict[str, ToolPresenter] = {}
 
     def register_command(
         self,
@@ -98,6 +107,31 @@ class ExtensionAPI:
         if not fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
             raise ValueError(f"Invalid mfx panel scheme {scheme!r}")
         self._register(self.panels, scheme, open_link)
+
+    def register_tool_formatter(
+        self,
+        name: str,
+        *,
+        arguments: Callable[[object], str | None] | None = None,
+        result: Callable[[object], str | None] | None = None,
+    ) -> None:
+        """Customize the transcript previews for the tool's registered name."""
+        self._register(self.tool_formatters, name, ToolFormatter(arguments, result))
+
+    def register_tool_presenter(
+        self,
+        name: str,
+        present: Callable[[ToolOutcome], ToolMessage | ToolFailure | None],
+        *,
+        show_pending: bool = True,
+        replace: bool = False,
+    ) -> None:
+        """Control how a settled tool call appears in the transcript."""
+        presenter = ToolPresenter(present, show_pending)
+        if replace:
+            self.tool_presenters[name] = presenter
+        else:
+            self._register(self.tool_presenters, name, presenter)
 
     def register_status(
         self,

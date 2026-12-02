@@ -234,6 +234,66 @@ point by adding its name under `[extensions]` without a `factory` field.
 The factory runs in the terminal process. Agent extensions continue to run in
 the Agent Service and can be configured independently.
 
+### Format Tool Activity
+
+Use `register_tool_formatter` with a tool's registered name to format its
+arguments and result in the transcript. Each synchronous callback returns
+plain text, or `None` to use the default preview. Arguments are decoded from
+JSON when available. Result callbacks receive the service value, which may be
+a structured value in a live event or serialized text in a saved thread.
+
+```python
+def setup(mfx):
+    def format_path(arguments):
+        if isinstance(arguments, dict):
+            return arguments.get("path")
+
+    def format_read(content):
+        if isinstance(content, str):
+            return f"{len(content.splitlines())} lines"
+
+    mfx.register_tool_formatter("read", arguments=format_path, result=format_read)
+```
+
+This extension displays the requested path inside the `read` call and the
+line count below it. Tool execution errors keep their default display. The
+built-in Bash preview shows a bounded excerpt with exit or timeout details.
+
+### Present A Tool As Progress
+
+Use `register_tool_presenter` to decide what a completed tool call adds to the
+transcript. The callback receives decoded arguments, the result, and any error
+reported by the service. MFX runs the callback for live completions and for
+calls restored from a thread snapshot. Saved results may be serialized text
+and may lack a separate error field.
+
+```python
+from msgflux.tui.extensions import ToolMessage
+
+
+def setup(mfx):
+    def present_progress(outcome):
+        if outcome.error is None and outcome.result == "recorded":
+            if isinstance(outcome.arguments, dict):
+                note = outcome.arguments.get("note")
+                if isinstance(note, str):
+                    return ToolMessage(note)
+        return None
+
+    mfx.register_tool_presenter("report_progress", present_progress, show_pending=False)
+```
+
+This extension displays the `note` from a successful `report_progress` call
+as an assistant progress message. It keeps the usual card for other results.
+`ToolMessage(None)` hides the call entirely. Return `ToolFailure(text)` to
+display an error carried inside the result as a failed card. Set
+`show_pending=False` to wait for completion before showing anything.
+
+MFX installs the `send_user_message` presenter through this API by default.
+An extension can replace any existing registration by passing `replace=True`.
+Progress messages stay with their turn and are excluded from `/copy`, which
+copies the last final answer.
+
 ### Open Content In The Side Panel
 
 The experimental `register_panel(scheme, handler)` API opens a tab when the
