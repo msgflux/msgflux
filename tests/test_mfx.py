@@ -108,10 +108,10 @@ def test_resumed_transcript_distinguishes_zero_cache_from_missing_usage():
     transcript.snapshot(snapshot)
     transcript.snapshot(snapshot)
     assert [row.text for row in transcript.messages if row.role == "usage"] == [
-        "In 5,056 · Cache 81%",
-        "In 5,339 · Cache 0%",
+        "In 5,056 · Cache 81,01%",
+        "In 5,339 · Cache 0,0%",
     ]
-    assert "Cache 0% · Cached input 0" in _usage_text(transcript.usage)
+    assert "Cache 0,0% · Cached input 0" in _usage_text(transcript.usage)
 
     transcript.event(
         EventRecord(
@@ -120,7 +120,16 @@ def test_resumed_transcript_distinguishes_zero_cache_from_missing_usage():
             {"usage": {"input_tokens": 1000, "cached_input_tokens": 1}},
         )
     )
-    assert "Cache <1% · Cached input 1" in _usage_text(transcript.usage)
+    assert "Cache 0,1% · Cached input 1" in _usage_text(transcript.usage)
+
+    transcript.event(
+        EventRecord(
+            "model.response",
+            "",
+            {"usage": {"input_tokens": 100_000, "cached_input_tokens": 1}},
+        )
+    )
+    assert "Cache <0,01% · Cached input 1" in _usage_text(transcript.usage)
 
     transcript.event(EventRecord("model.response", "", {"usage": {"input_tokens": 3}}))
     assert "Cache unavailable" in _usage_text(transcript.usage)
@@ -584,7 +593,7 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
         )
     )
     usage = transcript.usage.summary()
-    assert usage == "In 100 · Out 10 · Cache 75%"
+    assert usage == "In 100 · Out 10 · Cache 75,0%"
     surface.paint(
         transcript,
         Document(),
@@ -600,7 +609,7 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
     assert frame.bg[(start + 3) * frame.width + 4] != surface.user_panel
     assert all(row.strip() not in {"You", "Assistant"} for row in rows)
     assert any("└ Some output" in row for row in rows)
-    assert any("Cache 75%" in row for row in rows[2:])
+    assert any("Cache 75,0%" in row for row in rows[2:])
 
     def dot_color(heading):
         y, row = next((y, row) for y, row in enumerate(rows) if heading in row)
