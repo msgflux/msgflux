@@ -86,7 +86,7 @@ def _assistant_rows(text, width, accent):
         renderer = _MarkdownRenderer(
             output=output,
             width=width,
-            style=RenderStyle(bright=accent),
+            style=RenderStyle(bright=accent, link="#d47c70"),
             features=RenderFeatures(clipboard=False),
         )
         renderer.render_all(Parser().parse_document(text))
