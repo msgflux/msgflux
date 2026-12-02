@@ -27,7 +27,9 @@ import asyncio
 import os
 import re
 from contextlib import asynccontextmanager, suppress
+from dataclasses import replace
 from functools import lru_cache
+from io import StringIO
 from shutil import get_terminal_size
 
 from prompt_toolkit.utils import get_cwidth
@@ -35,8 +37,8 @@ from termflow.ansi import fg_color, make_clipboard_copy, visible_length
 from termflow.ansi.utils import wrap_ansi
 from termflow.live import DEFAULT, Rect, ScreenBuffer, render_diff
 from termflow.live.buffer import BOLD
-from termflow.render import RenderStyle
-from termflow.render.document import render_markdown_lines
+from termflow.parser import Parser, TableEndEvent
+from termflow.render import Renderer, RenderFeatures, RenderStyle
 from termflow.tui.layout import truncate
 
 from msgflux.tui.activity import ToolCard
@@ -63,11 +65,32 @@ def _one_line(text):
     return _safe(text).replace("\n", " ").expandtabs()
 
 
+class _MarkdownRenderer(Renderer):
+    def render(self, event):
+        if not isinstance(event, TableEndEvent):
+            return super().render(event)
+
+        style = self.style
+        self.set_style(replace(style, symbol="#D99B00"))
+        try:
+            return super().render(event)
+        finally:
+            self.set_style(style)
+
+
 @lru_cache(maxsize=1)
 def _assistant_rows(text, width, accent):
     text = _safe(text)
     try:
-        rows = render_markdown_lines(text, width, style=RenderStyle(bright=accent))
+        output = StringIO()
+        renderer = _MarkdownRenderer(
+            output=output,
+            width=width,
+            style=RenderStyle(bright=accent),
+            features=RenderFeatures(clipboard=False),
+        )
+        renderer.render_all(Parser().parse_document(text))
+        rows = output.getvalue().rstrip("\n").split("\n")
     except Exception:
         # Renderer errors are local to one answer, including saved answers.
         rows = text.expandtabs().split("\n")

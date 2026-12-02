@@ -803,18 +803,27 @@ async def test_system_clipboard_command_receives_unicode_without_using_desktop(
 def test_wide_markdown_table_keeps_the_rightmost_column():
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
-    from termflow.ansi import visible_length
+    from termflow.ansi import fg_color, visible_length
+    from termflow.render import RenderStyle
 
     from msgflux.tui.surface import _assistant_rows
 
     markdown = (
         "| Alpha | Beta | Gamma | Delta |\n"
         "| --- | --- | --- | --- |\n"
-        "| Long value in first cell | B | C | Last value |"
+        "| Long value in first cell | B | C | Last value |\n\n"
+        "- Another item"
     )
     rows = _assistant_rows(markdown, 22, "#ffc300")
     assert all(visible_length(row) <= 22 for row in rows)
     assert any("Last" in row for row in rows)
+    border = fg_color("#D99B00")
+    assert any(f"{border}┌" in row for row in rows)
+    assert any(f"{border}│" in row for row in rows)
+    assert any(f"{border}└" in row for row in rows)
+    assert any(
+        fg_color(RenderStyle().symbol) in row and "Another" in row for row in rows
+    )
 
 
 def test_render_failure_keeps_table_text_visible(monkeypatch):
@@ -828,7 +837,7 @@ def test_render_failure_keeps_table_text_visible(monkeypatch):
     from msgflux.tui.surface import Surface
 
     renderer = Mock(side_effect=ValueError("invalid renderer state"))
-    monkeypatch.setattr("msgflux.tui.surface.render_markdown_lines", renderer)
+    monkeypatch.setattr("msgflux.tui.surface._MarkdownRenderer", renderer)
     transcript = Transcript()
     text = "| Header | Other |\n| --- | --- |\n| Saved cell | Value |"
     transcript.snapshot(
@@ -857,13 +866,13 @@ async def test_painter_displays_each_answer_delta_and_formats_after_message_end(
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface, render_markdown_lines
+    from msgflux.tui.surface import Surface, _MarkdownRenderer
 
     output = StringIO()
     surface = Surface(output, "#ffc300")
     monkeypatch.setattr(surface, "dimensions", lambda: (80, 24))
-    renderer = Mock(wraps=render_markdown_lines)
-    monkeypatch.setattr("msgflux.tui.surface.render_markdown_lines", renderer)
+    renderer = Mock(wraps=_MarkdownRenderer)
+    monkeypatch.setattr("msgflux.tui.surface._MarkdownRenderer", renderer)
     app = App(TerminalSession(None, ServiceThread("thread", "main")), surface)
     app.snapshot(SnapshotRecord("thread"))
 
