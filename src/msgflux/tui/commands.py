@@ -1,7 +1,7 @@
 """Built-in commands registered through the same API as extensions."""
 
 from msgflux.runtime.service.http import AgentServiceHTTPError
-from msgflux.tui.clipboard import copy_to_system
+from msgflux.tui.terminal.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
 
 

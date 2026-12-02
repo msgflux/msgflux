@@ -645,7 +645,8 @@ def setup(mfx, *, label):
 import sys
 from msgflux import cli
 from msgflux.runtime.service.local import connect_local_service
-from msgflux.tui import app, clipboard
+from msgflux.tui import app
+from msgflux.tui.terminal import clipboard
 
 clipboard._commands = lambda: ()
 

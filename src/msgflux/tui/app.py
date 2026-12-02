@@ -20,15 +20,15 @@ from msgflux.runtime.service.local.manifest import (
     load_service_manifest,
 )
 from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
+from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
+from msgflux.tui.dialogs.login import LoginDialog
+from msgflux.tui.dialogs.thread_picker import ThreadPicker
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
-from msgflux.tui.file_panel import setup as setup_file_preview
-from msgflux.tui.keys import PromptKeys
-from msgflux.tui.login import LoginDialog
 from msgflux.tui.panels import Panel, PanelTab
-from msgflux.tui.surface import Surface
-from msgflux.tui.thread_picker import ThreadPicker
+from msgflux.tui.rendering.surface import Surface
+from msgflux.tui.terminal.keys import PromptKeys
 from msgflux.tui.transcript import Transcript
 from msgflux.utils.errors import exception_message
 from msgflux.utils.validation import is_valid_account_name

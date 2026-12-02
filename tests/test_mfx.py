@@ -238,7 +238,7 @@ async def test_configured_extension_opens_a_panel_with_shared_navigation(
     from msgflux.tui.app import App
     from msgflux.tui.config import load_config
     from msgflux.tui.extensions import load_extensions
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     (tmp_path / "notes_extension.py").write_text("""
 from msgflux.tui.panels import PanelContent, PanelTab
@@ -299,7 +299,7 @@ def setup(mfx):
 
 
 def test_thread_picker_groups_by_cwd_and_keeps_recent_order_with_prompt_previews():
-    from msgflux.tui.thread_picker import ThreadPicker
+    from msgflux.tui.dialogs.thread_picker import ThreadPicker
 
     newest = ServiceThread("new", "coding", "/work/msgflux")
     different = ServiceThread("other", "coding", "/work/another")
@@ -333,7 +333,7 @@ async def test_slash_output_uses_command_label_and_masks_managed_login(
     pytest.importorskip("termflow")
     from msgflux.accounts import Accounts
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface, _message_rows
+    from msgflux.tui.rendering.surface import Surface, _message_rows
 
     accounts = Accounts(tmp_path / "accounts")
     accounts.account_dir("work")
@@ -415,7 +415,7 @@ async def test_oauth_login_can_be_cancelled_inside_the_dialog(monkeypatch, tmp_p
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     accounts = Accounts(tmp_path / "accounts")
     monkeypatch.setattr("msgflux.tui.app.Accounts", lambda _root: accounts)
@@ -467,7 +467,7 @@ async def test_status_bars_refresh_while_the_terminal_is_idle():
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     output = StringIO()
     surface = Surface(output, "#ffc300")
@@ -558,7 +558,7 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
     pytest.importorskip("termflow")
     from prompt_toolkit.document import Document
 
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     surface = Surface(StringIO(), "#ffc300")
     transcript = Transcript()
@@ -774,7 +774,7 @@ def test_composer_grows_and_scrolls_with_the_cursor():
     pytest.importorskip("termflow")
     from prompt_toolkit.document import Document
 
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     surface = Surface(StringIO(), "#ffc300")
     thread = ServiceThread("thread", "main")
@@ -798,8 +798,8 @@ async def test_refocusing_repaints_the_transcript_and_editable_composer(monkeypa
     from prompt_toolkit.input import create_pipe_input
 
     from msgflux.tui.app import App
-    from msgflux.tui.keys import PromptKeys
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.terminal.keys import PromptKeys
+    from msgflux.tui.rendering.surface import Surface
 
     output = StringIO()
     surface = Surface(output, "#ffc300")
@@ -858,7 +858,7 @@ async def test_system_clipboard_command_receives_unicode_without_using_desktop(
 ):
     import sys
 
-    from msgflux.tui import clipboard
+    from msgflux.tui.terminal import clipboard
 
     target = tmp_path / "clipboard"
     code = "import pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(sys.stdin.buffer.read())"
@@ -877,7 +877,7 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
     from termflow.ansi import fg_color, visible_length
     from termflow.render import RenderStyle
 
-    from msgflux.tui.markdown import markdown_rows
+    from msgflux.tui.rendering.markdown import markdown_rows
 
     markdown = (
         "| Alpha | Beta | Gamma | Delta |\n"
@@ -906,7 +906,7 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     from termflow.live import DEFAULT
 
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     first = tmp_path / "User guide.md"
     second = tmp_path / "source.py"
@@ -1028,7 +1028,7 @@ async def test_file_preview_selects_source_and_follows_changes(tmp_path, monkeyp
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     path = tmp_path / "guide.md"
     path.write_text("\n".join(f"### Item {i}" for i in range(1, 35)))
@@ -1109,10 +1109,10 @@ def test_render_failure_keeps_table_text_visible(monkeypatch):
     pytest.importorskip("termflow")
     from prompt_toolkit.document import Document
 
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     renderer = Mock(side_effect=ValueError("invalid renderer state"))
-    monkeypatch.setattr("msgflux.tui.markdown._MarkdownRenderer", renderer)
+    monkeypatch.setattr("msgflux.tui.rendering.markdown._MarkdownRenderer", renderer)
     transcript = Transcript()
     text = "| Header | Other |\n| --- | --- |\n| Saved cell | Value |"
     transcript.snapshot(
@@ -1141,14 +1141,14 @@ async def test_painter_displays_each_answer_delta_and_formats_after_message_end(
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
-    from msgflux.tui.markdown import _MarkdownRenderer
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.markdown import _MarkdownRenderer
+    from msgflux.tui.rendering.surface import Surface
 
     output = StringIO()
     surface = Surface(output, "#ffc300")
     monkeypatch.setattr(surface, "dimensions", lambda: (80, 24))
     renderer = Mock(wraps=_MarkdownRenderer)
-    monkeypatch.setattr("msgflux.tui.markdown._MarkdownRenderer", renderer)
+    monkeypatch.setattr("msgflux.tui.rendering.markdown._MarkdownRenderer", renderer)
     app = App(TerminalSession(None, ServiceThread("thread", "main")), surface)
     app.snapshot(SnapshotRecord("thread"))
 
@@ -1202,7 +1202,7 @@ def test_header_shows_model_and_activity_and_composer_uses_terminal_background()
     from prompt_toolkit.document import Document
     from termflow.live import DEFAULT
 
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     surface = Surface(StringIO(), "#ffc300")
     thread = ServiceThread(
@@ -1227,7 +1227,7 @@ async def test_header_animates_while_the_agent_is_running():
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     surface = Surface(StringIO(), "#ffc300")
     app = App(TerminalSession(None, ServiceThread("thread", "main")), surface)
@@ -1267,7 +1267,7 @@ async def test_scroll_waits_for_a_nonblocking_terminal_without_losing_frame_byte
     pytest.importorskip("termflow")
     from prompt_toolkit.document import Document
 
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     transcript = Transcript()
     rng = random.Random(1)  # noqa: S311 - deterministic transcript fixture
@@ -1342,7 +1342,7 @@ def test_run_status_is_embedded_in_the_prompt_separator(status):
     from prompt_toolkit.document import Document
     from termflow.live.buffer import BOLD
 
-    from msgflux.tui.surface import Surface
+    from msgflux.tui.rendering.surface import Surface
 
     surface = Surface(StringIO(), "#ffc300")
     thread = ServiceThread("thread", "main")
