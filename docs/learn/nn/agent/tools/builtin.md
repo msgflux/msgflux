@@ -5,11 +5,10 @@ msgFlux provides built-in tools that work out of the box:
 ## Send a progress message
 
 For models without a trusted Responses `commentary` phase, add
-`SendUserMessageTool` to the Agent's tools. It emits `commentary.delta` through
-the active event stream and returns control to the model so it can continue.
-The application displays that event to the user. The tool requires an active
-event stream; a plain Agent call without one raises an error rather than claiming
-delivery. Do not put private reasoning in the message.
+`SendUserMessageTool` to the Agent's tools. The application reads the `message`
+argument from a successful `tool.end` event and displays it to the user. The
+tool requires an active event stream and returns an acknowledgment so the model
+can continue. Do not put private reasoning in the message.
 
 ```python
 import asyncio
@@ -27,16 +26,21 @@ agent = Agent(
 
 async def main():
     async for event in agent.stream_events("Check the inventory"):
-        if event.type == EventType.COMMENTARY_DELTA:
-            print("Progress:", event.data["delta"])
+        if (
+            event.type == EventType.TOOL_END
+            and event.data.get("tool_name") == "send_user_message"
+            and event.data.get("error") is None
+        ):
+            print("Progress:", event.data["arguments"]["message"])
         elif event.type == EventType.MESSAGE_DELTA:
             print(event.data["delta"], end="")
 
 asyncio.run(main())
 ```
 
-The tool call publishes a progress message before the Agent's final answer;
-`message.delta` continues to represent answer text.
+The example prints progress from the tool result before the Agent's final
+answer. Models that emit native commentary still use `commentary.delta`, and
+`message.delta` carries answer text.
 
 ## Send a message to the parent
 

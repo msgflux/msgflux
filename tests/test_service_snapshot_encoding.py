@@ -48,6 +48,37 @@ def test_snapshot_encoding_preserves_empty_unicode_and_large_histories(history):
         assert restored.messages[0]["content"] == history
 
 
+@pytest.mark.parametrize("marker", ["phase", "visibility"])
+def test_snapshot_retains_assistant_commentary_phase(marker):
+    history = ChatMessages()
+    history.add_user("Check the project")
+    history.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "Checking the workspace.",
+            marker: "commentary",
+        }
+    )
+    history.add_assistant("Done.")
+    snapshot = ThreadSnapshot("thread", messages=history)
+
+    encoded = encode_snapshot(snapshot)
+    assert encoded == encode_json(snapshot_record(snapshot))
+    wire = msgspec.json.decode(encoded, type=SnapshotRecord)
+    assert wire.messages is not None
+    assert wire.messages[1] == {
+        "role": "assistant",
+        "content": "Checking the workspace.",
+        "phase": "commentary",
+    }
+    assert wire.messages[2] == {"role": "assistant", "content": "Done."}
+    assert all("phase" not in message for message in history.to_chatml())
+    assert all(
+        "phase" not in message for message in msgspec.json.decode(encode_json(history))
+    )
+
+
 @pytest.mark.parametrize(
     "value",
     [

@@ -1,6 +1,8 @@
 """Send user-visible progress updates."""
 
-from msgflux.runtime.events import EventType, _is_capturing_events, emit_event
+from msgflux.runtime.events import _is_capturing_events
+
+SEND_USER_MESSAGE_ACK = "Message sent to user. Continue the task."
 
 
 class SendUserMessageTool:
@@ -19,8 +21,7 @@ class SendUserMessageTool:
             raise ValueError("`message` must contain non-empty user-visible text")
         if not _is_capturing_events():
             raise RuntimeError("send_user_message requires an active event stream")
-        emit_event(EventType.COMMENTARY_DELTA, {"delta": message})
-        return "Message sent to user. Continue the task."
+        return SEND_USER_MESSAGE_ACK
 
 
 __all__ = ["SendUserMessageTool"]

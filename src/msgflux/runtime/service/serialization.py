@@ -16,18 +16,24 @@ def _encode_custom(value: Any) -> Any:
     raise TypeError(f"Unsupported service wire type: {type(value).__name__}")
 
 
+def _encode_snapshot_value(value: Any) -> Any:
+    if isinstance(value, ChatMessages):
+        return value.to_chatml(include_commentary=True)
+    return _encode_custom(value)
+
+
 def encode_json(value: Any) -> bytes:
     """Encode a service value as JSON, including supported runtime types."""
     return msgspec.json.encode(value, enc_hook=_encode_custom)
 
 
-def _portable(value: Any) -> Any:
-    return msgspec.json.decode(encode_json(value))
+def _portable(value: Any, *, enc_hook=_encode_custom) -> Any:
+    return msgspec.json.decode(msgspec.json.encode(value, enc_hook=enc_hook))
 
 
 def snapshot_record(snapshot: ThreadSnapshot) -> SnapshotRecord:
     """Project an in-process thread snapshot into its portable record."""
-    messages = _portable(snapshot.messages)
+    messages = _portable(snapshot.messages, enc_hook=_encode_snapshot_value)
     return SnapshotRecord(
         thread_id=snapshot.thread_id,
         namespace=snapshot.namespace,
@@ -47,7 +53,7 @@ def encode_snapshot(snapshot: ThreadSnapshot) -> bytes:
     immutable strings instead of decoding a second full history into memory.
     """
     record = msgspec.convert(
-        msgspec.to_builtins(snapshot, str_keys=True, enc_hook=_encode_custom),
+        msgspec.to_builtins(snapshot, str_keys=True, enc_hook=_encode_snapshot_value),
         type=SnapshotRecord,
     )
     return encode_json(record)
