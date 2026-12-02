@@ -914,10 +914,11 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     second = tmp_path / "source.py"
     first.write_text("### Guide heading\n\n" + "first file\n\n" * 30)
     second.write_text('def message():\n    return "second file"\n')
-    thread = ServiceThread("thread", "main")
+    thread = ServiceThread("thread", "main", str(tmp_path))
     surface = Surface(StringIO(), "#ffc300")
     app = App(TerminalSession(None, thread), surface)
-    app.transcript.add("assistant", f"[Guide]({first.as_uri()})\n\n{second.as_uri()}")
+    relative_uri = "User%20guide.md"
+    app.transcript.add("assistant", f"[Guide]({relative_uri})\n\n{second.as_uri()}")
 
     def paint():
         surface.paint(
@@ -938,7 +939,8 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
             (left, row)
             for row, links in surface.link_rows.items()
             for left, right, uri in links
-            if uri == path.as_uri() and left < right
+            if uri == (relative_uri if path == first else path.as_uri())
+            and left < right
         )
         mouse(0, x, y)
         mouse(0, x, y, "m")
@@ -1019,6 +1021,51 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     mouse(0, surface.panel_rect.x + surface.panel_rect.width - 2, 1)
     paint()
     assert surface.panel_rect is None
+
+
+@pytest.mark.asyncio
+async def test_missing_panel_file_flashes_its_full_path(tmp_path):
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.rendering.surface import Surface
+
+    thread = ServiceThread("thread", "main", str(tmp_path))
+    surface = Surface(StringIO(), "#ffc300")
+    app = App(TerminalSession(None, thread), surface)
+    app.snapshot(SnapshotRecord("thread"))
+    path = tmp_path / ("missing-directory/" * 4) / "filename.py"
+    uri = "file:" + str(path.relative_to(tmp_path))
+    await app.open_panel(app.panel_opener(uri), uri)
+    assert app.ready and not app.notice and not app.panel
+
+    def paint(now, width):
+        status = app.status(now)
+        surface.paint(
+            app.transcript,
+            app.draft.document,
+            thread,
+            status,
+            (width, 16),
+            wrap_status=bool(app.flash_notice),
+        )
+        return [surface.previous.row_text(y).strip() for y in range(16)]
+
+    notice = f"No such file or directory: {path}"
+    active = app.flash_until - 1
+    assert paint(active, len(notice) + 8)[-1] == notice
+
+    lines = paint(active, len(notice) - 10)
+    assert lines[-2].startswith("No such file or directory: /")
+    assert "".join(lines[-2:]) == notice
+
+    lines = paint(active, 40)
+    assert lines[-2].startswith("No such file or directory: /")
+    assert lines[-1].endswith("…")
+    assert all("filename.py" not in line for line in paint(app.flash_until, 60))
+    assert app.status(app.flash_until) == "Ready"
 
 
 @pytest.mark.asyncio
