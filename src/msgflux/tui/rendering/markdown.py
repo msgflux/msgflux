@@ -7,7 +7,14 @@ from io import StringIO
 
 from termflow.ansi import visible_length
 from termflow.ansi.utils import wrap_ansi
-from termflow.parser import LinkEvent, Parser, TableEndEvent, TextEvent
+from termflow.parser import (
+    CodeBlockEndEvent,
+    CodeBlockStartEvent,
+    LinkEvent,
+    Parser,
+    TableEndEvent,
+    TextEvent,
+)
 from termflow.render import Renderer, RenderFeatures, RenderStyle
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -30,7 +37,9 @@ class _MarkdownRenderer(Renderer):
             uri = event.text.strip().removeprefix("<").removesuffix(">")
             if re.fullmatch(r"file://[^\s<>]+", uri, re.IGNORECASE):
                 event = LinkEvent(text=uri, url=uri)
-        if not isinstance(event, TableEndEvent):
+        if not isinstance(
+            event, (TableEndEvent, CodeBlockStartEvent, CodeBlockEndEvent)
+        ):
             return super().render(event)
 
         style = self.style
