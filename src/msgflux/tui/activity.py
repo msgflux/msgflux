@@ -191,9 +191,13 @@ class Usage:
 
     def summary(self):
         hit = self.cache_hit
-        cache = f"{hit:.0%}" if hit is not None else ""
-        if hit and hit < 0.01:
-            cache = "<1%"
+        cache = ""
+        if hit is not None:
+            percent = f"{hit * 100:.2f}"
+            if hit > 0 and percent == "0.00":
+                cache = "<0,01%"
+            else:
+                cache = percent.removesuffix("0").replace(".", ",") + "%"
         return " · ".join(
             f"{name} {value}"
             for name, value in (
