@@ -1,33 +1,22 @@
 """Read-only local file previews opened from the transcript."""
 
+import asyncio
 import os
 import re
 import stat
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
+from weakref import WeakValueDictionary
 
-from termflow.ansi import visible_length
+from termflow.ansi.utils import wrap_ansi
+from termflow.syntax import Highlighter
 
-_OSC_LINK = re.compile(r"\x1b\]8;[^;]*;([^\x1b\x07]*)(?:\x1b\\|\x07)")
+from msgflux.tui.markdown import markdown_rows, safe
+from msgflux.tui.panels import PanelContent, PanelTab
+
 _MAX_BYTES = 512 * 1024
-_NORMAL_WIDTH = 0.4
-_EXPANDED_WIDTH = 0.75
-
-
-def file_links(line):
-    """Yield display columns for file hyperlinks in one rendered row."""
-    column, previous, target = 0, 0, ""
-    for marker in _OSC_LINK.finditer(line):
-        end = column + visible_length(line[previous : marker.start()])
-        if target.lower().startswith("file://") and end > column:
-            yield column, end, target
-        target = marker[1]
-        column, previous = end, marker.end()
-    if target.lower().startswith("file://"):
-        end = column + visible_length(line[previous:])
-        if end > column:
-            yield column, end, target
 
 
 def file_target(uri):
@@ -51,9 +40,7 @@ class FilePreview:
     lines: tuple[str, ...]
     truncated: bool = False
     version: tuple = ()
-    scroll: int = 0
     target_line: int | None = None
-    jump: bool = False
     unavailable: bool = False
 
     @classmethod
@@ -96,88 +83,67 @@ class FilePreview:
         self.truncated = revision.truncated
         self.unavailable = revision.unavailable
 
+    async def refresh(self):
+        revision = await asyncio.to_thread(self.reload)
+        if revision is None:
+            return False
+        self.update(revision)
+        return True
 
-def reload_files(previews):
-    return [
-        (preview, revision) for preview in previews if (revision := preview.reload())
-    ]
-
-
-@dataclass(frozen=True)
-class FileScrollbar:
-    x: int
-    top: int
-    height: int
-    thumb: int
-    thumb_size: int
-    maximum: int
-
-    @classmethod
-    def for_view(cls, x, top, height, total, scroll):
-        if height < 2 or total <= height:
-            return None
-        size = min(height - 1, max(1, round(height * height / total)))
-        maximum = total - height
-        thumb = top + round((height - size) * scroll / maximum)
-        return cls(x, top, height, thumb, size, maximum)
-
-    def offset(self, row):
-        if self.thumb <= row < self.thumb + self.thumb_size:
-            return row - self.thumb
-        return self.thumb_size // 2
-
-    def scroll_at(self, row, offset):
-        travel = self.height - self.thumb_size
-        position = max(0, min(travel, row - self.top - offset))
-        return round(position * self.maximum / travel)
-
-
-class FilePanel:
-    def __init__(self):
-        self.tabs = []
-        self.active = 0
-        self.width_ratio = _NORMAL_WIDTH
-        self.resizing = False
-        self.focused = False
-        self.scroll_drag = None
-
-    def __bool__(self):
-        return bool(self.tabs)
-
-    @property
-    def current(self):
-        return self.tabs[self.active]
-
-    def find(self, path):
-        return next((i for i, tab in enumerate(self.tabs) if tab.path == path), None)
-
-    def open(self, preview):
-        self.active = len(self.tabs)
-        self.tabs.append(preview)
-
-    def close(self, index):
-        self.tabs.pop(index)
-        self.active = max(
-            0, min(self.active - (index < self.active), len(self.tabs) - 1)
+    def render(self, width, accent):
+        language = (self.path.suffix.removeprefix(".") or self.path.name).lower()
+        rows, starts = _file_rows(
+            self.lines,
+            language,
+            width,
+            accent,
+            source_view=self.target_line is not None,
         )
-        if not self.tabs:
-            self.focused = False
-            self.scroll_drag = None
+        target = None
+        status = []
+        if self.unavailable:
+            status.append("File unavailable · last readable version")
+        if self.truncated:
+            status.append("Preview limited to 512 KiB")
+        if self.target_line is not None:
+            line = min(self.target_line, len(starts))
+            if line:
+                target = starts[line - 1]
+            status.append(f"Line {line}" if line else "Empty file")
+        return PanelContent(rows, str(self.path), " · ".join(status), target)
 
-    def move(self, amount):
-        self.active = max(0, min(self.active + amount, len(self.tabs) - 1))
 
-    def toggle_width(self):
-        self.width_ratio = _NORMAL_WIDTH if self.expanded else _EXPANDED_WIDTH
+def setup(mfx):
+    previews = WeakValueDictionary()
 
-    @property
-    def expanded(self):
-        return self.width_ratio > _NORMAL_WIDTH
+    async def open_file(uri, _context):
+        path, line = file_target(uri)
+        preview = previews.get(path)
+        if preview is None:
+            preview = await asyncio.to_thread(FilePreview.read, path)
+            previews[path] = preview
+        if line is not None:
+            preview.target_line = line
+        return PanelTab(
+            path.as_uri(),
+            path.name,
+            preview.render,
+            preview.refresh,
+            jump=line is not None,
+        )
 
-    def resize(self, column, width):
-        self.width_ratio = min(1.0, max(0.0, (width - column) / width))
+    mfx.register_panel("file", open_file)
 
-    def fitted_width(self, width):
-        if width < 40:
-            return width
-        return min(width - 16, max(24, round(width * self.width_ratio)))
+
+@lru_cache(maxsize=4)
+def _file_rows(lines, language, width, accent, *, source_view):
+    if language in {"md", "markdown", "mdown"} and not source_view:
+        return markdown_rows("\n".join(lines), width, accent), ()
+    clean = [safe(line).expandtabs() for line in lines]
+    # The highlighter drops its final empty row. Keep real trailing blank lines.
+    highlighted = Highlighter().highlight_lines([*clean, ""], language)[: len(clean)]
+    rows, starts = [], []
+    for line in highlighted:
+        starts.append(len(rows))
+        rows.extend(wrap_ansi(line, width, break_words=True) or ("",))
+    return tuple(rows), tuple(starts)

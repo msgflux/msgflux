@@ -10,6 +10,7 @@ from typing import Literal
 
 from msgflux.runtime.service.records import EventRecord, ServiceThread, SnapshotRecord
 from msgflux.tui.activity import Usage
+from msgflux.tui.panels import PanelTab
 from msgflux.utils.imports import load_factory
 
 
@@ -28,6 +29,7 @@ CommandHandler = Callable[[str, Context], str | None | Awaitable[str | None]]
 CompletionHandler = Callable[[str, Context], tuple[str, ...] | list[str]]
 WidgetRenderer = Callable[[Context, int], tuple[str, ...] | list[str]]
 ShortcutHandler = Callable[[Context], str | None | Awaitable[str | None]]
+PanelHandler = Callable[[str, Context], PanelTab | Awaitable[PanelTab]]
 
 
 @dataclass(frozen=True)
@@ -55,6 +57,7 @@ class ExtensionAPI:
         self.widgets: dict[str, WidgetRenderer] = {}
         self.status_fields: dict[str, StatusField] = {}
         self.observers: list[Callable[[Context], None]] = []
+        self.panels: dict[str, PanelHandler] = {}
 
     def register_command(
         self,
@@ -89,6 +92,12 @@ class ExtensionAPI:
 
     def register_widget(self, name: str, render: WidgetRenderer) -> None:
         self._register(self.widgets, name, render)
+
+    def register_panel(self, scheme: str, open_link: PanelHandler) -> None:
+        """Open a panel when the user clicks a link with the registered URI scheme."""
+        if not fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
+            raise ValueError(f"Invalid mfx panel scheme {scheme!r}")
+        self._register(self.panels, scheme, open_link)
 
     def register_status(
         self,
