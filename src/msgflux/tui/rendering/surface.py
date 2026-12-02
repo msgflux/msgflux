@@ -262,6 +262,7 @@ class Surface:
         selection=0,
         widgets=(),
         status_bars=("", ""),
+        wrap_status=False,
         picker=None,
         login=None,
         panel=None,
@@ -297,7 +298,10 @@ class Surface:
             else ""
         )
         footer_status = "" if inline_status else status
-        footer_rows = int(bool(footer_status or lower_status))
+        footer = self.status_footer(
+            footer_status, lower_status, content_width, height, wrap=wrap_status
+        )
+        footer_rows = len(footer)
         composer_height = min(len(rows), 20, max(1, height - 3 - footer_rows))
         start = max(0, min(cursor_row, len(rows) - composer_height))
         top = height - composer_height - footer_rows
@@ -322,8 +326,8 @@ class Surface:
             if index + start == 0:
                 region.text(0, y, "➤", fg=self.accent_color)
             region.text(2, y, line)
-        if footer_rows:
-            self.status_line(region, height - 1, footer_status, lower_status)
+        for y, (message, fields) in enumerate(footer, start=height - footer_rows):
+            self.status_line(region, y, message, fields)
 
         cursor = (
             top + cursor_row - start + 1,
@@ -624,6 +628,22 @@ class Surface:
             width = max(0, right - left - 2)
         text = truncate(one_line(text), width) if width else ""
         region.text(left, y, text, fg=fg)
+
+    @staticmethod
+    def status_footer(status, fields, width, height, *, wrap):
+        if not wrap or not status:
+            return ((status, fields),) if status or fields else ()
+        lines = _plain_rows(one_line(status), width)
+        limit = min(2, max(1, height - 3))
+        rows = [(line, "") for line in lines[:limit]]
+        last = rows[-1][0]
+        if len(lines) > limit:
+            last = (_plain_rows(last, width - 1)[0] if width > 1 else "") + "…"
+        fields_width = min(get_cwidth(one_line(fields)), width // 2)
+        if len(lines) > limit or get_cwidth(last) + fields_width + 2 > width:
+            fields = ""
+        rows[-1] = (last, fields)
+        return rows
 
     def history(self, region, transcript, start, height, margin):
         history = []

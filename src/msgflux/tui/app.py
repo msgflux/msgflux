@@ -83,9 +83,9 @@ class App:
         self.notice = text
         self.dirty = True
 
-    def flash(self, text):
+    def flash(self, text, *, timeout=2.5):
         self.flash_notice = text
-        self.flash_until = asyncio.get_running_loop().time() + 2.5
+        self.flash_until = asyncio.get_running_loop().time() + timeout
         self.dirty = True
 
     def status(self, now):
@@ -324,7 +324,7 @@ class App:
                     self.picker.index = index
                     self.refresh_preview()
         elif (uri := self.surface.panel_link_at(x, y)) and (
-            opener := self.registry.panels.get(uri.partition(":")[0].lower())
+            opener := self.panel_opener(uri)
         ):
             if self.submission is None:
                 self.submission = asyncio.create_task(
@@ -334,13 +334,28 @@ class App:
             if self.transcript.fold(turn):
                 self.surface.fold_anchor = (turn, y)
 
+    def panel_opener(self, uri):
+        scheme, separator, _ = uri.partition(":")
+        if separator and fullmatch(r"[a-zA-Z][a-zA-Z0-9+.-]*", scheme):
+            return self.registry.panels.get(scheme.lower())
+        if not uri.startswith(("#", "//")):
+            return self.registry.panels.get("file")
+        return None
+
     async def open_panel(self, opener, uri):
-        tab = opener(uri, self.context)
-        if isawaitable(tab):
-            tab = await tab
-        if not isinstance(tab, PanelTab):
-            raise TypeError("A panel handler must return a PanelTab.")
-        self.panel.open(tab)
+        try:
+            tab = opener(uri, self.context)
+            if isawaitable(tab):
+                tab = await tab
+            if not isinstance(tab, PanelTab):
+                raise TypeError("A panel handler must return a PanelTab.")
+            self.panel.open(tab)
+        except OSError as error:
+            message = error.strerror or exception_message(error)
+            path = error.filename or uri
+            self.flash(f"{message}: {path}", timeout=5)
+        except Exception as error:
+            self.flash(f"{exception_message(error)}: {uri}", timeout=5)
 
     async def watch_panels(self):
         while not self.closed.is_set():
@@ -741,6 +756,7 @@ class App:
                     selection=self.selection,
                     widgets=self.widget_rows(size[0]),
                     status_bars=self.status_bars(now),
+                    wrap_status=bool(self.flash_notice),
                     picker=self.picker,
                     login=self.login_dialog,
                     panel=self.panel,

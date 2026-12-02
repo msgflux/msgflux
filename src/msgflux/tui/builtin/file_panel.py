@@ -19,13 +19,19 @@ from msgflux.tui.rendering.markdown import markdown_rows, safe
 _MAX_BYTES = 512 * 1024
 
 
-def file_target(uri):
+def file_target(uri, cwd):
     url = urlsplit(uri)
-    if url.scheme != "file" or url.netloc.lower() not in {"", "localhost"}:
+    if url.scheme not in {"", "file"} or url.netloc.lower() not in {"", "localhost"}:
         raise ValueError("Only local file links can be opened.")
     path = Path(unquote(url.path))
-    if not path.is_absolute() or "\0" in str(path):
-        raise ValueError("The file link must contain an absolute path.")
+    if not url.path or "\0" in str(path):
+        raise ValueError("The file link must contain a path.")
+    if not path.is_absolute():
+        if cwd is None:
+            raise ValueError(
+                "The thread has no working directory for this relative link."
+            )
+        path = Path(cwd) / path
     anchor = re.fullmatch(r"L?([1-9][0-9]{0,8})(?:-L?[1-9][0-9]{0,8})?", url.fragment)
     return path, int(anchor[1]) if anchor else None
 
@@ -116,8 +122,8 @@ class FilePreview:
 def setup(mfx):
     previews = WeakValueDictionary()
 
-    async def open_file(uri, _context):
-        path, line = file_target(uri)
+    async def open_file(uri, context):
+        path, line = file_target(uri, context.thread.cwd)
         preview = previews.get(path)
         if preview is None:
             preview = await asyncio.to_thread(FilePreview.read, path)

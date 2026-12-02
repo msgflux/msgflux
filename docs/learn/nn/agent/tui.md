@@ -144,7 +144,9 @@ the thread stays accessible.
 
 Click a Markdown link to a local file, such as
 `[README](file:///home/user/project/README.md)`, to preview the file in the
-right panel. Click a filename to switch files and its **×** to close it.
+right panel. Relative links such as `[README](docs/README.md)` resolve from
+the current thread's working directory. A failed open displays a brief notice
+with the path. Click a filename to switch files and its **×** to close it.
 The full path wraps below the tab list. When it takes up too much space,
 it scrolls together with the file.
 Scroll over the file to read more or over the list to switch through open
