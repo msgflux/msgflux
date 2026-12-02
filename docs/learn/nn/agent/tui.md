@@ -142,6 +142,28 @@ Markdown tables wrap when their rendered rows exceed the terminal width.
 If Markdown rendering fails, mfx displays the affected answer as text so
 the thread stays accessible.
 
+Click a Markdown link to a local file, such as
+`[README](file:///home/user/project/README.md)`, to preview the file in the
+right panel. Click a filename to switch files and its **×** to close it.
+The full path wraps below the tab list. When it takes up too much space,
+it scrolls together with the file.
+Scroll over the file to read more or over the list to switch through open
+files. Click the scrollbar track to jump or drag its thumb to scroll.
+Click inside the panel to send Page Up and Page Down to the file, or click
+the transcript to page through the conversation again.
+Closing the last file hides the panel. On very narrow terminals the
+preview fills the screen. Click **Expand** or **Shrink** in the header to
+change the panel width, or drag the divider. The preview renders Markdown
+and highlights recognized code formats based on the filename. It reads up to
+512 KiB from each file.
+
+Drag over the preview with the left mouse button and right-click to copy the
+selection, just as in the transcript. A link ending in `#L42` opens at
+source line 42. For a range such as `#L42-L50`, the preview jumps to the
+first line. Markdown links with a line fragment open the highlighted source.
+Open previews check for disk changes periodically and reuse their rendered
+rows while the file contents stay the same.
+
 The transcript shows input tokens, output tokens and cache hit for each
 observed model response that reports those counters. `/usage` also shows the
 latest cached token count and the input and output totals reported since

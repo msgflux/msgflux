@@ -37,11 +37,13 @@ from termflow.ansi import fg_color, make_clipboard_copy, visible_length
 from termflow.ansi.utils import wrap_ansi
 from termflow.live import DEFAULT, Rect, ScreenBuffer, render_diff
 from termflow.live.buffer import BOLD, REVERSE, WIDE_TAIL
-from termflow.parser import Parser, TableEndEvent
+from termflow.parser import LinkEvent, Parser, TableEndEvent, TextEvent
 from termflow.render import Renderer, RenderFeatures, RenderStyle
+from termflow.syntax import Highlighter
 from termflow.tui.layout import truncate
 
 from msgflux.tui.activity import ToolCard
+from msgflux.tui.file_panel import FileScrollbar, file_links
 from msgflux.tui.terminal_output import TerminalOutput
 
 # The terminal modes below follow Pax's alternate-screen path.
@@ -67,6 +69,10 @@ def _one_line(text):
 
 class _MarkdownRenderer(Renderer):
     def render(self, event):
+        if isinstance(event, TextEvent):
+            uri = event.text.strip().removeprefix("<").removesuffix(">")
+            if re.fullmatch(r"file://[^\s<>]+", uri, re.IGNORECASE):
+                event = LinkEvent(text=uri, url=uri)
         if not isinstance(event, TableEndEvent):
             return super().render(event)
 
@@ -137,6 +143,20 @@ def _plain_rows(text, width):
     return wrap_ansi(_safe(text).expandtabs(), width, break_words=True)
 
 
+@lru_cache(maxsize=4)
+def _file_rows(lines, language, width, accent, *, source_view):
+    if language in {"md", "markdown", "mdown"} and not source_view:
+        return _assistant_rows("\n".join(lines), width, accent), ()
+    clean = [_safe(line).expandtabs() for line in lines]
+    # The highlighter drops its final empty row. Keep real trailing blank lines.
+    highlighted = Highlighter().highlight_lines([*clean, ""], language)[: len(clean)]
+    rows, starts = [], []
+    for line in highlighted:
+        starts.append(len(rows))
+        rows.extend(wrap_ansi(line, width, break_words=True) or ("",))
+    return tuple(rows), tuple(starts)
+
+
 @lru_cache(maxsize=1)
 def _streaming_rows(text, width):
     return (*_plain_rows(text, width), "")
@@ -196,24 +216,34 @@ class Surface:
         self.fold_rows = {}
         self.fold_anchor = None
         self.picker_rows = {}
+        self.file_rect = None
+        self.file_content_rect = None
+        self.file_page = 0
+        self.file_scrollbar = None
+        self.file_tabs = {}
+        self.link_rows = {}
         self.history_rect = None
         self.clear_selection()
 
     def clear_selection(self):
+        self.selection_rect = None
         self.selection_anchor = self.selection_end = None
         self.selecting = False
 
     def begin_selection(self, x, y):
         self.clear_selection()
-        if (rect := self.history_rect) and (
-            rect.x <= x < rect.x + rect.width and rect.y <= y < rect.y + rect.height
-        ):
-            self.selection_anchor = (y, x)
-            self.selecting = True
+        for rect in (self.history_rect, self.file_content_rect):
+            if rect and (
+                rect.x <= x < rect.x + rect.width and rect.y <= y < rect.y + rect.height
+            ):
+                self.selection_rect = rect
+                self.selection_anchor = (y, x)
+                self.selecting = True
+                return
 
     def drag_selection(self, x, y):
         if self.selecting:
-            rect = self.history_rect
+            rect = self.selection_rect
             self.selection_end = (
                 min(max(y, rect.y), rect.y + rect.height - 1),
                 min(max(x, rect.x), rect.x + rect.width - 1),
@@ -235,7 +265,7 @@ class Surface:
         (top, left), (bottom, right) = sorted(
             (self.selection_anchor, self.selection_end)
         )
-        rect = self.history_rect
+        rect = self.selection_rect
         for row in range(top, bottom + 1):
             start = row * frame.width + (left if row == top else rect.x)
             stop = row * frame.width + (
@@ -256,6 +286,9 @@ class Surface:
         )
 
     def highlight_selection(self, frame):
+        if self.selection_rect not in (self.history_rect, self.file_content_rect):
+            self.clear_selection()
+            return
         spans = tuple(self.selection_spans(frame))
         if self.previous is None or any(
             frame.chars[start:stop] != self.previous.chars[start:stop]
@@ -305,24 +338,25 @@ class Surface:
         status_bars=("", ""),
         picker=None,
         login=None,
+        files=None,
         animation="",
     ):
-        if size != self.size or picker is not None or login is not None:
-            self.clear_selection()
-            self.history_rect = None
-        self.size = size
-        self.fold_rows.clear()
-        self.picker_rows.clear()
+        modal = picker is not None or login is not None
+        self.prepare_frame(size, modal=modal)
         width, height = size
         if width < 4 or height < 3:
             self.previous = self.cursor = None
             return
         frame = ScreenBuffer(width, height)
-        margin = min(4, max(0, (width - 48) // 12))
-        content_width = width - 2 * margin
-        region = frame.region(Rect(margin, 0, content_width, height))
+        region = self.transcript_layout(frame, None if modal else files)
+        margin, content_width = region.rect.x, region.width
         if picker is not None:
             self.draw_picker(region, picker)
+            self.present(frame, None)
+            return
+        if content_width == 0:
+            self.history_rect = None
+            self.highlight_selection(frame)
             self.present(frame, None)
             return
         rows, (cursor_row, cursor_column) = _draft_rows(
@@ -374,6 +408,133 @@ class Surface:
             cursor = self.draw_login(frame, login)
         self.highlight_selection(frame)
         self.present(frame, cursor)
+
+    def prepare_frame(self, size, *, modal):
+        if size != self.size or modal:
+            self.clear_selection()
+            self.history_rect = None
+        self.size = size
+        self.fold_rows.clear()
+        self.picker_rows.clear()
+        self.link_rows.clear()
+        self.file_tabs.clear()
+        self.file_rect = None
+        self.file_content_rect = None
+        self.file_page = 0
+        self.file_scrollbar = None
+
+    def transcript_layout(self, frame, files):
+        width = frame.width
+        if files:
+            panel_width = files.fitted_width(width)
+            width -= panel_width
+            self.file_rect = Rect(width, 0, panel_width, frame.height)
+            self.draw_file_panel(frame.region(self.file_rect), files)
+        margin = min(4, max(0, (width - 48) // 12))
+        return frame.region(Rect(margin, 0, width - 2 * margin, frame.height))
+
+    def draw_file_panel(self, region, files):
+        region.fill(bg=self.panel)
+        for y in range(region.height):
+            region.text(0, y, "│", fg=self.accent_color, bg=self.panel)
+        action = "Shrink" if files.expanded else "Expand"
+        region.text(
+            2, 0, f"Files · {action}", fg=self.accent_color, bg=self.panel, attrs=BOLD
+        )
+        count = min(len(files.tabs), max(1, (region.height - 2) // 3))
+        first = min(files.active, len(files.tabs) - count)
+        for y, index in enumerate(range(first, first + count), start=1):
+            tab = files.tabs[index]
+            self.file_tabs[y] = index
+            bg = self.user_panel if index == files.active else self.panel
+            region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
+            label = f"{index + 1}/{len(files.tabs)} {tab.path.name}"
+            region.ansi(2, y, truncate(_one_line(label), region.width - 5), bg=bg)
+            region.text(region.width - 2, y, "\u00d7", fg=self.accent_color, bg=bg)
+        self.draw_file_content(region, files.current, count + 1)
+
+    def draw_file_content(self, region, preview, top):
+        width = max(1, region.width - 3)
+        path_rows = _plain_rows(str(preview.path), width)
+        path_scrolls = len(path_rows) > region.height - top - 2
+        if not path_scrolls:
+            for line in path_rows:
+                region.text(2, top, line, fg=0xB0B0B0, bg=self.panel)
+                top += 1
+        height = max(0, region.height - top - 1)
+        self.file_page = height
+        language = (preview.path.suffix.removeprefix(".") or preview.path.name).lower()
+        rows, starts = _file_rows(
+            preview.lines,
+            language,
+            width,
+            self.accent,
+            source_view=preview.target_line is not None,
+        )
+        target = (
+            starts[min(preview.target_line, len(starts)) - 1]
+            if preview.target_line and starts
+            else None
+        )
+        if path_scrolls:
+            rows = (*path_rows, "", *rows)
+            if target is not None:
+                target += len(path_rows) + 1
+        if preview.jump and target is not None:
+            preview.scroll = target
+            preview.jump = False
+        preview.scroll = min(preview.scroll, max(0, len(rows) - height))
+        visible = rows[preview.scroll : preview.scroll + height]
+        self.file_content_rect = Rect(region.rect.x + 2, top, width, len(visible))
+        for index, line in enumerate(visible):
+            bg = self.user_panel if preview.scroll + index == target else self.panel
+            region.ansi(2, top + index, line, bg=bg)
+        self.draw_file_scrollbar(region, top, height, len(rows), preview.scroll)
+        self.draw_file_status(region, preview, len(starts))
+
+    def draw_file_scrollbar(self, region, top, height, total, scroll):
+        x = region.width - 1
+        bar = FileScrollbar.for_view(region.rect.x + x, top, height, total, scroll)
+        self.file_scrollbar = bar
+        if bar is not None:
+            for y in range(top, top + height):
+                thumb = bar.thumb <= y < bar.thumb + bar.thumb_size
+                region.text(
+                    x,
+                    y,
+                    "█" if thumb else "│",
+                    fg=self.accent_color if thumb else 0x909090,
+                    bg=self.panel,
+                )
+
+    def draw_file_status(self, region, preview, line_count):
+        status = []
+        if preview.unavailable:
+            status.append("File unavailable · last readable version")
+        if preview.truncated:
+            status.append("Preview limited to 512 KiB")
+        if preview.target_line:
+            status.append(
+                f"Line {min(preview.target_line, line_count)}"
+                if line_count
+                else "Empty file"
+            )
+        region.text(2, region.height - 1, " · ".join(status), bg=self.panel)
+
+    def file_panel_at(self, x):
+        return self.file_rect is not None and (
+            self.file_rect.x <= x < self.file_rect.x + self.file_rect.width
+        )
+
+    def file_link_at(self, x, y):
+        return next(
+            (
+                uri
+                for left, right, uri in self.link_rows.get(y, ())
+                if left <= x < right
+            ),
+            None,
+        )
 
     def draw_login(self, frame, login):
         width, height = min(frame.width, 76), min(frame.height, 14)
@@ -585,8 +746,6 @@ class Surface:
         end = len(history) - self.scroll
         rows = history[max(0, end - height) : end]
         rect = Rect(margin, start, region.width, len(rows))
-        if rect != self.history_rect:
-            self.clear_selection()
         self.history_rect = rect
         for y, (line, highlighted, turn) in enumerate(rows, start=start):
             if turn is not None:
@@ -596,6 +755,12 @@ class Surface:
                 region.ansi(2, y, line, bg=self.user_panel)
             else:
                 region.ansi(0, y, line)
+            offset = margin + (2 if highlighted else 0)
+            edge = margin + region.width
+            self.link_rows[y] = tuple(
+                (offset + left, min(offset + right, edge), uri)
+                for left, right, uri in file_links(line)
+            )
 
     def anchor_fold(self, history, start, height):
         if self.fold_anchor is None:

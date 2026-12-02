@@ -23,6 +23,7 @@ from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
 from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
+from msgflux.tui.file_panel import FilePanel, FilePreview, file_target, reload_files
 from msgflux.tui.keys import PromptKeys
 from msgflux.tui.login import LoginDialog
 from msgflux.tui.surface import Surface
@@ -49,6 +50,7 @@ class App:
     def __init__(self, session, surface, *, service_config=None, service_cwd=None):
         self.session = session
         self.surface = surface
+        self.files = FilePanel()
         self.service_config = service_config
         self.service_cwd = service_cwd
         self.draft = Buffer(multiline=True)
@@ -218,18 +220,83 @@ class App:
         button, column, row = map(int, match.groups()[:3])
         x, y = column - 1, row - 1
         pressed = match[4] == "M"
-        if pressed and button in {64, 65}:
-            if self.picker is not None:
-                self.picker_key("up" if button == 64 else "down", "")
-            else:
-                self.surface.clear_selection()
-                delta = 3 if button == 64 else -3
-                self.surface.scroll = max(0, self.surface.scroll + delta)
+        on_panel = self.surface.file_panel_at(x)
+        if button == 0 and pressed:
+            self.files.focused = on_panel and bool(self.files)
+        if self.file_scrollbar_mouse(button, pressed, x, y):
+            return
+        if self.files.resizing and button in {0, 32}:
+            self.files.resize(x, self.surface.size[0])
+            self.files.resizing = pressed
+        elif button != 2 and on_panel and not self.surface.selecting:
+            if pressed and self.files:
+                self.file_mouse(button, x, y)
+        elif pressed and button in {64, 65}:
+            self.scroll_mouse(button)
         elif self.picker is not None:
             if button == 0 and pressed:
                 self.click(x, y)
         else:
             self.transcript_mouse(button, pressed, x, y)
+
+    def scroll_mouse(self, button):
+        if self.picker is not None:
+            self.picker_key("up" if button == 64 else "down", "")
+        else:
+            self.surface.clear_selection()
+            delta = 3 if button == 64 else -3
+            self.surface.scroll = max(0, self.surface.scroll + delta)
+
+    def file_scrollbar_mouse(self, button, pressed, x, y):
+        bar = self.surface.file_scrollbar
+        if bar is None or not self.files:
+            self.files.scroll_drag = None
+            return False
+        if self.files.scroll_drag is not None and button in {0, 32}:
+            offset, previous = self.files.scroll_drag
+            if y != previous:
+                self.files.current.scroll = bar.scroll_at(y, offset)
+            self.files.scroll_drag = (offset, y) if pressed else None
+            return True
+        if (
+            button == 0
+            and pressed
+            and x == bar.x
+            and bar.top <= y < bar.top + bar.height
+        ):
+            self.surface.clear_selection()
+            offset = bar.offset(y)
+            self.files.scroll_drag = (offset, y)
+            if not bar.thumb <= y < bar.thumb + bar.thumb_size:
+                self.files.current.scroll = bar.scroll_at(y, offset)
+            return True
+        return False
+
+    def file_mouse(self, button, x, y):
+        index = self.surface.file_tabs.get(y)
+        if button in {64, 65}:
+            self.surface.clear_selection()
+            amount = -1 if button == 64 else 1
+            if y == 0 or index is not None:
+                self.files.move(amount)
+            else:
+                preview = self.files.current
+                preview.scroll = max(0, preview.scroll + 3 * amount)
+        elif button == 0 and 0 < x == self.surface.file_rect.x:
+            self.surface.clear_selection()
+            self.files.resizing = True
+        elif button == 0 and y == 0:
+            self.surface.clear_selection()
+            self.files.toggle_width()
+        elif button == 0 and index is not None and index < len(self.files.tabs):
+            self.surface.clear_selection()
+            rect = self.surface.file_rect
+            if x == rect.x + rect.width - 2:
+                self.files.close(index)
+            else:
+                self.files.active = index
+        elif button == 0:
+            self.surface.begin_selection(x, y)
 
     def transcript_mouse(self, button, pressed, x, y):
         if button == 0:
@@ -254,12 +321,41 @@ class App:
                 else:
                     self.picker.index = index
                     self.refresh_preview()
+        elif uri := self.surface.file_link_at(x, y):
+            if self.submission is None:
+                self.submission = asyncio.create_task(
+                    self.run_action(self.open_file, uri)
+                )
         elif (turn := self.surface.turn_at(x, y)) is not None:
             if self.transcript.fold(turn):
                 self.surface.fold_anchor = (turn, y)
 
+    async def open_file(self, uri):
+        path, line = file_target(uri)
+        index = self.files.find(path)
+        if index is None:
+            self.files.open(await asyncio.to_thread(FilePreview.read, path))
+        else:
+            self.files.active = index
+        if line is not None:
+            self.files.current.target_line = line
+            self.files.current.jump = True
+
+    async def watch_files(self):
+        while not self.closed.is_set():
+            await asyncio.sleep(0.5)
+            if self.files:
+                revisions = await asyncio.to_thread(
+                    reload_files, tuple(self.files.tabs)
+                )
+                for preview, revision in revisions:
+                    preview.update(revision)
+                    self.dirty = True
+
     def key(self, key, data):
         if key == "focus-out":
+            self.files.resizing = False
+            self.files.scroll_drag = None
             return
         self.dirty = True
         if key == "focus-in":
@@ -273,8 +369,22 @@ class App:
             self.mouse_key(data)
         elif self.picker is not None:
             self.picker_key(key, data)
-        elif not self.menu_key(key):
+        elif not (self.file_page_key(key) or self.menu_key(key)):
             self.composer_key(key, data)
+
+    def file_page_key(self, key):
+        if (
+            key not in {"pageup", "pagedown"}
+            or not self.files
+            or not self.files.focused
+            or not self.surface.file_page
+        ):
+            return False
+        self.surface.clear_selection()
+        amount = self.surface.file_page * (-1 if key == "pageup" else 1)
+        preview = self.files.current
+        preview.scroll = max(0, preview.scroll + amount)
+        return True
 
     def composer_key(self, key, data):
         if key in self.registry.shortcuts:
@@ -625,6 +735,7 @@ class App:
                     status_bars=self.status_bars(now),
                     picker=self.picker,
                     login=self.login_dialog,
+                    files=self.files,
                     animation=animation,
                 )
                 previous_animation = animation
@@ -644,6 +755,7 @@ class App:
                 tasks = [
                     asyncio.create_task(self.paint()),
                     asyncio.create_task(self.observe()),
+                    asyncio.create_task(self.watch_files()),
                 ]
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
