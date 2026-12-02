@@ -1,123 +1,61 @@
-"""Bounded tool previews and model-usage summaries for the transcript."""
+"""Transcript tool cards and model-usage summaries."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from itertools import islice
-from json import loads
-from reprlib import Repr
+from typing import Any
 
-import msgspec
-
-from msgflux.runtime.tool_results import get_tool_result_reference
-from msgflux.tools.shell import ShellResult
-
-_MAX_TEXT = 2000
-_MAX_SHELL_JSON = 6_100_000
-_PREVIEW = Repr()
-_PREVIEW.maxstring = 400
-_PREVIEW.maxdict = 12
-_PREVIEW.maxlist = 8
+from msgflux.tui.builtin.tool_formatters import (
+    decode_arguments,
+    format_arguments,
+    format_result,
+    limit_preview,
+)
 
 
-def _preview(value):
-    text = value if isinstance(value, str) else _PREVIEW.repr(value)
-    if len(text) > _MAX_TEXT:
-        return text[:_MAX_TEXT] + "\n…"
-    return text
+@dataclass(frozen=True)
+class ToolOutcome:
+    """Tool arguments and completion data supplied to a transcript presenter."""
+
+    arguments: object
+    result: object
+    error: object = None
 
 
-def result_preview(value):
-    try:
-        reference = get_tool_result_reference(value)
-    except ValueError:
-        reference = None
-    if reference is None:
-        return _preview(value)
-    preview = value.get("preview")
-    if preview is None:
-        preview = value.get("results")
-    if preview is None:
-        return f"Stored result: {reference.result_id}"
-    return f"{_preview(preview)}\nStored result: {reference.result_id}"
+@dataclass(frozen=True)
+class ToolMessage:
+    """Replace the tool card with a progress message, or hide it with None."""
+
+    text: str | None
 
 
-def _shell_result(value):
-    if isinstance(value, ShellResult):
-        return value
-    if isinstance(value, str):
-        # Older thread snapshots store the structured shell result as text.
-        # Allow room for JSON escapes in a 1 MB Bash output and its envelope.
-        if len(value) > _MAX_SHELL_JSON or '"results"' not in value[:128]:
-            return None
-        if not value.lstrip().startswith("{"):
-            return None
+@dataclass(frozen=True)
+class ToolFailure:
+    """Mark a result as failed when its tool protocol encodes errors in-band."""
+
+    error: str
+
+
+@dataclass(frozen=True)
+class ToolPresenter:
+    present: Callable[[ToolOutcome], ToolMessage | ToolFailure | None]
+    show_pending: bool
+
+
+@dataclass(frozen=True)
+class ToolFormatter:
+    arguments: Callable[[Any], str | None] | None = None
+    result: Callable[[Any], str | None] | None = None
+
+
+def _custom_preview(formatter, value):
+    if formatter is not None:
         try:
-            value = loads(value)
-        except (ValueError, RecursionError):
+            preview = formatter(value)
+        except Exception:
             return None
-    if isinstance(value, dict) and "results" in value:
-        try:
-            return msgspec.convert(value, type=ShellResult, strict=True)
-        except (ValueError, TypeError):
-            return None
+        if isinstance(preview, str):
+            return limit_preview(preview)
     return None
-
-
-def _shell_status(command):
-    if command.status == "exited":
-        return f"Exit {command.returncode}" if command.returncode else ""
-    return {"timed_out": "Timed out", "not_executed": "Not executed"}[command.status]
-
-
-def _shell_stream(text, lines):
-    if not text:
-        return ""
-    head = text[:_MAX_TEXT].split("\n", lines)
-    preview = "\n".join(head[:lines]).rstrip()
-    if (len(head) > lines and head[-1]) or len(text) > _MAX_TEXT:
-        return f"{preview}\n…"
-    return preview
-
-
-def _shell_preview(shell):
-    multiple = len(shell.results) > 1
-    sections = []
-    for index, command in enumerate(shell.results[:3], 1):
-        status = _shell_status(command)
-        label = f"Command {index}" if multiple else ""
-        heading = " · ".join(filter(None, (label, status)))
-        stdout = _shell_stream(command.stdout, 2 if multiple else 5)
-        stderr = _shell_stream(command.stderr, 1 if multiple else 3)
-        if stderr and stdout:
-            stderr = f"stderr: {stderr}"
-        output = "\n".join(filter(None, (stdout, stderr)))
-        sections.append("\n".join(filter(None, (heading, output or "No output"))))
-    omitted = shell.results[3:]
-    if omitted:
-        failures = sum(bool(_shell_status(command)) for command in omitted)
-        detail = f" ({failures} failed)" if failures else ""
-        label = "command" if len(omitted) == 1 else "commands"
-        sections.append(f"… {len(omitted)} more {label}{detail}")
-    preview = _preview("\n".join(sections))
-    if shell.output_reference is not None:
-        preview += f"\nStored result: {shell.output_reference.result_id}"
-    return preview
-
-
-def format_arguments(arguments):
-    if isinstance(arguments, str) and len(arguments) <= _MAX_TEXT:
-        try:
-            arguments = loads(arguments)
-        except (ValueError, RecursionError):
-            pass
-    if isinstance(arguments, dict):
-        parts = [
-            f"{key}={_PREVIEW.repr(value)}"
-            for key, value in islice(arguments.items(), _PREVIEW.maxdict)
-        ]
-        if len(arguments) > _PREVIEW.maxdict:
-            parts.append("…")
-        arguments = ", ".join(parts)
-    return _preview(arguments) if arguments else ""
 
 
 @dataclass(eq=False)
@@ -127,7 +65,14 @@ class ToolCard:
     status: str = "Running"
     result: str = ""
     turn: int | None = None
+    formatter: ToolFormatter = ToolFormatter()
+    presenter: ToolPresenter | None = None
+    raw_arguments: object = None
     role = "tool"
+
+    @property
+    def show_pending(self):
+        return self.presenter is None or self.presenter.show_pending
 
     @property
     def title(self):
@@ -138,22 +83,48 @@ class ToolCard:
         return self.result
 
     @classmethod
-    def from_call(cls, name, arguments):
-        return cls(name, format_arguments(arguments))
+    def from_call(cls, name, arguments, *, formatter=None, presenter=None):
+        card = cls(
+            name, "", formatter=formatter or ToolFormatter(), presenter=presenter
+        )
+        card.set_arguments(arguments)
+        return card
+
+    def set_arguments(self, arguments):
+        if self.presenter is not None:
+            self.raw_arguments = arguments
+        arguments = decode_arguments(arguments)
+        custom = _custom_preview(self.formatter.arguments, arguments)
+        self.arguments = format_arguments(arguments) if custom is None else custom
+
+    def presentation(self, data):
+        if self.presenter is None:
+            return None
+        arguments = self.raw_arguments
+        self.raw_arguments = None
+        try:
+            return self.presenter.present(
+                ToolOutcome(
+                    decode_arguments(arguments, max_length=None),
+                    data.get("result"),
+                    data.get("error"),
+                )
+            )
+        except Exception:
+            return None
 
     def finish(self, data):
         if data.get("error") is not None:
             self.status = "Failed"
-            self.result = f"Error: {_preview(data['error'])}"
+            self.result = f"Error: {limit_preview(data['error'])}"
         else:
             self.status = "Done"
             if "result" in data:
-                if shell := _shell_result(data["result"]):
-                    if any(_shell_status(command) for command in shell.results):
-                        self.status = "Failed"
-                    self.result = _shell_preview(shell)
-                else:
-                    self.result = result_preview(data["result"])
+                value = data["result"]
+                custom = _custom_preview(self.formatter.result, value)
+                self.result, failed = format_result(value, preview=custom)
+                if failed:
+                    self.status = "Failed"
 
 
 @dataclass(frozen=True)
