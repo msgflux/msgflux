@@ -610,6 +610,7 @@ async def test_mfx_detaches_and_reattaches_in_a_terminal(daemon_workspace):
     import termios
 
     from msgflux.accounts import Accounts
+    from termflow.ansi import visible_length
 
     project, _, _, runtime_dir = daemon_workspace
     accounts = Accounts(project / "accounts")
@@ -759,7 +760,7 @@ else:
                 await expect(marker)
                 before = bytes(screen[: screen.index(marker)])
                 y, _ = re.findall(rb"\x1b\[(\d+);(\d+)H", before)[-1]
-                click = b"\x1b[<0;5;" + y + b"M"
+                click = b"\x1b[<0;5;" + y + b"M\x1b[<0;5;" + y + b"m"
                 screen.clear()
                 os.write(master, click)
                 await expect("▸".encode())
@@ -772,6 +773,19 @@ else:
                 screen.clear()
                 os.write(master, b"\x14")
                 await expect(expected)
+                prefix = bytes(screen[: screen.index(expected)])
+                cursor = list(re.finditer(rb"\x1b\[(\d+);(\d+)H", prefix))[-1]
+                row, column = map(int, cursor.groups())
+                column += visible_length(prefix[cursor.end() :].decode())
+                selected = b"block"
+                start = column + expected.index(selected)
+                end = start + len(selected) - 1
+                os.write(
+                    master,
+                    f"\x1b[<0;{start};{row}M\x1b[<32;{end};{row}M"
+                    f"\x1b[<0;{end};{row}m\x1b[<2;{end};{row}M".encode(),
+                )
+                await expect(b"\x1b]52;c;" + base64.b64encode(selected))
                 os.write(master, b"\x0f")  # Ctrl+O
                 clipboard_request = b"\x1b]52;c;" + base64.b64encode(expected)
                 await expect(clipboard_request)
@@ -795,6 +809,7 @@ else:
             displayed(b"\x1b[?1049l")
             assert b"\x1b[?1049l" in screen
             assert b"\x1b[?1006l" in screen
+            assert b"\x1b[?1002l" in screen
             heading, resume = stderr.decode().strip().splitlines()
             assert heading == "Resume this session with:"
             command = shlex.split(resume)

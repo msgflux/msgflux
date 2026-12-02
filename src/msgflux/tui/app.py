@@ -20,7 +20,7 @@ from msgflux.runtime.service.local.manifest import (
     load_service_manifest,
 )
 from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
-from msgflux.tui.commands import register_commands, suggestions
+from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
 from msgflux.tui.keys import PromptKeys
@@ -210,18 +210,40 @@ class App:
 
     def mouse_key(self, data):
         if not (
-            match := fullmatch(r"\x1b\[<(0|64|65);([0-9]{1,6});([0-9]{1,6})M", data)
+            match := fullmatch(
+                r"\x1b\[<(0|2|32|64|65);([0-9]{1,6});([0-9]{1,6})([Mm])", data
+            )
         ):
             return
-        button, x, y = map(int, match.groups())
-        if button in {64, 65}:
+        button, column, row = map(int, match.groups()[:3])
+        x, y = column - 1, row - 1
+        pressed = match[4] == "M"
+        if pressed and button in {64, 65}:
             if self.picker is not None:
                 self.picker_key("up" if button == 64 else "down", "")
             else:
+                self.surface.clear_selection()
                 delta = 3 if button == 64 else -3
                 self.surface.scroll = max(0, self.surface.scroll + delta)
-            return
-        self.click(x - 1, y - 1)
+        elif self.picker is not None:
+            if button == 0 and pressed:
+                self.click(x, y)
+        else:
+            self.transcript_mouse(button, pressed, x, y)
+
+    def transcript_mouse(self, button, pressed, x, y):
+        if button == 0:
+            if pressed:
+                self.surface.begin_selection(x, y)
+            elif self.surface.finish_selection(x, y):
+                self.click(x, y)
+        elif button == 32 and pressed:
+            self.surface.drag_selection(x, y)
+        elif button == 2 and pressed and self.submission is None:
+            if text := self.surface.selected_text():
+                self.submission = asyncio.create_task(
+                    self.run_action(copy_text, self, text, "Copied the selection.")
+                )
 
     def click(self, x, y):
         if self.picker is not None:

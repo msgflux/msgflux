@@ -129,6 +129,10 @@ events. The prompt and event count stay visible, and updates that arrive
 while the turn is folded appear when it is expanded. Press Ctrl+T or use
 `/fold` for the latest turn, or use `/fold NUMBER` for a specific turn.
 
+Drag with the left mouse button to select visible transcript text, then
+right-click to copy it. The selection follows the rendered lines, including
+line breaks introduced by wrapping.
+
 Ctrl+O and `/copy` copy the latest assistant response. mfx first tries an
 installed desktop clipboard command. In an SSH session, or if no local
 clipboard command succeeds, it sends an OSC 52 request to the terminal.

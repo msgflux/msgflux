@@ -64,10 +64,15 @@ async def _copy_answer(app):
     answer = app.transcript.latest_answer()
     if not answer:
         app.flash("No answer to copy.")
-    elif await copy_to_system(answer):
-        app.flash("Copied the latest answer.")
     else:
-        app.surface.copy(answer)
+        await copy_text(app, answer, "Copied the latest answer.")
+
+
+async def copy_text(app, text, confirmation):
+    if await copy_to_system(text):
+        app.flash(confirmation)
+    else:
+        app.surface.copy(text)
         app.flash("Clipboard request sent to the terminal.")
 
 

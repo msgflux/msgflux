@@ -36,7 +36,7 @@ from prompt_toolkit.utils import get_cwidth
 from termflow.ansi import fg_color, make_clipboard_copy, visible_length
 from termflow.ansi.utils import wrap_ansi
 from termflow.live import DEFAULT, Rect, ScreenBuffer, render_diff
-from termflow.live.buffer import BOLD
+from termflow.live.buffer import BOLD, REVERSE, WIDE_TAIL
 from termflow.parser import Parser, TableEndEvent
 from termflow.render import Renderer, RenderFeatures, RenderStyle
 from termflow.tui.layout import truncate
@@ -47,10 +47,10 @@ from msgflux.tui.terminal_output import TerminalOutput
 # The terminal modes below follow Pax's alternate-screen path.
 _ENTER = (
     "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?2004h\x1b[>4;1m\x1b[>5u"
-    "\x1b[?1000h\x1b[?1006h\x1b[?1004h"
+    "\x1b[?1002h\x1b[?1006h\x1b[?1004h"
 )
 _LEAVE = (
-    "\x1b[?1004l\x1b[?1006l\x1b[?1000l\x1b[<u\x1b[>4;0m\x1b[?2004l"
+    "\x1b[?1004l\x1b[?1006l\x1b[?1002l\x1b[<u\x1b[>4;0m\x1b[?2004l"
     "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 )
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -196,6 +196,76 @@ class Surface:
         self.fold_rows = {}
         self.fold_anchor = None
         self.picker_rows = {}
+        self.history_rect = None
+        self.clear_selection()
+
+    def clear_selection(self):
+        self.selection_anchor = self.selection_end = None
+        self.selecting = False
+
+    def begin_selection(self, x, y):
+        self.clear_selection()
+        if (rect := self.history_rect) and (
+            rect.x <= x < rect.x + rect.width and rect.y <= y < rect.y + rect.height
+        ):
+            self.selection_anchor = (y, x)
+            self.selecting = True
+
+    def drag_selection(self, x, y):
+        if self.selecting:
+            rect = self.history_rect
+            self.selection_end = (
+                min(max(y, rect.y), rect.y + rect.height - 1),
+                min(max(x, rect.x), rect.x + rect.width - 1),
+            )
+
+    def finish_selection(self, x, y):
+        if not self.selecting:
+            return False
+        if self.selection_end is None and self.selection_anchor == (y, x):
+            self.clear_selection()
+            return True
+        self.drag_selection(x, y)
+        self.selecting = False
+        return False
+
+    def selection_spans(self, frame):
+        if self.selection_end is None:
+            return
+        (top, left), (bottom, right) = sorted(
+            (self.selection_anchor, self.selection_end)
+        )
+        rect = self.history_rect
+        for row in range(top, bottom + 1):
+            start = row * frame.width + (left if row == top else rect.x)
+            stop = row * frame.width + (
+                right + 1 if row == bottom else rect.x + rect.width
+            )
+            if frame.chars[start] == WIDE_TAIL:
+                start -= 1
+            if stop < (row + 1) * frame.width and frame.chars[stop] == WIDE_TAIL:
+                stop += 1
+            yield start, stop
+
+    def selected_text(self):
+        if self.previous is None:
+            return ""
+        return "\n".join(
+            "".join(self.previous.chars[start:stop]).rstrip()
+            for start, stop in self.selection_spans(self.previous)
+        )
+
+    def highlight_selection(self, frame):
+        spans = tuple(self.selection_spans(frame))
+        if self.previous is None or any(
+            frame.chars[start:stop] != self.previous.chars[start:stop]
+            for start, stop in spans
+        ):
+            self.clear_selection()
+            return
+        for start, stop in spans:
+            for index in range(start, stop):
+                frame.attrs[index] |= REVERSE
 
     @asynccontextmanager
     async def opened(self):
@@ -237,6 +307,9 @@ class Surface:
         login=None,
         animation="",
     ):
+        if size != self.size or picker is not None or login is not None:
+            self.clear_selection()
+            self.history_rect = None
         self.size = size
         self.fold_rows.clear()
         self.picker_rows.clear()
@@ -297,7 +370,9 @@ class Surface:
             margin + min(content_width, cursor_column + 3),
         )
         if login is not None:
+            self.history_rect = None
             cursor = self.draw_login(frame, login)
+        self.highlight_selection(frame)
         self.present(frame, cursor)
 
     def draw_login(self, frame, login):
@@ -508,9 +583,12 @@ class Surface:
         self.anchor_fold(history, start, height)
         self.scroll = min(self.scroll, max(0, len(history) - height))
         end = len(history) - self.scroll
-        for y, (line, highlighted, turn) in enumerate(
-            history[max(0, end - height) : end], start=start
-        ):
+        rows = history[max(0, end - height) : end]
+        rect = Rect(margin, start, region.width, len(rows))
+        if rect != self.history_rect:
+            self.clear_selection()
+        self.history_rect = rect
+        for y, (line, highlighted, turn) in enumerate(rows, start=start):
             if turn is not None:
                 self.fold_rows[y] = (margin, margin + region.width, turn)
             if highlighted:
