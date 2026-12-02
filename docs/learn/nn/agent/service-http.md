@@ -484,6 +484,19 @@ followed by future events. Old token deltas are not a durable replay log.
 `Last-Event-ID` is rejected with
 422; the adapter does not advertise resumable delta cursors.
 
+
+Saved assistant commentary appears in `snapshot.messages` with
+`phase: "commentary"`. Inspect the phase when displaying earlier progress:
+
+```python
+for message in reattached.snapshot.messages or ():
+    if message.get("phase") == "commentary":
+        print(message["content"])
+```
+
+This example reads the commentary already saved in the thread. New native
+commentary arrives through live `commentary.delta` events.
+
 Each observer has a buffer limit of 1024 events by default. The host can configure
 `event_buffer_limit` when creating the app, including `None` for an unbounded
 buffer. Overflow emits an SSE error asking the client to reconnect, closes that

@@ -106,23 +106,6 @@ def test_send_user_message_requires_an_event_stream():
         SendUserMessageTool()("Checking inventory.")
 
 
-def test_send_user_message_emits_commentary_event():
-    from msgflux.runtime.events import _CURRENT_EVENT_SINK, _EventSink
-    from msgflux.tools.builtin import SendUserMessageTool
-
-    events = []
-    token = _CURRENT_EVENT_SINK.set(_EventSink(events.append))
-    try:
-        assert SendUserMessageTool()("Checking inventory.").startswith("Message sent")
-    finally:
-        _CURRENT_EVENT_SINK.reset(token)
-    assert [
-        (event.type, event.data["delta"])
-        for event in events
-        if event.type == EventType.COMMENTARY_DELTA
-    ] == [(EventType.COMMENTARY_DELTA, "Checking inventory.")]
-
-
 def test_send_user_message_tool_library_schema_and_execution():
     from msgflux.runtime.events import _CURRENT_EVENT_SINK, _EventSink
     from msgflux.tools.builtin import SendUserMessageTool
@@ -154,11 +137,13 @@ def test_send_user_message_tool_library_schema_and_execution():
 
     assert outcome.status == "completed"
     assert outcome.result.startswith("Message sent")
-    assert [
-        (event.type, event.data["delta"])
-        for event in events
-        if event.type == EventType.COMMENTARY_DELTA
-    ] == [(EventType.COMMENTARY_DELTA, "Checking inventory.")]
+    results = [event.data for event in events if event.type == EventType.TOOL_END]
+    assert len(results) == 1
+    assert results[0]["tool_name"] == "send_user_message"
+    assert results[0]["arguments"] == {"message": "Checking inventory."}
+    assert results[0]["result"] == outcome.result
+    assert results[0]["error"] is None
+    assert all(event.type != EventType.COMMENTARY_DELTA for event in events)
 
 
 def test_nonstream_model_commentary_emits_separate_runtime_event():
