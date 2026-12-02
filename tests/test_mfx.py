@@ -883,7 +883,8 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
         "| Alpha | Beta | Gamma | Delta |\n"
         "| --- | --- | --- | --- |\n"
         "| Long value in first cell | B | C | Last value |\n\n"
-        "- Another item"
+        "- Another item\n\n"
+        "```text\nplain\n```"
     )
     rows = markdown_rows(markdown, 22, "#ffc300")
     assert all(visible_length(row) <= 22 for row in rows)
@@ -892,6 +893,7 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
     assert any(f"{border}┌" in row for row in rows)
     assert any(f"{border}│" in row for row in rows)
     assert any(f"{border}└" in row for row in rows)
+    assert sum(f"{border}─" in row for row in rows) == 2
     assert any(
         fg_color(RenderStyle().symbol) in row and "Another" in row for row in rows
     )
