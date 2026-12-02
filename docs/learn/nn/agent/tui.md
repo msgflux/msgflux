@@ -232,6 +232,38 @@ point by adding its name under `[extensions]` without a `factory` field.
 The factory runs in the terminal process. Agent extensions continue to run in
 the Agent Service and can be configured independently.
 
+### Open Content In The Side Panel
+
+The experimental `register_panel(scheme, handler)` API opens a tab when the
+user clicks a Markdown link with that URI scheme. The file preview is
+registered by default for `file://` links using the same API.
+
+```python
+from msgflux.tui.panels import PanelContent, PanelTab
+
+
+def setup(mfx):
+    def open_notes(uri, context):
+        def render(width, accent):
+            return PanelContent(("Review the workspace", "Run the focused tests"))
+
+        return PanelTab(key=uri, title="Notes", render=render)
+
+    mfx.register_panel("notes", open_notes)
+```
+
+With this extension enabled, clicking `[Open notes](notes://current)` opens
+the Notes tab. Opening the same key replaces its content and keeps the scroll
+position. The host provides resizing, paging, mouse scrolling, text selection
+and copying for every tab.
+
+The handler receives the URI and current thread context and can be async.
+Renderers receive the available width and accent color. `PanelContent` can
+also supply a heading, status text and a zero-based target row. Set
+`jump=True` on the tab to scroll to that target when opened. An optional
+async `refresh` callback returns `True` when the display needs to redraw.
+The host calls it periodically while the tab is open.
+
 ### Update The Status Bars
 
 Use `register_status` to add fields to either status bar. Set `interval` in

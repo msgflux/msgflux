@@ -227,6 +227,77 @@ async def test_enter_executes_selected_commands_with_optional_or_no_arguments():
     assert app.picker is None
 
 
+@pytest.mark.asyncio
+async def test_configured_extension_opens_a_panel_with_shared_navigation(
+    tmp_path, monkeypatch
+):
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.config import load_config
+    from msgflux.tui.extensions import load_extensions
+    from msgflux.tui.surface import Surface
+
+    (tmp_path / "notes_extension.py").write_text("""
+from msgflux.tui.panels import PanelContent, PanelTab
+
+def setup(mfx):
+    async def open_note(uri, context):
+        assert context.thread.thread_id == "thread"
+        return PanelTab(
+            uri, "Notes",
+            lambda width, accent: PanelContent(tuple(f"Note {i}" for i in range(30))),
+        )
+    mfx.register_panel("note", open_note)
+""")
+    config_path = tmp_path / "mfx.toml"
+    config_path.write_text('[extensions.notes]\nfactory = "notes_extension:setup"\n')
+    monkeypatch.syspath_prepend(str(tmp_path))
+    thread = ServiceThread("thread", "main")
+    surface = Surface(StringIO(), "#ffc300")
+    app = App(TerminalSession(None, thread), surface)
+    await load_extensions(app.registry, load_config(config_path).extensions)
+    app.transcript.add("assistant", "[Open notes](note://current)")
+    clipboard = AsyncMock(return_value=True)
+    monkeypatch.setattr("msgflux.tui.commands.copy_to_system", clipboard)
+
+    def paint():
+        surface.paint(
+            app.transcript,
+            app.draft.document,
+            thread,
+            "Ready",
+            (90, 20),
+            panel=app.panel,
+        )
+
+    def mouse(button, x, y, suffix="M"):
+        app.key("mouse", f"\x1b[<{button};{x + 1};{y + 1}{suffix}")
+
+    paint()
+    x, y = next((links[0][0], row) for row, links in surface.link_rows.items() if links)
+    mouse(0, x, y)
+    mouse(0, x, y, "m")
+    await app.submission
+    paint()
+    assert app.panel.current.title == "Notes"
+    assert surface.panel_scrollbar is not None
+    rect = surface.panel_content_rect
+    mouse(0, rect.x, rect.y)
+    mouse(32, rect.x + 5, rect.y)
+    mouse(0, rect.x + 5, rect.y, "m")
+    mouse(2, rect.x + 5, rect.y)
+    await app.submission
+    clipboard.assert_awaited_once_with("Note 0")
+    app.key("pagedown", "")
+    assert app.panel.current.scroll == surface.panel_page
+    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 2, 1)
+    paint()
+    assert surface.panel_rect is None
+
+
 def test_thread_picker_groups_by_cwd_and_keeps_recent_order_with_prompt_previews():
     from msgflux.tui.thread_picker import ThreadPicker
 
@@ -806,7 +877,7 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
     from termflow.ansi import fg_color, visible_length
     from termflow.render import RenderStyle
 
-    from msgflux.tui.surface import _assistant_rows
+    from msgflux.tui.markdown import markdown_rows
 
     markdown = (
         "| Alpha | Beta | Gamma | Delta |\n"
@@ -814,7 +885,7 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
         "| Long value in first cell | B | C | Last value |\n\n"
         "- Another item"
     )
-    rows = _assistant_rows(markdown, 22, "#ffc300")
+    rows = markdown_rows(markdown, 22, "#ffc300")
     assert all(visible_length(row) <= 22 for row in rows)
     assert any("Last" in row for row in rows)
     border = fg_color("#D99B00")
@@ -853,7 +924,7 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
             thread,
             "Ready",
             (90, 20),
-            files=app.files,
+            panel=app.panel,
         )
 
     def mouse(button, x, y, suffix="M"):
@@ -873,7 +944,7 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
 
     await open_link(first)
     paint()
-    content = surface.file_content_rect
+    content = surface.panel_content_rect
     path_text = "".join(
         surface.previous.row_text(row)[content.x : content.x + content.width]
         for row in range(2, content.y)
@@ -888,27 +959,27 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     mouse(0, content.x, content.y)
     mouse(0, content.x, content.y, "m")
     app.key("pagedown", "")
-    assert app.files.current.scroll == surface.file_page
+    assert app.panel.current.scroll == surface.panel_page
     app.key("pageup", "")
-    assert app.files.current.scroll == 0
+    assert app.panel.current.scroll == 0
     mouse(0, 1, 0)
     app.key("pageup", "")
     assert surface.scroll == surface.page
-    assert app.files.current.scroll == 0
+    assert app.panel.current.scroll == 0
     paint()
-    bar = surface.file_scrollbar
+    bar = surface.panel_scrollbar
     mouse(0, bar.x, bar.top + bar.height - 1)
     mouse(0, bar.x, bar.top + bar.height - 1, "m")
-    assert app.files.current.scroll == bar.maximum
+    assert app.panel.current.scroll == bar.maximum
     paint()
-    bar = surface.file_scrollbar
+    bar = surface.panel_scrollbar
     mouse(0, bar.x, bar.thumb)
     mouse(32, bar.x, bar.top)
     mouse(0, bar.x, bar.top, "m")
-    assert app.files.current.scroll == 0
+    assert app.panel.current.scroll == 0
     paint()
-    mouse(65, surface.file_rect.x + 2, 6)
-    assert app.files.current.scroll == 3
+    mouse(65, surface.panel_rect.x + 2, 6)
+    assert app.panel.current.scroll == 3
     await open_link(second)
     paint()
     assert any("second file" in surface.previous.row_text(y) for y in range(20))
@@ -917,35 +988,35 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     )
     column = surface.previous.row_text(code).index("def message")
     assert surface.previous.fg[code * 90 + column] != DEFAULT
-    normal = surface.file_rect.width
-    mouse(0, surface.file_rect.x + 2, 0)
+    normal = surface.panel_rect.width
+    mouse(0, surface.panel_rect.x + 2, 0)
     paint()
-    assert surface.file_rect.width > normal
-    assert surface.file_rect.x > 0
-    assert surface.file_rect.x + surface.file_rect.width == 90
-    assert app.files.current.path == second
-    mouse(0, surface.file_rect.x + 2, 0)
+    assert surface.panel_rect.width > normal
+    assert surface.panel_rect.x > 0
+    assert surface.panel_rect.x + surface.panel_rect.width == 90
+    assert app.panel.current.key == second.as_uri()
+    mouse(0, surface.panel_rect.x + 2, 0)
     paint()
-    assert surface.file_rect.width == normal
-    mouse(0, surface.file_rect.x, 5)
+    assert surface.panel_rect.width == normal
+    mouse(0, surface.panel_rect.x, 5)
     mouse(32, 35, 5)
     paint()
-    assert surface.file_rect.x == 35
+    assert surface.panel_rect.x == 35
     mouse(0, 30, 5, "m")
     paint()
-    assert surface.file_rect.x == 30
-    mouse(0, surface.file_rect.x + 2, 1)
-    assert app.files.current.path == first
-    assert app.files.current.scroll == 3
+    assert surface.panel_rect.x == 30
+    mouse(0, surface.panel_rect.x + 2, 1)
+    assert app.panel.current.key == first.as_uri()
+    assert app.panel.current.scroll == 3
     await open_link(first)
-    assert len(app.files.tabs) == 2
+    assert len(app.panel.tabs) == 2
     paint()
-    mouse(0, surface.file_rect.x + surface.file_rect.width - 2, 1)
+    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 2, 1)
     paint()
-    assert app.files.current.path == second
-    mouse(0, surface.file_rect.x + surface.file_rect.width - 2, 1)
+    assert app.panel.current.key == second.as_uri()
+    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 2, 1)
     paint()
-    assert surface.file_rect is None
+    assert surface.panel_rect is None
 
 
 @pytest.mark.asyncio
@@ -976,7 +1047,7 @@ async def test_file_preview_selects_source_and_follows_changes(tmp_path, monkeyp
             thread,
             "Ready",
             (90, 20),
-            files=app.files,
+            panel=app.panel,
         )
 
     def mouse(button, x, y, suffix="M"):
@@ -993,7 +1064,7 @@ async def test_file_preview_selects_source_and_follows_changes(tmp_path, monkeyp
     mouse(0, x, y, "m")
     await app.submission
     paint()
-    rect = surface.file_content_rect
+    rect = surface.panel_content_rect
     assert "### Item 16" in surface.previous.row_text(rect.y)
     assert "Line 16" in surface.previous.row_text(19)
     left = rect.x + len("### ")
@@ -1007,17 +1078,22 @@ async def test_file_preview_selects_source_and_follows_changes(tmp_path, monkeyp
     await app.submission
     clipboard.assert_awaited_once_with("Item 16")
 
-    watcher = asyncio.create_task(app.watch_files())
+    watcher = asyncio.create_task(app.watch_panels())
     try:
         replacement = tmp_path / "new.md"
         replacement.write_text(path.read_text().replace("Item 16", "Updated 16"))
         replacement.replace(path)
         async with asyncio.timeout(3):
-            while app.files.current.lines[15] != "### Updated 16":
+            while True:
+                paint()
+                if "### Updated 16" in surface.previous.row_text(
+                    surface.panel_content_rect.y
+                ):
+                    break
                 await asyncio.sleep(0.01)
         paint()
         assert "### Updated 16" in surface.previous.row_text(
-            surface.file_content_rect.y
+            surface.panel_content_rect.y
         )
         assert surface.selected_text() == ""
     finally:
@@ -1036,7 +1112,7 @@ def test_render_failure_keeps_table_text_visible(monkeypatch):
     from msgflux.tui.surface import Surface
 
     renderer = Mock(side_effect=ValueError("invalid renderer state"))
-    monkeypatch.setattr("msgflux.tui.surface._MarkdownRenderer", renderer)
+    monkeypatch.setattr("msgflux.tui.markdown._MarkdownRenderer", renderer)
     transcript = Transcript()
     text = "| Header | Other |\n| --- | --- |\n| Saved cell | Value |"
     transcript.snapshot(
@@ -1065,13 +1141,14 @@ async def test_painter_displays_each_answer_delta_and_formats_after_message_end(
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
-    from msgflux.tui.surface import Surface, _MarkdownRenderer
+    from msgflux.tui.markdown import _MarkdownRenderer
+    from msgflux.tui.surface import Surface
 
     output = StringIO()
     surface = Surface(output, "#ffc300")
     monkeypatch.setattr(surface, "dimensions", lambda: (80, 24))
     renderer = Mock(wraps=_MarkdownRenderer)
-    monkeypatch.setattr("msgflux.tui.surface._MarkdownRenderer", renderer)
+    monkeypatch.setattr("msgflux.tui.markdown._MarkdownRenderer", renderer)
     app = App(TerminalSession(None, ServiceThread("thread", "main")), surface)
     app.snapshot(SnapshotRecord("thread"))
 
