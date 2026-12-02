@@ -826,6 +826,205 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
     )
 
 
+@pytest.mark.asyncio
+async def test_file_links_open_and_close_independent_previews(tmp_path):
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from termflow.live import DEFAULT
+
+    from msgflux.tui.app import App
+    from msgflux.tui.surface import Surface
+
+    first = tmp_path / "User guide.md"
+    second = tmp_path / "source.py"
+    first.write_text("### Guide heading\n\n" + "first file\n\n" * 30)
+    second.write_text('def message():\n    return "second file"\n')
+    thread = ServiceThread("thread", "main")
+    surface = Surface(StringIO(), "#ffc300")
+    app = App(TerminalSession(None, thread), surface)
+    app.transcript.add("assistant", f"[Guide]({first.as_uri()})\n\n{second.as_uri()}")
+
+    def paint():
+        surface.paint(
+            app.transcript,
+            app.draft.document,
+            thread,
+            "Ready",
+            (90, 20),
+            files=app.files,
+        )
+
+    def mouse(button, x, y, suffix="M"):
+        app.key("mouse", f"\x1b[<{button};{x + 1};{y + 1}{suffix}")
+
+    async def open_link(path):
+        paint()
+        x, y = next(
+            (left, row)
+            for row, links in surface.link_rows.items()
+            for left, right, uri in links
+            if uri == path.as_uri() and left < right
+        )
+        mouse(0, x, y)
+        mouse(0, x, y, "m")
+        await app.submission
+
+    await open_link(first)
+    paint()
+    content = surface.file_content_rect
+    path_text = "".join(
+        surface.previous.row_text(row)[content.x : content.x + content.width]
+        for row in range(2, content.y)
+    )
+    assert content.y > 3
+    assert path_text.rstrip() == str(first)
+    heading = next(
+        row for row in range(20) if "Guide heading" in surface.previous.row_text(row)
+    )
+    assert "###" not in surface.previous.row_text(heading)
+    assert 0x98FB98 in surface.previous.fg[heading * 90 : (heading + 1) * 90]
+    mouse(0, content.x, content.y)
+    mouse(0, content.x, content.y, "m")
+    app.key("pagedown", "")
+    assert app.files.current.scroll == surface.file_page
+    app.key("pageup", "")
+    assert app.files.current.scroll == 0
+    mouse(0, 1, 0)
+    app.key("pageup", "")
+    assert surface.scroll == surface.page
+    assert app.files.current.scroll == 0
+    paint()
+    bar = surface.file_scrollbar
+    mouse(0, bar.x, bar.top + bar.height - 1)
+    mouse(0, bar.x, bar.top + bar.height - 1, "m")
+    assert app.files.current.scroll == bar.maximum
+    paint()
+    bar = surface.file_scrollbar
+    mouse(0, bar.x, bar.thumb)
+    mouse(32, bar.x, bar.top)
+    mouse(0, bar.x, bar.top, "m")
+    assert app.files.current.scroll == 0
+    paint()
+    mouse(65, surface.file_rect.x + 2, 6)
+    assert app.files.current.scroll == 3
+    await open_link(second)
+    paint()
+    assert any("second file" in surface.previous.row_text(y) for y in range(20))
+    code = next(
+        row for row in range(20) if "def message" in surface.previous.row_text(row)
+    )
+    column = surface.previous.row_text(code).index("def message")
+    assert surface.previous.fg[code * 90 + column] != DEFAULT
+    normal = surface.file_rect.width
+    mouse(0, surface.file_rect.x + 2, 0)
+    paint()
+    assert surface.file_rect.width > normal
+    assert surface.file_rect.x > 0
+    assert surface.file_rect.x + surface.file_rect.width == 90
+    assert app.files.current.path == second
+    mouse(0, surface.file_rect.x + 2, 0)
+    paint()
+    assert surface.file_rect.width == normal
+    mouse(0, surface.file_rect.x, 5)
+    mouse(32, 35, 5)
+    paint()
+    assert surface.file_rect.x == 35
+    mouse(0, 30, 5, "m")
+    paint()
+    assert surface.file_rect.x == 30
+    mouse(0, surface.file_rect.x + 2, 1)
+    assert app.files.current.path == first
+    assert app.files.current.scroll == 3
+    await open_link(first)
+    assert len(app.files.tabs) == 2
+    paint()
+    mouse(0, surface.file_rect.x + surface.file_rect.width - 2, 1)
+    paint()
+    assert app.files.current.path == second
+    mouse(0, surface.file_rect.x + surface.file_rect.width - 2, 1)
+    paint()
+    assert surface.file_rect is None
+
+
+@pytest.mark.asyncio
+async def test_file_preview_selects_source_and_follows_changes(tmp_path, monkeypatch):
+    import asyncio
+    from io import StringIO
+    from termflow.live.buffer import REVERSE
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.surface import Surface
+
+    path = tmp_path / "guide.md"
+    path.write_text("\n".join(f"### Item {i}" for i in range(1, 35)))
+    uri = f"{path.as_uri()}#L16-L18"
+    thread = ServiceThread("thread", "main")
+    surface = Surface(StringIO(), "#ffc300")
+    app = App(TerminalSession(None, thread), surface)
+    clipboard = AsyncMock(return_value=True)
+    monkeypatch.setattr("msgflux.tui.commands.copy_to_system", clipboard)
+    app.transcript.add("assistant", f"[Edit guide]({uri})")
+
+    def paint():
+        surface.paint(
+            app.transcript,
+            app.draft.document,
+            thread,
+            "Ready",
+            (90, 20),
+            files=app.files,
+        )
+
+    def mouse(button, x, y, suffix="M"):
+        app.key("mouse", f"\x1b[<{button};{x + 1};{y + 1}{suffix}")
+
+    paint()
+    x, y = next(
+        (left, row)
+        for row, links in surface.link_rows.items()
+        for left, _, target in links
+        if target == uri
+    )
+    mouse(0, x, y)
+    mouse(0, x, y, "m")
+    await app.submission
+    paint()
+    rect = surface.file_content_rect
+    assert "### Item 16" in surface.previous.row_text(rect.y)
+    assert "Line 16" in surface.previous.row_text(19)
+    left = rect.x + len("### ")
+    right = left + len("Item 16") - 1
+    mouse(0, left, rect.y)
+    mouse(32, right, rect.y)
+    mouse(0, right, rect.y, "m")
+    paint()
+    assert surface.previous.attrs[rect.y * 90 + left] & REVERSE
+    mouse(2, right, rect.y)
+    await app.submission
+    clipboard.assert_awaited_once_with("Item 16")
+
+    watcher = asyncio.create_task(app.watch_files())
+    try:
+        replacement = tmp_path / "new.md"
+        replacement.write_text(path.read_text().replace("Item 16", "Updated 16"))
+        replacement.replace(path)
+        async with asyncio.timeout(3):
+            while app.files.current.lines[15] != "### Updated 16":
+                await asyncio.sleep(0.01)
+        paint()
+        assert "### Updated 16" in surface.previous.row_text(
+            surface.file_content_rect.y
+        )
+        assert surface.selected_text() == ""
+    finally:
+        watcher.cancel()
+        await asyncio.gather(watcher, return_exceptions=True)
+
+
 def test_render_failure_keeps_table_text_visible(monkeypatch):
     from io import StringIO
     from unittest.mock import Mock
