@@ -37,9 +37,9 @@ from termflow.live.buffer import BOLD, REVERSE, WIDE_TAIL
 from termflow.tui.layout import truncate
 
 from msgflux.tui.activity import ToolCard
-from msgflux.tui.markdown import markdown_rows, one_line, panel_links, safe
 from msgflux.tui.panels import PanelContent, PanelScrollbar
-from msgflux.tui.terminal_output import TerminalOutput
+from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
+from msgflux.tui.terminal.terminal_output import TerminalOutput
 from msgflux.utils.errors import exception_message
 
 # The terminal modes below follow Pax's alternate-screen path.

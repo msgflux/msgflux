@@ -13,8 +13,8 @@ from weakref import WeakValueDictionary
 from termflow.ansi.utils import wrap_ansi
 from termflow.syntax import Highlighter
 
-from msgflux.tui.markdown import markdown_rows, safe
 from msgflux.tui.panels import PanelContent, PanelTab
+from msgflux.tui.rendering.markdown import markdown_rows, safe
 
 _MAX_BYTES = 512 * 1024
 
