@@ -19,7 +19,11 @@ from msgflux.runtime.service.local.manifest import (
     default_service_config_path,
     load_service_manifest,
 )
-from msgflux.tui.backend import AdmissionUnconfirmedError, TerminalSession
+from msgflux.tui.backend import (
+    AdmissionUnconfirmedError,
+    SteerUnconfirmedError,
+    TerminalSession,
+)
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.builtin.progress import setup as setup_progress
 from msgflux.tui.commands import copy_text, register_commands, suggestions
@@ -70,6 +74,12 @@ class App:
         self.flash_until = inf
         self.pending = None
         self.submission = None
+        self.admitting = False
+        self.interrupt_after_admission = False
+        self.interrupting_run = None
+        self.interrupt_task = None
+        self.pending_steers = {}
+        self.steer_drains = None
         self.closed = asyncio.Event()
         self.dirty = True
         register_commands(self.registry, self)
@@ -98,6 +108,8 @@ class App:
             self.flash_until = inf
         if self.flash_notice:
             return self.flash_notice
+        if self.interrupting_run is not None or self.interrupt_after_admission:
+            return "Interrupting"
         if self.notice or self.transcript.run_status:
             return self.notice or self.transcript.run_status
         if self.matches:
@@ -118,14 +130,41 @@ class App:
         self.current_snapshot = record
         self.latest_event = None
         self.transcript.snapshot(record)
+        for notification_id in self.transcript.inbox_receipts:
+            self.pending_steers.pop(notification_id, None)
+        if self.interrupting_run != self.transcript.active_run_id:
+            self.interrupting_run = None
         self.ready = True
         self.notice = ""
         self.publish_observation()
 
     def event(self, record):
         self.latest_event = record
+        active = self.transcript.active_run_id
         self.transcript.event(record)
+        if (
+            active != self.transcript.active_run_id and active == self.interrupting_run
+        ) or (
+            self.interrupting_run == record.run_id
+            and record.type in {"run.end", "run.error", "run.paused", "run.interrupted"}
+            and len(record.source_path) <= 1
+        ):
+            self.interrupting_run = None
+        if record.type == "notification.drain":
+            self.drain_steers(record.run_id, record.data.get("notification_ids", ()))
         self.publish_observation()
+
+    def drain_steers(self, run_id, notification_ids):
+        consumed = set(notification_ids)
+        for notification_id in tuple(self.pending_steers):
+            if notification_id in consumed:
+                _, text = self.pending_steers.pop(notification_id)
+                self.transcript.insert_steer(run_id, text)
+        if self.steer_drains is not None:
+            messages = self.transcript.messages
+            boundary = (run_id, messages[-1] if messages else None)
+            for notification_id in consumed:
+                self.steer_drains.setdefault(notification_id, boundary)
 
     def publish_observation(self):
         context = self.context
@@ -414,7 +453,12 @@ class App:
         return True
 
     def composer_key(self, key, data):
-        if key in self.registry.shortcuts:
+        if key == "escape":
+            if run_id := self.transcript.active_run_id:
+                self.request_interrupt(run_id)
+            elif self.admitting:
+                self.interrupt_after_admission = True
+        elif key in self.registry.shortcuts:
             if self.submission is None:
                 self.submission = asyncio.create_task(
                     self.run_action(self.registry.shortcuts[key], self.context)
@@ -524,9 +568,19 @@ class App:
             return
         if not self.ready:
             return
+        if (run_id := self.transcript.active_run_id) and (
+            self.pending is None or self.pending[0] != text
+        ):
+            if self.interrupting_run == run_id:
+                self.flash("Wait for the interruption to settle before sending.")
+                return
+            self.surface.scroll = 0
+            self.submission = asyncio.create_task(self.steer_draft(text, run_id))
+            return
         if self.pending is None or self.pending[0] != text:
             self.pending = (text, uuid4().hex)
         self.surface.scroll = 0
+        self.admitting = True
         self.submission = asyncio.create_task(self.submit(*self.pending))
 
     def insert(self, text):
@@ -554,11 +608,62 @@ class App:
             self.pending = None
             self.notice = receipt.error or ""
             self.transcript.bind_run(receipt.run_id, message.turn)
+            if self.interrupt_after_admission and receipt.status in {
+                "accepted",
+                "running",
+            }:
+                self.request_interrupt(receipt.run_id)
             if self.draft.text == text:
                 self.draft.reset()
                 self.update_menu()
         finally:
+            self.admitting = False
+            self.interrupt_after_admission = False
             self.transcript.pending_turn = None
+            self.submission = None
+            self.dirty = True
+
+    def request_interrupt(self, run_id):
+        if self.interrupt_task is None and self.interrupting_run != run_id:
+            self.interrupting_run = run_id
+            self.interrupt_task = asyncio.create_task(
+                self.interrupt(self.session, run_id)
+            )
+
+    async def interrupt(self, session, run_id):
+        try:
+            if not await session.interrupt(run_id) and self.session is session:
+                self.interrupting_run = None
+                self.flash("The run is no longer active.")
+        except Exception as error:
+            if self.session is session:
+                self.interrupting_run = None
+                self.flash(exception_message(error))
+        finally:
+            self.interrupt_task = None
+            self.dirty = True
+
+    async def steer_draft(self, text, run_id):
+        content = text[1:] if text.startswith("//") else text
+        self.steer_drains = {}
+        try:
+            notification_id = await self.session.steer(run_id, content)
+        except SteerUnconfirmedError:
+            self.flash("Steer delivery unconfirmed. Check the thread before resending.")
+        except Exception as error:
+            self.flash(exception_message(error))
+        else:
+            if notification_id not in self.transcript.inbox_receipts:
+                if notification_id in self.steer_drains:
+                    delivered_run, after = self.steer_drains[notification_id]
+                    self.transcript.insert_steer(delivered_run, content, after=after)
+                else:
+                    self.pending_steers[notification_id] = run_id, content
+            if self.draft.text == text:
+                self.draft.reset()
+                self.update_menu()
+        finally:
+            self.steer_drains = None
             self.submission = None
             self.dirty = True
 
@@ -572,6 +677,8 @@ class App:
         )
         self.ready = False
         self.pending = None
+        self.pending_steers.clear()
+        self.interrupting_run = None
         self.status_values.clear()
         self.current_snapshot = self.latest_event = None
         self.transcript = Transcript(
@@ -702,6 +809,13 @@ class App:
 
     def widget_rows(self, width):
         rows = []
+        for run_id, text in self.pending_steers.values():
+            label = (
+                "Queued steer"
+                if self.transcript.active_run_id == run_id
+                else "Steer awaiting confirmation"
+            )
+            rows.append(f"{label} · {text}")
         context = self.context
         for name, render in self.registry.widgets.items():
             try:
@@ -796,6 +910,8 @@ class App:
                     tasks.append(self.submission)
                 if self.preview_task is not None:
                     tasks.append(self.preview_task)
+                if self.interrupt_task is not None:
+                    tasks.append(self.interrupt_task)
                 for task in tasks:
                     task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)

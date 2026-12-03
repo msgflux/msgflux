@@ -1,7 +1,10 @@
 """Project service snapshots and live events into a terminal transcript."""
 
+import re
 from collections import deque
 from dataclasses import dataclass
+from html import unescape
+from itertools import islice
 
 from msgflux.tui.activity import ToolCard, ToolFailure, ToolMessage, Usage
 
@@ -9,12 +12,15 @@ _RUN_END = {
     "run.end": "",
     "run.error": "Run failed",
     "run.paused": "Run paused",
-    "run.interrupted": "Run interrupted",
+    "run.interrupted": "",
 }
 _REASONING_EVENTS = {
     "reasoning.delta": "reasoning",
     "reasoning_summary.delta": "reasoning_summary",
 }
+_STEER_MESSAGE = re.compile(
+    r"<incoming_user_message>\n(.*?)\n</incoming_user_message>", re.DOTALL
+)
 
 
 @dataclass(eq=False)
@@ -45,6 +51,8 @@ class Transcript:
         self.reasoning = {}
         self.commentary = {}
         self.run_status = ""
+        self.active_run_id = None
+        self.inbox_receipts = set()
         self.running_tools = {}
         self.usage = None
         self.reported_usage = Usage(None, None, None)
@@ -83,6 +91,21 @@ class Transcript:
     def bind_run(self, run_id, turn):
         if run_id is not None and turn is not None:
             self.run_turns[run_id] = turn
+
+    def insert_steer(self, run_id, text, *, after=None):
+        prior_turn = self.run_turns.get(run_id)
+        message = self.add("user", text)
+        if after is not None and after in self.messages:
+            # A fast drain can arrive before the response discloses its ID.
+            # Place the steer back at that boundary before showing later output.
+            index = self.messages.index(after) + 1
+            self.messages.pop()
+            if prior_turn is not None:
+                for entry in islice(self.messages, index, None):
+                    if entry.turn == prior_turn:
+                        entry.turn = message.turn
+            self.messages.insert(index, message)
+        self.bind_run(run_id, message.turn)
 
     def fold(self, number=None):
         turns = {
@@ -157,6 +180,8 @@ class Transcript:
         self.commentary.clear()
         self.usage = None
         self.running_tools.clear()
+        self.inbox_receipts.clear()
+        self.active_run_id = None
         self.turn_number = 0
         self.run_turns.clear()
         calls = {}
@@ -167,6 +192,7 @@ class Transcript:
         for run in record.active_runs:
             if len(run.get("source_path", ())) <= 1:
                 self.bind_run(run.get("run_id"), current)
+                self.active_run_id = run.get("run_id")
         for run in record.active_runs:
             if root_id := run.get("root_run_id"):
                 self.bind_run(run.get("run_id"), self.run_turns.get(root_id))
@@ -207,7 +233,10 @@ class Transcript:
                 if role == "assistant" and message.get("phase") == "commentary"
                 else role
             )
-            self.add(presentation, text, turn=turn)
+            if role == "user":
+                self.restore_user(text, message.get("inbox_receipts"))
+            else:
+                self.add(presentation, text, turn=turn)
         if role == "assistant":
             for call in message.get("tool_calls") or ():
                 function = call.get("function") or {}
@@ -230,6 +259,17 @@ class Transcript:
             self.finish_tool(card, {"result": message.get("content")})
         if usage := Usage.from_data(message.get("usage")):
             self.record_usage(usage, turn)
+
+    def restore_user(self, text, receipts):
+        if receipts:
+            self.inbox_receipts.update(receipts)
+        # Older snapshots expose the inbox envelope without receipt metadata.
+        parts = list(_STEER_MESSAGE.finditer(text))
+        if parts and "\n".join(part[0] for part in parts) == text:
+            for part in parts:
+                self.add("user", unescape(part[1]))
+            return
+        self.add("user", text)
 
     def record_usage(self, usage, turn):
         self.usage = usage
@@ -370,6 +410,7 @@ class Transcript:
         kind = record.type
         turn = self.run_turns.get(record.run_id)
         if kind == "run.start":
+            self.active_run_id = record.run_id
             self.run_status = "Running"
         elif kind == "message.delta":
             if text := message_text(record.data.get("delta")):
@@ -379,8 +420,19 @@ class Transcript:
             if text := message_text(record.data.get("content")) or "".join(chunks):
                 self.add("assistant", text, turn=turn)
         elif kind in _RUN_END:
-            if text := "".join(self.streaming.pop(key, ())):
-                self.add("assistant", text, turn=turn)
-            self.run_status = _RUN_END[kind]
-            if error := message_text(record.data.get("error")):
-                self.add("service", error, turn=turn)
+            self.end_run(record, key, turn)
+
+    def end_run(self, record, key, turn):
+        if text := "".join(self.streaming.pop(key, ())):
+            self.add("assistant", text, turn=turn)
+        if self.active_run_id in {None, record.run_id}:
+            self.active_run_id = None
+            self.run_status = _RUN_END[record.type]
+        error = message_text(record.data.get("error"))
+        if record.type == "run.interrupted":
+            detail = (
+                f" · {error}" if error and error != "Service run interrupted" else ""
+            )
+            self.add("interruption", f"⏸ Run interrupted{detail}", turn=turn)
+        elif error:
+            self.add("service", error, turn=turn)

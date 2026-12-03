@@ -318,6 +318,197 @@ async def test_lost_admission_response_reads_original_receipt():
     client.receipt.assert_awaited_once_with("thread", "request")
 
 
+@pytest.mark.asyncio
+async def test_escape_interrupts_the_root_run_and_preserves_the_draft():
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+
+    client = AsyncMock()
+    client.interrupt.return_value = True
+    app = App(TerminalSession(client, ServiceThread("thread", "main")), None)
+    source = ("agent:main",)
+    child = (*source, "agent:child")
+    app.snapshot(
+        SnapshotRecord(
+            "thread",
+            active_runs=(
+                {"run_id": "root", "source_path": source},
+                {"run_id": "child", "source_path": child},
+            ),
+        )
+    )
+    app.draft.text = "/"
+    app.update_menu()
+    app.key("escape", "")
+    assert not app.matches and app.interrupt_task is None
+
+    app.draft.text = "Keep this draft"
+    app.key("escape", "")
+    await app.interrupt_task
+    app.key("escape", "")
+    client.interrupt.assert_awaited_once_with("thread", "root")
+    assert app.status(0) == "Interrupting"
+    app.event(EventRecord("run.interrupted", "", {}, "child", child))
+    assert app.status(0) == "Interrupting"
+    app.event(
+        EventRecord(
+            "run.interrupted", "", {"error": "Service run interrupted"}, "root", source
+        )
+    )
+    assert app.status(0) == "Ready"
+    assert [(item.role, item.text) for item in app.transcript.messages] == [
+        ("interruption", "⏸ Run interrupted"),
+    ]
+    assert app.draft.text == "Keep this draft"
+    assert not app.closed.is_set()
+
+
+@pytest.mark.asyncio
+async def test_escape_before_admission_response_targets_the_admitted_run():
+    from types import SimpleNamespace
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+
+    client = AsyncMock()
+    client.prompt.return_value = AdmissionReceipt(
+        "thread", "request", "run", "accepted"
+    )
+    client.interrupt.return_value = True
+    app = App(
+        TerminalSession(client, ServiceThread("thread", "main")),
+        SimpleNamespace(scroll=0),
+    )
+    app.snapshot(SnapshotRecord("thread"))
+    app.draft.text = "Start"
+    app.key("enter", "")
+    app.key("escape", "")
+    await app.submission
+    if task := app.interrupt_task:
+        await task
+    client.interrupt.assert_awaited_once_with("thread", "run")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("delivery", ["drain", "early drain", "snapshot"])
+async def test_steer_becomes_a_user_message_only_when_consumed(delivery):
+    from types import SimpleNamespace
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+
+    client = AsyncMock()
+    app = App(
+        TerminalSession(client, ServiceThread("thread", "main")),
+        SimpleNamespace(scroll=0),
+    )
+    source = ("agent:main",)
+    initial = {"role": "user", "content": "Original prompt"}
+    active = ({"run_id": "run", "source_path": source},)
+    app.snapshot(SnapshotRecord("thread", messages=(initial,), active_runs=active))
+    drain = EventRecord(
+        "notification.drain", "", {"notification_ids": ["receipt"]}, "run", source
+    )
+
+    async def send(*_args):
+        if delivery == "early drain":
+            app.event(drain)
+            app.event(
+                EventRecord(
+                    "message.end", "", {"content": "Including both"}, "run", source
+                )
+            )
+        return {"notification_id": "receipt"}
+
+    client.steer.side_effect = send
+    app.draft.text = "Include <tests> & docs"
+    app.key("enter", "")
+    await app.submission
+    client.steer.assert_awaited_once_with("thread", "run", "Include <tests> & docs")
+    client.prompt.assert_not_awaited()
+    assert not app.draft.text
+    if delivery != "early drain":
+        assert [item.text for item in app.transcript.messages] == ["Original prompt"]
+        assert app.widget_rows(80) == ["Queued steer · Include <tests> & docs"]
+        if delivery == "snapshot":
+            consumed = {
+                "role": "user",
+                "content": "<incoming_user_message>\nInclude &lt;tests&gt; &amp; docs\n</incoming_user_message>",
+                "inbox_receipts": ["receipt"],
+            }
+            app.snapshot(
+                SnapshotRecord(
+                    "thread", messages=(initial, consumed), active_runs=active
+                )
+            )
+        else:
+            app.event(drain)
+    app.event(drain)
+    assert not app.widget_rows(80)
+    expected = [
+        ("user", "Original prompt"),
+        ("user", "Include <tests> & docs"),
+    ]
+    if delivery == "early drain":
+        expected.append(("assistant", "Including both"))
+        assert app.transcript.messages[-1].turn == 2
+    assert [(item.role, item.text) for item in app.transcript.messages] == expected
+    assert app.transcript.run_turns["run"] == 2
+
+
+@pytest.mark.asyncio
+async def test_steer_transport_failure_is_not_retried_and_keeps_the_draft():
+    from types import SimpleNamespace
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+
+    client = AsyncMock()
+    client.steer.side_effect = httpx2.ReadError("connection closed")
+    app = App(
+        TerminalSession(client, ServiceThread("thread", "main")),
+        SimpleNamespace(scroll=0),
+    )
+    app.snapshot(SnapshotRecord("thread", active_runs=({"run_id": "run"},)))
+    app.draft.text = "Consider the other case"
+    app.key("enter", "")
+    await app.submission
+    client.steer.assert_awaited_once_with("thread", "run", "Consider the other case")
+    client.prompt.assert_not_awaited()
+    assert app.draft.text == "Consider the other case"
+    assert not app.transcript.messages
+    assert "unconfirmed" in app.status(0)
+
+
+def test_reopened_thread_displays_steering_without_legacy_envelopes():
+    transcript = Transcript()
+    literal = "Render <incoming_user_message> as Markdown"
+    wrapped = (
+        "<incoming_user_message>\nok pode pausar\n</incoming_user_message>\n"
+        "<incoming_user_message>\nUse &lt;tests&gt; &amp; docs\n</incoming_user_message>"
+    )
+    transcript.snapshot(
+        SnapshotRecord(
+            "thread",
+            messages=(
+                {"role": "user", "content": literal},
+                {"role": "system", "content": "A background task finished"},
+                {"role": "user", "content": wrapped},
+            ),
+        )
+    )
+    assert [(entry.role, entry.text) for entry in transcript.messages] == [
+        ("user", literal),
+        ("user", "ok pode pausar"),
+        ("user", "Use <tests> & docs"),
+    ]
+    assert not transcript.inbox_receipts
+
+
 def test_command_registration_rejects_collisions_and_completes_arguments():
     from msgflux.tui.commands import suggestions
     from msgflux.tui.extensions import Context, ExtensionAPI
