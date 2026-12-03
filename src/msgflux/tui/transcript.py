@@ -285,6 +285,7 @@ class Transcript:
                 data.get("arguments"),
                 formatter=self.tool_formatters.get(name),
                 presenter=self.tool_presenters.get(name),
+                tool_name=name,
             )
         else:
             if display:

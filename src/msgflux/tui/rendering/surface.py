@@ -37,9 +37,11 @@ from termflow.live.buffer import BOLD, REVERSE, WIDE_TAIL
 from termflow.tui.layout import truncate
 
 from msgflux.tui.activity import ToolCard
+from msgflux.tui.builtin.tool_formatters import ShellCommand
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.panels import PanelContent, PanelScrollbar
 from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
+from msgflux.tui.rendering.shell import shell_command_ansi
 from msgflux.tui.terminal.terminal_output import TerminalOutput
 from msgflux.utils.errors import exception_message
 
@@ -53,6 +55,8 @@ _LEAVE = (
     "\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 )
 _TOOL_DOTS = {"Done": "#6ed391", "Failed": "#ff707a", "Running": None}
+_TOOL_HEADING_COLOR = "#c9c9c9"
+_TOOL_OUTPUT_COLOR = "#999999"
 
 
 @lru_cache(maxsize=300)
@@ -90,16 +94,28 @@ def _streaming_rows(text, width):
 
 
 @lru_cache(maxsize=300)
-def _tool_rows(title, result, status, width, accent):
+def _tool_rows(name, parts, result, status, width, accent):
     dot = _TOOL_DOTS.get(status, "#909090") or accent
-    prefix = f"{fg_color(dot)}●\x1b[0m "
-    heading = wrap_ansi(prefix + one_line(title), width, break_words=True)
+    prefix = f"{fg_color(dot)}●{fg_color(_TOOL_HEADING_COLOR)} "
+    arguments = "".join(
+        shell_command_ansi(part.text, accent, _TOOL_HEADING_COLOR)
+        if isinstance(part, ShellCommand)
+        else one_line(part)
+        for part in parts
+    )
+    title = f"\x1b[1m{one_line(name)}\x1b[22m({arguments})"
+    heading = wrap_ansi(prefix + title, width, break_words=True)
     body = (
         wrap_ansi(safe(result).expandtabs(), max(1, width - 4), break_words=True)
         if result
         else []
     )
-    output = (f"  └ {body[0]}", *(f"    {line}" for line in body[1:])) if body else ()
+    muted = fg_color(_TOOL_OUTPUT_COLOR)
+    output = (
+        (f"{muted}  └ {body[0]}", *(f"{muted}    {line}" for line in body[1:]))
+        if body
+        else ()
+    )
     return (*heading, *output, "")
 
 
@@ -668,7 +684,8 @@ class Surface:
         for message in transcript.visible_messages():
             if isinstance(message, ToolCard):
                 lines = _tool_rows(
-                    message.title,
+                    message.name,
+                    message.argument_parts or (message.arguments,),
                     message.text,
                     message.status,
                     region.width,
