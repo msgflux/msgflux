@@ -37,6 +37,7 @@ from termflow.live.buffer import BOLD, REVERSE, WIDE_TAIL
 from termflow.tui.layout import truncate
 
 from msgflux.tui.activity import ToolCard
+from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.panels import PanelContent, PanelScrollbar
 from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
 from msgflux.tui.terminal.terminal_output import TerminalOutput
@@ -550,7 +551,12 @@ class Surface:
         start = 1 if compact else 2
         end = region.height - (1 if compact else 3)
         self.page = max(1, end - start)
-        title = picker.directory.label if picker.directory else "Resume by directory"
+        if isinstance(picker, ChoicePicker):
+            title = picker.title
+        else:
+            title = (
+                picker.directory.label if picker.directory else "Resume by directory"
+            )
         region.text(
             0,
             0,
@@ -565,7 +571,9 @@ class Surface:
         for index, entry in enumerate(matches[first : first + self.page], start=first):
             y = start + index - first
             self.picker_rows[y] = index
-            if picker.directory is None:
+            if isinstance(picker, ChoicePicker):
+                label = f" {entry[0]}"
+            elif picker.directory is None:
                 count = len(entry.threads)
                 noun = "thread" if count == 1 else "threads"
                 label = f" ▸ {entry.label} · {count} {noun}"
@@ -580,6 +588,14 @@ class Surface:
         self.picker_preview(region, picker, end, compact)
 
     def picker_preview(self, region, picker, y, compact):
+        if isinstance(picker, ChoicePicker):
+            message = (
+                "Enter select · Esc close · Type to filter"
+                if picker.matches
+                else "No matches"
+            )
+            region.text(0, y, truncate(message, region.width))
+            return
         if picker.directory is None:
             message = (
                 "Enter open directory · Esc close · Type to filter"
