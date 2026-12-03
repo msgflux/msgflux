@@ -1295,7 +1295,6 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from termflow.ansi import fg_color, visible_length
-    from termflow.render import RenderStyle
 
     from msgflux.tui.rendering.markdown import markdown_rows
 
@@ -1314,9 +1313,9 @@ def test_wide_markdown_table_keeps_the_rightmost_column():
     assert any(f"{border}│" in row for row in rows)
     assert any(f"{border}└" in row for row in rows)
     assert sum(f"{border}─" in row for row in rows) == 2
-    assert any(
-        fg_color(RenderStyle().symbol) in row and "Another" in row for row in rows
-    )
+    assert any(f"{border}•" in row and "Another" in row for row in rows)
+    ordered = markdown_rows("1. Ordered item", 22, "#ffc300")
+    assert any(f"{border} 1." in row and "Ordered item" in row for row in ordered)
 
 
 @pytest.mark.asyncio

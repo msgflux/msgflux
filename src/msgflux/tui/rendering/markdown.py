@@ -11,6 +11,7 @@ from termflow.parser import (
     CodeBlockEndEvent,
     CodeBlockStartEvent,
     LinkEvent,
+    ListItemContentEvent,
     Parser,
     TableEndEvent,
     TextEvent,
@@ -38,7 +39,13 @@ class _MarkdownRenderer(Renderer):
             if re.fullmatch(r"file://[^\s<>]+", uri, re.IGNORECASE):
                 event = LinkEvent(text=uri, url=uri)
         if not isinstance(
-            event, (TableEndEvent, CodeBlockStartEvent, CodeBlockEndEvent)
+            event,
+            (
+                TableEndEvent,
+                CodeBlockStartEvent,
+                CodeBlockEndEvent,
+                ListItemContentEvent,
+            ),
         ):
             return super().render(event)
 
