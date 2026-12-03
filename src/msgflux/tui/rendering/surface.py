@@ -743,22 +743,27 @@ class Surface:
         return None
 
     def menu(self, region, matches, selection, start, height):
+        if not height:
+            return
+        names = [one_line(name.rstrip()) for name, _ in matches]
+        description_column = 3 + max(map(get_cwidth, names))
         first = max(0, selection - height + 1)
         for index in range(first, first + height):
-            name, description = matches[index]
+            _, description = matches[index]
             y = start + index - first
             selected = index == selection
             foreground = 0x181818 if selected else self.accent_color
             background = self.accent_color if selected else self.panel
             region.text(0, y, " " * region.width, bg=background)
-            x = region.text(1, y, one_line(name.rstrip()), fg=foreground, bg=background)
-            region.text(
-                x + 2,
-                y,
-                one_line(description),
-                fg=self.paper if not selected else foreground,
-                bg=background,
-            )
+            region.text(1, y, names[index], fg=foreground, bg=background)
+            if description_column < region.width:
+                region.text(
+                    description_column,
+                    y,
+                    one_line(description),
+                    fg=self.paper if not selected else foreground,
+                    bg=background,
+                )
 
     def _write(self, text):
         self.writer.write(text)

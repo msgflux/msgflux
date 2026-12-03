@@ -1291,6 +1291,37 @@ async def test_system_clipboard_command_receives_unicode_without_using_desktop(
     assert target.read_text() == "Resposta com acentuação"
 
 
+def test_slash_menu_keeps_descriptions_in_one_column_when_scrolling():
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from termflow.live import Rect, ScreenBuffer
+
+    from msgflux.tui.rendering.surface import Surface
+
+    surface = Surface(StringIO(), "#ffc300")
+    matches = (
+        ("/permissions ", "Change permissions"),
+        ("/new ", "Create thread"),
+        ("/status ", "Show thread"),
+    )
+    frame = ScreenBuffer(40, 2)
+    region = frame.region(Rect(0, 0, 40, 2))
+    surface.menu(region, matches, 0, 0, 2)
+    column = frame.row_text(0).index("Change permissions")
+    assert frame.row_text(1).index("Create thread") == column
+
+    surface.menu(region, matches, 2, 0, 2)
+    assert frame.row_text(0).index("Create thread") == column
+    assert frame.row_text(1).index("Show thread") == column
+
+    narrow = ScreenBuffer(12, 2)
+    surface.menu(narrow.region(Rect(0, 0, 12, 2)), matches, 2, 0, 2)
+    assert narrow.row_text(0).strip() == "/new"
+    assert narrow.row_text(1).strip() == "/status"
+
+
 def test_wide_markdown_table_keeps_the_rightmost_column():
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
