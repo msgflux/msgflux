@@ -166,9 +166,9 @@ class Usage:
         if hit is not None:
             percent = f"{hit * 100:.2f}"
             if hit > 0 and percent == "0.00":
-                cache = "<0,01%"
+                cache = "<0.01%"
             else:
-                cache = percent.removesuffix("0").replace(".", ",") + "%"
+                cache = percent.removesuffix("0") + "%"
         return " · ".join(
             f"{name} {value}"
             for name, value in (
