@@ -14,6 +14,7 @@ from msgflux.runtime.service.records import (
     RunResult,
     RunSummary,
     ServiceThread,
+    ServiceWorktree,
     SnapshotRecord,
     ThreadSteerResult,
 )
@@ -46,6 +47,8 @@ __all__ = [
     "ThreadExtensionsResponse",
     "ThreadsResponse",
     "WorkspacePolicyRequest",
+    "WorktreeCreateRequest",
+    "WorktreesResponse",
 ]
 
 Identifier = Annotated[str, msgspec.Meta(min_length=1, max_length=512)]
@@ -57,6 +60,16 @@ class OpenThreadRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     cwd: str | None = None
     interactive: bool | None = None
     model: str | None = None
+
+
+class WorktreeCreateRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    branch: Identifier
+    base: Identifier = "HEAD"
+    directory: Identifier | None = None
+
+
+class WorktreesResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    worktrees: tuple[ServiceWorktree, ...]
 
 
 class PromptRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

@@ -16,6 +16,7 @@ from typing import Any
 from uuid import uuid4
 
 from msgflux.runtime.service import AgentService, SQLiteServiceStore
+from msgflux.runtime.service.git_worktrees import GitWorktrees
 from msgflux.runtime.service.local.agent_inspection import manifest_agent_configuration
 from msgflux.runtime.service.local.extension_factories import with_extensions
 from msgflux.runtime.service.local.files import (
@@ -117,12 +118,19 @@ def _make_manifest_service(
                 )
         except (ValueError, TypeError, ImportError, AttributeError) as exc:
             raise ValueError(f"Invalid agent factory for {agent_id!r}: {exc}") from exc
+    directory = manifest.worktrees.directory
+    root = (
+        manifest.path.parent / Path(directory).expanduser()
+        if directory is not None
+        else Path.home() / ".msgflux" / "worktrees"
+    )
     store = SQLiteServiceStore(runtime_dir / "service.sqlite3")
     try:
         service = AgentService(
             store=store,
             default_agent=manifest.defaults.agent,
             default_account=manifest.defaults.account,
+            worktrees=GitWorktrees(root, manifest.worktrees),
         )
         for agent_id, factory in factories.items():
             service.register(

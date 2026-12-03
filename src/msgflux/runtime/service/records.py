@@ -96,6 +96,15 @@ class ServiceThread(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     model: str | None = None
 
 
+class ServiceWorktree(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    path: str
+    branch: str | None = None
+    commit: str | None = None
+    managed: bool = False
+    locked: bool = False
+    prunable: bool = False
+
+
 class AdmissionReceipt(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     thread_id: str
     request_id: str

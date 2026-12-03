@@ -668,6 +668,23 @@ admission journal and checkpoint stores, plus persistent inbox/task stores when
 those features must survive restart. The HTTP adapter reuses these stores and
 creates no second conversation history.
 
+## Browse And Create Git Worktrees
+
+The worktree routes use the repository bound to the selected thread. A host
+with worktree management enabled can expose its inventory and create checkouts
+under its managed root. The client opens a separate thread after creation.
+
+```python
+worktrees = await client.list_worktrees(thread_id)
+created = await client.create_worktree(thread_id, "feat/example", base="HEAD")
+thread = await client.open_thread("coding", cwd=created.path)
+```
+
+The example lists the current repository's checkouts, creates a new branch
+from the current `HEAD`, and opens a coding thread in the new checkout. If a
+request loses its response, list the worktrees to verify whether Git registered
+the checkout before trying creation again.
+
 ## Compact A Paused Or Failed Run
 
 Use manual compaction when the latest run is paused or failed and no worker is
@@ -1023,6 +1040,7 @@ All routes require `Authorization: Bearer <token>`.
 | POST | `/v1/shutdown` | Graceful shutdown request when the host enables its shutdown hook |
 | GET | `/v1/agents` | Registered agent IDs |
 | GET / POST | `/v1/threads` | List bindings / open a thread |
+| GET / POST | `/v1/threads/{thread_id}/worktrees` | List repository worktrees / create a managed checkout |
 | GET | `/v1/threads/{thread_id}/snapshot` | Portable thread snapshot |
 | GET | `/v1/threads/{thread_id}/extensions` | Enabled Agent extension names for new runs |
 | GET | `/v1/threads/{thread_id}/runs` | Saved run metadata summaries |

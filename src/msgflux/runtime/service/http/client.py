@@ -54,7 +54,10 @@ from msgflux.runtime.service.http.records import (
     ThreadPreviewsResponse,
     ThreadsResponse,
     WorkspacePolicyRequest,
+    WorktreeCreateRequest,
+    WorktreesResponse,
 )
+from msgflux.runtime.service.records import ServiceWorktree
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 
 
@@ -356,6 +359,27 @@ class AgentServiceClient:
             ThreadExtensionsResponse,
         )
         return result.extensions
+
+    async def list_worktrees(self, thread_id: str) -> tuple[ServiceWorktree, ...]:
+        result = await self._json(
+            "GET", self._thread_path(thread_id) + "/worktrees", WorktreesResponse
+        )
+        return result.worktrees
+
+    async def create_worktree(
+        self,
+        thread_id: str,
+        branch: str,
+        *,
+        base: str = "HEAD",
+        directory: str | None = None,
+    ) -> ServiceWorktree:
+        return await self._json(
+            "POST",
+            self._thread_path(thread_id) + "/worktrees",
+            ServiceWorktree,
+            WorktreeCreateRequest(branch, base, directory),
+        )
 
     async def snapshot(self, thread_id: str) -> SnapshotRecord:
         return await self._json(

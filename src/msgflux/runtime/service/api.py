@@ -33,6 +33,7 @@ from msgflux.runtime.service.activity import (
 )
 from msgflux.runtime.service.approvals import project, review_record
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
+from msgflux.runtime.service.git_worktrees import GitWorktrees
 from msgflux.runtime.service.inspection import (
     admission_evidence,
     approval_evidence,
@@ -61,6 +62,7 @@ from msgflux.runtime.service.records import (
     ServiceConflictError,
     ServiceRecoveryRequiredError,
     ServiceThread,
+    ServiceWorktree,
     ThreadSteerResult,
 )
 from msgflux.runtime.service.session_cache import (
@@ -233,6 +235,7 @@ class AgentService:
         default_agent: str | None = None,
         default_account: str = "default",
         cache_policy: SessionCachePolicy | None = _DEFAULT_CACHE_POLICY,
+        worktrees: GitWorktrees | None = None,
     ) -> None:
         if cache_policy is not None and not isinstance(
             cache_policy, SessionCachePolicy
@@ -243,6 +246,7 @@ class AgentService:
         self._activity_settings = _ActivitySettings.from_environment()
         self.default_account = self._validate_account_name(default_account)
         self.store = store
+        self._worktrees = worktrees
         self.default_agent = default_agent
         self._owner_id = uuid4().hex
         self._owner_lease = None
@@ -418,6 +422,36 @@ class AgentService:
                     selected_model,
                 )
             )
+
+    def _worktree_scope(self, thread_id: str) -> tuple[GitWorktrees, Path]:
+        self._require_open()
+        if self._worktrees is None:
+            raise ServiceConflictError(
+                "Worktree management is unavailable on this service."
+            )
+        thread = self.store.thread(thread_id)
+        if thread.cwd is None:
+            raise ValueError("The thread has no working directory.")
+        return self._worktrees, Path(thread.cwd)
+
+    async def list_worktrees(self, thread_id: str) -> tuple[ServiceWorktree, ...]:
+        """List native Git worktrees for a thread's bound repository."""
+        worktrees, cwd = self._worktree_scope(thread_id)
+        return await asyncio.to_thread(worktrees.list, cwd)
+
+    async def create_worktree(
+        self,
+        thread_id: str,
+        branch: str,
+        *,
+        base: str = "HEAD",
+        directory: str | None = None,
+    ) -> ServiceWorktree:
+        """Create a managed checkout for a new branch on the service host."""
+        worktrees, cwd = self._worktree_scope(thread_id)
+        return await asyncio.to_thread(
+            worktrees.create, cwd, branch, base=base, directory=directory
+        )
 
     def _thread_model(self, agent_id, existing, model):
         if model is not None:
