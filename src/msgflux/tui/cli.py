@@ -41,22 +41,33 @@ def main(argv=None):
         parser.error("mfx requires an interactive terminal")
 
     try:
-        thread_id = asyncio.run(run(options))
+        thread_id, update_requested = asyncio.run(run(options))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as error:
         parser.exit(1, f"mfx: {escape_human_text(exception_message(error))}\n")
-    if thread_id:
-        command = ["mfx", "--resume", thread_id]
-        for flag, path in (
-            ("--config", options.config),
-            ("--runtime-dir", options.runtime_dir),
-            ("--mfx-config", options.mfx_config),
-        ):
-            if path is not None:
-                command.extend((flag, str(path.expanduser().resolve())))
-        if options.account_name:
-            command.extend(("--account-name", options.account_name))
-        sys.stderr.write(
-            f"Resume this session with:\n{escape_human_text(join(command))}\n"
-        )
+    try:
+        if update_requested:
+            from msgflux._private.updates import main as update_main  # noqa: PLC0415
+
+            arguments = []
+            if options.runtime_dir is not None:
+                arguments.extend(("--runtime-dir", str(options.runtime_dir)))
+            update_main(arguments, command="update")
+    finally:
+        if thread_id:
+            _write_resume_command(thread_id, options)
+
+
+def _write_resume_command(thread_id, options):
+    command = ["mfx", "--resume", thread_id]
+    for flag, path in (
+        ("--config", options.config),
+        ("--runtime-dir", options.runtime_dir),
+        ("--mfx-config", options.mfx_config),
+    ):
+        if path is not None:
+            command.extend((flag, str(path.expanduser().resolve())))
+    if options.account_name:
+        command.extend(("--account-name", options.account_name))
+    sys.stderr.write(f"Resume this session with:\n{escape_human_text(join(command))}\n")

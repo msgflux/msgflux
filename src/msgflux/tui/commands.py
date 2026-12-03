@@ -1,8 +1,10 @@
 """Built-in commands registered through the same API as extensions."""
 
+from functools import partial
 from pathlib import Path
 
 from msgflux.runtime.service.http import AgentServiceHTTPError
+from msgflux.tui.builtin.update import request_update
 from msgflux.tui.terminal.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
 
@@ -54,6 +56,7 @@ def register_commands(registry, app):
         ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),
         ("login", login, "Authenticate a provider in a local account"),
+        ("update", partial(request_update, app), "Check for and apply updates"),
         ("exit", quit_command, "Detach from the service (quit)"),
         ("quit", quit_command, "Alias for /exit"),
     ):

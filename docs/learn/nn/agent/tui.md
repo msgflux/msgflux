@@ -108,6 +108,19 @@ and `/new ~/projects/another project` uses a path with spaces.
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
 
+### Update MFX
+
+```text
+/update
+```
+
+`/update` checks for a newer release and reports when the installed version is
+current. If an update is available and the local service has no active runs,
+MFX leaves the terminal interface and runs the same updater as
+[`msgflux update`](coding-cli.md#check-versions-and-update). The updater
+supports index-based `uv tool` installations and restarts the local service.
+Use the printed resume command to reopen the same thread after the update.
+
 ### Git Worktrees
 
 Run `/worktree` in a thread with a Git workspace to list that repository's

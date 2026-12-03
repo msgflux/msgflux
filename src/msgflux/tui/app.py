@@ -83,6 +83,7 @@ class App:
         self.pending_steers = {}
         self.steer_drains = None
         self.closed = asyncio.Event()
+        self.update_requested = False
         self.dirty = True
         register_commands(self.registry, self)
         setup_file_preview(self.registry)
@@ -960,6 +961,6 @@ async def run(options):
             await app.run(source)
         finally:
             source.close()
-        return app.session.thread.thread_id
+        return app.session.thread.thread_id, app.update_requested
     finally:
         await client.aclose()
