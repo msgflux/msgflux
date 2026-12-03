@@ -30,7 +30,8 @@ agent factory must support model overrides.
 
 | Key | Action |
 | --- | --- |
-| Enter | Submit a prompt or execute a slash command. |
+| Enter | Submit a prompt, steer the active run, or execute a slash command. |
+| Esc | Dismiss an open menu or request interruption of the active run. |
 | / | Open the command menu. Type to filter, use the arrow keys to select, and press Enter to choose or Tab to fill the draft. |
 | Ctrl+J | Insert a new line. Shift+Enter also works in terminals that report it distinctly. |
 | Ctrl+R | Open the thread picker. |
@@ -42,8 +43,23 @@ agent factory must support model overrides.
 | Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
 
 The composer grows as you type, up to 20 visible lines when the terminal has
-room. The line above the composer shows `Ready` or `Running`. Longer
+room. The line above the composer shows `Ready`, `Running`, or `Interrupting`. Longer
 drafts scroll inside the composer with the cursor.
+
+## Interrupt Or Steer A Run
+
+Press Esc during a run to request interruption. MFX stays attached and keeps
+the current draft. `Interrupting` stays visible until the run settles. When
+a menu or dialog is open, Esc handles that UI first.
+
+Type a follow-up while the run is working and press Enter to send it to that
+run's inbox. MFX shows the text as `Queued steer` until an inbox drain confirms
+it was inserted. It then appears in the transcript as a highlighted user
+message. The agent can consume it at its next safe boundary.
+
+If the inbox rejects the request or delivery is uncertain, MFX keeps the
+draft. After uncertain delivery, check the thread before resending. A fresh
+snapshot uses saved inbox receipts to reconcile already consumed messages.
 
 ## Reopen A Thread
 

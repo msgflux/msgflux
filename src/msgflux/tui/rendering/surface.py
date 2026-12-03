@@ -292,7 +292,7 @@ class Surface:
         upper_status, lower_status = status_bars
         inline_status = (
             status
-            if status in {"Ready", "Running"}
+            if status in {"Ready", "Running", "Interrupting"}
             and content_width >= len(status) + 4
             and height >= 3 + bool(lower_status)
             else ""
@@ -616,7 +616,9 @@ class Surface:
         region.text(0, y, "━" * region.width, fg=0xFFFFFF)
         if status:
             left = min(4, (region.width - len(status) - 2) // 2)
-            color = self.accent_color if status == "Running" else DEFAULT
+            color = (
+                self.accent_color if status in {"Running", "Interrupting"} else DEFAULT
+            )
             region.text(left, y, f" {status} ", fg=color, attrs=BOLD)
 
     def status_line(self, region, y, text, fields, *, left=0, fg=DEFAULT):

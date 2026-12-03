@@ -75,8 +75,9 @@ def create_service(runtime_dir):
                 response.set_response_type("tool_call")
                 response.add(calls)
                 return response
-            if prompt == "block":
-                while not (runtime_dir / "release").exists():
+            if prompt in {"block", "interrupt-block"}:
+                release = "release" if prompt == "block" else "release-interrupt"
+                while not (runtime_dir / release).exists():
                     get_execution_scope().abort_signal.raise_if_aborted()
                     await asyncio.sleep(0.02)
             response = ModelResponse()
@@ -600,7 +601,7 @@ async def create_hanging(runtime_dir):
 
 
 @pytest.mark.asyncio
-async def test_mfx_detaches_and_reattaches_in_a_terminal(daemon_workspace):
+async def test_mfx_detaches_and_reattaches_in_a_terminal(daemon_workspace):  # noqa: C901
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     import base64
@@ -663,7 +664,7 @@ else:
     cli.main(["tui", *args])
 """
 
-    async def interact(*args, expected, exercise=False):
+    async def interact(*args, expected, exercise=False, interrupt=False):
         master, slave = pty.openpty()
         termios.tcsetwinsize(slave, (24, 80))
         process = None
@@ -709,7 +710,16 @@ else:
             await expect(expected)
             assert b"Extension widget" in screen
             assert b"38;2;255;195;0" in screen
-            if exercise:
+            if interrupt:
+                os.write(master, b"interrupt-block\r")
+                await expect(b"Running")
+                os.write(master, b"Preserve this draft")
+                await expect(b"Preserve this draft")
+                os.write(master, b"\x1b")
+                await expect(b"Run interrupted")
+                assert b"\x1b[?1049l" not in screen
+                os.write(master, b"\x03")
+            elif exercise:
                 os.write(master, b"/login\r")
                 await expect("Login · Account".encode())
                 await expect(b"work")
@@ -842,15 +852,25 @@ else:
         assert (await client.thread_result(thread_id)).status == "running"
         (runtime_dir / "release").touch()
 
-        async def settled():
+        async def settled(thread_id):
             while (await client.thread_result(thread_id)).status == "running":
                 await asyncio.sleep(0.02)
 
-        await asyncio.wait_for(settled(), 5)
+        await asyncio.wait_for(settled(thread_id), 5)
         assert (
             await interact("--resume", thread_id, expected=b"daemon response: block")
             == thread_id
         )
         assert (runtime_dir / "model_calls").read_text().splitlines() == ["call"]
+        interrupted_thread = "mfx-interrupt"
+        await client.open_thread("main", thread_id=interrupted_thread, cwd=project)
+        assert (
+            await interact(
+                "--resume", interrupted_thread, expected=b"Ready", interrupt=True
+            )
+            == interrupted_thread
+        )
+        await asyncio.wait_for(settled(interrupted_thread), 5)
+        assert (await client.thread_result(interrupted_thread)).status == "interrupted"
     finally:
         await client.aclose()

@@ -4,13 +4,20 @@ import asyncio
 
 import httpx2
 
-from msgflux.runtime.service.http import AgentServiceHTTPError
+from msgflux.runtime.service.http import (
+    AgentServiceHTTPError,
+    AgentServiceProtocolError,
+)
 
 _TRANSPORT_ERRORS = (httpx2.TransportError, OSError)
 
 
 class AdmissionUnconfirmedError(RuntimeError):
     """A lost admission response could not be recovered by request ID."""
+
+
+class SteerUnconfirmedError(RuntimeError):
+    """A lost steering response leaves inbox admission uncertain."""
 
 
 class TerminalSession:
@@ -52,3 +59,16 @@ class TerminalSession:
                 return await self.client.receipt(thread_id, request_id)
             except Exception as error:
                 raise AdmissionUnconfirmedError(request_id) from error
+
+    async def interrupt(self, run_id):
+        return await self.client.interrupt(self.thread.thread_id, run_id)
+
+    async def steer(self, run_id, text):
+        try:
+            notice = await self.client.steer(self.thread.thread_id, run_id, text)
+            notification_id = notice.get("notification_id")
+            if isinstance(notification_id, str) and notification_id:
+                return notification_id
+        except (*_TRANSPORT_ERRORS, AgentServiceProtocolError) as error:
+            raise SteerUnconfirmedError from error
+        raise SteerUnconfirmedError
