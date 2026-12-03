@@ -26,8 +26,10 @@ from msgflux.tui.backend import (
 )
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.builtin.progress import setup as setup_progress
+from msgflux.tui.builtin.worktrees import setup as setup_worktrees
 from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
+from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.dialogs.login import LoginDialog
 from msgflux.tui.dialogs.thread_picker import ThreadPicker
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
@@ -84,6 +86,7 @@ class App:
         self.dirty = True
         register_commands(self.registry, self)
         setup_file_preview(self.registry)
+        setup_worktrees(self.registry, self)
         self.session_changed = asyncio.Event()
         self.current_snapshot = None
         self.latest_event = None
@@ -224,6 +227,14 @@ class App:
         self.refresh_preview()
 
     def resume_selection(self):
+        if isinstance(self.picker, ChoicePicker):
+            if self.submission is None and (selected := self.picker.selected):
+                handler, command = self.picker.handler, self.picker.command
+                self.close_picker()
+                self.submission = asyncio.create_task(
+                    self.run_action(handler, selected[1], label=command)
+                )
+            return
         if self.picker.directory is None:
             self.picker.enter()
             self.refresh_preview()
@@ -666,6 +677,10 @@ class App:
             self.steer_drains = None
             self.submission = None
             self.dirty = True
+
+    async def open_workspace(self, cwd):
+        current = self.session.thread
+        await self.open_thread(agent_id=current.agent_id, cwd=cwd, model=current.model)
 
     async def open_thread(self, **options):
         current = self.session

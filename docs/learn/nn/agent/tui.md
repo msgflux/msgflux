@@ -108,6 +108,31 @@ and `/new ~/projects/another project` uses a path with spaces.
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
 
+### Git Worktrees
+
+Run `/worktree` in a thread with a Git workspace to list that repository's
+worktrees. Type to filter by branch or path and press Enter to open a new
+thread in the selected checkout. **Create worktree** fills in the creation
+command. You can also enter the command directly.
+
+```text
+/worktree new feat/example
+/worktree new feat/example example-checkout
+/worktree new feat/example example-checkout --from origin/main
+```
+
+The first two examples create a branch from the current checkout's `HEAD`.
+The first derives the directory name from the branch, and the second uses
+`example-checkout` inside the service's managed root. The third explicitly
+starts from `origin/main` using `--from`. Use a directory name without
+whitespace. MFX starts the new thread with the current agent and model after
+Git completes the operation. If a checkout hook fails, the terminal
+shows the error and keeps the current thread open. Run `/worktree` to locate a
+checkout that Git already registered.
+
+Configure the root and creation limits in the
+[local service configuration](service-local.md#manage-git-worktree-creation).
+
 Run `/login` to open the login dialog. Select an existing account with the
 arrow keys or use the **Type a new account name** field. As you type, the
 hint disappears and **Create** appears with the new name. Press Enter to

@@ -142,7 +142,7 @@ def _service_commands(app):
         cwd = current.cwd
         if argument:
             cwd = _new_thread_directory(argument, current.cwd or app.service_cwd)
-        await app.open_thread(agent_id=current.agent_id, cwd=cwd, model=current.model)
+        await app.open_workspace(cwd)
 
     async def model(argument, context):
         if not argument:
