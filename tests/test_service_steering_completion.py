@@ -59,6 +59,16 @@ async def test_steer_during_final_model_request_continues_same_sqlite_run(tmp_pa
             assert str(requests[1]).count("Include the new requirement") == 1
             result = await client.run_result(thread.thread_id, receipt.run_id)
             assert result.output == "newest answer"
+            snapshot = await client.snapshot(thread.thread_id)
+            steered = [
+                message
+                for message in snapshot.messages
+                if message.get("inbox_receipts")
+            ]
+            assert len(steered) == 1
+            assert steered[0]["role"] == "user"
+            assert steered[0]["inbox_receipts"] == [notice["notification_id"]]
+            assert "Include the new requirement" in steered[0]["content"]
             checkpoint = checkpoint_store.load_state(
                 "main", thread.thread_id, receipt.run_id
             )
