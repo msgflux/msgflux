@@ -25,6 +25,7 @@ from msgflux.tui.backend import (
     TerminalSession,
 )
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
+from msgflux.tui.builtin.permissions import setup as setup_permissions
 from msgflux.tui.builtin.progress import setup as setup_progress
 from msgflux.tui.builtin.worktrees import setup as setup_worktrees
 from msgflux.tui.commands import copy_text, register_commands, suggestions
@@ -87,6 +88,7 @@ class App:
         self.dirty = True
         register_commands(self.registry, self)
         setup_file_preview(self.registry)
+        setup_permissions(self.registry, self)
         setup_worktrees(self.registry, self)
         self.session_changed = asyncio.Event()
         self.current_snapshot = None

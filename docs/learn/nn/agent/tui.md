@@ -121,6 +121,28 @@ MFX leaves the terminal interface and runs the same updater as
 supports index-based `uv tool` installations and restarts the local service.
 Use the printed resume command to reopen the same thread after the update.
 
+### Workspace Permissions
+
+Run `/permissions` to see the current thread's access and choose a preset.
+**Show effective permissions** lists the grants, any resource-specific grants
+and the current approval policy. You can also apply a preset directly.
+
+```text
+/permissions read-only
+/permissions full-access
+```
+
+Use `read-only` to limit workspace access to reading and listing files, for
+example before a code review. Use `full-access` to restore all workspace
+permissions allowed by the service's configuration. A default coding agent
+starts with read, write and execute access. Changing presets preserves the
+approval policy.
+
+You can change permissions immediately after `/new`, before sending the first
+prompt. The service saves the selection for that thread and returns the
+effective grants. If another client changes the policy while the picker is
+open, reopen `/permissions` to review the latest revision.
+
 ### Git Worktrees
 
 Run `/worktree` in a thread with a Git workspace to list that repository's
