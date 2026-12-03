@@ -868,6 +868,34 @@ Steering adds no notification journal and no deduplication: repeating the comman
 publishes or admits again. After an ambiguous failure, inspect the thread with
 `threads ls`, `threads result`, or `threads watch` instead of blindly repeating.
 
+## Manage Git Worktree Creation
+
+The daemon created from an Agent Service manifest can list and create Git
+worktrees for a thread's bound repository. Creation runs native `git worktree
+add` on the service host and honors repository checkout hooks. Use the
+`[worktrees]` section to configure the managed directory and admission limits.
+
+```toml
+[worktrees]
+directory = "~/.msgflux/worktrees"
+max_per_repo = 2000
+min_free_bytes = 2147483648
+```
+
+This example matches the defaults. The daemon uses a separate subdirectory for
+each repository and serializes creation across daemons sharing the configured
+root. A relative `directory` is resolved from the manifest's directory.
+Before creating a checkout, the service checks the number of registered
+worktrees under the repository's managed directory and adds the tracked file
+size estimate to the requested free-space reserve. A request that exceeds
+either limit is rejected and can be submitted again when capacity is available.
+Writes from Git hooks and later builds can consume additional space after that
+check.
+
+The dedicated `/worktree` command in MFX uses this service. Hosts that construct
+an embedded `AgentService` from a factory can opt in by supplying a
+`GitWorktrees(root)` manager from `msgflux.runtime.service.git_worktrees`.
+
 ## Read And Edit Configuration
 
 Use `config get`, `config set`, and `config unset` to manage an existing service

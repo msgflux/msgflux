@@ -44,6 +44,8 @@ from msgflux.runtime.service.http.records import (
     ThreadPreviewsResponse,
     ThreadsResponse,
     WorkspacePolicyRequest,
+    WorktreeCreateRequest,
+    WorktreesResponse,
 )
 from msgflux.runtime.service.http.serialization import (
     encode_json,
@@ -209,6 +211,19 @@ def create_service_app(  # noqa: C901
     @delete("/v1/threads/{thread_id:str}")
     async def delete_thread(thread_id: PathValue) -> None:
         await service.delete_thread(thread_id)
+
+    @get("/v1/threads/{thread_id:str}/worktrees")
+    async def list_worktrees(thread_id: PathValue) -> Response:
+        return _response(WorktreesResponse(await service.list_worktrees(thread_id)))
+
+    @post("/v1/threads/{thread_id:str}/worktrees")
+    async def create_worktree(
+        thread_id: PathValue, data: WorktreeCreateRequest
+    ) -> Response:
+        worktree = await service.create_worktree(
+            thread_id, data.branch, base=data.base, directory=data.directory
+        )
+        return _response(worktree, 201)
 
     @post("/v1/threads/{thread_id:str}/compact")
     async def compact(thread_id: PathValue, data: CompactRequest) -> Response:
@@ -431,6 +446,8 @@ def create_service_app(  # noqa: C901
         list_threads,
         open_thread,
         delete_thread,
+        list_worktrees,
+        create_worktree,
         get_workspace_policy,
         update_workspace_policy,
         get_snapshot,
