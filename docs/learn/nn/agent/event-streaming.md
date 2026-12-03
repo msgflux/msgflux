@@ -84,6 +84,37 @@ exposing notification payloads. If delivery or checkpointing fails before
 acknowledgement, the event is not emitted and the notifications remain
 available for replay.
 
+### Streaming Text Before Tool Selection
+
+For asynchronous Agent runs using Chat Completions with tools, assistant text
+can arrive while the model is still deciding whether to call a tool. When the
+Agent can present the text unchanged, it publishes each chunk as a
+`message.delta` as it arrives. Structured reasoning still uses the reasoning
+events. The corresponding `message.end` classifies the text as
+`phase="commentary"` if the model calls a tool, or `phase="final"` if it
+completes an answer.
+
+```python
+async for event in agent.stream_events("Check whether the report exists"):
+    if event.type == "message.delta":
+        print(event.data["delta"], end="", flush=True)
+    elif event.type == "message.end":
+        if event.data.get("phase") == "commentary":
+            print(" (tool follows)")
+        else:
+            print()
+```
+
+This example prints the text as it arrives and labels any message that
+precedes a tool call. A UI can correlate the start, deltas, and end by
+`message_id` within the run and source, and update the existing message's
+role when the end arrives. The same ID is available on the active-run
+snapshot alongside `streaming_message` for clients that reconnect mid-answer.
+When that message is saved, its history entry in the snapshot carries the
+same `message_id`. Use the ID to reconcile live text and saved history when
+the two snapshot reads overlap or when a later event closes a saved message.
+Output and terminal hooks retain their existing settlement behavior.
+
 ## Watching An Existing Thread
 
 `stream_events()` starts and owns one execution. Use `watch(thread_id)` when a
@@ -265,11 +296,11 @@ them. All following events remain correlatable through `run_id` and
 | `model.request` | A request is being sent to a model |
 | `model.response` | The model response settled; includes compact token usage and timing when available |
 | `message.start` | Assistant output presentation started |
-| `message.delta` | Assistant content chunk |
+| `message.delta` | Assistant content chunk, including text whose phase is still pending |
 | `commentary.delta` | User-visible intermediate assistant update, distinct from final content and reasoning |
 | `reasoning.delta` | Reasoning content chunk, when exposed by the provider |
 | `reasoning_summary.delta` | Provider reasoning-summary chunk |
-| `message.end` | Complete assistant output |
+| `message.end` | Complete assistant message, with its phase when classified after streaming |
 | `tool.approval_required` | A tool call is paused for host approval; identifies the request and call without raw arguments |
 | `tool.approval_resolved` | A host decision was recorded; projects the normalized reviewer `feedback` when present |
 | `tool.start` | A validated local tool call or an observed provider search is starting |

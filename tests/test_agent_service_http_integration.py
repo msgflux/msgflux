@@ -6,6 +6,7 @@ import os
 import socket
 import weakref
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -14,9 +15,11 @@ pytest.importorskip("litestar")
 uvicorn = pytest.importorskip("uvicorn")
 
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
+from msgflux.models.providers.opencode import OpenCodeGoChatCompletion
 from msgflux.models.response import ModelResponse
 from msgflux.models.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
+from msgflux.nn.hooks import Hook
 from msgflux.runtime import (
     AgentApprovals,
     AgentWorkspace,
@@ -132,6 +135,237 @@ async def _root_terminal(watcher, run_id):
 async def _no_watchers(thread_id):
     while get_event_hub()._watchers.get(thread_id):
         await asyncio.sleep(0.01)
+
+
+async def _first_message_delta(watcher):
+    received = []
+    async for event in watcher:
+        received.append(event)
+        if event.type == "message.delta":
+            return received
+    raise AssertionError("Connection ended before the first text delta")
+
+
+def _mock_chat_text_provider(monkeypatch, model, mode, release, *, second_release=None):
+    request_count = 0
+
+    async def provider(_model, _metadata, **params):
+        nonlocal request_count
+        request_count += 1
+        assert params["tools"]
+        if mode == "nonstream":
+            assert not params.get("stream")
+            return model.api_adapter.decode_response(
+                {"choices": [{"message": {"content": "Answer"}}]}
+            )
+        assert params.get("stream") is True
+        first_request = request_count == 1
+
+        async def chunks():
+            def event(delta, finish_reason=None):
+                return model.api_adapter.decode_stream_event(
+                    {"choices": [{"delta": delta, "finish_reason": finish_reason}]}
+                )
+
+            if not first_request and second_release is None:
+                yield event({"content": "Answer"}, "stop")
+                return
+            yield event({"content": "First"})
+            await (release if first_request else second_release).wait()
+            yield event({"content": " second"})
+            if mode == "tool":
+                yield event(
+                    {
+                        "tool_calls": [
+                            {
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "lookup", "arguments": "{}"},
+                            }
+                        ]
+                    },
+                    "tool_calls",
+                )
+
+        return chunks()
+
+    monkeypatch.setattr(OpenCodeGoChatCompletion, "_aexecute_with_metadata", provider)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["final", "tool", "steering", "buffered", "nonstream"])
+async def test_chat_text_crosses_sse_before_tool_classification(monkeypatch, mode):
+    release = asyncio.Event()
+    calls = []
+
+    def lookup() -> str:
+        """Return a value to the assistant."""
+        calls.append("lookup")
+        return "result"
+
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "offline-test-key")
+    model = OpenCodeGoChatCompletion("deepseek-v4.1-flash", retry=False)
+    _mock_chat_text_provider(monkeypatch, model, mode, release)
+    incremental = mode in {"final", "tool", "steering"}
+    agent = Agent(
+        name="main",
+        model=model,
+        tools=[lookup],
+        checkpoint_store=InMemoryCheckpointStore(),
+        config={"stream": mode != "nonstream"},
+    )
+    if mode == "buffered":
+        Hook(
+            event="transform_output",
+            handler=lambda ctx: replace(ctx, output=ctx.output.upper()),
+        ).register(agent)
+
+    async with _server(lambda _: AgentSession(agent)) as (service, url):
+        client = AgentServiceClient(url, token=TOKEN)
+        try:
+            thread = await client.open_thread("main")
+            async with client.watch(thread.thread_id) as watcher:
+                receipt = await client.prompt(
+                    thread.thread_id, "hello", request_id=mode
+                )
+                received = []
+                if incremental:
+                    received = await asyncio.wait_for(_first_message_delta(watcher), 3)
+                    first_delta = received[-1]
+                    message_id = first_delta.data["message_id"]
+                    assert first_delta.data["delta"] == "First"
+                    assert first_delta.source_path == ("agent:main",)
+                    assert not release.is_set()
+                    async with client.watch(thread.thread_id) as reconnected:
+                        (active,) = reconnected.snapshot.active_runs
+                        assert active["message_id"] == message_id
+                        assert active["streaming_message"] == "First"
+                if mode == "steering":
+                    notice = await client.steer_thread(thread.thread_id, "Continue")
+                    assert notice.status == "queued"
+                    assert notice.run_id == receipt.run_id
+                release.set()
+                received += await asyncio.wait_for(
+                    _root_terminal(watcher, receipt.run_id), 3
+                )
+            ended = [event.data for event in received if event.type == "message.end"]
+            deltas = [event.data for event in received if event.type == "message.delta"]
+            if incremental:
+                assert [
+                    delta["delta"]
+                    for delta in deltas
+                    if delta["message_id"] == message_id
+                ] == [
+                    "First",
+                    " second",
+                ]
+                assert ended[0] == {
+                    "message_id": message_id,
+                    "phase": "commentary" if mode == "tool" else "final",
+                    "content": "First second",
+                }
+                assert not any(event.type == "commentary.delta" for event in received)
+            else:
+                assert not deltas
+                assert ended == [
+                    {"content": "FIRST SECOND" if mode == "buffered" else "Answer"}
+                ]
+            assert calls == (["lookup"] if mode == "tool" else [])
+            if mode in {"tool", "steering"}:
+                assert ended[1] == {
+                    "content": "Answer",
+                    "phase": "final",
+                    "message_id": deltas[-1]["message_id"],
+                }
+                assert ended[1]["message_id"] != message_id
+            assert (await service.wait(thread.thread_id, mode)).status == "completed"
+        finally:
+            release.set()
+            await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_reconnect_between_steered_responses_with_identical_text(monkeypatch):
+    first_release, second_release = asyncio.Event(), asyncio.Event()
+
+    def lookup() -> str:
+        """Offer a tool that the provider never calls."""
+        return "result"
+
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "offline-test-key")
+    model = OpenCodeGoChatCompletion("deepseek-v4.1-flash", retry=False)
+    _mock_chat_text_provider(
+        monkeypatch,
+        model,
+        "steering",
+        first_release,
+        second_release=second_release,
+    )
+    agent = Agent(
+        name="main",
+        model=model,
+        tools=[lookup],
+        checkpoint_store=InMemoryCheckpointStore(),
+        config={"stream": True},
+    )
+    async with _server(lambda _: AgentSession(agent)) as (service, url):
+        client = AgentServiceClient(url, token=TOKEN)
+        try:
+            thread = await client.open_thread("main")
+            async with client.watch(thread.thread_id) as original:
+                receipt = await client.prompt(
+                    thread.thread_id, "hello", request_id="steer"
+                )
+                received = await asyncio.wait_for(_first_message_delta(original), 3)
+                first_id = received[-1].data["message_id"]
+                notice = await client.steer_thread(thread.thread_id, "Repeat that")
+                assert notice.run_id == receipt.run_id and notice.status == "queued"
+                first_release.set()
+                async with asyncio.timeout(3):
+                    async for event in original:
+                        if (
+                            event.type == "message.delta"
+                            and event.data["message_id"] != first_id
+                        ):
+                            second_id = event.data["message_id"]
+                            break
+                async with client.watch(thread.thread_id) as reconnected:
+                    history = reconnected.snapshot.messages
+                    assert [
+                        item["message_id"]
+                        for item in history
+                        if item["role"] == "assistant"
+                    ] == [first_id]
+                    assert (
+                        reconnected.snapshot.active_runs[0]["message_id"] == second_id
+                    )
+                    assert (
+                        reconnected.snapshot.active_runs[0]["streaming_message"]
+                        == "First"
+                    )
+                    second_release.set()
+                    tail = await asyncio.wait_for(
+                        _root_terminal(reconnected, receipt.run_id), 3
+                    )
+                    assert [
+                        event.data["message_id"]
+                        for event in tail
+                        if event.type == "message.end"
+                    ] == [first_id, second_id]
+                    assert (
+                        await service.wait(thread.thread_id, "steer")
+                    ).status == "completed"
+                    snapshot = await client.snapshot(thread.thread_id)
+                    assert [
+                        (item["message_id"], item["content"])
+                        for item in snapshot.messages
+                        if item["role"] == "assistant"
+                    ] == [(first_id, "First second"), (second_id, "First second")]
+        finally:
+            first_release.set()
+            second_release.set()
+            await client.aclose()
 
 
 @pytest.mark.asyncio

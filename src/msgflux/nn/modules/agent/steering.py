@@ -41,10 +41,7 @@ class AgentSteeringMixin:
                 model_response = self._guard_model_response(error.response)
 
     def _emit_intermediate_answer(self, response):
-        if any(
-            self.has_lifecycle_hooks(event)
-            for event in ("before_run_end", "after_run_end", "transform_output")
-        ):
+        if self._has_output_settlement_hooks():
             return
         emit_event(EventType.MESSAGE_START, {"buffered": False})
         emit_event(EventType.MESSAGE_END, {"content": response})

@@ -26,6 +26,7 @@ class LiveRunSnapshot:
     streaming_message: Any = None
     reasoning: str | None = None
     reasoning_summary: str | None = None
+    message_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +85,7 @@ class _LiveRun:
     message_chunks: list[Any] = field(default_factory=list)
     reasoning_chunks: list[Any] = field(default_factory=list)
     reasoning_summary_chunks: list[Any] = field(default_factory=list)
+    message_id: str | None = None
 
     @staticmethod
     def _combine(chunks: list[Any], settled: Any) -> Any:
@@ -117,6 +119,7 @@ class _LiveRun:
                 self.reasoning_summary_chunks,
                 self.reasoning_summary,
             ),
+            message_id=self.message_id,
         )
 
 
@@ -421,14 +424,23 @@ class EventHub:
             state.runs[run_key] = run
 
         if event_type == "message.start" and run is not None:
+            run.message_id = event.data.get("message_id")
             run.streaming_message = None
             run.message_chunks.clear()
         elif event_type == "message.delta" and run is not None:
             delta = event.data.get("delta")
-            if delta is not None:
+            if delta is not None and run.message_id == event.data.get("message_id"):
                 run.message_chunks.append(delta)
-        elif event_type == "message.end" and run is not None:
-            run.streaming_message = event.data.get("content")
+        elif (
+            event_type == "message.end"
+            and run is not None
+            and run.message_id == event.data.get("message_id")
+        ):
+            run.streaming_message = (
+                event.data.get("content")
+                if event.data.get("phase") != "commentary"
+                else None
+            )
             run.message_chunks.clear()
         elif event_type == "reasoning.delta" and run is not None:
             delta = event.data.get("delta")

@@ -6,9 +6,11 @@ import inspect
 import threading
 from collections import deque
 from concurrent.futures import Future
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Literal, Optional, Union
 
+from msgflux._private.chat_items import new_item_id
 from msgflux._private.chat_stream_accumulator import ChatStreamAccumulator
 from msgflux.exceptions import AbortRequestedError
 from msgflux.logger import init_logger
@@ -39,6 +41,8 @@ class LMStreamEvent:
         "tool.end",
         "tools.updated",
         "output.delta",
+        "output.pending",
+        "output.classified",
         "commentary.delta",
         "reasoning.delta",
         "reasoning_summary.delta",
@@ -190,6 +194,10 @@ class BaseStreamResponse(CoreResponse):
         self._consumer_finalized = False
         self._final_status = None
         self._continuation: BaseStreamResponse | None = None
+        self._live_message_id: str | None = None
+        self._pending_message_id: str | None = None
+        self._streams_unclassified_text = False
+        self._execution_event_offset = 0
         self._is_continuation_member = False
         self._finalizer_lock = threading.Lock()
         self._consumer_ownership = _StreamConsumerState()
@@ -719,7 +727,9 @@ class BaseStreamResponse(CoreResponse):
                 exc_info=(type(error), error, error.__traceback__),
             )
 
-    def add(self, data: Any, *, accumulate_history: bool = True):
+    def add(
+        self, data: Any, *, accumulate_history: bool = True, _record_event: bool = True
+    ):
         """Add data to the content stream queue in a thread-safe way."""
         with self._queue_lock:
             if self._content_closed:
@@ -744,7 +754,44 @@ class BaseStreamResponse(CoreResponse):
                 self._pending_chunks.append(data)
             else:
                 loop.call_soon_threadsafe(queue.put_nowait, data)
-        self._add_event(LMStreamEvent(type="output.delta", data=data))
+        if _record_event:
+            self._add_event(LMStreamEvent(type="output.delta", data=data))
+
+    def _add_unclassified_text(self, delta: str) -> None:
+        if self._pending_message_id is None:
+            self._pending_message_id = new_item_id()
+        self._add_event(LMStreamEvent("output.pending", delta))
+        self.first_chunk_event.set()
+
+    def _classify_streamed_text(self, chunks: list[str], *, commentary: bool) -> None:
+        content = "".join(chunks)
+        message_id = self._pending_message_id
+        if commentary:
+            self.chat_accumulator.add_tool_commentary(content, item_id=message_id)
+            self.add_commentary(content, _record_event=False)
+        else:
+            if self.response_type is None:
+                self.set_response_type("text_generation")
+            for chunk in chunks:
+                self.add(chunk, accumulate_history=False, _record_event=False)
+            self.chat_accumulator.add_item(
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": content,
+                    "item_id": message_id,
+                }
+            )
+        self._add_event(
+            LMStreamEvent(
+                "output.classified",
+                {
+                    "content": content,
+                    "phase": "commentary" if commentary else "final",
+                    "message_id": message_id,
+                },
+            )
+        )
 
     def add_reasoning(
         self,
@@ -778,7 +825,7 @@ class BaseStreamResponse(CoreResponse):
         if data is not None:
             self._add_event(LMStreamEvent(type="reasoning.delta", data=data))
 
-    def add_commentary(self, data: str) -> None:
+    def add_commentary(self, data: str, *, _record_event: bool = True) -> None:
         """Publish a user-visible intermediate assistant message."""
         if not data:
             return
@@ -788,7 +835,21 @@ class BaseStreamResponse(CoreResponse):
         self.commentary.append(data)
         if not self.first_chunk_event.is_set():
             self.first_chunk_event.set()
-        self._add_event(LMStreamEvent(type="commentary.delta", data=data))
+        if _record_event:
+            self._add_event(LMStreamEvent(type="commentary.delta", data=data))
+
+    def _message_end_payload(
+        self, output: Any, *, include_continuations: bool = False
+    ) -> dict[str, Any]:
+        stream = self
+        if include_continuations:
+            while continuation := stream._get_continuation():
+                stream = continuation
+        data = {"content": output}
+        if stream._live_message_id is not None:
+            data["message_id"] = stream._live_message_id
+            data["phase"] = "final"
+        return data
 
     def add_reasoning_summary(self, data: Any, *, item_id: str | None = None):
         """Add a summary delta without presenting it as chain-of-thought."""
@@ -967,16 +1028,15 @@ class BaseStreamResponse(CoreResponse):
                 await self._close_consumer(child_stream, child_error)
             self._adopt_continuation_state(continuation)
 
-    async def _consume_own_events(self) -> AsyncGenerator[LMStreamEvent, None]:
+    async def _iter_event_journal(self, offset: int = 0):
         loop = asyncio.get_running_loop()
         queue = asyncio.Queue()
         subscriber = (loop, queue)
         with self._event_queue_lock:
-            events = tuple(self._events)
+            events = tuple(self._events[offset:])
             closed = self._events_closed
             if not closed:
                 self._event_subscribers.append(subscriber)
-        primary_error = None
         try:
             for event in events:
                 yield event
@@ -986,42 +1046,71 @@ class BaseStreamResponse(CoreResponse):
                     if event is None:
                         break
                     yield event
+        finally:
+            with self._event_queue_lock:
+                if subscriber in self._event_subscribers:
+                    self._event_subscribers.remove(subscriber)
+
+    async def _consume_own_events(self, offset: int):
+        primary_error = None
+        try:
+            async with aclosing(self._iter_event_journal(offset)) as journal:
+                async for event in journal:
+                    yield event
             if self._source_error is not None:
                 raise self._source_error
         except BaseException as error:
             primary_error = None if isinstance(error, GeneratorExit) else error
             raise
         finally:
-            await self._finish_own_event_consumption(subscriber, primary_error)
+            await self._await_pending_finalizers(primary_error)
+            if primary_error is None and (
+                self._get_continuation() is not None or self._is_continuation_member
+            ):
+                self._run_consumer_finalizers()
 
-    async def _finish_own_event_consumption(self, subscriber, primary_error) -> None:
-        with self._event_queue_lock:
-            if subscriber in self._event_subscribers:
-                self._event_subscribers.remove(subscriber)
-        await self._await_pending_finalizers(primary_error)
-        if primary_error is None and (
-            self._get_continuation() is not None or self._is_continuation_member
-        ):
-            self._run_consumer_finalizers()
+    @staticmethod
+    def _project_journal_event(event, pending, *, classify_live):
+        if event.type == "output.pending":
+            pending.append(event.data)
+        elif event.type == "output.classified" and not classify_live:
+            if event.data["phase"] == "commentary":
+                yield LMStreamEvent("commentary.delta", event.data["content"])
+            else:
+                for chunk in pending:
+                    yield LMStreamEvent("output.delta", chunk)
+        else:
+            yield event
 
-    async def consume_events(self) -> AsyncGenerator[LMStreamEvent, None]:
+    async def consume_events(
+        self, *, _execution: bool = False
+    ) -> AsyncGenerator[LMStreamEvent, None]:
         """Yield language-model events in their original provider order."""
         ownership = self._acquire_content_event_consumer()
         continuation = None
         primary_error = None
         completed = False
-        own_events = self._consume_own_events()
+        own_events = self._consume_own_events(
+            self._execution_event_offset if _execution else 0
+        )
+        pending = []
         try:
             async for event in own_events:
-                yield event
+                for projected in self._project_journal_event(
+                    event, pending, classify_live=_execution and self._live_message_id
+                ):
+                    yield projected
             continuation = self._get_continuation()
             if continuation is not None:
                 yield LMStreamEvent(
                     type="message.end",
-                    data={"content": getattr(self, "_settled_output", self.data)},
+                    data=self._message_end_payload(
+                        getattr(self, "_settled_output", self.data)
+                    ),
                 )
-                yield LMStreamEvent(type="message.start", data={"buffered": False})
-                child_events = continuation.consume_events()
+                if continuation._live_message_id is None:
+                    yield LMStreamEvent(type="message.start", data={"buffered": False})
+                child_events = continuation.consume_events(_execution=_execution)
                 child_error = None
                 try:
                     async for event in child_events:

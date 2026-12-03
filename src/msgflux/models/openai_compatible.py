@@ -1132,7 +1132,11 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
     ) -> None:
         if not pending_content:
             return
-        if aggregator.tool_calls:
+        if stream_response._streams_unclassified_text:
+            stream_response._classify_streamed_text(
+                pending_content, commentary=bool(aggregator.tool_calls)
+            )
+        elif aggregator.tool_calls:
             commentary = "".join(pending_content)
             stream_response.chat_accumulator.add_tool_commentary(commentary)
             stream_response.add_commentary(commentary)
@@ -2040,6 +2044,9 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         reasoning_stream_started = False
         pending_content: list[str] = []
         has_tools = bool(kwargs.get("tools"))
+        stream_response._streams_unclassified_text = (
+            has_tools and self.api_mode == "chat_completions"
+        )
         final_status = "completed"
         model_output = None
         aggregator = ToolCallAggregator()
@@ -2109,7 +2116,10 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                             stream_response.finish_reasoning()
                             reasoning_stream_started = False
                         if has_tools:
+                            # Journal text before the response phase is known.
                             pending_content.append(delta.content)
+                            if stream_response._streams_unclassified_text:
+                                stream_response._add_unclassified_text(delta.content)
                         else:
                             self._stream_add_chunk(
                                 stream_response, delta.content, "text_generation"
