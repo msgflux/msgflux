@@ -59,7 +59,7 @@ message ends. A muted `◇` marks reasoning events as they arrive from the servi
 Use `/usage` to see input and output tokens and the cache hit rate for the latest
 model call.
 Earlier rates remain alongside their calls in the transcript, including after
-resuming when the checkpoint contains usage. `Cache 0,0%` means the provider
+resuming when the checkpoint contains usage. `Cache 0.0%` means the provider
 reported zero cached input tokens. `Cache unavailable` means the counter is
 missing. The cache hit rate divides cached input tokens by total input tokens.
 
