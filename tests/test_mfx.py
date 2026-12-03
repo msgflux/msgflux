@@ -575,11 +575,14 @@ async def test_enter_executes_selected_commands_with_optional_or_no_arguments():
     assert not app.transcript.messages
     assert app.draft.text == ""
 
+    app.transcript.add("assistant", "old thread output")
     for key in "/ne":
         app.key(key, key)
     app.key("enter", "")
     await app.submission
     assert app.session.thread.thread_id == "new-thread"
+    assert not app.transcript.messages
+    client.open_thread.assert_awaited_once_with(agent_id="main", cwd=None, model=None)
 
     client.thread_previews.return_value = ThreadPreviewsResponse((app.session.thread,))
     for key in "/resume":
@@ -593,6 +596,51 @@ async def test_enter_executes_selected_commands_with_optional_or_no_arguments():
     assert app.picker.directory is None
     app.key("escape", "")
     assert app.picker is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_kind", ["relative", "absolute", "quoted", "file"])
+async def test_new_opens_thread_in_the_requested_directory(tmp_path, path_kind):
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+
+    current = tmp_path / "current-worktree"
+    current.mkdir()
+    target = tmp_path / "new project"
+    target.mkdir()
+    file = target / "README.md"
+    file.touch()
+    arguments = {
+        "relative": "../new project",
+        "absolute": str(target),
+        "quoted": '"../new project"',
+        "file": "../new project/README.md",
+    }
+    model = "openai/gpt-4.1"
+    original = ServiceThread("thread", "main", str(current), model=model)
+    opened = ServiceThread("new-thread", "main", str(target), model=model)
+    client = AsyncMock()
+    client.open_thread.return_value = opened
+    app = App(TerminalSession(client, original, account_name="work"), AsyncMock())
+    app.transcript.add("assistant", "old thread output")
+
+    app.key("paste", f"/new {arguments[path_kind]}")
+    app.key("enter", "")
+    await app.submission
+
+    if path_kind == "file":
+        client.open_thread.assert_not_awaited()
+        assert app.session.thread == original
+        assert app.transcript.latest_answer() == "old thread output"
+        assert f"Not a directory: {file}" in app.notice
+    else:
+        client.open_thread.assert_awaited_once_with(
+            agent_id="main", cwd=target, model=model
+        )
+        assert app.session.thread == opened
+        assert app.session.account_name == "work"
+        assert not app.transcript.messages
 
 
 @pytest.mark.asyncio

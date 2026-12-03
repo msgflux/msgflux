@@ -1,5 +1,7 @@
 """Built-in commands registered through the same API as extensions."""
 
+from pathlib import Path
+
 from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.tui.terminal.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
@@ -137,11 +139,10 @@ def _service_commands(app):
 
     async def new(argument, context):
         current = context.thread
-        await app.open_thread(
-            agent_id=argument or current.agent_id,
-            cwd=current.cwd,
-            model=current.model if not argument else None,
-        )
+        cwd = current.cwd
+        if argument:
+            cwd = _new_thread_directory(argument, current.cwd or app.service_cwd)
+        await app.open_thread(agent_id=current.agent_id, cwd=cwd, model=current.model)
 
     async def model(argument, context):
         if not argument:
@@ -155,9 +156,26 @@ def _service_commands(app):
     return (
         ("resume", resume, "Browse or reopen a thread"),
         ("agents", agents, "List configured agents"),
-        ("new", new, "Start a new thread, optionally with an agent"),
+        ("new", new, "Start a new thread, optionally in another directory"),
         ("model", model, "Show the model or start a thread with another model"),
     )
+
+
+def _new_thread_directory(argument, base):
+    if len(argument) >= 2 and argument[0] in {"'", '"'} and argument[-1] == argument[0]:
+        argument = argument[1:-1]
+        if not argument:
+            raise ValueError("Specify a directory after /new.")
+    target = Path(argument).expanduser()
+    if not target.is_absolute():
+        target = (Path(base) if base else Path.cwd()) / target
+    try:
+        directory = target.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError(f"Cannot open directory {target}: {error}") from error
+    if not directory.is_dir():
+        raise ValueError(f"Not a directory: {directory}")
+    return directory
 
 
 def suggestions(text, registry, context):
