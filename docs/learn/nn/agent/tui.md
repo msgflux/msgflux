@@ -99,8 +99,12 @@ supply that argument. Extension authors can declare a required argument with
 `register_command(..., requires_argument=True)`.
 Command output is headed by the command that produced it. `/status` shows
 the current binding. `/resume THREAD_ID` attaches directly to a thread.
-`/new [AGENT]` opens a fresh thread,
-and `/model PROVIDER/MODEL` opens a fresh thread for the current agent with
+`/new` opens a fresh thread for the current agent and model, and clears the
+visible transcript. Use `/new DIRECTORY` to choose a workspace for that thread.
+Relative paths resolve from the current thread's working directory. For
+example, `/new ../msgflux-new-server` opens a thread in a sibling worktree,
+and `/new ~/projects/another project` uses a path with spaces.
+`/model PROVIDER/MODEL` opens a fresh thread for the current agent with
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
 
