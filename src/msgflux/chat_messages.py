@@ -837,6 +837,7 @@ class ChatMessages:
         reasoning_codec: ReasoningCodec | None = None,
         include_usage: bool = False,
         include_commentary: bool = False,
+        include_inbox_receipts: bool = False,
     ) -> List[dict[str, Any]]:
         messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
@@ -982,6 +983,9 @@ class ChatMessages:
                         converted["phase"] = "commentary"
                     if usage is not None and converted.get("role") == "assistant":
                         converted["usage"] = usage
+                    if include_inbox_receipts and converted.get("role") == "user":
+                        if receipts := item.get("metadata", {}).get("inbox_receipts"):
+                            converted["inbox_receipts"] = deepcopy(receipts)
                     messages.append(converted)
                 continue
 

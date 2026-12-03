@@ -608,6 +608,21 @@ the inbox is sealed for finalization, steering returns HTTP 409 with
 not queue the message for another run. Interruption targets an explicit run and
 returns a boolean.
 
+The live `notification.drain` event identifies consumed inbox entries in
+`data.notification_ids`. Saved user messages can carry those IDs as
+`inbox_receipts` in `snapshot.messages`. An observer can use the receipt to
+reconcile an accepted steer after reconnecting:
+
+```python
+snapshot = await client.snapshot(thread_id)
+consumed = any(
+    notice["notification_id"] in message.get("inbox_receipts", ())
+    for message in snapshot.messages or ()
+)
+```
+
+Here `notice` is the published notification returned by `client.steer`.
+
 When the caller does not know whether the thread is busy, use the thread-scoped
 route instead of listing active runs first:
 
