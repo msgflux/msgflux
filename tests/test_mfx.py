@@ -980,7 +980,9 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
     transcript = Transcript()
     transcript.add("user", "first line\n\nlast line")
     transcript.event(
-        EventRecord("tool.end", "", {"tool_name": "read", "result": "Some output"})
+        EventRecord(
+            "tool.end", "", {"tool_name": "read", "result": "Some output\nMore output"}
+        )
     )
     transcript.event(
         EventRecord("tool.end", "", {"tool_name": "write", "error": "Denied"})
@@ -1015,7 +1017,9 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
         assert frame.bg[y * frame.width + 4] == surface.user_panel
     assert frame.bg[(start + 3) * frame.width + 4] != surface.user_panel
     assert all(row.strip() not in {"You", "Assistant"} for row in rows)
-    assert any("└ Some output" in row for row in rows)
+    for fragment in ("└ Some output", "More output"):
+        y, row = next((y, row) for y, row in enumerate(rows) if fragment in row)
+        assert frame.fg[y * frame.width + row.index(fragment)] == 0x999999
     assert any("Cache 75.0%" in row for row in rows[2:])
 
     def dot_color(heading):

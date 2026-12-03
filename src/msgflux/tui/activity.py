@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from msgflux.tui.builtin.tool_formatters import (
+    ShellCommand,
     decode_arguments,
-    format_arguments,
     format_result,
     limit_preview,
+    tool_argument_parts,
 )
 
 
@@ -68,6 +69,8 @@ class ToolCard:
     formatter: ToolFormatter = ToolFormatter()
     presenter: ToolPresenter | None = None
     raw_arguments: object = None
+    tool_name: str | None = None
+    argument_parts: tuple[str | ShellCommand, ...] = ()
     role = "tool"
 
     @property
@@ -83,9 +86,15 @@ class ToolCard:
         return self.result
 
     @classmethod
-    def from_call(cls, name, arguments, *, formatter=None, presenter=None):
+    def from_call(
+        cls, name, arguments, *, formatter=None, presenter=None, tool_name=None
+    ):
         card = cls(
-            name, "", formatter=formatter or ToolFormatter(), presenter=presenter
+            name,
+            "",
+            formatter=formatter or ToolFormatter(),
+            presenter=presenter,
+            tool_name=tool_name,
         )
         card.set_arguments(arguments)
         return card
@@ -95,7 +104,15 @@ class ToolCard:
             self.raw_arguments = arguments
         arguments = decode_arguments(arguments)
         custom = _custom_preview(self.formatter.arguments, arguments)
-        self.arguments = format_arguments(arguments) if custom is None else custom
+        self.argument_parts = (
+            tool_argument_parts(self.tool_name, arguments)
+            if custom is None
+            else (custom,)
+        )
+        self.arguments = "".join(
+            part.text if isinstance(part, ShellCommand) else part
+            for part in self.argument_parts
+        )
 
     def presentation(self, data):
         if self.presenter is None:

@@ -1,5 +1,6 @@
 """Default previews for tool arguments and results in mfx."""
 
+from dataclasses import dataclass
 from itertools import islice
 from json import loads
 from reprlib import Repr
@@ -15,6 +16,13 @@ _PREVIEW = Repr()
 _PREVIEW.maxstring = 400
 _PREVIEW.maxdict = 12
 _PREVIEW.maxlist = 8
+
+
+@dataclass(frozen=True)
+class ShellCommand:
+    """A Bash command in an argument preview, without terminal styling."""
+
+    text: str
 
 
 def limit_preview(value):
@@ -124,6 +132,40 @@ def format_arguments(arguments):
             parts.append("…")
         arguments = ", ".join(parts)
     return limit_preview(arguments) if arguments else ""
+
+
+def tool_argument_parts(name, arguments):
+    if name in {"bash", "bash_tool"} and isinstance(arguments, dict):
+        command = arguments.get("command")
+        if isinstance(command, str):
+            return _shell_arguments(arguments, [command], batch=False)
+        if (
+            isinstance(command, list)
+            and command
+            and all(isinstance(line, str) for line in command[: _PREVIEW.maxlist])
+        ):
+            return _shell_arguments(arguments, command, batch=True)
+    return (format_arguments(arguments),)
+
+
+def _shell_arguments(arguments, commands, *, batch):
+    parts = ["command=[" if batch else "command="]
+    visible = commands[: _PREVIEW.maxlist]
+    limit = min(_PREVIEW.maxstring, _MAX_TEXT // len(visible))
+    for index, command in enumerate(visible):
+        if index:
+            parts.append(", ")
+        text = command if len(command) <= limit else command[:limit] + "…"
+        parts.append(ShellCommand(text))
+    if len(visible) < len(commands):
+        parts.append(", …")
+    if batch:
+        parts.append("]")
+    if other := format_arguments(
+        {key: value for key, value in arguments.items() if key != "command"}
+    ):
+        parts.append(f", {other}")
+    return tuple(parts)
 
 
 def format_result(value, *, preview=None):
