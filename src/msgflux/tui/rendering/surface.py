@@ -56,7 +56,7 @@ _LEAVE = (
 )
 _TOOL_DOTS = {"Done": "#6ed391", "Failed": "#ff707a", "Running": None}
 _TOOL_HEADING_COLOR = "#c9c9c9"
-_TOOL_OUTPUT_COLOR = "#999999"
+_MUTED_COLOR = "#999999"
 
 
 @lru_cache(maxsize=300)
@@ -78,6 +78,8 @@ def _message_rows(role, text, width, accent):
         rows = [f"{fg_color('#eeeeee')}{row}" for row in rows]
     elif role in {"fold", "usage"}:
         return tuple(f"{fg_color('#909090')}{row}" for row in rows)
+    elif role == "run_timing":
+        return (*(f"{fg_color(_MUTED_COLOR)}{row}" for row in rows), "")
     elif role == "service" or role.startswith("/"):
         title = "Service" if role == "service" else role
         return (f"{fg_color(accent)}{title}\x1b[0m", *rows, "")
@@ -110,7 +112,7 @@ def _tool_rows(name, parts, result, status, width, accent):
         if result
         else []
     )
-    muted = fg_color(_TOOL_OUTPUT_COLOR)
+    muted = fg_color(_MUTED_COLOR)
     output = (
         (f"{muted}  └ {body[0]}", *(f"{muted}    {line}" for line in body[1:]))
         if body

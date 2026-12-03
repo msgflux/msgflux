@@ -3,10 +3,12 @@
 import re
 from collections import deque
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from html import unescape
 from itertools import islice
 
 from msgflux.tui.activity import ToolCard, ToolFailure, ToolMessage, Usage
+from msgflux.utils.time import parse_utc_timestamp
 
 _RUN_END = {
     "run.end": "",
@@ -42,6 +44,21 @@ def message_text(content):
     return ""
 
 
+def _run_timing_label(started_at, ended_at):
+    minutes, seconds = divmod(int(ended_at - started_at), 60)
+    hours, minutes = divmod(minutes, 60)
+    duration = f"{seconds}s"
+    if hours or minutes:
+        duration = f"{minutes}m {duration}"
+    if hours:
+        duration = f"{hours}h {duration}"
+    local = datetime.fromtimestamp(ended_at, UTC).astimezone()
+    period = "AM" if local.hour < 12 else "PM"
+    return (
+        f"Worked for {duration} • {local.hour % 12 or 12}:{local.minute:02d} {period}"
+    )
+
+
 class Transcript:
     def __init__(self, tool_formatters=None, *, tool_presenters=None):
         self.messages = deque(maxlen=300)
@@ -60,6 +77,7 @@ class Transcript:
         self.turn_prompts = {}
         self.folded = set()
         self.run_turns = {}
+        self._run_starts = {}
         self.pending_turn = None
 
     def add(self, role, text, *, turn=None):
@@ -184,6 +202,15 @@ class Transcript:
         self.active_run_id = None
         self.turn_number = 0
         self.run_turns.clear()
+        active_sources = {
+            (run.get("run_id"), tuple(run.get("source_path", ())))
+            for run in record.active_runs
+        }
+        self._run_starts = {
+            source: start
+            for source, start in self._run_starts.items()
+            if source in active_sources
+        }
         calls = {}
         for message in record.messages or ():
             self.history_message(message, calls)
@@ -413,6 +440,9 @@ class Transcript:
         if kind == "run.start":
             self.active_run_id = record.run_id
             self.run_status = "Running"
+            started_at = parse_utc_timestamp(record.timestamp)
+            if record.run_id is not None and started_at is not None:
+                self._run_starts.setdefault(key, started_at)
         elif kind == "message.delta":
             if text := message_text(record.data.get("delta")):
                 self.streaming.setdefault(key, []).append(text)
@@ -437,3 +467,12 @@ class Transcript:
             self.add("interruption", f"⏸ Run interrupted{detail}", turn=turn)
         elif error:
             self.add("service", error, turn=turn)
+        started_at = self._run_starts.pop(key, None)
+        if (
+            record.type == "run.end"
+            and record.data.get("outcome", "completed") == "completed"
+            and started_at is not None
+            and (ended_at := parse_utc_timestamp(record.timestamp)) is not None
+            and ended_at >= started_at
+        ):
+            self.add("run_timing", _run_timing_label(started_at, ended_at), turn=turn)
