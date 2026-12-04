@@ -350,6 +350,10 @@ class AgentServiceClient:
         )
         return result.runs
 
+    async def delete_thread(self, thread_id: str) -> None:
+        """Remove an idle thread from service listings and admission."""
+        await self._request("DELETE", self._thread_path(thread_id))
+
     async def compact(
         self, thread_id: str, *, run_id: str | None = None
     ) -> CompactionResult:

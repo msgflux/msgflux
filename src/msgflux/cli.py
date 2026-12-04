@@ -30,6 +30,7 @@ def _prompt_parser() -> argparse.ArgumentParser:
             "msgflux runs ls --active; msgflux runs result THREAD_ID RUN_ID; "
             "msgflux threads result THREAD_ID [--wait]; "
             "msgflux threads interrupt/stop THREAD_ID; "
+            "msgflux threads delete THREAD_ID; "
             "msgflux agents ls; msgflux agents inspect AGENT_ID; "
             "msgflux threads ls; msgflux threads watch THREAD_ID; "
             "msgflux threads steer THREAD_ID -m MESSAGE; "

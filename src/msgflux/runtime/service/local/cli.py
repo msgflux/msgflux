@@ -27,14 +27,14 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         description={
             "service": "Run, inspect, or restart a local authenticated AgentService.",
             "agents": "List agents or inspect their loaded registration defaults.",
-            "threads": "List, watch, steer, interrupt, or read thread results.",
+            "threads": "List, watch, steer, interrupt, delete, or read thread results.",
             "runs": "List runs, inspect recovery, resume, or read final results.",
         }[resource],
     )
     actions = {
         "service": ("serve", "restart", "status", "stop", "down", "inspect", "init"),
         "runs": ("inspect", "resume", "ls", "result", "activity"),
-        "threads": ("ls", "watch", "steer", "interrupt", "stop", "result"),
+        "threads": ("ls", "watch", "steer", "interrupt", "stop", "result", "delete"),
         "agents": ("ls", "inspect"),
     }
     parser.add_argument(
@@ -205,6 +205,7 @@ def _validate_options(args: argparse.Namespace) -> None:
         "status",
         "stop",
         "down",
+        "delete",
         "inspect",
         "resume",
         "interrupt",
@@ -449,6 +450,14 @@ async def _thread_operation(client, args) -> None:
         await watch_thread(client, args.thread_id, as_json=args.json)
     elif args.action == "steer":
         await _steer_thread(client, args)
+    elif args.action == "delete":
+        await client.delete_thread(args.thread_id)
+        if args.json:
+            sys.stdout.write(
+                msgspec_dumps({"thread_id": args.thread_id, "status": "deleted"}) + "\n"
+            )
+        else:
+            sys.stdout.write(f"Deleted thread {args.thread_id}.\n")
     else:
         await _interrupt_thread(client, args)
 
@@ -582,6 +591,7 @@ def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> No
     actions = {
         "stop": _run_operation if resource == "threads" else _stop,
         "down": _stop,
+        "delete": _run_operation,
         "inspect": _run_operation
         if resource in {"runs", "agents"}
         else _inspect_service,

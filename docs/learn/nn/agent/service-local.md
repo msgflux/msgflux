@@ -797,6 +797,16 @@ msgflux threads watch THREAD_ID --json
 msgflux threads watch THREAD_ID --runtime-dir /path/to/runtime
 ```
 
+Remove an idle thread from the service with:
+
+```bash
+msgflux threads delete THREAD_ID
+```
+
+The command retires the thread ID and removes it from listings. It retains
+execution records and workspace files. Complete or interrupt active runs
+before deleting their thread. Use `--json` for a machine-readable receipt.
+
 `threads watch` connects to an existing thread without submitting a prompt. It
 uses the same verified local daemon discovery as inspection commands and never
 starts an absent service. The thread can have been created by an HTTP caller,

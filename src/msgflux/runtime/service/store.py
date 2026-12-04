@@ -50,6 +50,10 @@ def _enable_wal(connection: sqlite3.Connection) -> None:
             sleep(0.01)
 
 
+class DeletedThreadError(KeyError):
+    """A retired thread ID must never be rebound."""
+
+
 class SQLiteServiceStore:
     """Persist admissions at an explicit host path, or use ``:memory:``.
 
@@ -101,6 +105,10 @@ class SQLiteServiceStore:
                 if "model" not in columns:
                     self._connection.execute(
                         "ALTER TABLE service_threads ADD COLUMN model TEXT"
+                    )
+                if "deleted_at" not in columns:
+                    self._connection.execute(
+                        "ALTER TABLE service_threads ADD COLUMN deleted_at TEXT"
                     )
                 self._connection.execute(
                     """CREATE TABLE IF NOT EXISTS service_admissions (
@@ -219,13 +227,42 @@ class SQLiteServiceStore:
                 )
         return thread
 
+    def delete_thread(self, thread_id: str) -> None:
+        """Retire a thread ID without removing its retained execution state."""
+        validate_identifier(thread_id, "thread_id")
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT deleted_at FROM service_threads WHERE thread_id=?", (thread_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(thread_id)
+            if row["deleted_at"] is not None:
+                return
+            unfinished = self._connection.execute(
+                """SELECT 1 FROM service_admissions WHERE thread_id=?
+                AND status IN ('accepted', 'running', 'paused') LIMIT 1""",
+                (thread_id,),
+            ).fetchone()
+            if unfinished is not None:
+                raise ServiceBusyError(
+                    "Settle the active or paused run before deleting its thread"
+                )
+            self._connection.execute(
+                "UPDATE service_threads SET deleted_at=? WHERE thread_id=?",
+                (utc_now_isoformat(), thread_id),
+            )
+
     def thread(self, thread_id: str) -> ServiceThread:
         with self._lock:
             row = self._connection.execute(
-                "SELECT * FROM service_threads WHERE thread_id=?", (thread_id,)
+                "SELECT * FROM service_threads WHERE thread_id=?",
+                (thread_id,),
             ).fetchone()
         if row is None:
             raise KeyError(thread_id)
+        if row["deleted_at"] is not None:
+            raise DeletedThreadError(thread_id)
         return ServiceThread(
             row["thread_id"],
             row["agent_id"],
@@ -237,7 +274,8 @@ class SQLiteServiceStore:
     def threads(self) -> tuple[ServiceThread, ...]:
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM service_threads ORDER BY thread_id"
+                "SELECT * FROM service_threads "
+                "WHERE deleted_at IS NULL ORDER BY thread_id"
             ).fetchall()
         return tuple(
             ServiceThread(
@@ -391,7 +429,10 @@ class SQLiteServiceStore:
     def get(self, thread_id: str, request_id: str) -> AdmissionRecord | None:
         with self._lock:
             row = self._connection.execute(
-                "SELECT * FROM service_admissions WHERE thread_id=? AND request_id=?",
+                """SELECT admission.* FROM service_admissions AS admission
+                JOIN service_threads AS thread USING (thread_id)
+                WHERE admission.thread_id=? AND admission.request_id=?
+                AND thread.deleted_at IS NULL""",
                 (thread_id, request_id),
             ).fetchone()
         return self._record(row) if row is not None else None
