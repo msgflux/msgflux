@@ -4,6 +4,7 @@ from functools import partial
 from pathlib import Path
 
 from msgflux.runtime.service.http import AgentServiceHTTPError
+from msgflux.tui.builtin.models import open_effort_picker, open_model_picker
 from msgflux.tui.builtin.status import show_status
 from msgflux.tui.builtin.update import request_update
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
@@ -185,20 +186,19 @@ def _service_commands(app):
             cwd = _new_thread_directory(argument, current.cwd or app.service_cwd)
         await app.open_workspace(cwd)
 
-    async def model(argument, context):
-        if not argument:
-            active = context.thread.model or "Default model"
-            return f"{active}\nUse /model PROVIDER/MODEL to start another thread."
-        current = context.thread
-        await app.open_thread(
-            agent_id=current.agent_id, cwd=current.cwd, model=argument
-        )
+    async def model(argument, _context):
+        return await open_model_picker(app, argument)
 
     return (
         ("resume", resume, "Browse or reopen a thread"),
         ("agents", agents, "List configured agents"),
         ("new", new, "Start a new thread, optionally in another directory"),
-        ("model", model, "Show the model or start a thread with another model"),
+        ("model", model, "Choose an account and model for a new thread"),
+        (
+            "effort",
+            partial(open_effort_picker, app),
+            "Change reasoning effort for this thread",
+        ),
     )
 
 

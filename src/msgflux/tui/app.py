@@ -691,7 +691,14 @@ class App:
 
     async def open_workspace(self, cwd):
         current = self.session.thread
-        await self.open_thread(agent_id=current.agent_id, cwd=cwd, model=current.model)
+        options = (
+            {"account_name": self.session.account_name}
+            if self.session.account_name
+            else {}
+        )
+        await self.open_thread(
+            agent_id=current.agent_id, cwd=cwd, model=current.model, **options
+        )
 
     async def open_thread(self, **options):
         current = self.session
@@ -702,7 +709,7 @@ class App:
         self.session = TerminalSession(
             current.client,
             thread,
-            account_name=current.account_name,
+            account_name=options.get("account_name"),
             local=current.local,
         )
         self.ready = False
@@ -956,6 +963,8 @@ class App:
 
 async def run(options):
     if options.model is not None:
+        if options.thread is not None:
+            raise ValueError("--model selects a model for a new thread; omit --resume")
         validate_model_path(options.model)
     cwd = options.cwd.expanduser().resolve() if options.cwd else None
     preferences = load_config(options.mfx_config)
@@ -968,6 +977,8 @@ async def run(options):
             thread_id=options.thread,
             cwd=cwd if options.thread else cwd or Path.cwd(),
             model=options.model,
+            account_name=options.account_name if not options.thread else None,
+            require_configured_model=options.model is not None,
         )
         session = TerminalSession(
             client, thread, account_name=options.account_name, local=True
@@ -985,6 +996,6 @@ async def run(options):
         finally:
             source.close()
         thread_id = None if app.thread_missing else app.session.thread.thread_id
-        return thread_id, app.update_requested
+        return thread_id, app.update_requested, app.session.account_name
     finally:
         await client.aclose()

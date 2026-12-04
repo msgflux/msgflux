@@ -636,7 +636,7 @@ async def test_new_opens_thread_in_the_requested_directory(tmp_path, path_kind):
         assert f"Not a directory: {file}" in app.notice
     else:
         client.open_thread.assert_awaited_once_with(
-            agent_id="main", cwd=target, model=model
+            agent_id="main", cwd=target, model=model, account_name="work"
         )
         assert app.session.thread == opened
         assert app.session.account_name == "work"
@@ -763,16 +763,14 @@ async def test_slash_output_uses_command_label_and_masks_managed_login(
         Surface(output, "#ffc300"),
     )
 
-    for text in ("/status", "/model", "/login"):
+    for text in ("/status", "/login"):
         app.draft.text = text
         app.send_draft()
         await app.submission
 
-    status, model = app.transcript.messages
+    (status,) = app.transcript.messages
     assert status.role == "/status"
     assert "/status" in _message_rows(status.role, status.text, 70, "#ffc300")[0]
-    assert model.role == "/model"
-    assert "Use /model PROVIDER/MODEL" in model.text
 
     dialog = app.login_dialog
     assert dialog.choices == ("default", "work")

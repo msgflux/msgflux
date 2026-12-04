@@ -39,6 +39,8 @@ from termflow.tui.layout import truncate
 from msgflux.tui.activity import ToolCard
 from msgflux.tui.builtin.tool_formatters import ShellCommand
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
+from msgflux.tui.dialogs.effort_picker import EffortPicker
+from msgflux.tui.dialogs.model_picker import AccountPicker, ModelPicker
 from msgflux.tui.panels import PanelContent, PanelScrollbar
 from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
 from msgflux.tui.rendering.shell import shell_command_ansi
@@ -623,8 +625,20 @@ class Surface:
             fg=0x181818,
             bg=self.accent_color,
         )
-        if not compact:
+        if not compact and (picker.query or not isinstance(picker, EffortPicker)):
             region.text(0, 1, one_line(f"Filter: {picker.query}"))
+        if isinstance(picker, EffortPicker):
+            self.draw_effort_choices(region, picker, start)
+            self.picker_preview(region, picker, end, compact)
+            return
+        if isinstance(picker, AccountPicker):
+            self.draw_model_accounts(region, picker, start)
+            self.picker_preview(region, picker, end, compact)
+            return
+        if isinstance(picker, ModelPicker):
+            self.draw_model_choices(region, picker, start)
+            self.picker_preview(region, picker, end, compact)
+            return
         matches = picker.matches
         first = max(0, picker.index - self.page + 1)
         for index, entry in enumerate(matches[first : first + self.page], start=first):
@@ -648,9 +662,147 @@ class Surface:
             region.text(0, y, truncate(one_line(label), region.width), fg=fg, bg=bg)
         self.picker_preview(region, picker, end, compact)
 
+    def draw_effort_choices(self, region, picker, start):
+        first = max(0, picker.index - self.page + 1)
+        label_width = max(get_cwidth(level) for level, _ in picker.choices)
+        bar_column = label_width + 6
+        bar_width = min(picker.bar_width, max(0, region.width - bar_column))
+        marker_column = bar_column + picker.bar_width + 3
+        for index, (level, _) in enumerate(
+            picker.matches[first : first + self.page], start=first
+        ):
+            y = start + index - first
+            self.picker_rows[y] = index
+            if index == picker.index:
+                region.text(1, y, "\u203a", fg=self.accent_color, attrs=BOLD)
+            region.text(
+                3,
+                y,
+                truncate(one_line(level), max(0, region.width - 3)),
+                attrs=BOLD if index == picker.index else 0,
+            )
+            if bar_width:
+                filled = min(picker.ranks.get(level, 0), bar_width)
+                region.text(bar_column, y, "▰" * filled, fg=self.accent_color)
+                region.text(
+                    bar_column + filled, y, "▱" * (bar_width - filled), fg=0x909090
+                )
+            if marker_column < region.width:
+                if level == picker.current:
+                    marker, color = "● current", self.accent_color
+                elif level == picker.pending:
+                    marker, color = "○ pending", 0x909090
+                else:
+                    continue
+                region.text(
+                    marker_column,
+                    y,
+                    truncate(marker, region.width - marker_column),
+                    fg=color,
+                )
+
+    def draw_model_accounts(self, region, picker, start):
+        if not picker.matches:
+            return
+        capacity = self.page
+        stop = start + capacity
+        width = max(1, region.width - 2)
+        blocks = []
+        for label, account in picker.matches:
+            providers = picker.providers.get(account)
+            details = ()
+            if providers is not None:
+                text = " · ".join(providers) or "No chat providers configured"
+                details = wrap_ansi(one_line(text), width)
+            blocks.append(
+                (label, details, None if providers is None else len(providers))
+            )
+
+        first = picker.index
+        used = 1 + len(blocks[first][1])
+        while first > 0 and used + 1 + len(blocks[first - 1][1]) <= capacity:
+            first -= 1
+            used += 1 + len(blocks[first][1])
+
+        y = start
+        shown = 0
+        for index, (label, details, count) in enumerate(blocks[first:], start=first):
+            if y >= stop:
+                break
+            self.picker_rows[y] = index
+            self.draw_model_account_heading(
+                region, y, label, count, selected=index == picker.index
+            )
+            y += 1
+            shown += 1
+            for line in details[: stop - y]:
+                self.picker_rows[y] = index
+                region.text(1, y, line, fg=0x909090)
+                y += 1
+        self.page = max(1, shown)
+
+    def draw_model_account_heading(self, region, y, label, count, *, selected):
+        bg = self.accent_color if selected else DEFAULT
+        fg = 0x181818 if selected else DEFAULT
+        region.text(0, y, " " * region.width, bg=bg)
+        label_width = region.width
+        if count is not None:
+            noun = "provider" if count == 1 else "providers"
+            badge = f"{count} {noun}"
+            if len(badge) + 4 > region.width:
+                badge = str(count)
+            column = region.width - len(badge) - 1
+            if column >= 3:
+                region.text(
+                    column, y, badge, fg=0x55451C if selected else 0x909090, bg=bg
+                )
+                label_width = column - 1
+        region.text(
+            0,
+            y,
+            truncate(one_line(f" {label}"), label_width),
+            fg=fg,
+            bg=bg,
+            attrs=BOLD,
+        )
+
+    def draw_model_choices(self, region, picker, start):
+        rows = picker.visible_rows(self.page)
+        matches = picker.matches
+        self.page = max(1, sum(index is not None for index, _, _ in rows))
+        for y, (index, label, detail) in enumerate(rows, start=start):
+            if index is None:
+                region.text(
+                    0,
+                    y,
+                    truncate(one_line(f" {label}"), region.width),
+                    fg=self.accent_color,
+                    attrs=BOLD,
+                )
+                continue
+            self.picker_rows[y] = index
+            selected = index == picker.index
+            fg = 0x181818 if selected else DEFAULT
+            bg = self.accent_color if selected else DEFAULT
+            indent = "   " if matches[index][1] in picker.models else " "
+            text = truncate(one_line(indent + label), region.width)
+            region.text(0, y, " " * region.width, bg=bg)
+            region.text(0, y, text, fg=fg, bg=bg)
+            column = get_cwidth(text)
+            available = region.width - column
+            if detail and available >= 6:
+                name = truncate(one_line(detail), available - 3)
+                region.text(
+                    column,
+                    y,
+                    f" ({name})",
+                    fg=0x55451C if selected else 0x909090,
+                    bg=bg,
+                )
+
     def picker_preview(self, region, picker, y, compact):
         if isinstance(picker, ChoicePicker):
-            message = (
+            message = picker.hint or (
                 "Enter select · Esc close · Type to filter"
                 if picker.matches
                 else "No matches"

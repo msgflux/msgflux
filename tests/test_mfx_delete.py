@@ -49,7 +49,7 @@ async def test_delete_requires_confirmation_and_opens_a_replacement(selection):
         client.delete_thread.assert_awaited_once_with(thread.thread_id)
     if selection == "delete":
         client.open_thread.assert_awaited_once_with(
-            agent_id="main", cwd="/project", model=model
+            agent_id="main", cwd="/project", model=model, account_name="work"
         )
         assert app.session.thread == replacement
         assert app.session.account_name == "work" and app.session.local

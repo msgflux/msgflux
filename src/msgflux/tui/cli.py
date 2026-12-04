@@ -41,7 +41,7 @@ def main(argv=None):
         parser.error("mfx requires an interactive terminal")
 
     try:
-        thread_id, update_requested = asyncio.run(run(options))
+        thread_id, update_requested, account = asyncio.run(run(options))
     except KeyboardInterrupt:
         raise SystemExit(130) from None
     except Exception as error:
@@ -56,10 +56,10 @@ def main(argv=None):
             update_main(arguments, command="update")
     finally:
         if thread_id:
-            _write_resume_command(thread_id, options)
+            _write_resume_command(thread_id, options, account)
 
 
-def _write_resume_command(thread_id, options):
+def _write_resume_command(thread_id, options, account):
     command = ["mfx", "--resume", thread_id]
     for flag, path in (
         ("--config", options.config),
@@ -68,6 +68,6 @@ def _write_resume_command(thread_id, options):
     ):
         if path is not None:
             command.extend((flag, str(path.expanduser().resolve())))
-    if options.account_name:
-        command.extend(("--account-name", options.account_name))
+    if account:
+        command.extend(("--account-name", account))
     sys.stderr.write(f"Resume this session with:\n{escape_human_text(join(command))}\n")

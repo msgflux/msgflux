@@ -25,7 +25,7 @@ This opens a thread bound to the current project. The header shows the
 thread's model beside mfx and animates during a run. Use `/status` to see
 the full binding, including the thread ID and workspace. Run `mfx --agent explorer --account-name work` to select
 a configured agent and credential bundle. Use `--cwd PATH` to select another
-project and `--model PROVIDER/MODEL` to request a model for a new thread. The
+project and `--model PROVIDER/MODEL` to choose a model for a new thread. The
 agent factory must support model overrides.
 
 | Key | Action |
@@ -108,9 +108,38 @@ visible transcript. Use `/new DIRECTORY` to choose a workspace for that thread.
 Relative paths resolve from the current thread's working directory. For
 example, `/new ../msgflux-new-server` opens a thread in a sibling worktree,
 and `/new ~/projects/another project` uses a path with spaces.
-`/model PROVIDER/MODEL` opens a fresh thread for the current agent with
-another model when supported. The service continues any work in the thread
-you leave. Start a prompt with `//` to send a literal leading slash.
+Start a prompt with `//` to send a literal leading slash.
+
+### Choose A Model And Reasoning Effort
+
+Run `/model` to see credential accounts and the chat providers configured for
+each one. Choose an account, then type to filter chat models by provider, ID,
+or display name. The service lists models from models.dev for
+providers configured on that account. Choose **Enter a model ID manually…**
+to select a configured provider and type an ID that is absent from the catalog.
+If its catalog is unavailable, that provider still supports manual entry. Use
+`/login` to configure a provider first.
+
+```text
+/model opencode-go/glm-5.3
+/effort high
+```
+
+The first command opens a new thread in the same workspace with the current
+agent and account. Its model and account are restored by `/resume`. If the
+provider rejects the model ID on the first prompt, MFX shows the run error.
+The second command queues a reasoning change for the next prompt you send in
+that thread. Use `/effort` without an argument to see the current and pending
+levels and choose from the values available for the model and API. An existing
+run keeps its admitted setting. `/status` shows the effective level.
+
+```bash
+mfx --account-name work --model opencode-go/glm-5.3
+```
+
+This opens MFX with the configured OpenCode Go credentials in `work` and
+skips the picker. Both the picker and the flag require an Agent Service daemon
+that supports account-based model selection.
 
 ### Delete A Session
 

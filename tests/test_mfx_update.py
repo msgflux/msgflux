@@ -77,7 +77,7 @@ def test_update_cli_handoff_preserves_the_runtime_and_resume_command(
     monkeypatch.setattr(cli.sys, "stdin", terminal)
     monkeypatch.setattr(cli.sys, "stdout", terminal)
     monkeypatch.setattr(cli.sys, "stderr", stderr)
-    completed = AsyncMock(return_value=("thread", True))
+    completed = AsyncMock(return_value=("thread", True, "switched"))
     monkeypatch.setattr(app, "run", completed)
     runtime = str(tmp_path / "runtime")
 
@@ -94,4 +94,4 @@ def test_update_cli_handoff_preserves_the_runtime_and_resume_command(
     resume = stderr.getvalue()
     assert "mfx --resume thread" in resume
     assert runtime in resume
-    assert "--account-name work" in resume
+    assert "--account-name switched" in resume

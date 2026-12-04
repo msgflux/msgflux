@@ -4,11 +4,15 @@
 class ChoicePicker:
     directory = None
 
-    def __init__(self, title, choices, handler, *, command):
+    def __init__(
+        self, title, choices, handler, *, command, typed_choice=None, hint=None
+    ):
         self.title = title
         self.choices = tuple(choices)
         self.handler = handler
         self.command = command
+        self.typed_choice = typed_choice
+        self.hint = hint
         self.filter("")
 
     @property
@@ -21,6 +25,11 @@ class ChoicePicker:
         self.matches = tuple(
             choice for choice in self.choices if needle in choice[0].casefold()
         )
+        if (
+            self.typed_choice is not None
+            and (choice := self.typed_choice(query)) is not None
+        ):
+            self.matches += (choice,)
         self.index = 0
 
     def move(self, amount):

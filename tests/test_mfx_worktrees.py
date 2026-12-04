@@ -68,7 +68,7 @@ async def test_worktree_picker_opens_an_existing_or_new_workspace(
     else:
         client.create_worktree.assert_not_awaited()
     client.open_thread.assert_awaited_once_with(
-        agent_id="main", cwd=target, model=model
+        agent_id="main", cwd=target, model=model, account_name="work"
     )
     assert app.session.thread.cwd == target
     assert app.session.account_name == "work"

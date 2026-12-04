@@ -26,7 +26,7 @@ class TerminalSession:
     def __init__(self, client, thread, *, account_name=None, local=False):
         self.client = client
         self.thread = thread
-        self.account_name = account_name
+        self.account_name = account_name or thread.account_name
         self.local = local
 
     async def observe(self, snapshot, event, disconnected):
