@@ -448,7 +448,7 @@ def create_service_app(  # noqa: C901
         cors_config=(
             CORSConfig(
                 allow_origins=list(http_config.cors_allow_origins),
-                allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+                allow_methods=["GET", "POST", "PUT", "OPTIONS"],
                 allow_headers=[
                     "Authorization",
                     "Content-Type",
