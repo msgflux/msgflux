@@ -52,13 +52,20 @@ from msgflux.runtime.service.http.records import (
     SteerRequest,
     ThreadExtensionsResponse,
     ThreadPreviewsResponse,
+    ThreadReasoningEffortRequest,
     ThreadsResponse,
     ThreadTitleRequest,
     WorkspacePolicyRequest,
     WorktreeCreateRequest,
     WorktreesResponse,
 )
-from msgflux.runtime.service.records import ServiceWorktree, ThreadStatus
+from msgflux.runtime.service.records import (
+    AccountModelCatalog,
+    ModelAccounts,
+    ServiceWorktree,
+    ThreadReasoningEffort,
+    ThreadStatus,
+)
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 
 
@@ -336,6 +343,30 @@ class AgentServiceClient:
             "GET", "/v1/threads?recent=true&previews=true", ThreadPreviewsResponse
         )
 
+    async def thread_reasoning_effort(self, thread_id: str) -> ThreadReasoningEffort:
+        return await self._json(
+            "GET",
+            self._thread_path(thread_id) + "/reasoning-effort",
+            ThreadReasoningEffort,
+        )
+
+    async def set_thread_reasoning_effort(
+        self, thread_id: str, effort: str
+    ) -> ThreadReasoningEffort:
+        return await self._json(
+            "PUT",
+            self._thread_path(thread_id) + "/reasoning-effort",
+            ThreadReasoningEffort,
+            ThreadReasoningEffortRequest(effort),
+        )
+
+    async def model_accounts(self) -> ModelAccounts:
+        return await self._json("GET", "/v1/model-accounts", ModelAccounts)
+
+    async def account_model_catalog(self, account_name: str) -> AccountModelCatalog:
+        path = "/v1/model-accounts/" + quote(account_name, safe="") + "/models"
+        return await self._json("GET", path, AccountModelCatalog)
+
     async def open_thread(
         self,
         agent_id: str | None = None,
@@ -344,6 +375,8 @@ class AgentServiceClient:
         cwd: str | Path | None = None,
         interactive: bool | None = None,
         model: str | None = None,
+        account_name: str | None = None,
+        require_configured_model: bool = False,
     ) -> ServiceThread:
         request = OpenThreadRequest(
             agent_id=agent_id,
@@ -356,6 +389,14 @@ class AgentServiceClient:
             payload["model"] = model
         else:
             payload.pop("model", None)
+        if account_name is None:
+            payload.pop("account_name")
+        else:
+            payload["account_name"] = account_name
+        if require_configured_model:
+            payload["require_configured_model"] = True
+        else:
+            payload.pop("require_configured_model")
         return await self._json("POST", "/v1/threads", ServiceThread, payload)
 
     async def set_thread_title(

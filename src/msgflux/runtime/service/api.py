@@ -15,12 +15,15 @@ from uuid import uuid4
 import msgspec
 from opentelemetry.trace import SpanContext
 
+from msgflux.accounts.store import AccountError, Accounts
 from msgflux.exceptions import (
     AbortRequestedError,
     TaskInterruptRequestedError,
     TaskPauseRequestedError,
 )
 from msgflux.logger import logger
+from msgflux.models.profiles.catalog import discover_profiles
+from msgflux.models.registry import model_registry
 from msgflux.runtime.abort import AbortSignal
 from msgflux.runtime.agent_inbox.base import AgentInboxClosedError
 from msgflux.runtime.approvals.records import normalize_feedback
@@ -47,13 +50,21 @@ from msgflux.runtime.service.policies import (
     ready_approval_resume,
     requested_permissions,
 )
+from msgflux.runtime.service.reasoning import (
+    apply_admitted_effort,
+    reasoning_effort_status,
+)
 from msgflux.runtime.service.records import (
+    AccountModelCatalog,
     AdmissionReceipt,
     AdmissionRecord,
     AdmissionStatus,
     AgentConfiguration,
     AgentInspection,
     ApprovalReview,
+    CatalogModel,
+    CatalogProvider,
+    ModelAccounts,
     RunActivity,
     RunInspection,
     RunResult,
@@ -64,6 +75,7 @@ from msgflux.runtime.service.records import (
     ServiceRecoveryRequiredError,
     ServiceThread,
     ServiceWorktree,
+    ThreadReasoningEffort,
     ThreadStatus,
     ThreadSteerResult,
 )
@@ -240,6 +252,7 @@ class AgentService:
         store: SQLiteServiceStore,
         default_agent: str | None = None,
         default_account: str = "default",
+        accounts: Accounts | None = None,
         cache_policy: SessionCachePolicy | None = _DEFAULT_CACHE_POLICY,
         worktrees: GitWorktrees | None = None,
     ) -> None:
@@ -252,6 +265,7 @@ class AgentService:
         self._activity_settings = _ActivitySettings.from_environment()
         self.default_account = self._validate_account_name(default_account)
         self.store = store
+        self._accounts = accounts if accounts is not None else Accounts()
         self._worktrees = worktrees
         self.default_agent = default_agent
         self._owner_id = uuid4().hex
@@ -331,6 +345,70 @@ class AgentService:
     def agents(self) -> tuple[str, ...]:
         return tuple(self._factories)
 
+    async def model_accounts(self) -> ModelAccounts:
+        """List accounts and configured chat providers without loading model data."""
+        self._require_open()
+        return await asyncio.to_thread(self._model_accounts)
+
+    def _model_accounts(self) -> ModelAccounts:
+        accounts = tuple(
+            dict.fromkeys(
+                (
+                    self.default_account,
+                    *filter(is_valid_account_name, self._accounts.list()),
+                )
+            )
+        )
+        return ModelAccounts(
+            self.default_account,
+            accounts,
+            {name: self._configured_chat_providers(name) for name in accounts},
+        )
+
+    def _configured_chat_providers(self, account_name: str) -> tuple[str, ...]:
+        configured = self._accounts.info(self._validate_account_name(account_name))
+        chat = model_registry.get("chat_completion", {})
+        available = []
+        for provider in configured.keys() & chat.keys():
+            try:
+                self._accounts.get(provider, account_name)
+            except AccountError:
+                continue
+            available.append(provider)
+        return tuple(sorted(available))
+
+    async def account_model_catalog(self, account_name: str) -> AccountModelCatalog:
+        """Discover catalog models for this account's configured chat providers."""
+        self._require_open()
+        providers = await asyncio.to_thread(
+            self._configured_chat_providers, account_name
+        )
+        profiles = await asyncio.to_thread(discover_profiles, providers)
+        entries = []
+        for provider in providers:
+            profile = profiles.get(provider)
+            models = (
+                ()
+                if profile is None
+                else tuple(
+                    CatalogModel(model.id, model.name)
+                    for model in sorted(
+                        profile.models.values(), key=lambda item: item.id
+                    )
+                    if model.model_type == "chat" and "text" in model.modalities.output
+                )
+            )
+            entries.append(CatalogProvider(provider, models))
+        return AccountModelCatalog(account_name, tuple(entries))
+
+    def _validate_configured_model(self, model: str, account_name: str) -> None:
+        provider = model.partition("/")[0]
+        if provider not in self._configured_chat_providers(account_name):
+            raise ValueError(
+                f"Chat provider {provider!r} is not configured "
+                f"in account {account_name!r}."
+            )
+
     def threads(self, *, recent: bool = False) -> tuple[ServiceThread, ...]:
         """List bindings by ID or by their most recent admitted run."""
         self._require_open()
@@ -370,7 +448,7 @@ class AgentService:
             raise KeyError(selected_agent)
         return selected_agent, None
 
-    async def open_thread(
+    async def open_thread(  # noqa: C901
         self,
         agent_id: str | None = None,
         *,
@@ -378,6 +456,8 @@ class AgentService:
         cwd: str | Path | None = None,
         interactive: bool | None = None,
         model: str | None = None,
+        account_name: str | None = None,
+        require_configured_model: bool = False,
     ) -> ServiceThread:
         """Bind a conversation and optional absolute workspace root lazily.
 
@@ -385,6 +465,16 @@ class AgentService:
         existing thread preserves its stored agent when omitted. Omitting cwd
         preserves an existing binding. No factory runs or process cwd changes.
         """
+        if account_name is not None:
+            account_name = self._validate_account_name(account_name)
+        if require_configured_model:
+            if model is None:
+                raise ValueError("An explicit model is required")
+            validate_model_path(model)
+            account_name = account_name or self.default_account
+            await asyncio.to_thread(
+                self._validate_configured_model, model, account_name
+            )
         async with self._lock:
             self._require_open()
             if agent_id is not None:
@@ -394,6 +484,8 @@ class AgentService:
             interactive = msgspec.convert(interactive, type=bool | None, strict=True)
             selected_agent, existing = self._select_thread_agent(agent_id, thread_id)
             selected_model = self._thread_model(selected_agent, existing, model)
+            if account_name is None and existing is not None:
+                account_name = existing.account_name
             selected_interactive = (
                 interactive
                 if interactive is not None
@@ -428,6 +520,7 @@ class AgentService:
                     canonical_cwd,
                     selected_interactive,
                     selected_model,
+                    account_name=account_name,
                 )
             )
 
@@ -633,14 +726,18 @@ class AgentService:
                 account = worker.scope.account_name if worker is not None else None
                 state = session.workspace_policy_state
                 policy = state.current if state is not None else None
-            scope = session.scope(thread_id)
+            thread = self.store.thread(thread_id)
+            scope = session.scope(
+                thread_id,
+                account_name=account or thread.account_name or self.default_account,
+            )
             with session.context(scope):
                 model, provider, effort, capacity = thread_model_status(
                     session.agent, scope
                 )
             return ThreadStatus(
                 thread_id,
-                self.default_account,
+                thread.account_name or self.default_account,
                 account,
                 model,
                 provider,
@@ -648,6 +745,28 @@ class AgentService:
                 capacity,
                 policy,
             )
+
+    async def thread_reasoning_effort(self, thread_id: str) -> ThreadReasoningEffort:
+        """Report current effort, queued effort and supported selections."""
+        async with self._use_session(thread_id) as session:
+            return await reasoning_effort_status(self.store, thread_id, session)
+
+    async def set_thread_reasoning_effort(
+        self, thread_id: str, effort: str
+    ) -> ThreadReasoningEffort:
+        """Save a supported effort for newly admitted prompts in this thread."""
+        async with self._use_session(thread_id) as session:
+            status = await reasoning_effort_status(self.store, thread_id, session)
+            if effort not in status.options:
+                raise ValueError("This model/API does not list that reasoning effort")
+            async with self._lock:
+                self._require_open()
+                self._require_no_maintenance(thread_id)
+                self._notify_before_write()
+                self.store.set_thread_effort(thread_id, effort)
+                return msgspec.structs.replace(
+                    status, pending=None if effort == status.current else effort
+                )
 
     async def workspace_policy(self, thread_id: str) -> WorkspacePolicy:
         """Read this thread's effective policy without creating default rows."""
@@ -995,7 +1114,9 @@ class AgentService:
             request_id,
             prompt,
             session.namespace,
-            account_name=account_name or self.default_account,
+            account_name=account_name
+            or self.store.thread(thread_id).account_name
+            or self.default_account,
             check_account=account_name is not None,
         )
         if record.receipt.status == "accepted":
@@ -1178,6 +1299,7 @@ class AgentService:
     async def _execute(record: AdmissionRecord, worker: _Worker) -> AdmissionStatus:
         status: AdmissionStatus = "completed"
         with worker.session.context(worker.scope):
+            apply_admitted_effort(record, worker)
             async with aclosing(
                 worker.session.agent.stream_events(record.prompt, scope=worker.scope)
             ) as events:

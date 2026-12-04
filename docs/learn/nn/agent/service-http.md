@@ -107,7 +107,8 @@ which defaults to `"default"`. The manifest's optional `defaults.accounts_dir`
 sets the account bundle root; a relative path is resolved beside the manifest,
 and an omitted path uses `~/.msgflux/accounts/`. In the Python example above,
 `Accounts()` uses that same default root. Pass `Accounts(root=...)` when a host
-needs a different root.
+needs a different root. Pass that same instance as `AgentService(accounts=accounts)`
+to enable discovery against the custom root.
 For a custom `AgentSession` factory, also attach an `Accounts.resolver(provider)`
 to each model that should use managed credentials; `default_account` selects the
 run identity and does not create or load provider credentials by itself.
@@ -1067,6 +1068,48 @@ must shut it down after all apps using it have stopped. No collector or new
 provider is started by the HTTP adapter. The plugin follows the current
 [Litestar OpenTelemetry integration](https://docs.litestar.dev/latest/usage/metrics/opentelemetry.html).
 
+## Account Model Discovery
+
+Use `client.model_accounts()` to get the default account, selectable account
+names, and configured chat providers per account. This call reads account
+configuration. `client.account_model_catalog(account)` also returns the
+catalog models for those providers. The catalog contains public metadata and can use a
+cached copy when models.dev is unavailable. Configured providers remain
+selectable with an empty catalog. Account discovery returns no credentials.
+
+```python
+accounts = await client.model_accounts()
+catalog = await client.account_model_catalog(accounts.default)
+for provider in catalog.providers:
+    for model in provider.models:
+        print(f"{provider.id}/{model.id}")
+
+thread = await client.open_thread(
+    "coding",
+    model="opencode-go/glm-5.3",
+    account_name=accounts.default,
+    require_configured_model=True,
+)
+```
+
+The first calls discover models for the server's default account. The last call
+opens a new thread if that account has OpenCode Go configured and the agent
+supports model overrides. Model IDs outside the catalog are accepted here and
+checked by the provider on the first model request. The account binding survives
+reopening the thread. A prompt can explicitly select a different account for
+that admission.
+
+```python
+settings = await client.thread_reasoning_effort(thread.thread_id)
+if "high" in settings.options:
+    await client.set_thread_reasoning_effort(thread.thread_id, "high")
+```
+
+This queues `high` when the thread's model and API expose it. The service saves
+the requested level and admits future prompts with that value. A retry or
+recovery uses the setting recorded with its original prompt. The effort
+response reports the effective and pending levels separately.
+
 ## Endpoints And Errors
 
 All routes require `Authorization: Bearer <token>`.
@@ -1077,6 +1120,10 @@ All routes require `Authorization: Bearer <token>`.
 | GET | `/v1/service/inspection` | Runtime identity and loaded HTTP policy |
 | POST | `/v1/shutdown` | Graceful shutdown request when the host enables its shutdown hook |
 | GET | `/v1/agents` | Registered agent IDs |
+| GET | `/v1/model-accounts` | Default account and account names |
+| GET | `/v1/model-accounts/{account_name}/models` | Configured providers and their chat models |
+| GET | `/v1/threads/{thread_id}/reasoning-effort` | Current effort, pending effort and choices |
+| PUT | `/v1/threads/{thread_id}/reasoning-effort` | Queue the supplied `effort` for future prompts |
 | GET / POST | `/v1/threads` | List bindings / open a thread |
 | GET / POST | `/v1/threads/{thread_id}/worktrees` | List repository worktrees / create a managed checkout |
 | GET | `/v1/threads/{thread_id}/snapshot` | Portable thread snapshot |

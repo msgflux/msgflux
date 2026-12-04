@@ -42,6 +42,7 @@ from msgflux.runtime.service.http.records import (
     ShutdownResponse,
     SteerRequest,
     ThreadExtensionsResponse,
+    ThreadReasoningEffortRequest,
     ThreadTitleRequest,
     WorkspacePolicyRequest,
     WorktreeCreateRequest,
@@ -84,8 +85,9 @@ def _error(code: str, message: str, status_code: int) -> Response:
 
 def _thread_payload(thread):
     payload = msgspec.to_builtins(thread)
-    if thread.title is None:
-        payload.pop("title")
+    for name in ("title", "account_name"):
+        if payload[name] is None:
+            payload.pop(name)
     return payload
 
 
@@ -219,6 +221,14 @@ def create_service_app(  # noqa: C901
             }
         )
 
+    @get("/v1/model-accounts")
+    async def list_model_accounts() -> Response:
+        return _response(await service.model_accounts())
+
+    @get("/v1/model-accounts/{account_name:str}/models")
+    async def list_account_models(account_name: FromPath[str]) -> Response:
+        return _response(await service.account_model_catalog(account_name))
+
     @post("/v1/threads")
     async def open_thread(data: OpenThreadRequest) -> Response:
         thread = await service.open_thread(
@@ -227,6 +237,8 @@ def create_service_app(  # noqa: C901
             cwd=data.cwd,
             interactive=data.interactive,
             model=data.model,
+            account_name=data.account_name,
+            require_configured_model=data.require_configured_model,
         )
         return _response(thread, 201, encoder=_encode_thread)
 
@@ -261,6 +273,18 @@ def create_service_app(  # noqa: C901
     @get("/v1/threads/{thread_id:str}/status")
     async def thread_status(thread_id: PathValue) -> Response:
         return _response(await service.thread_status(thread_id))
+
+    @get("/v1/threads/{thread_id:str}/reasoning-effort")
+    async def get_thread_reasoning_effort(thread_id: PathValue) -> Response:
+        return _response(await service.thread_reasoning_effort(thread_id))
+
+    @put("/v1/threads/{thread_id:str}/reasoning-effort")
+    async def set_thread_reasoning_effort(
+        thread_id: PathValue, data: ThreadReasoningEffortRequest
+    ) -> Response:
+        return _response(
+            await service.set_thread_reasoning_effort(thread_id, data.effort)
+        )
 
     @get("/v1/threads/{thread_id:str}/workspace-policy")
     async def get_workspace_policy(thread_id: PathValue) -> Response:
@@ -477,12 +501,16 @@ def create_service_app(  # noqa: C901
         inspect_agent,
         active_runs,
         list_threads,
+        list_model_accounts,
+        list_account_models,
         open_thread,
         delete_thread,
         set_thread_title,
         list_worktrees,
         create_worktree,
         thread_status,
+        get_thread_reasoning_effort,
+        set_thread_reasoning_effort,
         get_workspace_policy,
         update_workspace_policy,
         get_snapshot,

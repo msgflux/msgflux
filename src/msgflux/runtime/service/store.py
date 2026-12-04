@@ -62,7 +62,7 @@ class SQLiteServiceStore:
     The host owns and closes the store, independently of AgentService.
     """
 
-    def __init__(self, path: str | Path = ":memory:") -> None:
+    def __init__(self, path: str | Path = ":memory:") -> None:  # noqa: C901
         self._lock = RLock()
         self._path = None if str(path) == ":memory:" else Path(path).resolve()
         prepare_sqlite_file(path)
@@ -102,6 +102,14 @@ class SQLiteServiceStore:
                         "ALTER TABLE service_threads ADD COLUMN "
                         "interactive INTEGER NOT NULL DEFAULT 1"
                     )
+                if "reasoning_effort" not in columns:
+                    self._connection.execute(
+                        "ALTER TABLE service_threads ADD COLUMN reasoning_effort TEXT"
+                    )
+                if "account_name" not in columns:
+                    self._connection.execute(
+                        "ALTER TABLE service_threads ADD COLUMN account_name TEXT"
+                    )
                 if "model" not in columns:
                     self._connection.execute(
                         "ALTER TABLE service_threads ADD COLUMN model TEXT"
@@ -132,6 +140,11 @@ class SQLiteServiceStore:
                         "PRAGMA table_info(service_admissions)"
                     )
                 }
+                if "reasoning_effort" not in admission_columns:
+                    self._connection.execute(
+                        "ALTER TABLE service_admissions "
+                        "ADD COLUMN reasoning_effort TEXT"
+                    )
                 if "account_name" not in admission_columns:
                     self._connection.execute(
                         "ALTER TABLE service_admissions ADD COLUMN account_name TEXT"
@@ -215,8 +228,8 @@ class SQLiteServiceStore:
         with self._lock, self._connection:
             self._connection.execute(
                 """INSERT OR IGNORE INTO service_threads
-                (thread_id, agent_id, cwd, interactive, model, title)
-                VALUES (?, ?, ?, ?, ?, ?)""",
+                (thread_id, agent_id, cwd, interactive, model, title, account_name)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
                     thread.thread_id,
                     thread.agent_id,
@@ -224,6 +237,7 @@ class SQLiteServiceStore:
                     int(thread.interactive),
                     thread.model,
                     title,
+                    thread.account_name,
                 ),
             )
             existing = self.thread(thread.thread_id)
@@ -283,6 +297,29 @@ class SQLiteServiceStore:
                 (utc_now_isoformat(), thread_id),
             )
 
+    def thread_effort(self, thread_id: str) -> str | None:
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT reasoning_effort, deleted_at FROM service_threads "
+                "WHERE thread_id=?",
+                (thread_id,),
+            ).fetchone()
+            if row is None:
+                raise KeyError(thread_id)
+            if row["deleted_at"] is not None:
+                raise DeletedThreadError(thread_id)
+            return row["reasoning_effort"]
+
+    def set_thread_effort(self, thread_id: str, effort: str) -> None:
+        with self._lock, self._connection:
+            updated = self._connection.execute(
+                "UPDATE service_threads SET reasoning_effort=? WHERE thread_id=? "
+                "AND deleted_at IS NULL",
+                (effort, thread_id),
+            )
+            if not updated.rowcount:
+                self.thread(thread_id)
+
     def thread(self, thread_id: str) -> ServiceThread:
         with self._lock:
             row = self._connection.execute(
@@ -304,6 +341,7 @@ class SQLiteServiceStore:
             bool(row["interactive"]),
             row["model"],
             row["title"],
+            row["account_name"],
         )
 
     def threads(self, *, recent: bool = False) -> tuple[ServiceThread, ...]:
@@ -478,7 +516,8 @@ class SQLiteServiceStore:
             row["namespace"],
             row["prompt"],
             row["owner_id"],
-            row["account_name"] if "account_name" in row.keys() else None,
+            row["account_name"],
+            row["reasoning_effort"],
         )
 
     def get(self, thread_id: str, request_id: str) -> AdmissionRecord | None:
@@ -637,8 +676,8 @@ class SQLiteServiceStore:
                 self._connection.execute(
                     """INSERT INTO service_admissions
                     (thread_id, request_id, run_id, namespace, prompt,
-                     fingerprint, status, account_name)
-                    VALUES (?, ?, ?, ?, ?, ?, 'accepted', ?)""",
+                     fingerprint, status, account_name, reasoning_effort)
+                    VALUES (?, ?, ?, ?, ?, ?, 'accepted', ?, ?)""",
                     (
                         thread_id,
                         request_id,
@@ -647,6 +686,7 @@ class SQLiteServiceStore:
                         prompt,
                         fingerprint,
                         account_name,
+                        self.thread_effort(thread_id),
                     ),
                 )
             except sqlite3.IntegrityError as error:

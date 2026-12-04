@@ -96,6 +96,35 @@ class ServiceThread(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     interactive: bool = True
     model: str | None = None
     title: str | None = None
+    account_name: str | None = None
+
+
+class ModelAccounts(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    default: str
+    accounts: tuple[str, ...]
+    providers_by_account: dict[str, tuple[str, ...]] | None = None
+
+
+class CatalogModel(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    id: str
+    name: str
+
+
+class CatalogProvider(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    id: str
+    models: tuple[CatalogModel, ...]
+
+
+class AccountModelCatalog(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    account_name: str
+    providers: tuple[CatalogProvider, ...]
+
+
+class ThreadReasoningEffort(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    current: str | None
+    pending: str | None
+    options: tuple[str, ...]
+    native_update: bool = False
 
 
 class ThreadStatus(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -208,6 +237,7 @@ class AdmissionRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     prompt: str
     owner_id: str | None = None
     account_name: str | None = None
+    reasoning_effort: str | None = None
 
 
 class SnapshotRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
