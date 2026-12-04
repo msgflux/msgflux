@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
+import msgspec
 from litestar import Litestar, Request, Response, delete, get, post, put
 from litestar.background_tasks import BackgroundTask
 from litestar.config.cors import CORSConfig
@@ -40,7 +41,7 @@ from msgflux.runtime.service.http.records import (
     ShutdownRequest,
     ShutdownResponse,
     SteerRequest,
-    ThreadsResponse,
+    ThreadReasoningEffortRequest,
     WorkspacePolicyRequest,
 )
 from msgflux.runtime.service.http.serialization import (
@@ -76,6 +77,17 @@ def _response(
 
 def _error(code: str, message: str, status_code: int) -> Response:
     return _response(ErrorResponse(code=code, message=message), status_code)
+
+
+def _thread_payload(thread):
+    payload = msgspec.to_builtins(thread)
+    if thread.account_name is None:
+        payload.pop("account_name")
+    return payload
+
+
+def _encode_thread(thread):
+    return encode_json(_thread_payload(thread))
 
 
 class _BearerAuthMiddleware:
@@ -186,7 +198,17 @@ def create_service_app(  # noqa: C901
 
     @get("/v1/threads")
     async def list_threads() -> Response:
-        return _response(ThreadsResponse(threads=service.threads()))
+        return _response(
+            {"threads": [_thread_payload(thread) for thread in service.threads()]}
+        )
+
+    @get("/v1/model-accounts")
+    async def list_model_accounts() -> Response:
+        return _response(await service.model_accounts())
+
+    @get("/v1/model-accounts/{account_name:str}/models")
+    async def list_account_models(account_name: FromPath[str]) -> Response:
+        return _response(await service.account_model_catalog(account_name))
 
     @post("/v1/threads")
     async def open_thread(data: OpenThreadRequest) -> Response:
@@ -196,8 +218,10 @@ def create_service_app(  # noqa: C901
             cwd=data.cwd,
             interactive=data.interactive,
             model=data.model,
+            account_name=data.account_name,
+            require_configured_model=data.require_configured_model,
         )
-        return _response(thread, 201)
+        return _response(thread, 201, encoder=_encode_thread)
 
     @delete("/v1/threads/{thread_id:str}")
     async def delete_thread(thread_id: PathValue) -> None:
@@ -206,6 +230,22 @@ def create_service_app(  # noqa: C901
     @post("/v1/threads/{thread_id:str}/compact")
     async def compact(thread_id: PathValue, data: CompactRequest) -> Response:
         return _response(await service.compact(thread_id, run_id=data.run_id))
+
+    @get("/v1/threads/{thread_id:str}/status")
+    async def thread_status(thread_id: PathValue) -> Response:
+        return _response(await service.thread_status(thread_id))
+
+    @get("/v1/threads/{thread_id:str}/reasoning-effort")
+    async def get_thread_reasoning_effort(thread_id: PathValue) -> Response:
+        return _response(await service.thread_reasoning_effort(thread_id))
+
+    @put("/v1/threads/{thread_id:str}/reasoning-effort")
+    async def set_thread_reasoning_effort(
+        thread_id: PathValue, data: ThreadReasoningEffortRequest
+    ) -> Response:
+        return _response(
+            await service.set_thread_reasoning_effort(thread_id, data.effort)
+        )
 
     @get("/v1/threads/{thread_id:str}/workspace-policy")
     async def get_workspace_policy(thread_id: PathValue) -> Response:
@@ -417,8 +457,13 @@ def create_service_app(  # noqa: C901
         inspect_agent,
         active_runs,
         list_threads,
+        list_model_accounts,
+        list_account_models,
         open_thread,
         delete_thread,
+        thread_status,
+        get_thread_reasoning_effort,
+        set_thread_reasoning_effort,
         get_workspace_policy,
         update_workspace_policy,
         get_snapshot,

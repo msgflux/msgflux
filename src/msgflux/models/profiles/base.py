@@ -16,6 +16,7 @@ class ModelCapabilities:
     reasoning: bool
     attachment: bool
     temperature: bool
+    reasoning_efforts: tuple[str, ...] = ()
 
 
 @dataclass
@@ -34,19 +35,21 @@ class ModelCost:
     """
 
     # Cost per 1M tokens (standard from API)
-    input_per_million: float
-    output_per_million: float
+    input_per_million: Optional[float]
+    output_per_million: Optional[float]
     cache_read_per_million: Optional[float] = None
+
+    cache_write_per_million: Optional[float] = None
 
     @property
     def input_per_token(self) -> float:
         """Cost per single input token in USD."""
-        return self.input_per_million / 1_000_000
+        return (self.input_per_million or 0) / 1_000_000
 
     @property
     def output_per_token(self) -> float:
         """Cost per single output token in USD."""
-        return self.output_per_million / 1_000_000
+        return (self.output_per_million or 0) / 1_000_000
 
     @property
     def cache_read_per_token(self) -> Optional[float]:
@@ -111,6 +114,7 @@ class ModelProfile:
     release_date: Optional[str]
     last_updated: Optional[str]
     open_weights: bool
+    model_type: str = "chat"
 
 
 @dataclass

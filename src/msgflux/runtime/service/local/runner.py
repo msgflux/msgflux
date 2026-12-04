@@ -69,7 +69,9 @@ def _make_manifest_service(
 ) -> tuple[AgentService, str, str]:
     manifest = manifest or load_service_manifest(config_path, cwd=cwd)
     coding_builder = None
-    accounts = None
+    from msgflux.accounts.store import Accounts  # noqa: PLC0415
+
+    accounts = Accounts(manifest.defaults.accounts_dir)
     agent_dir = None
     if manifest.coding_catalog.agents:
         from msgflux.coding.config import (  # noqa: PLC0415
@@ -85,9 +87,6 @@ def _make_manifest_service(
             if manifest.defaults.agent_dir is not None
             else None,
         )
-        from msgflux.accounts.store import Accounts  # noqa: PLC0415
-
-        accounts = Accounts(manifest.defaults.accounts_dir)
         coding_builder = create_coding_session_factory
     factories = {}
     for agent_id, config in manifest.agents.items():
@@ -123,6 +122,7 @@ def _make_manifest_service(
             store=store,
             default_agent=manifest.defaults.agent,
             default_account=manifest.defaults.account,
+            accounts=accounts,
         )
         for agent_id, factory in factories.items():
             service.register(
