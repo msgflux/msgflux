@@ -90,9 +90,23 @@ def _plain_rows(text, width):
     return wrap_ansi(safe(text).expandtabs(), width, break_words=True)
 
 
+@lru_cache(maxsize=512)
+def _completed_streaming_line_rows(line, width):
+    return tuple(_plain_rows(line, width))
+
+
 @lru_cache(maxsize=1)
 def _streaming_rows(text, width):
-    return (*_plain_rows(text, width), "")
+    if width <= 0:
+        return (*_plain_rows(text, width), "")
+    *complete, tail = text.split("\n")
+    rows = []
+    for line in complete:
+        wrap = _completed_streaming_line_rows if len(line) <= 4096 else _plain_rows
+        rows.extend(wrap(line, width))
+    if tail or not rows:
+        rows.extend(_plain_rows(tail, width))
+    return (*rows, "")
 
 
 @lru_cache(maxsize=300)
