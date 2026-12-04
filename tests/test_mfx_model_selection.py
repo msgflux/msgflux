@@ -138,6 +138,9 @@ def test_model_groups_render_without_changing_filtering_or_hit_targets():
     pytest.importorskip("termflow")
     from io import StringIO
 
+    from termflow.live import DEFAULT
+    from termflow.live.buffer import BOLD
+
     from msgflux.tui.app import App
     from msgflux.tui.dialogs.model_picker import ModelPicker
     from msgflux.tui.rendering.surface import Surface
@@ -168,7 +171,13 @@ def test_model_groups_render_without_changing_filtering_or_hit_targets():
 
     rows = render()
     assert rows.count("opencode-go") == rows.count("openrouter") == 1
-    assert "glm-5.3 (GLM Expert)" in rows
+    highlighted = rows.index("\u203a glm-5.3 (GLM Expert)")
+    frame = surface.previous
+    marker = frame.row_text(highlighted).index("\u203a")
+    label = frame.row_text(highlighted).index("glm-5.3")
+    assert frame.fg[highlighted * 60 + marker] == 0xFFC300
+    assert frame.attrs[highlighted * 60 + label] & BOLD
+    assert frame.bg[highlighted * 60 + label] == DEFAULT
     assert "deepseek" in rows
     assert "team/model (Model)" in rows
     assert rows.index("opencode-go") not in surface.picker_rows
@@ -178,7 +187,7 @@ def test_model_groups_render_without_changing_filtering_or_hit_targets():
     assert picker.selected[1] == "openrouter/team/model"
     compact = render(height=5)
     assert "openrouter" in compact
-    assert "team/model (Model)" in compact
+    assert "\u203a team/model (Model)" in compact
 
     for query in ("opencode-go/glm-5.3", "expert", "opencode-go"):
         picker.filter(query)
@@ -218,10 +227,15 @@ async def test_model_account_picker_shows_providers_before_loading_models():
     frame_rows = [surface.previous.row_text(y) for y in range(15)]
     rows = [row.strip() for row in frame_rows]
     accounts = [
-        next(y for y, row in enumerate(rows) if row.startswith(account + " "))
+        next(
+            y
+            for y, row in enumerate(rows)
+            if row.removeprefix("\u203a ").startswith(account + " ")
+        )
         for account in ("default", "work", "empty")
     ]
     default, work, empty = accounts
+    assert rows[work].startswith("\u203a work")
     assert rows[default + 1] == "openai"
     assert frame_rows[default].index("default") == frame_rows[default + 1].index(
         "openai"

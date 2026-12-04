@@ -645,6 +645,9 @@ class Surface:
             y = start + index - first
             self.picker_rows[y] = index
             if isinstance(picker, ChoicePicker):
+                if picker.command == "/model":
+                    self.draw_picker_option(region, y, entry[0], index == picker.index)
+                    continue
                 label = f" {entry[0]}"
             elif picker.directory is None:
                 count = len(entry.threads)
@@ -662,6 +665,14 @@ class Surface:
             region.text(0, y, truncate(one_line(label), region.width), fg=fg, bg=bg)
         self.picker_preview(region, picker, end, compact)
 
+    def draw_picker_option(self, region, y, label, selected, *, edge=None):
+        if selected:
+            region.text(1, y, "\u203a", fg=self.accent_color, attrs=BOLD)
+        width = (region.width if edge is None else edge) - 3
+        text = truncate(one_line(label), max(0, width))
+        region.text(3, y, text, attrs=BOLD if selected else 0)
+        return 3 + get_cwidth(text)
+
     def draw_effort_choices(self, region, picker, start):
         first = max(0, picker.index - self.page + 1)
         label_width = max(get_cwidth(level) for level, _ in picker.choices)
@@ -673,14 +684,7 @@ class Surface:
         ):
             y = start + index - first
             self.picker_rows[y] = index
-            if index == picker.index:
-                region.text(1, y, "\u203a", fg=self.accent_color, attrs=BOLD)
-            region.text(
-                3,
-                y,
-                truncate(one_line(level), max(0, region.width - 3)),
-                attrs=BOLD if index == picker.index else 0,
-            )
+            self.draw_picker_option(region, y, level, index == picker.index)
             if bar_width:
                 filled = min(picker.ranks.get(level, 0), bar_width)
                 region.text(bar_column, y, "▰" * filled, fg=self.accent_color)
@@ -706,7 +710,7 @@ class Surface:
             return
         capacity = self.page
         stop = start + capacity
-        width = max(1, region.width - 2)
+        width = max(1, region.width - 4)
         blocks = []
         for label, account in picker.matches:
             providers = picker.providers.get(account)
@@ -737,38 +741,25 @@ class Surface:
             shown += 1
             for line in details[: stop - y]:
                 self.picker_rows[y] = index
-                region.text(1, y, line, fg=0x909090)
+                region.text(3, y, line, fg=0x909090)
                 y += 1
         self.page = max(1, shown)
 
     def draw_model_account_heading(self, region, y, label, count, *, selected):
-        bg = self.accent_color if selected else DEFAULT
-        fg = 0x181818 if selected else DEFAULT
-        region.text(0, y, " " * region.width, bg=bg)
-        label_width = region.width
+        edge = region.width
         if count is not None:
             noun = "provider" if count == 1 else "providers"
             badge = f"{count} {noun}"
-            if len(badge) + 4 > region.width:
+            if len(badge) + 6 > region.width:
                 badge = str(count)
             column = region.width - len(badge) - 1
-            if column >= 3:
-                region.text(
-                    column, y, badge, fg=0x55451C if selected else 0x909090, bg=bg
-                )
-                label_width = column - 1
-        region.text(
-            0,
-            y,
-            truncate(one_line(f" {label}"), label_width),
-            fg=fg,
-            bg=bg,
-            attrs=BOLD,
-        )
+            if column >= 5:
+                region.text(column, y, badge, fg=0x909090)
+                edge = column - 1
+        self.draw_picker_option(region, y, label, selected, edge=edge)
 
     def draw_model_choices(self, region, picker, start):
         rows = picker.visible_rows(self.page)
-        matches = picker.matches
         self.page = max(1, sum(index is not None for index, _, _ in rows))
         for y, (index, label, detail) in enumerate(rows, start=start):
             if index is None:
@@ -781,14 +772,7 @@ class Surface:
                 )
                 continue
             self.picker_rows[y] = index
-            selected = index == picker.index
-            fg = 0x181818 if selected else DEFAULT
-            bg = self.accent_color if selected else DEFAULT
-            indent = "   " if matches[index][1] in picker.models else " "
-            text = truncate(one_line(indent + label), region.width)
-            region.text(0, y, " " * region.width, bg=bg)
-            region.text(0, y, text, fg=fg, bg=bg)
-            column = get_cwidth(text)
+            column = self.draw_picker_option(region, y, label, index == picker.index)
             available = region.width - column
             if detail and available >= 6:
                 name = truncate(one_line(detail), available - 3)
@@ -796,8 +780,7 @@ class Surface:
                     column,
                     y,
                     f" ({name})",
-                    fg=0x55451C if selected else 0x909090,
-                    bg=bg,
+                    fg=0x909090,
                 )
 
     def picker_preview(self, region, picker, y, compact):
