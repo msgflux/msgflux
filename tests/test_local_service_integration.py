@@ -18,7 +18,8 @@ pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="Local daemon uses POSIX locks"
 )
 
-from msgflux.runtime.service.http import AgentServiceClient
+from msgflux.runtime.service import ServiceBusyError
+from msgflux.runtime.service.http import AgentServiceClient, AgentServiceHTTPError
 from msgflux.runtime.service.local.discovery import (
     connect_local_service,
     stop_local_service,
@@ -507,6 +508,74 @@ async def test_explicit_stop_with_live_sse_cleans_runtime_and_settles_owned_run(
             assert restored.status == "interrupted"
         finally:
             await new.aclose()
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_threads_delete_closes_watch_and_retires_id(daemon_workspace):
+    project, _, _, runtime_dir = daemon_workspace
+    client = await connect_local_service(FACTORY, runtime_dir=runtime_dir, cwd=project)
+    try:
+        thread = await client.open_thread("main", thread_id="retired", cwd=project)
+        other = await client.open_thread("main", thread_id="retained", cwd=project)
+        await client.prompt(thread.thread_id, "block", request_id="work")
+        with pytest.raises(ServiceBusyError):
+            await client.delete_thread(thread.thread_id)
+        assert thread in await client.threads()
+
+        (runtime_dir / "release").touch()
+        completed = await _wait_completed(client, thread.thread_id, "work")
+        assert completed.status == "completed"
+        async with client.watch(thread.thread_id) as observer:
+            process = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-c",
+                "from msgflux.cli import main; main()",
+                "threads",
+                "delete",
+                thread.thread_id,
+                "--runtime-dir",
+                str(runtime_dir),
+                "--json",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                stdout, stderr = await asyncio.wait_for(process.communicate(), 10)
+                assert process.returncode == 0, stderr.decode()
+                assert json.loads(stdout) == {
+                    "thread_id": "retired",
+                    "status": "deleted",
+                }
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+            with pytest.raises(StopAsyncIteration):
+                await asyncio.wait_for(anext(observer), 3)
+
+        assert await client.threads() == (other,)
+        await client.delete_thread(thread.thread_id)
+        for operation in (
+            client.open_thread(thread_id=thread.thread_id),
+            client.receipt(thread.thread_id, "work"),
+            client.prompt(thread.thread_id, "retry", request_id="again"),
+        ):
+            with pytest.raises(AgentServiceHTTPError) as error:
+                await operation
+            assert error.value.status_code == 404
+        await _shutdown_record(runtime_dir)
+        restarted = await connect_local_service(
+            FACTORY, runtime_dir=runtime_dir, cwd=project
+        )
+        try:
+            assert await restarted.threads() == (other,)
+            with pytest.raises(AgentServiceHTTPError) as error:
+                await restarted.open_thread(thread_id=thread.thread_id)
+            assert error.value.status_code == 404
+        finally:
+            await restarted.aclose()
     finally:
         await client.aclose()
 

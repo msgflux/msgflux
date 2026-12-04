@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
-from litestar import Litestar, Request, Response, get, post, put
+from litestar import Litestar, Request, Response, delete, get, post, put
 from litestar.background_tasks import BackgroundTask
 from litestar.config.cors import CORSConfig
 from litestar.exceptions import HTTPException, ValidationException
@@ -198,6 +198,10 @@ def create_service_app(  # noqa: C901
             model=data.model,
         )
         return _response(thread, 201)
+
+    @delete("/v1/threads/{thread_id:str}")
+    async def delete_thread(thread_id: PathValue) -> None:
+        await service.delete_thread(thread_id)
 
     @post("/v1/threads/{thread_id:str}/compact")
     async def compact(thread_id: PathValue, data: CompactRequest) -> Response:
@@ -414,6 +418,7 @@ def create_service_app(  # noqa: C901
         active_runs,
         list_threads,
         open_thread,
+        delete_thread,
         get_workspace_policy,
         update_workspace_policy,
         get_snapshot,

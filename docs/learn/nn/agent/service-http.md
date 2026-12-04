@@ -134,6 +134,18 @@ different account. Older admissions without a recorded account remain unknown;
 managed authentication cannot safely resume them under today's default, so
 start a new execution with an explicit account.
 
+Use `DELETE /v1/threads/{thread_id}` to remove an idle thread from the service.
+The retired ID can no longer be opened, watched, or used to admit work. The
+service retains checkpoints, task records, policy history and workspace files.
+Requests return `204` for a successful deletion or retry of an already deleted
+thread. An active or paused run returns a conflict.
+
+```python
+await client.delete_thread(thread.thread_id)
+```
+
+This example removes the thread from service listings and closes its watches.
+
 An authenticated service owner can read and update the selected policy for an
 existing thread:
 

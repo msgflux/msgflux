@@ -68,7 +68,11 @@ from msgflux.runtime.service.session_cache import (
     _SessionCache,
     _SessionLoadCleanupError,
 )
-from msgflux.runtime.service.store import SQLiteServiceStore, validate_identifier
+from msgflux.runtime.service.store import (
+    DeletedThreadError,
+    SQLiteServiceStore,
+    validate_identifier,
+)
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 from msgflux.runtime.workspace.policy import WorkspacePolicy, WorkspacePolicyState
 from msgflux.telemetry.service import (
@@ -332,6 +336,8 @@ class AgentService:
         if thread_id is not None:
             try:
                 existing = self.store.thread(thread_id)
+            except DeletedThreadError:
+                raise
             except KeyError:
                 pass
         if existing is not None:
@@ -412,6 +418,22 @@ class AgentService:
                     selected_model,
                 )
             )
+
+    async def delete_thread(self, thread_id: str) -> None:
+        """Remove an idle thread from the service without reusing its ID."""
+        async with self._lock:
+            self._require_open()
+            self._require_no_maintenance(thread_id)
+            if any(
+                worker.receipt.thread_id == thread_id
+                for worker in self._producer_tasks.values()
+            ):
+                raise ServiceBusyError("The thread still has an active run")
+            self._notify_before_write()
+            self.store.delete_thread(thread_id)
+            watchers = tuple(w for w in self._watchers if w.thread_id == thread_id)
+        for watcher in watchers:
+            await watcher.aclose()
 
     def _thread_model(self, agent_id, existing, model):
         if model is not None:
@@ -1222,6 +1244,7 @@ class AgentService:
                     )
                     await watcher.__aenter__()
                 self._require_open()
+                self.store.thread(thread_id)
                 self._watchers.add(watcher)
                 return watcher
         except BaseException:
