@@ -56,6 +56,14 @@ class OpenThreadRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     cwd: str | None = None
     interactive: bool | None = None
     model: str | None = None
+    account_name: Identifier | None = None
+    require_configured_model: bool = False
+
+
+class ThreadReasoningEffortRequest(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True
+):
+    effort: str
 
 
 class PromptRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

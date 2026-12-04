@@ -7,6 +7,7 @@ import json
 import os
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Dict, Optional
 
 import httpx2
@@ -50,64 +51,76 @@ class ProfileLoader:
     API_URL = "https://models.dev/api.json"
     CACHE_FILE = get_cache_dir() / "model_profiles.json"
     CACHE_TTL = envs.profile_cache_ttl
+    CACHE_SCHEMA = 1
 
-    @staticmethod
-    def is_cache_valid() -> bool:
+    @classmethod
+    def is_cache_valid(cls) -> bool:
         """Check if cache exists and is not expired.
 
         Returns:
             True if cache is valid, False otherwise
         """
-        if not ProfileLoader.CACHE_FILE.exists():
+        if not cls.CACHE_FILE.exists():
             return False
 
         try:
-            with open(ProfileLoader.CACHE_FILE) as f:
+            with open(cls.CACHE_FILE) as f:
                 data = json.load(f)
                 cached_at = data.get("_cached_at", 0)
                 age = time.time() - cached_at
-                return age < ProfileLoader.CACHE_TTL
+                return data.get("_schema") == cls.CACHE_SCHEMA and age < cls.CACHE_TTL
         except Exception:
             return False
 
-    @staticmethod
-    def load_from_cache() -> Optional[Dict[str, ProviderProfile]]:
+    @classmethod
+    def load_from_cache(
+        cls, *, allow_stale: bool = False
+    ) -> Optional[Dict[str, ProviderProfile]]:
         """Load profiles from cache if valid.
 
         Returns:
             Dictionary of provider profiles if cache is valid, None otherwise
         """
-        if not ProfileLoader.is_cache_valid():
+        if not allow_stale and not cls.is_cache_valid():
             return None
 
         try:
-            with open(ProfileLoader.CACHE_FILE) as f:
+            with open(cls.CACHE_FILE) as f:
                 data = json.load(f)
                 # Remove metadata
                 data.pop("_cached_at", None)
                 # Convert dict to ProviderProfile objects
-                return ProfileLoader._deserialize(data)
+                return cls._deserialize(data)
         except Exception:
             return None
 
-    @staticmethod
-    def save_to_cache(profiles: Dict[str, ProviderProfile]):
+    @classmethod
+    def save_to_cache(cls, profiles: Dict[str, ProviderProfile]):
         """Save profiles to cache with timestamp.
 
         Args:
             profiles: Dictionary of provider profiles to cache
         """
-        ProfileLoader.CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        cls.CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
 
         # Serialize profiles + add timestamp
-        data = ProfileLoader._serialize(profiles)
+        data = cls._serialize(profiles)
         data["_cached_at"] = time.time()
+        data["_schema"] = cls.CACHE_SCHEMA
 
-        with open(ProfileLoader.CACHE_FILE, "w") as f:
-            json.dump(data, f, indent=2)
+        with NamedTemporaryFile("w", dir=cls.CACHE_FILE.parent, delete=False) as file:
+            temporary = Path(file.name)
+            try:
+                json.dump(data, file, indent=2)
+                file.close()
+                temporary.replace(cls.CACHE_FILE)
+            finally:
+                temporary.unlink(missing_ok=True)
 
-    @staticmethod
-    def fetch_profiles_sync() -> Dict[str, ProviderProfile]:
+    @classmethod
+    def fetch_profiles_sync(
+        cls, *, timeout: float = 10.0
+    ) -> Dict[str, ProviderProfile]:
         """Fetch profiles from models.dev API (sync).
 
         Returns:
@@ -116,12 +129,21 @@ class ProfileLoader:
         Raises:
             Exception: If fetch fails
         """
-        response = httpx2.get(ProfileLoader.API_URL, timeout=10.0)
+        response = httpx2.get(cls.API_URL, timeout=timeout)
         response.raise_for_status()
         raw_data = response.json()
 
         # Convert to ProviderProfile objects
-        return ProfileLoader._deserialize(raw_data)
+        return cls._deserialize(raw_data)
+
+    @staticmethod
+    def _reasoning_efforts(model: dict) -> tuple[str, ...]:
+        for option in model.get("reasoning_options") or ():
+            if option.get("type") == "effort":
+                return tuple(
+                    value for value in option["values"] if isinstance(value, str)
+                )
+        return ()
 
     @staticmethod
     def _deserialize(raw_data: dict) -> Dict[str, ProviderProfile]:
@@ -149,6 +171,7 @@ class ProfileLoader:
                     reasoning=model_data.get("reasoning", False),
                     attachment=model_data.get("attachment", False),
                     temperature=model_data.get("temperature", False),
+                    reasoning_efforts=ProfileLoader._reasoning_efforts(model_data),
                 )
 
                 # Parse modalities
@@ -161,9 +184,10 @@ class ProfileLoader:
                 # Parse cost
                 cost_data = model_data.get("cost", {})
                 cost = ModelCost(
-                    input_per_million=cost_data.get("input", 0.0),
-                    output_per_million=cost_data.get("output", 0.0),
+                    input_per_million=cost_data.get("input"),
+                    output_per_million=cost_data.get("output"),
                     cache_read_per_million=cost_data.get("cache_read"),
+                    cache_write_per_million=cost_data.get("cache_write"),
                 )
 
                 # Parse limits
@@ -186,6 +210,7 @@ class ProfileLoader:
                     release_date=model_data.get("release_date"),
                     last_updated=model_data.get("last_updated"),
                     open_weights=model_data.get("open_weights", False),
+                    model_type=model_data.get("type") or "chat",
                 )
 
                 models[model_id] = model_profile
@@ -225,6 +250,13 @@ class ProfileLoader:
                     "tool_call": model.capabilities.tool_call,
                     "structured_output": model.capabilities.structured_output,
                     "reasoning": model.capabilities.reasoning,
+                    "reasoning_options": [
+                        {
+                            "type": "effort",
+                            "values": model.capabilities.reasoning_efforts,
+                        }
+                    ],
+                    "type": model.model_type,
                     "attachment": model.capabilities.attachment,
                     "temperature": model.capabilities.temperature,
                     "modalities": {
@@ -235,6 +267,7 @@ class ProfileLoader:
                         "input": model.cost.input_per_million,
                         "output": model.cost.output_per_million,
                         "cache_read": model.cost.cache_read_per_million,
+                        "cache_write": model.cost.cache_write_per_million,
                     },
                     "limit": {
                         "context": model.limits.context,

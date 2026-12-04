@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 import msgspec
 
+from msgflux.runtime.workspace.policy import WorkspacePolicy
 from msgflux.tasks.records import TaskSummary
 
 AdmissionStatus = Literal[
@@ -94,6 +95,48 @@ class ServiceThread(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     cwd: str | None = None
     interactive: bool = True
     model: str | None = None
+    account_name: str | None = None
+
+
+class ModelAccounts(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    default: str
+    accounts: tuple[str, ...]
+    providers_by_account: dict[str, tuple[str, ...]] | None = None
+
+
+class CatalogModel(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    id: str
+    name: str
+
+
+class CatalogProvider(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    id: str
+    models: tuple[CatalogModel, ...]
+
+
+class AccountModelCatalog(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    account_name: str
+    providers: tuple[CatalogProvider, ...]
+
+
+class ThreadReasoningEffort(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    current: str | None
+    pending: str | None
+    options: tuple[str, ...]
+    native_update: bool = False
+
+
+class ThreadStatus(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Current model, account and effective workspace policy for one thread."""
+
+    thread_id: str
+    default_account: str
+    active_account: str | None = None
+    model_id: str | None = None
+    provider: str | None = None
+    reasoning_effort: str | None = None
+    context_capacity: int | None = None
+    policy: WorkspacePolicy | None = None
 
 
 class AdmissionReceipt(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -184,6 +227,7 @@ class AdmissionRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     prompt: str
     owner_id: str | None = None
     account_name: str | None = None
+    reasoning_effort: str | None = None
 
 
 class SnapshotRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

@@ -8,6 +8,7 @@ from typing import Dict, Optional
 
 from msgflux.logger import logger
 from msgflux.models.profiles.base import ModelProfile, ProviderProfile
+from msgflux.models.profiles.catalog import CATALOG_PROVIDERS
 from msgflux.models.profiles.loader import ProfileLoader
 
 
@@ -81,7 +82,9 @@ class ProfileRegistry:
                 return None
 
             # Direct lookup with provider
-            provider = self._profiles.get(provider_id)
+            provider = self._profiles.get(
+                CATALOG_PROVIDERS.get(provider_id) or provider_id
+            )
             if provider:
                 return provider.models.get(model_id)
             return None
@@ -115,7 +118,7 @@ class ProfileRegistry:
         if self._profiles is None:
             return None
 
-        return self._profiles.get(provider_id)
+        return self._profiles.get(CATALOG_PROVIDERS.get(provider_id) or provider_id)
 
     def ensure_loaded(self, *, background: bool = True):
         """Ensure profiles are loaded.
