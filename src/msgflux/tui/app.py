@@ -14,6 +14,7 @@ from prompt_toolkit.input import create_input
 from msgflux.accounts import Accounts
 from msgflux.accounts.providers import api_key_providers, oauth_providers
 from msgflux.coding.config import validate_model_path
+from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.runtime.service.local import connect_local_service
 from msgflux.runtime.service.local.manifest import (
     default_service_config_path,
@@ -72,6 +73,7 @@ class App:
         self.picker = None
         self.preview_task = None
         self.ready = False
+        self.thread_missing = False
         self.notice = "Connecting…"
         self.flash_notice = ""
         self.flash_until = inf
@@ -185,6 +187,12 @@ class App:
         self.ready = False
         self.notice = "Disconnected · reconnecting…"
         self.dirty = True
+
+    def thread_unavailable(self):
+        self.ready = False
+        self.thread_missing = True
+        self.transcript.clear()
+        self.notify("Session unavailable · use /new or /resume")
 
     def show_threads(self, threads, previews=None):
         self.picker = ThreadPicker(threads, self.session.thread.thread_id, previews)
@@ -698,6 +706,7 @@ class App:
             local=current.local,
         )
         self.ready = False
+        self.thread_missing = False
         self.pending = None
         self.pending_steers.clear()
         self.interrupting_run = None
@@ -822,7 +831,13 @@ class App:
                     (watch, changed), return_when=asyncio.FIRST_COMPLETED
                 )
                 if watch in done and not self.session_changed.is_set():
-                    watch.result()
+                    try:
+                        watch.result()
+                    except AgentServiceHTTPError as error:
+                        if error.status_code != 404:
+                            raise
+                        self.thread_unavailable()
+                        await changed
             finally:
                 for task in (watch, changed):
                     task.cancel()
@@ -969,6 +984,7 @@ async def run(options):
             await app.run(source)
         finally:
             source.close()
-        return app.session.thread.thread_id, app.update_requested
+        thread_id = None if app.thread_missing else app.session.thread.thread_id
+        return thread_id, app.update_requested
     finally:
         await client.aclose()

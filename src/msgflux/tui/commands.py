@@ -6,6 +6,7 @@ from pathlib import Path
 from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.tui.builtin.status import show_status
 from msgflux.tui.builtin.update import request_update
+from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.terminal.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
 
@@ -54,6 +55,7 @@ def register_commands(registry, app):
         ("login", login, "Authenticate a provider in a local account"),
         ("update", partial(request_update, app), "Check for and apply updates"),
         ("title", partial(_set_title, app), "Show or change the terminal title"),
+        ("delete", partial(_delete_thread, app), "Delete the current session"),
         ("exit", quit_command, "Detach from the service (quit)"),
         ("quit", quit_command, "Alias for /exit"),
     ):
@@ -77,6 +79,28 @@ async def _set_title(app, argument, context):
             "Thread title unavailable. Restart the Agent Service with this MFX version."
         )
     return session.thread.title or "Thread title cleared."
+
+
+def _delete_thread(app, argument, context):
+    if argument:
+        return "Usage: /delete"
+    thread = context.thread
+
+    async def select(confirmed):
+        if not confirmed:
+            return None
+        await app.session.client.delete_thread(thread.thread_id)
+        app.thread_unavailable()
+        await app.open_workspace(thread.cwd)
+        return "Session deleted. A new session is open."
+
+    app.picker = ChoicePicker(
+        f"Delete session · {thread.title or thread.thread_id}",
+        (("Cancel", False), ("Delete session", True)),
+        select,
+        command="/delete",
+    )
+    return None
 
 
 async def _copy_answer(app):

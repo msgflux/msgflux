@@ -112,6 +112,17 @@ and `/new ~/projects/another project` uses a path with spaces.
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
 
+### Delete A Session
+
+```text
+/delete
+```
+
+Confirm **Delete session** to remove the current thread from `/resume` and
+open a fresh session in the same workspace. The service refuses deletion while
+a run is active or paused. Deletion retires the thread ID and retains its
+stored execution data and workspace files.
+
 ### Terminal Title
 
 ```text
