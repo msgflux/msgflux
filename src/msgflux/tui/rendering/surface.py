@@ -148,6 +148,7 @@ class Surface:
     def __init__(self, output, accent):
         self.output = output
         self.writer = TerminalOutput(output)
+        self._terminal_title = None
         self.accent = accent
         self.accent_color = int(accent[1:], 16)
         self.panel = 0x212121
@@ -255,12 +256,24 @@ class Surface:
             finally:
                 # Finish any partial frame before changing terminal modes again.
                 self._write(_LEAVE)
+                self.set_title(None)
                 with suppress(TimeoutError):
                     async with asyncio.timeout(1):
                         await self.drain()
 
     async def drain(self):
         await self.writer.drain()
+
+    def set_title(self, title):
+        if title == self._terminal_title:
+            return
+        if title is None:
+            self._write("\x1b[23;0t")
+        else:
+            if self._terminal_title is None:
+                self._write("\x1b[22;0t")
+            self._write(f"\x1b]0;{one_line(title)}\x1b\\")
+        self._terminal_title = title
 
     def dimensions(self):
         with suppress(OSError, ValueError):
@@ -290,6 +303,7 @@ class Surface:
         modal = picker is not None or login is not None
         self.prepare_frame(size, modal=modal)
         width, height = size
+        self.set_title(thread.title)
         if width < 4 or height < 3:
             self.previous = self.cursor = None
             return
@@ -597,7 +611,9 @@ class Surface:
                 label = f" ▸ {entry.label} · {count} {noun}"
             else:
                 preview = picker.previews.get(entry.thread_id)
-                label = " " + (preview or f"{entry.agent_id} · {entry.thread_id}")
+                label = " " + (
+                    entry.title or preview or f"{entry.agent_id} · {entry.thread_id}"
+                )
             selected = index == picker.index
             fg = 0x181818 if selected else DEFAULT
             bg = self.accent_color if selected else DEFAULT

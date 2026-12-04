@@ -445,6 +445,15 @@ class AgentService:
         for watcher in watchers:
             await watcher.aclose()
 
+    async def set_thread_title(
+        self, thread_id: str, title: str | None
+    ) -> ServiceThread:
+        """Set or clear the title without loading the thread's Agent."""
+        async with self._lock:
+            self._require_open()
+            self._notify_before_write()
+            return self.store.set_thread_title(thread_id, title)
+
     def _worktree_scope(self, thread_id: str) -> tuple[GitWorktrees, Path]:
         self._require_open()
         if self._worktrees is None:

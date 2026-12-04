@@ -53,6 +53,7 @@ from msgflux.runtime.service.http.records import (
     ThreadExtensionsResponse,
     ThreadPreviewsResponse,
     ThreadsResponse,
+    ThreadTitleRequest,
     WorkspacePolicyRequest,
     WorktreeCreateRequest,
     WorktreesResponse,
@@ -350,6 +351,17 @@ class AgentServiceClient:
         else:
             payload.pop("model", None)
         return await self._json("POST", "/v1/threads", ServiceThread, payload)
+
+    async def set_thread_title(
+        self, thread_id: str, title: str | None
+    ) -> ServiceThread:
+        """Set or clear the display title of an existing thread."""
+        return await self._json(
+            "PUT",
+            self._thread_path(thread_id) + "/title",
+            ServiceThread,
+            ThreadTitleRequest(title),
+        )
 
     async def thread_extensions(self, thread_id: str) -> tuple[str, ...]:
         """List the Agent extension names enabled for new runs on a thread."""

@@ -57,12 +57,30 @@ def register_commands(registry, app):
         *_service_commands(app),
         ("login", login, "Authenticate a provider in a local account"),
         ("update", partial(request_update, app), "Check for and apply updates"),
+        ("title", partial(_set_title, app), "Show or change the terminal title"),
         ("exit", quit_command, "Detach from the service (quit)"),
         ("quit", quit_command, "Alias for /exit"),
     ):
         registry.register_command(name, handler, description=description)
     resume = registry.commands["resume"].handler
     registry.register_shortcut("ctrl-r", lambda context: resume("", context))
+
+
+async def _set_title(app, argument, context):
+    thread = context.thread
+    if not argument:
+        return thread.title or "No title set. Use /title TEXT to set one."
+    title = None if argument == "--clear" else argument
+    session = app.session
+    try:
+        session.thread = await session.client.set_thread_title(thread.thread_id, title)
+    except AgentServiceHTTPError as error:
+        if error.status_code != 404:
+            raise
+        return (
+            "Thread title unavailable. Restart the Agent Service with this MFX version."
+        )
+    return session.thread.title or "Thread title cleared."
 
 
 async def _copy_answer(app):

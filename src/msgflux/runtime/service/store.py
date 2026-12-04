@@ -110,6 +110,10 @@ class SQLiteServiceStore:
                     self._connection.execute(
                         "ALTER TABLE service_threads ADD COLUMN deleted_at TEXT"
                     )
+                if "title" not in columns:
+                    self._connection.execute(
+                        "ALTER TABLE service_threads ADD COLUMN title TEXT"
+                    )
                 self._connection.execute(
                     """CREATE TABLE IF NOT EXISTS service_admissions (
                     thread_id TEXT NOT NULL REFERENCES service_threads(thread_id),
@@ -203,6 +207,7 @@ class SQLiteServiceStore:
             raise ValueError("interactive must be a boolean")
         if thread.model is not None:
             validate_model_path(thread.model)
+        title = self._validate_thread_title(thread.title)
         if thread.cwd is not None:
             validate_identifier(thread.cwd, "cwd")
             if not Path(thread.cwd).is_absolute():
@@ -210,22 +215,47 @@ class SQLiteServiceStore:
         with self._lock, self._connection:
             self._connection.execute(
                 """INSERT OR IGNORE INTO service_threads
-                (thread_id, agent_id, cwd, interactive, model)
-                VALUES (?, ?, ?, ?, ?)""",
+                (thread_id, agent_id, cwd, interactive, model, title)
+                VALUES (?, ?, ?, ?, ?, ?)""",
                 (
                     thread.thread_id,
                     thread.agent_id,
                     thread.cwd,
                     int(thread.interactive),
                     thread.model,
+                    title,
                 ),
             )
             existing = self.thread(thread.thread_id)
-            if existing != thread:
+            if msgspec.structs.replace(thread, title=existing.title) != existing:
                 raise ServiceConflictError(
                     "The thread binding conflicts with stored state"
                 )
-        return thread
+        return existing
+
+    @staticmethod
+    def _validate_thread_title(title: str | None) -> str | None:
+        if title is None:
+            return None
+        if not isinstance(title, str) or not title.isprintable():
+            raise ValueError("Thread title must be printable text")
+        if not 1 <= len(title.strip()) <= 120:
+            raise ValueError("Thread title must contain 1 to 120 characters")
+        return title.strip()
+
+    def set_thread_title(self, thread_id: str, title: str | None) -> ServiceThread:
+        """Change display metadata independently of the thread binding."""
+        validate_identifier(thread_id, "thread_id")
+        title = self._validate_thread_title(title)
+        with self._lock, self._connection:
+            changed = self._connection.execute(
+                "UPDATE service_threads SET title=? "
+                "WHERE thread_id=? AND deleted_at IS NULL",
+                (title, thread_id),
+            )
+            if not changed.rowcount:
+                raise KeyError(thread_id)
+            return self.thread(thread_id)
 
     def delete_thread(self, thread_id: str) -> None:
         """Retire a thread ID without removing its retained execution state."""
@@ -273,6 +303,7 @@ class SQLiteServiceStore:
             row["cwd"],
             bool(row["interactive"]),
             row["model"],
+            row["title"],
         )
 
     def threads(self, *, recent: bool = False) -> tuple[ServiceThread, ...]:

@@ -146,6 +146,19 @@ await client.delete_thread(thread.thread_id)
 
 This example removes the thread from service listings and closes its watches.
 
+Use `PUT /v1/threads/{thread_id}/title` to name an existing thread. The
+body takes a `title` string or `null` to clear it. The title is stored with the
+thread binding and is available when opening or listing threads, including
+threads that have yet to run.
+
+```python
+named = await client.set_thread_title(thread.thread_id, "Review streaming")
+print(named.title)
+```
+
+This example saves a title and prints the value returned by the service. Titles
+are single-line printable text, up to 120 characters after trimming spaces.
+
 An authenticated service owner can read and update the selected policy for an
 existing thread:
 

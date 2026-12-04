@@ -108,6 +108,18 @@ and `/new ~/projects/another project` uses a path with spaces.
 another model when supported. The service continues any work in the thread
 you leave. Start a prompt with `//` to send a literal leading slash.
 
+### Terminal Title
+
+```text
+/title Review streaming
+/title --clear
+```
+
+The first command names the current thread and updates the terminal tab or
+window title. The second removes the saved title. Run `/title` alone to see
+the current title. MFX reapplies the saved title when reopening the thread and
+uses it in the `/resume` picker. You can set a title before sending a prompt.
+
 ### Update MFX
 
 ```text

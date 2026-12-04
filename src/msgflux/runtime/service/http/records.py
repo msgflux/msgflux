@@ -45,6 +45,7 @@ __all__ = [
     "SteerRequest",
     "ThreadSteerResult",
     "ThreadExtensionsResponse",
+    "ThreadTitleRequest",
     "ThreadsResponse",
     "WorkspacePolicyRequest",
     "WorktreeCreateRequest",
@@ -60,6 +61,10 @@ class OpenThreadRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     cwd: str | None = None
     interactive: bool | None = None
     model: str | None = None
+
+
+class ThreadTitleRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    title: str | None
 
 
 class WorktreeCreateRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

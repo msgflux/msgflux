@@ -69,9 +69,10 @@ class ThreadPicker:
 
         def matches(thread):
             preview = self.previews.get(thread.thread_id) or ""
-            return (
-                needle in f"{thread.agent_id} {thread.thread_id} {preview}".casefold()
+            text = (
+                f"{thread.agent_id} {thread.thread_id} {thread.title or ''} {preview}"
             )
+            return needle in text.casefold()
 
         if self.directory is None:
             self.matches = tuple(

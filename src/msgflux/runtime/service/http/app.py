@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
+import msgspec
 from litestar import Litestar, Request, Response, delete, get, post, put
 from litestar.background_tasks import BackgroundTask
 from litestar.config.cors import CORSConfig
@@ -41,8 +42,7 @@ from msgflux.runtime.service.http.records import (
     ShutdownResponse,
     SteerRequest,
     ThreadExtensionsResponse,
-    ThreadPreviewsResponse,
-    ThreadsResponse,
+    ThreadTitleRequest,
     WorkspacePolicyRequest,
     WorktreeCreateRequest,
     WorktreesResponse,
@@ -80,6 +80,17 @@ def _response(
 
 def _error(code: str, message: str, status_code: int) -> Response:
     return _response(ErrorResponse(code=code, message=message), status_code)
+
+
+def _thread_payload(thread):
+    payload = msgspec.to_builtins(thread)
+    if thread.title is None:
+        payload.pop("title")
+    return payload
+
+
+def _encode_thread(thread):
+    return encode_json(_thread_payload(thread))
 
 
 class _BearerAuthMiddleware:
@@ -194,8 +205,19 @@ def create_service_app(  # noqa: C901
     ) -> Response:
         if previews:
             threads, prompts = service.thread_previews()
-            return _response(ThreadPreviewsResponse(threads, prompts))
-        return _response(ThreadsResponse(threads=service.threads(recent=recent)))
+            return _response(
+                {
+                    "threads": [_thread_payload(thread) for thread in threads],
+                    "previews": prompts,
+                }
+            )
+        return _response(
+            {
+                "threads": [
+                    _thread_payload(thread) for thread in service.threads(recent=recent)
+                ]
+            }
+        )
 
     @post("/v1/threads")
     async def open_thread(data: OpenThreadRequest) -> Response:
@@ -206,7 +228,14 @@ def create_service_app(  # noqa: C901
             interactive=data.interactive,
             model=data.model,
         )
-        return _response(thread, 201)
+        return _response(thread, 201, encoder=_encode_thread)
+
+    @put("/v1/threads/{thread_id:str}/title")
+    async def set_thread_title(
+        thread_id: PathValue, data: ThreadTitleRequest
+    ) -> Response:
+        thread = await service.set_thread_title(thread_id, data.title)
+        return _response(thread, encoder=_encode_thread)
 
     @delete("/v1/threads/{thread_id:str}")
     async def delete_thread(thread_id: PathValue) -> None:
@@ -446,6 +475,7 @@ def create_service_app(  # noqa: C901
         list_threads,
         open_thread,
         delete_thread,
+        set_thread_title,
         list_worktrees,
         create_worktree,
         get_workspace_policy,

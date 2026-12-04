@@ -94,6 +94,7 @@ class ServiceThread(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     cwd: str | None = None
     interactive: bool = True
     model: str | None = None
+    title: str | None = None
 
 
 class ServiceWorktree(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

@@ -689,6 +689,7 @@ class App:
         current = self.session
         thread = await current.client.open_thread(**options)
         if thread.thread_id == current.thread.thread_id:
+            current.thread = thread
             return
         self.session = TerminalSession(
             current.client, thread, account_name=current.account_name
