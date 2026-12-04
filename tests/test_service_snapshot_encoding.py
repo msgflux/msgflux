@@ -67,13 +67,21 @@ def test_snapshot_retains_assistant_commentary_phase(marker):
     assert encoded == encode_json(snapshot_record(snapshot))
     wire = msgspec.json.decode(encoded, type=SnapshotRecord)
     assert wire.messages is not None
+    _, commentary, answer = history.to_items()
     assert wire.messages[1] == {
         "role": "assistant",
         "content": "Checking the workspace.",
         "phase": "commentary",
+        "message_id": commentary["item_id"],
     }
-    assert wire.messages[2] == {"role": "assistant", "content": "Done."}
-    assert all("phase" not in message for message in history.to_chatml())
+    assert wire.messages[2] == {
+        "role": "assistant",
+        "content": "Done.",
+        "message_id": answer["item_id"],
+    }
+    assert all(
+        {"phase", "message_id"}.isdisjoint(message) for message in history.to_chatml()
+    )
     assert all(
         "phase" not in message for message in msgspec.json.decode(encode_json(history))
     )

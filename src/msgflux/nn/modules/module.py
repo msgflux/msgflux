@@ -1374,6 +1374,16 @@ class Module:
         """Return whether at least one handler is registered for ``event``."""
         return bool(self._lifecycle_hooks.get(event))
 
+    def _has_terminal_output_hooks(self) -> bool:
+        return self.has_lifecycle_hooks("before_run_end") or self.has_lifecycle_hooks(
+            "after_run_end"
+        )
+
+    def _has_output_settlement_hooks(self) -> bool:
+        return self._has_terminal_output_hooks() or self.has_lifecycle_hooks(
+            "transform_output"
+        )
+
     def register_forward_hook(
         self,
         hook: Union[
@@ -2012,7 +2022,7 @@ class Module:
         emit_content: bool = True,
         output_transformer: Any = None,
     ) -> None:
-        event_stream = response.consume_events()
+        event_stream = response.consume_events(_execution=True)
         primary_error = None
         try:
             async for event in event_stream:
@@ -2040,6 +2050,9 @@ class Module:
                     emit_event(EventType.MESSAGE_DELTA, {"delta": delta})
         elif event.type in {"tool.start", "tool.update", "tool.end", "tools.updated"}:
             emit_event(event.type, event.data)
+        elif event.type == "output.classified":
+            if event.data["phase"] == "commentary":
+                emit_event(EventType.MESSAGE_END, event.data)
         elif event.type in {
             "reasoning.delta",
             "commentary.delta",
@@ -2089,9 +2102,7 @@ class Module:
 
     async def _afinalize_event_result(self, result: Any) -> Any:
         stream_response = self._stream_response_from_result(result)
-        terminal_transform = self.has_lifecycle_hooks(
-            "before_run_end"
-        ) or self.has_lifecycle_hooks("after_run_end")
+        terminal_transform = self._has_terminal_output_hooks()
         output_transformer = (
             self._incremental_output_transformer(self)
             if stream_response is not None and not terminal_transform
@@ -2104,10 +2115,8 @@ class Module:
                 and output_transformer is None
             )
         )
-        emit_event(
-            EventType.MESSAGE_START,
-            {"buffered": buffered},
-        )
+        if stream_response is None or stream_response._live_message_id is None:
+            emit_event(EventType.MESSAGE_START, {"buffered": buffered})
         if stream_response is not None:
             await self._aconsume_event_response(
                 stream_response,
@@ -2129,7 +2138,12 @@ class Module:
                 output = presented
         else:
             output = result
-        emit_event(EventType.MESSAGE_END, {"content": output})
+        emit_event(
+            EventType.MESSAGE_END,
+            stream_response._message_end_payload(output, include_continuations=True)
+            if stream_response is not None
+            else {"content": output},
+        )
         emit_event(EventType.TURN_END)
         outcome = (
             stream_response._final_status

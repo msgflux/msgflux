@@ -18,7 +18,7 @@ def _encode_custom(value: Any) -> Any:
 
 def _encode_snapshot_value(value: Any) -> Any:
     if isinstance(value, ChatMessages):
-        return value.to_chatml(include_commentary=True)
+        return value.to_chatml(include_commentary=True, include_message_ids=True)
     return _encode_custom(value)
 
 

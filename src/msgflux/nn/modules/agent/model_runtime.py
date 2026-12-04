@@ -3,6 +3,7 @@
 import asyncio
 import threading
 from collections.abc import MutableMapping
+from contextlib import aclosing
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -45,7 +46,11 @@ from msgflux.runtime.context import (
     get_execution_context,
 )
 from msgflux.runtime.context_scopes import ContextScopeController
-from msgflux.runtime.events import EventType, emit_event
+from msgflux.runtime.events import (
+    EventType,
+    _is_event_stream_root,
+    emit_event,
+)
 from msgflux.tools.catalog import ToolCatalogView
 from msgflux.tools.helpers import coerce_tool_params
 from msgflux.tools.policy import get_tool_filter_policy
@@ -301,9 +306,10 @@ class AgentModelRuntimeMixin:
             EventType.MODEL_REQUEST,
             {"message_count": len(model_execution_params.get("messages") or [])},
         )
+        model_scope = scope or get_execution_context()["scope"]
         response = await await_with_abort(
             self.generator.acall(**model_execution_params),
-            (scope or get_execution_context()["scope"]).abort_signal,
+            model_scope.abort_signal,
         )
         if not isinstance(response, ModelStreamResponse):
             response_context = await self._arun_lifecycle_hooks(
@@ -320,7 +326,45 @@ class AgentModelRuntimeMixin:
             )
             response = response_context.response
         emit_model_response_events(response, scope=scope)
+        if (
+            isinstance(response, ModelStreamResponse)
+            and response._streams_unclassified_text
+            and _is_event_stream_root(self)
+            and not self._has_output_settlement_hooks()
+        ):
+            await self._await_async_event_ready(
+                response._response_type_event,
+                model_scope.abort_signal,
+                observe=self._apublish_unclassified_text(response),
+            )
         return response
+
+    async def _apublish_unclassified_text(self, response: ModelStreamResponse) -> None:
+        # Read the same journal that settlement will resume. Leave classification
+        # and finalizers to the consumer after the response type is known.
+        async with aclosing(response._iter_event_journal()) as journal:
+            async for event in journal:
+                if event.type == "output.classified":
+                    break
+                if event.type == "output.pending":
+                    if response._live_message_id is None:
+                        response._live_message_id = response._pending_message_id
+                        emit_event(
+                            EventType.MESSAGE_START,
+                            {
+                                "message_id": response._live_message_id,
+                                "buffered": False,
+                            },
+                        )
+                    emit_event(
+                        EventType.MESSAGE_DELTA,
+                        {"message_id": response._live_message_id, "delta": event.data},
+                    )
+                else:
+                    self._emit_stream_event(
+                        event, emit_content=False, output_transformer=None
+                    )
+                response._execution_event_offset += 1
 
     def warmup_system_prompt(
         self,
@@ -701,9 +745,11 @@ class AgentModelRuntimeMixin:
             self._ensure_stream_response_ready(model_response)
 
     @staticmethod
-    async def _await_async_event_ready(event, abort_signal) -> None:
+    async def _await_async_event_ready(event, abort_signal, *, observe=None) -> None:
         try:
-            await await_with_abort(await_for_event(event), abort_signal)
+            await await_with_abort(
+                await_for_event(event) if observe is None else observe, abort_signal
+            )
         except AbortRequestedError:
             # First output and abort can race. A stream that already produced
             # a response type is committed and keeps its result.

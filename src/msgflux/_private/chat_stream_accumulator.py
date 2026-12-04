@@ -229,7 +229,7 @@ class ChatStreamAccumulator:
         with self._lock:
             self._items.append(deepcopy(dict(item)))
 
-    def add_tool_commentary(self, content: str) -> None:
+    def add_tool_commentary(self, content: str, *, item_id: str | None = None) -> None:
         """Retain Chat Completions content before its tool calls for replay."""
         if not content:
             return
@@ -242,15 +242,15 @@ class ChatStreamAccumulator:
                 ),
                 len(self._items),
             )
-            self._items.insert(
-                index,
-                {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": content,
-                    "visibility": "commentary",
-                },
-            )
+            item = {
+                "type": "message",
+                "role": "assistant",
+                "content": content,
+                "visibility": "commentary",
+            }
+            if item_id is not None:
+                item["item_id"] = item_id
+            self._items.insert(index, item)
 
     def attach_native_assistant(
         self,

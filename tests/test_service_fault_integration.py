@@ -55,6 +55,28 @@ def _check_integrity(*paths):
             assert connection.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
 
 
+def _assert_partial_text(events, api_mode, incomplete_tool):
+    expected_delta = (
+        "commentary.delta"
+        if incomplete_tool and api_mode == "responses"
+        else "message.delta"
+    )
+    (delta,) = [
+        event
+        for event in events
+        if event.type == expected_delta
+        and event.data.get("delta") == "partial-before-drop"
+    ]
+    if incomplete_tool and api_mode == "chat_completions":
+        assert not any(event.type == "commentary.delta" for event in events)
+        assert any(
+            event.type == "message.end"
+            and event.data.get("phase") == "commentary"
+            and event.data.get("message_id") == delta.data["message_id"]
+            for event in events
+        )
+
+
 @pytest.mark.parametrize("api_mode", ["chat_completions", "responses"])
 @pytest.mark.parametrize(
     "after_tool,incomplete_tool", [(False, False), (True, False), (False, True)]
@@ -147,14 +169,7 @@ async def test_upstream_stream_drop_preserves_history_without_replaying_tool(
                     assert settled.status == "failed"
                     assert "synthetic upstream connection dropped" in settled.error
                     assert events[-1].type == "run.error"
-                    expected_delta = (
-                        "commentary.delta" if incomplete_tool else "message.delta"
-                    )
-                    assert any(
-                        event.type == expected_delta
-                        and "partial-before-drop" in str(event.data)
-                        for event in events
-                    ), [(event.type, event.data) for event in events]
+                    _assert_partial_text(events, api_mode, incomplete_tool)
                     snapshot = await broken.snapshot()
                     assert "partial-before-drop" in str(snapshot.messages)
                     result = await client.run_result("broken", receipt.run_id)
