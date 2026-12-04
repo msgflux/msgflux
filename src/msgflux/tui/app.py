@@ -692,7 +692,10 @@ class App:
             current.thread = thread
             return
         self.session = TerminalSession(
-            current.client, thread, account_name=current.account_name
+            current.client,
+            thread,
+            account_name=current.account_name,
+            local=current.local,
         )
         self.ready = False
         self.pending = None
@@ -951,7 +954,9 @@ async def run(options):
             cwd=cwd if options.thread else cwd or Path.cwd(),
             model=options.model,
         )
-        session = TerminalSession(client, thread, account_name=options.account_name)
+        session = TerminalSession(
+            client, thread, account_name=options.account_name, local=True
+        )
         app = App(
             session,
             Surface(sys.stdout, preferences.accent),

@@ -58,7 +58,7 @@ from msgflux.runtime.service.http.records import (
     WorktreeCreateRequest,
     WorktreesResponse,
 )
-from msgflux.runtime.service.records import ServiceWorktree
+from msgflux.runtime.service.records import ServiceWorktree, ThreadStatus
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 
 
@@ -238,6 +238,12 @@ class AgentServiceClient:
         """Request graceful shutdown of the expected runtime instance."""
         request = ShutdownRequest(expected_instance_id=expected_instance_id)
         return await self._json("POST", "/v1/shutdown", ShutdownResponse, request)
+
+    async def thread_status(self, thread_id: str) -> ThreadStatus:
+        """Return the model, account and workspace status for a thread."""
+        return await self._json(
+            "GET", self._thread_path(thread_id) + "/status", ThreadStatus
+        )
 
     async def workspace_policy(self, thread_id: str) -> WorkspacePolicy:
         """Return the host-selected current workspace policy for a thread."""

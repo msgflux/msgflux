@@ -97,8 +97,12 @@ Enter on a selected command like `/clear` or `/new` to run it immediately.
 When a command requires an argument, Enter fills in the command so you can
 supply that argument. Extension authors can declare a required argument with
 `register_command(..., requires_argument=True)`.
-Command output is headed by the command that produced it. `/status` shows
-the current binding. `/resume THREAD_ID` attaches directly to a thread.
+Command output is headed by the command that produced it. `/status` shows the
+MFX version, service location, active model and provider, thread reasoning effort,
+account, permissions, thread ID, and workspace. Its context window line uses
+the latest reported token usage of the main agent and shows the model's capacity
+when known. Cached input is already included in the input count.
+`/resume THREAD_ID` attaches directly to a thread.
 `/new` opens a fresh thread for the current agent and model, and clears the
 visible transcript. Use `/new DIRECTORY` to choose a workspace for that thread.
 Relative paths resolve from the current thread's working directory. For

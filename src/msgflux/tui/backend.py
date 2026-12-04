@@ -23,10 +23,11 @@ class SteerUnconfirmedError(RuntimeError):
 class TerminalSession:
     """Observe one service thread and submit prompts independently of rendering."""
 
-    def __init__(self, client, thread, *, account_name=None):
+    def __init__(self, client, thread, *, account_name=None, local=False):
         self.client = client
         self.thread = thread
         self.account_name = account_name
+        self.local = local
 
     async def observe(self, snapshot, event, disconnected):
         delay = 0.25

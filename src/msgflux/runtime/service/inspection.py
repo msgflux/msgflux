@@ -1,6 +1,35 @@
-"""Read-only evidence projections for foreground run inspection."""
+"""Read-only projections for service inspection."""
 
 from msgflux.exceptions import TaskPauseRequestedError
+from msgflux.models.gateway import ModelGateway
+
+
+def thread_model_status(agent, scope):
+    """Read the thread's model and last persisted reasoning selection."""
+    model = agent.model
+    if isinstance(model, ModelGateway):
+        last = agent.get_last_model_metadata(scope=scope)
+        model = next(
+            (
+                candidate
+                for candidate in model.models
+                if last
+                and candidate.provider == last.get("provider")
+                and candidate.model_id == last.get("model_id")
+                and getattr(candidate, "api_mode", None) == last.get("api_mode")
+            ),
+            None,
+        )
+    model_id = getattr(model, "model_id", None)
+    provider = getattr(model, "provider", None)
+    effort = agent.get_reasoning_effort(scope=scope)
+    capacity = getattr(model, "context_capacity", None)
+    return (
+        model_id if isinstance(model_id, str) else None,
+        provider if isinstance(provider, str) else None,
+        effort if isinstance(effort, str) else None,
+        capacity if type(capacity) is int and capacity > 0 else None,
+    )
 
 
 def admission_evidence(admission, namespace, owner_id, local_worker):

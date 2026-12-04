@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 import msgspec
 
+from msgflux.runtime.workspace.policy import WorkspacePolicy
 from msgflux.tasks.records import TaskSummary
 
 AdmissionStatus = Literal[
@@ -95,6 +96,19 @@ class ServiceThread(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     interactive: bool = True
     model: str | None = None
     title: str | None = None
+
+
+class ThreadStatus(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Current model, account and effective workspace policy for one thread."""
+
+    thread_id: str
+    default_account: str
+    active_account: str | None = None
+    model_id: str | None = None
+    provider: str | None = None
+    reasoning_effort: str | None = None
+    context_capacity: int | None = None
+    policy: WorkspacePolicy | None = None
 
 
 class ServiceWorktree(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

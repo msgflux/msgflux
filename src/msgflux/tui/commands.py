@@ -4,6 +4,7 @@ from functools import partial
 from pathlib import Path
 
 from msgflux.runtime.service.http import AgentServiceHTTPError
+from msgflux.tui.builtin.status import show_status
 from msgflux.tui.builtin.update import request_update
 from msgflux.tui.terminal.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
@@ -14,11 +15,6 @@ def register_commands(registry, app):
         return "\n".join(
             f"/{item.name}  {item.description}" for item in registry.commands.values()
         )
-
-    def status(_argument, context):
-        thread = context.thread
-        model = thread.model or "default model"
-        return f"{thread.agent_id} · {model}\n{thread.thread_id}\n{thread.cwd or ''}"
 
     def usage(_argument, _context):
         latest = _usage_text(app.transcript.usage)
@@ -48,7 +44,7 @@ def register_commands(registry, app):
     registry.register_shortcut("ctrl-t", lambda context: fold("", context))
     for name, handler, description in (
         ("help", help_command, "List commands"),
-        ("status", status, "Show thread, model and workspace"),
+        ("status", partial(show_status, app), "Show model, access and context usage"),
         ("clear", clear, "Clear the visible transcript"),
         ("fold", fold, "Collapse or expand a turn, optionally by number"),
         ("copy", copy_answer, "Copy the latest assistant response"),

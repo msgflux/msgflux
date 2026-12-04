@@ -63,6 +63,8 @@ _MUTED_COLOR = "#999999"
 def _message_rows(role, text, width, accent):
     if role in {"assistant", "commentary"}:
         return markdown_rows(text, width, accent)
+    if role == "/status":
+        return (f"{fg_color(accent)}{role}\x1b[0m", *_status_rows(text, width), "")
     if role == "reasoning":
         color = fg_color("#909090")
         rows = _plain_rows(text, max(1, width - 2))
@@ -84,6 +86,17 @@ def _message_rows(role, text, width, accent):
         title = "Service" if role == "service" else role
         return (f"{fg_color(accent)}{title}\x1b[0m", *rows, "")
     return (*rows, "")
+
+
+def _status_rows(text, width):
+    muted = fg_color(_MUTED_COLOR)
+    header, *fields = safe(text).expandtabs().split("\n")
+    name, gap, version = header.partition(" ")
+    lines = [f"{name}{gap}{muted}{version}\x1b[0m"]
+    for field in fields:
+        label, gap, value = field.partition("  ")
+        lines.append(f"{muted}{label}\x1b[0m{gap}{value}" if gap else field)
+    return wrap_ansi("\n".join(lines), width, break_words=True)
 
 
 def _plain_rows(text, width):

@@ -38,6 +38,7 @@ from msgflux.runtime.service.inspection import (
     admission_evidence,
     approval_evidence,
     checkpoint_reasons,
+    thread_model_status,
 )
 from msgflux.runtime.service.policies import (
     approval_review_context,
@@ -63,6 +64,7 @@ from msgflux.runtime.service.records import (
     ServiceRecoveryRequiredError,
     ServiceThread,
     ServiceWorktree,
+    ThreadStatus,
     ThreadSteerResult,
 )
 from msgflux.runtime.service.session_cache import (
@@ -622,6 +624,30 @@ class AgentService:
         self._require_open()
         self.store.thread(thread_id)
         return await self._cache.release(thread_id)
+
+    async def thread_status(self, thread_id: str) -> ThreadStatus:
+        """Report trusted display metadata without admitting a run."""
+        async with self._use_session(thread_id) as session:
+            async with self._lock:
+                worker = self._active_worker_for_thread(thread_id)
+                account = worker.scope.account_name if worker is not None else None
+                state = session.workspace_policy_state
+                policy = state.current if state is not None else None
+            scope = session.scope(thread_id)
+            with session.context(scope):
+                model, provider, effort, capacity = thread_model_status(
+                    session.agent, scope
+                )
+            return ThreadStatus(
+                thread_id,
+                self.default_account,
+                account,
+                model,
+                provider,
+                effort,
+                capacity,
+                policy,
+            )
 
     async def workspace_policy(self, thread_id: str) -> WorkspacePolicy:
         """Read this thread's effective policy without creating default rows."""

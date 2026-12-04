@@ -258,6 +258,10 @@ def create_service_app(  # noqa: C901
     async def compact(thread_id: PathValue, data: CompactRequest) -> Response:
         return _response(await service.compact(thread_id, run_id=data.run_id))
 
+    @get("/v1/threads/{thread_id:str}/status")
+    async def thread_status(thread_id: PathValue) -> Response:
+        return _response(await service.thread_status(thread_id))
+
     @get("/v1/threads/{thread_id:str}/workspace-policy")
     async def get_workspace_policy(thread_id: PathValue) -> Response:
         return _response(await service.workspace_policy(thread_id))
@@ -478,6 +482,7 @@ def create_service_app(  # noqa: C901
         set_thread_title,
         list_worktrees,
         create_worktree,
+        thread_status,
         get_workspace_policy,
         update_workspace_policy,
         get_snapshot,

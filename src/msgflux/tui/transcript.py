@@ -72,6 +72,7 @@ class Transcript:
         self.inbox_receipts = set()
         self.running_tools = {}
         self.usage = None
+        self.context_usage = None
         self.reported_usage = Usage(None, None, None)
         self.turn_number = 0
         self.turn_prompts = {}
@@ -197,6 +198,7 @@ class Transcript:
         self.reasoning.clear()
         self.commentary.clear()
         self.usage = None
+        self.context_usage = None
         self.running_tools.clear()
         self.inbox_receipts.clear()
         self.active_run_id = None
@@ -285,6 +287,7 @@ class Transcript:
                 card = self.tool_card({"tool_name": message.get("name")}, turn=turn)
             self.finish_tool(card, {"result": message.get("content")})
         if usage := Usage.from_data(message.get("usage")):
+            self.context_usage = usage
             self.record_usage(usage, turn)
 
     def restore_user(self, text, receipts):
@@ -380,6 +383,8 @@ class Transcript:
             self.settle_model_output(record)
             self.usage = Usage.from_data(record.data.get("usage"))
             if self.usage is not None:
+                if len(record.source_path) <= 1:
+                    self.context_usage = self.usage
                 self.reported_usage = self.reported_usage.add(self.usage)
                 self.record_usage(self.usage, self.run_turns.get(record.run_id))
         else:

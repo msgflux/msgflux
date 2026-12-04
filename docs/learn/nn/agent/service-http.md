@@ -146,6 +146,19 @@ await client.delete_thread(thread.thread_id)
 
 This example removes the thread from service listings and closes its watches.
 
+Use `GET /v1/threads/{thread_id}/status` for the thread's model metadata,
+known context capacity, account selection, and effective workspace policy.
+Reasoning effort reflects the latest saved update for that thread. The
+active account is present while the service owns a running execution.
+
+```python
+status = await client.thread_status(thread.thread_id)
+print(status.model_id, status.reasoning_effort, status.context_capacity)
+```
+
+This example inspects the thread without admitting a prompt. Unknown model
+metadata is returned as `null`.
+
 Use `PUT /v1/threads/{thread_id}/title` to name an existing thread. The
 body takes a `title` string or `null` to clear it. The title is stored with the
 thread binding and is available when opening or listing threads, including
