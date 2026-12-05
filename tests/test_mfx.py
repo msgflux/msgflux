@@ -358,6 +358,7 @@ async def test_escape_interrupts_the_root_run_and_preserves_the_draft():
     )
     assert app.status(0) == "Ready"
     assert [(item.role, item.text) for item in app.transcript.messages] == [
+        ("subagent", "▸ — child · Cancelled"),
         ("interruption", "⏸ Run interrupted"),
     ]
     assert app.draft.text == "Keep this draft"
@@ -1093,7 +1094,9 @@ def test_folded_turns_keep_receiving_events_and_expand_independently():
     assert transcript.fold(first.turn)
     assert transcript.fold(second.turn)
     shown = [item.text for item in transcript.visible_messages()]
-    assert "First tool result" in shown
+    (child,) = (item for item in transcript.visible_messages() if item.role == "subagent")
+    assert child.entries[0].text == "First tool result"
+    assert "First tool result" not in shown
     assert "Still running" in shown
     assert "Second answer" not in shown
 

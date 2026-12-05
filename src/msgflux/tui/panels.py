@@ -93,6 +93,13 @@ class Panel:
             self.focused = False
             self.scroll_drag = None
 
+    def close_key(self, key):
+        for index, tab in enumerate(self.tabs):
+            if tab.key == key:
+                self.close(index)
+                return True
+        return False
+
     def move(self, amount):
         self.active = max(0, min(self.active + amount, len(self.tabs) - 1))
 

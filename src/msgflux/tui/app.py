@@ -20,10 +20,18 @@ from msgflux.runtime.service.local.manifest import (
     default_service_config_path,
     load_service_manifest,
 )
+from msgflux.tui.activity import ToolCard
 from msgflux.tui.backend import (
     AdmissionUnconfirmedError,
     SteerUnconfirmedError,
     TerminalSession,
+)
+from msgflux.tui.builtin.approvals import (
+    ApprovalPicker,
+    Approvals,
+    close_approval_diff,
+    reconcile_approval_diff,
+    show_approval_notice,
 )
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.builtin.permissions import setup as setup_permissions
@@ -37,6 +45,7 @@ from msgflux.tui.dialogs.thread_picker import ThreadPicker
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
 from msgflux.tui.panels import Panel, PanelTab
 from msgflux.tui.rendering.surface import Surface
+from msgflux.tui.subagents import SubagentCard
 from msgflux.tui.terminal.keys import PromptKeys
 from msgflux.tui.transcript import Transcript
 from msgflux.utils.errors import exception_message
@@ -57,18 +66,32 @@ _EDIT_KEYS = {
 
 
 class App:
-    def __init__(self, session, surface, *, service_config=None, service_cwd=None):
+    def __init__(
+        self,
+        session,
+        surface,
+        *,
+        service_config=None,
+        service_cwd=None,
+        mfx_config=None,
+        subagent_display="collapsed",
+    ):
         self.session = session
         self.surface = surface
         self.panel = Panel()
         self.service_config = service_config
         self.service_cwd = service_cwd
+        self.mfx_config = mfx_config
+        self.subagent_display = subagent_display
         self.draft = Buffer(multiline=True)
         self.registry = ExtensionAPI()
         setup_progress(self.registry)
         self.transcript = Transcript(
-            self.registry.tool_formatters, tool_presenters=self.registry.tool_presenters
+            self.registry.tool_formatters,
+            tool_presenters=self.registry.tool_presenters,
+            subagent_display=self.subagent_display,
         )
+        self.approvals = Approvals()
         self.login_dialog = None
         self.picker = None
         self.preview_task = None
@@ -118,8 +141,14 @@ class App:
             return self.flash_notice
         if self.interrupting_run is not None or self.interrupt_after_admission:
             return "Interrupting"
-        if self.notice or self.transcript.run_status:
-            return self.notice or self.transcript.run_status
+        if self.notice:
+            return self.notice
+        if any(
+            target.status == "pending" for target in self.approvals.requests.values()
+        ):
+            return "Approval required · /approvals"
+        if self.transcript.run_status:
+            return self.transcript.run_status
         if self.matches:
             return "↑↓ select  ·  Enter choose  ·  Tab complete  ·  Esc close"
         return "Ready" if self.ready else ""
@@ -138,18 +167,24 @@ class App:
         self.current_snapshot = record
         self.latest_event = None
         self.transcript.snapshot(record)
+        self.approvals.restore(record.approvals)
+        reconcile_approval_diff(self)
         for notification_id in self.transcript.inbox_receipts:
             self.pending_steers.pop(notification_id, None)
         if self.interrupting_run != self.transcript.active_run_id:
             self.interrupting_run = None
         self.ready = True
         self.notice = ""
+        show_approval_notice(self)
         self.publish_observation()
 
     def event(self, record):
         self.latest_event = record
         active = self.transcript.active_run_id
         self.transcript.event(record)
+        self.approvals.observe(record)
+        if record.type == "tool.approval_resolved":
+            reconcile_approval_diff(self)
         if (
             active != self.transcript.active_run_id and active == self.interrupting_run
         ) or (
@@ -160,6 +195,7 @@ class App:
             self.interrupting_run = None
         if record.type == "notification.drain":
             self.drain_steers(record.run_id, record.data.get("notification_ids", ()))
+        show_approval_notice(self)
         self.publish_observation()
 
     def drain_steers(self, run_id, notification_ids):
@@ -191,6 +227,8 @@ class App:
     def thread_unavailable(self):
         self.ready = False
         self.thread_missing = True
+        self.approvals.reset()
+        reconcile_approval_diff(self)
         self.transcript.clear()
         self.notify("Session unavailable · use /new or /resume")
 
@@ -261,6 +299,8 @@ class App:
             picker.back()
             self.refresh_preview()
         elif key == "escape":
+            if isinstance(picker, ApprovalPicker):
+                close_approval_diff(self, picker.diff_key)
             self.close_picker()
         elif key == "enter":
             self.resume_selection()
@@ -381,7 +421,7 @@ class App:
 
     def click(self, x, y):
         if self.picker is not None:
-            index = self.surface.picker_rows.get(y)
+            index = self.surface.picker_at(x, y)
             if index is not None and index < len(self.picker.matches):
                 if index == self.picker.index:
                     self.resume_selection()
@@ -395,9 +435,14 @@ class App:
                 self.submission = asyncio.create_task(
                     self.run_action(self.open_panel, opener, uri)
                 )
-        elif (turn := self.surface.turn_at(x, y)) is not None:
-            if self.transcript.fold(turn):
-                self.surface.fold_anchor = (turn, y)
+        elif (target := self.surface.turn_at(x, y)) is not None:
+            if isinstance(target, SubagentCard):
+                self.transcript.toggle_subagent(target.run_id)
+            elif isinstance(target, ToolCard):
+                target.expanded = not target.expanded
+            elif not self.transcript.fold(target):
+                return
+            self.surface.fold_anchor = (target, y)
 
     def panel_opener(self, uri):
         scheme, separator, _ = uri.partition(":")
@@ -456,7 +501,8 @@ class App:
         elif key == "mouse":
             self.mouse_key(data)
         elif self.picker is not None:
-            self.picker_key(key, data)
+            if not self.panel_page_key(key):
+                self.picker_key(key, data)
         elif not (self.panel_page_key(key) or self.menu_key(key)):
             self.composer_key(key, data)
 
@@ -715,12 +761,16 @@ class App:
         self.ready = False
         self.thread_missing = False
         self.pending = None
+        self.approvals.reset()
+        reconcile_approval_diff(self)
         self.pending_steers.clear()
         self.interrupting_run = None
         self.status_values.clear()
         self.current_snapshot = self.latest_event = None
         self.transcript = Transcript(
-            self.registry.tool_formatters, tool_presenters=self.registry.tool_presenters
+            self.registry.tool_formatters,
+            tool_presenters=self.registry.tool_presenters,
+            subagent_display=self.subagent_display,
         )
         self.surface.scroll = 0
         self.notify("Connecting…")
@@ -894,10 +944,19 @@ class App:
         loop = asyncio.get_running_loop()
         previous_animation = ""
         while not self.closed.is_set():
+            show_approval_notice(self)
             size = self.surface.dimensions()
             now = loop.time()
             active = (
-                self.transcript.run_status == "Running" or self.notice == "Submitting…"
+                self.transcript.run_status == "Running"
+                or self.notice == "Submitting…"
+                or (
+                    self.subagent_display != "hidden"
+                    and any(
+                        card.status == "running"
+                        for card in self.transcript.subagents.values()
+                    )
+                )
             )
             animation = (
                 _ANIMATION[int(now * 10) % len(_ANIMATION)]
@@ -988,6 +1047,8 @@ async def run(options):
             Surface(sys.stdout, preferences.accent),
             service_config=options.config or default_service_config_path(),
             service_cwd=cwd or Path.cwd(),
+            mfx_config=options.mfx_config,
+            subagent_display=preferences.subagents,
         )
         await load_extensions(app.registry, preferences.extensions)
         source = create_input()

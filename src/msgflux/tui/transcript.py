@@ -8,6 +8,7 @@ from html import unescape
 from itertools import islice
 
 from msgflux.tui.activity import ToolCard, ToolFailure, ToolMessage, Usage
+from msgflux.tui.subagents import SubagentCard, agent_path, is_subagent
 from msgflux.utils.time import parse_utc_timestamp
 
 _RUN_END = {
@@ -60,8 +61,17 @@ def _run_timing_label(started_at, ended_at):
 
 
 class Transcript:
-    def __init__(self, tool_formatters=None, *, tool_presenters=None):
+    def __init__(
+        self,
+        tool_formatters=None,
+        *,
+        tool_presenters=None,
+        subagent_display="collapsed",
+    ):
         self.messages = deque(maxlen=300)
+        self.subagent_display = subagent_display
+        self.subagents: dict[str, SubagentCard] = {}
+        self.tasks: dict[str, Message] = {}
         self.tool_formatters = {} if tool_formatters is None else tool_formatters
         self.tool_presenters = {} if tool_presenters is None else tool_presenters
         self.streaming = {}
@@ -148,7 +158,12 @@ class Transcript:
             Message("streaming", "".join(chunks), self.run_turns.get(run_id))
             for (run_id, _), chunks in self.streaming.items()
         ]
-        entries = (*self.messages, *streamed)
+        entries = (
+            entry
+            for entry in (*self.messages, *streamed)
+            if entry.role != "subagent" or self.subagent_display != "hidden"
+        )
+        entries = tuple(entries)
         groups = {}
         for entry in entries:
             if entry.turn in self.turn_prompts:
@@ -186,6 +201,8 @@ class Transcript:
 
     def clear(self):
         self.messages.clear()
+        self.subagents.clear()
+        self.tasks.clear()
         self.reasoning.clear()
         self.commentary.clear()
         self.turn_prompts.clear()
@@ -193,6 +210,7 @@ class Transcript:
 
     def snapshot(self, record):
         self.messages.clear()
+        self.tasks.clear()
         self.turn_prompts.clear()
         self.streaming.clear()
         self.reasoning.clear()
@@ -219,31 +237,123 @@ class Transcript:
         self.folded.intersection_update(range(1, self.turn_number + 1))
         current = self.turn_number or None
         for run in record.active_runs:
-            if len(run.get("source_path", ())) <= 1:
+            if len(run.get("source_path", ())) <= 1 and not is_subagent(
+                run.get("run_id"), run.get("source_path", ()), run
+            ):
                 self.bind_run(run.get("run_id"), current)
                 self.active_run_id = run.get("run_id")
         for run in record.active_runs:
             if root_id := run.get("root_run_id"):
                 self.bind_run(run.get("run_id"), self.run_turns.get(root_id))
+        self.restore_subagents(record.active_runs)
         for state in record.running_tools:
             key = (
                 state.get("run_id"),
                 tuple(state.get("source_path", ())),
                 state.get("tool_call_id") or state.get("tool_name"),
             )
-            card = calls.pop(key[2], None)
+            child = self.subagents.get(key[0])
+            card = calls.pop(key[2], None) if child is None else None
             card = self.tool_card(state, card, turn=self.run_turns.get(key[0]))
             self.running_tools[key] = card
-            self.show_pending_tool(card)
+            if child is not None:
+                child.tool_count += 1
+            self.show_pending_tool(
+                card, child.entries if child is not None else self.messages
+            )
+        for task in record.background_tasks:
+            self.task_activity(task)
         self.restore_run_output(record.active_runs)
         for card in calls.values():
             card.status = "Recorded"
         self.run_status = "Running" if record.active_runs else ""
 
+    def task_activity(self, data, *, run_id=None, ended=False):
+        task_id = data.get("task_id")
+        if not task_id or task_id in self.subagents:
+            return
+        current = self.tasks.pop(task_id, None) if ended else self.tasks.get(task_id)
+        status = data.get("status") or ("completed" if ended else "queued")
+        tool = data.get("tool_name") or "Background task"
+        progress = data.get("progress") or {}
+        detail = progress.get("message") or progress.get("stage")
+        label = f"{tool} · {status}"
+        if isinstance(detail, str) and detail:
+            label += f" · {detail[:160]}"
+        if current is not None:
+            current.text = label
+        else:
+            current = self.add("task", label, turn=self.run_turns.get(run_id))
+        if not ended:
+            self.tasks[task_id] = current
+
+    def restore_subagents(self, runs):
+        previous = self.subagents
+        self.subagents = {}
+        for run in runs:
+            run_id = run.get("run_id")
+            sources = agent_path(run.get("source_path", ()))
+            if (
+                not run_id
+                or run_id in self.subagents
+                or not is_subagent(run_id, run.get("source_path", ()), run)
+            ):
+                continue
+            parent_id = run.get("parent_run_id") or run.get("root_run_id")
+            card = SubagentCard(
+                run_id,
+                parent_id,
+                sources[-1] if sources else run.get("namespace") or "Agent",
+                self.run_turns.get(run_id),
+                started_at=parse_utc_timestamp(run.get("started_at")),
+            )
+            if original := previous.get(run_id):
+                card.expanded = original.expanded
+            self.subagents[run_id] = card
+        for card in self.subagents.values():
+            if card.parent_id != card.run_id:
+                self.subagent_entries(card.parent_id).append(card)
+
+    def subagent_entries(self, run_id):
+        child = self.subagents.get(run_id)
+        return child.entries if child is not None else self.messages
+
+    def toggle_subagent(self, run_id):
+        if card := self.subagents.get(run_id):
+            card.expanded = not card.expanded_in(self.subagent_display)
+
+    def observe_subagent(self, record):
+        child = self.subagents.get(record.run_id)
+        if (
+            child is None
+            and record.run_id
+            and record.type in {"run.start", "run.resume"}
+        ):
+            sources = agent_path(record.source_path)
+            if is_subagent(record.run_id, record.source_path, record.data):
+                parent_id = record.data.get("parent_run_id") or record.data.get(
+                    "root_run_id"
+                )
+                child = SubagentCard(
+                    record.run_id,
+                    parent_id,
+                    sources[-1] if sources else record.data.get("namespace") or "Agent",
+                    self.run_turns.get(record.run_id),
+                )
+                self.subagents[record.run_id] = child
+                if task := self.tasks.pop(record.run_id, None):
+                    self.discard(task)
+                self.subagent_entries(
+                    parent_id if parent_id != record.run_id else None
+                ).append(child)
+        if child is not None:
+            child.observe(record)
+        return child
+
     def restore_run_output(self, runs):
         for run in runs:
             source = tuple(run.get("source_path", ()))
-            if len(source) <= 1:
+            if len(source) <= 1 and run.get("run_id") not in self.subagents:
                 key = (run.get("run_id"), source)
                 if text := message_text(run.get("streaming_message")):
                     self.streaming[key] = [text]
@@ -326,72 +436,125 @@ class Transcript:
             card.turn = turn
         return card
 
-    def show_pending_tool(self, card):
-        if card.show_pending and card not in self.messages:
-            self.messages.append(card)
+    def show_pending_tool(self, card, entries=None):
+        entries = self.messages if entries is None else entries
+        if card.show_pending and card not in entries:
+            entries.append(card)
 
-    def finish_tool(self, card, data):
+    def finish_tool(self, card, data, entries=None):
+        entries = self.messages if entries is None else entries
         presentation = card.presentation(data)
         if isinstance(presentation, ToolMessage):
             if presentation.text is None:
-                self.discard(card)
+                if card in entries:
+                    entries.remove(card)
                 return
             if isinstance(presentation.text, str):
-                if card in self.messages:
-                    position = self.messages.index(card)
-                    self.messages[position] = Message(
-                        "commentary", presentation.text, card.turn
-                    )
+                message = Message("commentary", presentation.text, card.turn)
+                if card in entries:
+                    entries[entries.index(card)] = message
                 else:
-                    self.add("commentary", presentation.text, turn=card.turn)
+                    entries.append(message)
                 return
         if isinstance(presentation, ToolFailure):
             data = {**data, "error": presentation.error}
         card.finish(data)
-        if card not in self.messages:
-            self.messages.append(card)
+        if card not in entries:
+            entries.append(card)
 
     def tool_event(self, record):
         data = record.data
         turn = self.run_turns.get(record.run_id)
         identity = data.get("tool_call_id") or data.get("tool_name") or data.get("name")
         key = (record.run_id, record.source_path, identity)
-        card = self.tool_card(data, self.running_tools.get(key), turn=turn)
+        existing = self.running_tools.get(key)
+        card = self.tool_card(data, existing, turn=turn)
+        child = self.subagents.get(record.run_id)
+        entries = self.subagent_entries(record.run_id)
+        if child is not None and existing is None:
+            child.tool_count += 1
         if record.type == "tool.end":
             self.running_tools.pop(key, None)
-            self.finish_tool(card, data)
+            self.finish_tool(card, data, entries)
         else:
             self.running_tools[key] = card
-            self.show_pending_tool(card)
+            self.show_pending_tool(card, entries)
 
     def event(self, record):
-        if record.type == "run.start":
-            if len(record.source_path) <= 1:
-                self.bind_run(record.run_id, self.pending_turn)
-            else:
-                root_id = record.data.get("root_run_id") or record.data.get(
-                    "parent_run_id"
-                )
-                self.bind_run(record.run_id, self.run_turns.get(root_id))
+        if record.type in {"task.start", "task.update", "task.end"}:
+            self.task_activity(
+                record.data, run_id=record.run_id, ended=record.type == "task.end"
+            )
+            return
+        self.bind_event_run(record)
+        child = self.observe_subagent(record)
         if record.type in {"tool.start", "tool.end"}:
             self.tool_event(record)
+        elif record.type == "model.response":
+            self.model_usage_event(record, child=child is not None)
+        elif record.type == "tool.blocked":
+            self.blocked_tool_event(record, child)
+        elif child is not None:
+            self.subagent_output_event(child, record)
         elif record.type in _REASONING_EVENTS:
             self.reasoning_event(record)
         elif record.type == "commentary.delta":
             self.commentary_event(record)
-        elif record.type == "model.response":
-            self.settle_model_output(record)
-            self.usage = Usage.from_data(record.data.get("usage"))
-            if self.usage is not None:
-                if len(record.source_path) <= 1:
-                    self.context_usage = self.usage
-                self.reported_usage = self.reported_usage.add(self.usage)
-                self.record_usage(self.usage, self.run_turns.get(record.run_id))
         else:
             if record.type in _RUN_END:
                 self.settle_tools(record)
                 self.settle_model_output(record)
             self.run_event(record)
+
+    def bind_event_run(self, record):
+        if record.type != "run.start":
+            return
+        if is_subagent(record.run_id, record.source_path, record.data):
+            root_id = record.data.get("root_run_id") or record.data.get("parent_run_id")
+            self.bind_run(record.run_id, self.run_turns.get(root_id))
+        else:
+            self.bind_run(record.run_id, self.pending_turn)
+
+    def blocked_tool_event(self, record, child):
+        tool = record.data.get("tool_name") or "Tool"
+        label = f"Blocked · {tool}"
+        if child is None:
+            self.add("approval", label, turn=self.run_turns.get(record.run_id))
+        else:
+            child.entries.append(Message("subagent_blocked", label, child.turn))
+
+    def subagent_output_event(self, card, record):
+        if record.type == "commentary.delta":
+            key = record.run_id, record.source_path
+            if text := message_text(record.data.get("delta")):
+                entry = self.commentary.get(key)
+                if entry is None:
+                    entry = Message("commentary", "", card.turn)
+                    self.commentary[key] = entry
+                    card.entries.append(entry)
+                entry.text = (entry.text + text)[:2000]
+        elif record.type == "message.end":
+            if text := message_text(record.data.get("content")):
+                current = self.commentary.pop((record.run_id, record.source_path), None)
+                if current is None or current.text != text[:2000]:
+                    card.entries.append(Message("commentary", text[:2000], card.turn))
+        elif record.type in _RUN_END:
+            self.settle_tools(record)
+            self.settle_model_output(record)
+            if error := message_text(record.data.get("error")):
+                card.entries.append(
+                    Message("subagent_blocked", error[:2000], card.turn)
+                )
+
+    def model_usage_event(self, record, *, child):
+        self.settle_model_output(record)
+        self.usage = Usage.from_data(record.data.get("usage"))
+        if self.usage is not None:
+            if not child and len(record.source_path) <= 1:
+                self.context_usage = self.usage
+            self.reported_usage = self.reported_usage.add(self.usage)
+            if not child:
+                self.record_usage(self.usage, self.run_turns.get(record.run_id))
 
     def settle_tools(self, record):
         for key in tuple(self.running_tools):

@@ -313,6 +313,35 @@ thread, including extensions installed by its factory or preset. With an
 older daemon, it shows the configured names when agent inspection provides
 them. mfx's own UI extensions are configured separately.
 
+## Review Tool Approvals
+
+An approval request opens a dialog above the prompt, with the agent and tool
+name. Press Esc or choose **Later** to defer the request. Run `/approvals`
+to reopen it. When the service provides a verified file preview, MFX shows a
+colored diff in the right panel beside the dialog.
+
+Choose **Approve** or **Deny**, with optional feedback. MFX closes the diff
+after the decision and presents the next request in the batch. The run
+continues automatically after the last decision. On reconnect, MFX can finish
+continuing a run whose approval decisions are already recorded. If recovery
+needs attention, use `/approvals` to see the available action.
+
+Approvals remain visible with subagent activity hidden. Child-run notices
+identify the requesting subagent. The current service can review checkpoints
+owned by the session's registered agent.
+
+## Follow Subagents And Background Tasks
+
+MFX shows a collapsed card for each observed subagent run. Click a card to
+inspect its tools, messages and nested subagents. Click a tool row to expand its
+result preview. Cards summarize the run state, observed tool count and elapsed
+time when available. Background task progress updates one line per task.
+
+Run `/config` to set subagent activity to **Collapsed**, **Expanded**, or
+**Hidden**. MFX saves the setting in the active configuration file and applies
+it immediately. On reconnect, the service snapshot restores active cards and
+tools. Completed subagent timelines are local to the current observation.
+
 ## Configure And Extend mfx
 
 mfx reads `~/.msgflux/mfx.toml`. Pass `--mfx-config PATH` to use a different
@@ -321,6 +350,7 @@ selected by name in the terminal configuration.
 
 ```toml
 accent = "#ffc300"
+subagents = "collapsed"
 
 [extensions.project]
 factory = "my_mfx_extensions:setup"

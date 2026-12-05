@@ -28,6 +28,8 @@ class LiveRunSnapshot:
     reasoning_summary: str | None = None
     root_run_id: str | None = None
     message_id: str | None = None
+    parent_run_id: str | None = None
+    started_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -89,6 +91,8 @@ class _LiveRun:
     reasoning_summary_chunks: list[Any] = field(default_factory=list)
     root_run_id: str | None = None
     message_id: str | None = None
+    parent_run_id: str | None = None
+    started_at: str | None = None
 
     @staticmethod
     def _combine(chunks: list[Any], settled: Any) -> Any:
@@ -114,6 +118,8 @@ class _LiveRun:
             source_path=self.source_path,
             namespace=self.namespace,
             root_run_id=self.root_run_id,
+            parent_run_id=self.parent_run_id,
+            started_at=self.started_at,
             streaming_message=self._combine(
                 self.message_chunks,
                 self.streaming_message,
@@ -365,10 +371,8 @@ class EventHub:
         state: _ThreadLiveState, event: ExecutionEvent
     ) -> None:
         event_type = event.type
-        if event_type == "workspace.policy_updated":
-            # Thread-scoped policy events are observable configuration changes,
-            # not run activity. The emitter has no run identity, so the generic
-            # path below would otherwise create a phantom active run.
+        if event_type in {"workspace.policy_updated", "tool.approval_resolved"}:
+            # Policy changes and host decisions do not start a run.
             return
 
         run_key = (event.run_id, event.source_path)
@@ -377,6 +381,9 @@ class EventHub:
                 run_id=event.run_id,
                 source_path=event.source_path,
                 namespace=event.data.get("namespace"),
+                root_run_id=event.data.get("root_run_id"),
+                parent_run_id=event.data.get("parent_run_id"),
+                started_at=event.timestamp,
             )
             return
 
@@ -427,9 +434,7 @@ class EventHub:
             run = _LiveRun(run_id=event.run_id, source_path=event.source_path)
             state.runs[run_key] = run
 
-        if event_type == "run.start" and run is not None:
-            run.root_run_id = event.data.get("root_run_id")
-        elif event_type == "message.start" and run is not None:
+        if event_type == "message.start" and run is not None:
             run.message_id = event.data.get("message_id")
             run.streaming_message = None
             run.message_chunks.clear()

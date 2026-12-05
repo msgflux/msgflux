@@ -280,3 +280,98 @@ async def test_expired_approval_cannot_be_decided():
         assert calls == []
     finally:
         await _close_service(service)
+
+
+@pytest.mark.asyncio
+async def test_mfx_reconnects_to_pending_approval_and_resumes_after_feedback():
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    import httpx2
+
+    from msgflux.runtime.service.http import AgentServiceClient
+    from msgflux.runtime.service.http.app import create_service_app
+    from msgflux.tui.app import App
+    from msgflux.tui.backend import TerminalSession
+
+    (
+        service,
+        _agent,
+        approvals,
+        calls,
+        _,
+        thread,
+        receipt,
+        review,
+    ) = await _paused_review_fixture()
+    transport = httpx2.ASGITransport(app=create_service_app(service, token="test"))
+    try:
+        async with httpx2.AsyncClient(transport=transport) as http:
+            client = AgentServiceClient("http://test", token="test", client=http)
+            app = App(TerminalSession(client, thread), None, subagent_display="hidden")
+            app.snapshot(await client.snapshot(thread.thread_id))
+            assert app.approvals.requests[review.request_id].status == "pending"
+
+            async def choose():
+                app.key("enter", "")
+                await app.submission
+
+            await app.submission
+            app.key("down", "")
+            assert app.picker.selected[0] == "Approve with feedback"
+            await choose()
+            app.key("paste", "Proceed with the reviewed read")
+            await choose()
+            saved = approvals.get("approval-review-service", review.request_id)
+            assert saved.status == "approved"
+            assert saved.feedback == "Proceed with the reviewed read"
+            assert app.picker is None
+            final = await service.wait(thread.thread_id, receipt.request_id)
+            assert final.status == "completed"
+            assert calls == ["sensitive query"]
+    finally:
+        await _close_service(service)
+
+
+@pytest.mark.asyncio
+async def test_mfx_auto_resumes_a_decision_saved_before_reconnect():
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    import httpx2
+
+    from msgflux.runtime.service.http import AgentServiceClient
+    from msgflux.runtime.service.http.app import create_service_app
+    from msgflux.tui.app import App
+    from msgflux.tui.backend import TerminalSession
+
+    (
+        service,
+        _agent,
+        _approvals,
+        calls,
+        _,
+        thread,
+        receipt,
+        review,
+    ) = await _paused_review_fixture()
+    try:
+        await service.decide_approval(
+            thread.thread_id,
+            receipt.run_id,
+            review.request_id,
+            approved=True,
+            expected_revision=review.revision,
+        )
+        assert calls == []
+        transport = httpx2.ASGITransport(app=create_service_app(service, token="test"))
+        async with httpx2.AsyncClient(transport=transport) as http:
+            client = AgentServiceClient("http://test", token="test", client=http)
+            app = App(TerminalSession(client, thread), None)
+            app.snapshot(await client.snapshot(thread.thread_id))
+            await app.submission
+            assert app.picker is None
+            assert (
+                await service.wait(thread.thread_id, receipt.request_id)
+            ).status == "completed"
+            assert calls == ["sensitive query"]
+    finally:
+        await _close_service(service)

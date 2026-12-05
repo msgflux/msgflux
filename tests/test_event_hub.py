@@ -370,3 +370,36 @@ async def test_idle_policy_event_is_observable_without_live_run_or_retained_stat
         assert not state.active
 
     assert thread_id not in hub._threads
+
+
+@pytest.mark.asyncio
+async def test_child_lineage_survives_snapshot_and_review_does_not_start_a_run():
+    hub = EventHub()
+    child = ("agent:root", "tool:agent", "agent:child")
+    event = make_event(
+        "run.start",
+        {"namespace": "child", "root_run_id": "root", "parent_run_id": "parent"},
+        run_id="child",
+        source_path=child,
+    )
+    hub.publish("thread", event)
+    async with hub.watch("thread") as watcher:
+        run = watcher.snapshot.active_run
+        assert (run.root_run_id, run.parent_run_id, run.started_at) == (
+            "root",
+            "parent",
+            event.timestamp,
+        )
+        hub.publish(
+            "thread", make_event("run.paused", run_id="child", source_path=child)
+        )
+        hub.publish(
+            "thread",
+            make_event(
+                "tool.approval_resolved", {"status": "approved"}, run_id="child"
+            ),
+        )
+        assert (await watcher.__anext__()).type == "run.paused"
+        assert (await watcher.__anext__()).type == "tool.approval_resolved"
+        async with hub.watch("thread") as reconnected:
+            assert reconnected.snapshot.active_runs == ()

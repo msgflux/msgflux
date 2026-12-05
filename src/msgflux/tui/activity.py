@@ -71,6 +71,7 @@ class ToolCard:
     raw_arguments: object = None
     tool_name: str | None = None
     argument_parts: tuple[str | ShellCommand, ...] = ()
+    expanded: bool = False
     role = "tool"
 
     @property

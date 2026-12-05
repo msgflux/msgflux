@@ -37,6 +37,7 @@ from termflow.live.buffer import BOLD, REVERSE, WIDE_TAIL
 from termflow.tui.layout import truncate
 
 from msgflux.tui.activity import ToolCard
+from msgflux.tui.builtin.approvals import ApprovalPicker
 from msgflux.tui.builtin.tool_formatters import ShellCommand
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.dialogs.effort_picker import EffortPicker
@@ -44,6 +45,7 @@ from msgflux.tui.dialogs.model_picker import AccountPicker, ModelPicker
 from msgflux.tui.panels import PanelContent, PanelScrollbar
 from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
 from msgflux.tui.rendering.shell import shell_command_ansi
+from msgflux.tui.subagents import SubagentCard
 from msgflux.tui.terminal.terminal_output import TerminalOutput
 from msgflux.utils.errors import exception_message
 
@@ -80,7 +82,7 @@ def _message_rows(role, text, width, accent):
     rows = _plain_rows(text, width)
     if role == "user":
         rows = [f"{fg_color('#eeeeee')}{row}" for row in rows]
-    elif role in {"fold", "usage"}:
+    elif role in {"fold", "task", "usage"}:
         return tuple(f"{fg_color('#909090')}{row}" for row in rows)
     elif role == "run_timing":
         return (*(f"{fg_color(_MUTED_COLOR)}{row}" for row in rows), "")
@@ -150,6 +152,30 @@ def _tool_rows(name, parts, result, status, width, accent):
     return (*heading, *output, "")
 
 
+def _subagent_rows(card, width, mode, accent, *, prefix=""):
+    available = max(1, width - get_cwidth(prefix))
+    title = truncate(one_line(card.title(mode)), available)
+    yield f"{prefix}{fg_color(accent)}{title}\x1b[0m", False, card
+    if not card.expanded_in(mode):
+        return
+    branch = f"{prefix}  │ " if available >= 14 else prefix
+    remaining = max(1, width - get_cwidth(branch))
+    for entry in card.entries:
+        if isinstance(entry, SubagentCard):
+            yield from _subagent_rows(entry, width, mode, accent, prefix=branch)
+        elif isinstance(entry, ToolCard):
+            mark = _TOOL_DOTS.get(entry.status) or _MUTED_COLOR
+            detail = f" {entry.arguments}" if entry.arguments else ""
+            line = truncate(one_line(f"↳ {entry.name}{detail}"), remaining)
+            yield f"{branch}{fg_color(mark)}{line}\x1b[0m", False, entry
+            if entry.expanded and entry.text:
+                for row in _plain_rows(entry.text, max(1, remaining - 2)):
+                    yield f"{branch}  {fg_color(_MUTED_COLOR)}{row}\x1b[0m", False, None
+        else:
+            for line in _plain_rows(entry.text, remaining):
+                yield f"{branch}{line}", False, None
+
+
 def _draft_rows(text, cursor, width):
     rows = [""]
     column = 0
@@ -191,6 +217,7 @@ class Surface:
         self.fold_rows = {}
         self.fold_anchor = None
         self.picker_rows = {}
+        self.approval_rect = None
         self.panel_rect = None
         self.panel_content_rect = None
         self.panel_page = 0
@@ -337,9 +364,11 @@ class Surface:
             self.previous = self.cursor = None
             return
         frame = ScreenBuffer(width, height)
-        region = self.transcript_layout(frame, None if modal else panel)
+        region = self.transcript_layout(
+            frame, self.visible_panel(panel, picker, modal, width)
+        )
         margin, content_width = region.rect.x, region.width
-        if picker is not None:
+        if picker is not None and not isinstance(picker, ApprovalPicker):
             self.draw_picker(region, picker)
             self.present(frame, None)
             return
@@ -395,11 +424,25 @@ class Surface:
             top + cursor_row - start + 1,
             margin + min(content_width, cursor_column + 3),
         )
-        if login is not None:
-            self.history_rect = None
-            cursor = self.draw_login(frame, login)
+        if login is not None or isinstance(picker, ApprovalPicker):
+            cursor = self.draw_modal(frame, login, picker, top)
         self.highlight_selection(frame)
         self.present(frame, cursor)
+
+    @staticmethod
+    def visible_panel(panel, picker, modal, width):
+        if not modal:
+            return panel
+        if isinstance(picker, ApprovalPicker) and picker.diff_key and width >= 40:
+            return panel
+        return None
+
+    def draw_modal(self, frame, login, picker, prompt_top):
+        self.history_rect = None
+        if login is not None:
+            return self.draw_login(frame, login)
+        self.draw_approval_dialog(frame, picker, prompt_top)
+        return None
 
     def prepare_frame(self, size, *, modal):
         if size != self.size or modal:
@@ -407,6 +450,7 @@ class Surface:
             self.history_rect = None
         self.size = size
         self.fold_rows.clear()
+        self.approval_rect = None
         self.picker_rows.clear()
         self.link_rows.clear()
         self.panel_tabs.clear()
@@ -493,6 +537,12 @@ class Surface:
                     bg=self.panel,
                 )
 
+    def picker_at(self, x, y):
+        box = self.approval_rect
+        if box is None or box.x <= x < box.x + box.width:
+            return self.picker_rows.get(y)
+        return None
+
     def panel_at(self, x):
         return self.panel_rect is not None and (
             self.panel_rect.x <= x < self.panel_rect.x + self.panel_rect.width
@@ -506,6 +556,61 @@ class Surface:
                 if left <= x < right
             ),
             None,
+        )
+
+    def draw_approval_dialog(self, frame, picker, prompt_top):
+        available = self.panel_rect.x if self.panel_rect is not None else frame.width
+        width = min(available, 76)
+        bottom = min(frame.height, max(3, prompt_top - 1))
+        height = min(bottom, max(6, len(picker.matches) + 3))
+        left, top = (available - width) // 2, bottom - height
+        self.approval_rect = Rect(left, top, width, height)
+        box = frame.region(self.approval_rect)
+        box.fill(bg=self.panel)
+        box.sub(Rect(0, 0, width, 1)).fill(bg=self.accent_color)
+        box.text(
+            0,
+            0,
+            truncate(one_line(f" {picker.title} "), width),
+            fg=0x181818,
+            bg=self.accent_color,
+            attrs=BOLD,
+        )
+        feedback = picker.typed_choice is not None
+        first_row = 2 if feedback and height > 3 else 1
+        if feedback and height > 3:
+            field = picker.query or "Type feedback"
+            box.text(
+                1,
+                1,
+                truncate(one_line(field), width - 2),
+                fg=self.paper,
+                bg=self.user_panel,
+            )
+        self.page = max(1, height - first_row - 1)
+        first = max(0, picker.index - self.page + 1)
+        for y, (label, _) in enumerate(
+            picker.matches[first : first + self.page], start=first_row
+        ):
+            index = first + y - first_row
+            self.picker_rows[top + y] = index
+            selected = index == picker.index
+            if selected:
+                box.text(1, y, "\u203a", fg=self.accent_color, bg=self.panel)
+            box.text(
+                3,
+                y,
+                truncate(one_line(label), width - 3),
+                fg=self.paper,
+                bg=self.panel,
+                attrs=BOLD if selected else 0,
+            )
+        box.text(
+            1,
+            height - 1,
+            truncate(picker.hint or "Enter select · Esc close", width - 2),
+            fg=0xB0B0B0,
+            bg=self.panel,
         )
 
     def draw_login(self, frame, login):
@@ -862,6 +967,13 @@ class Surface:
     def history(self, region, transcript, start, height, margin):
         history = []
         for message in transcript.visible_messages():
+            if isinstance(message, SubagentCard):
+                history.extend(
+                    _subagent_rows(
+                        message, region.width, transcript.subagent_display, self.accent
+                    )
+                )
+                continue
             if isinstance(message, ToolCard):
                 lines = _tool_rows(
                     message.name,

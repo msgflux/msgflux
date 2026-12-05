@@ -4,7 +4,9 @@ from functools import partial
 from pathlib import Path
 
 from msgflux.runtime.service.http import AgentServiceHTTPError
+from msgflux.tui.builtin.approvals import open_approvals
 from msgflux.tui.builtin.models import open_effort_picker, open_model_picker
+from msgflux.tui.builtin.preferences import open_config
 from msgflux.tui.builtin.status import show_status
 from msgflux.tui.builtin.update import request_update
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
@@ -53,6 +55,8 @@ def register_commands(registry, app):
         ("usage", usage, "Show tokens and cache for the latest model call"),
         ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),
+        ("config", partial(open_config, app), "Set terminal display preferences"),
+        ("approvals", partial(open_approvals, app), "Review pending tool approvals"),
         ("login", login, "Authenticate a provider in a local account"),
         ("update", partial(request_update, app), "Check for and apply updates"),
         ("title", partial(_set_title, app), "Show or change the terminal title"),
