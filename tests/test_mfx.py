@@ -173,7 +173,7 @@ def test_tool_formatters_use_tool_names_live_and_in_snapshots():
     transcript.event(EventRecord("tool.start", "", {**call, "display_name": "Read"}))
     transcript.event(EventRecord("tool.end", "", {**call, "result": "source"}))
     (card,) = transcript.messages
-    assert (card.title, card.text, card.status) == ("Read(a.py)", "SOURCE", "Done")
+    assert (card.title, card.text, card.status) == ("Read a.py", "SOURCE", "Done")
 
     transcript.snapshot(
         SnapshotRecord(
@@ -196,7 +196,7 @@ def test_tool_formatters_use_tool_names_live_and_in_snapshots():
         )
     )
     (card,) = transcript.messages
-    assert (card.title, card.text, card.status) == ("read(a.py)", "SOURCE", "Done")
+    assert (card.title, card.text, card.status) == ("read a.py", "SOURCE", "Done")
 
 
 @pytest.mark.parametrize("show_pending", [True, False])
@@ -940,7 +940,7 @@ def test_tool_results_update_the_same_card_across_snapshot_and_live_events():
         )
     )
     assert len(transcript.messages) == 1
-    assert transcript.messages[0].title == "Read(path='README.md')"
+    assert transcript.messages[0].title == "Read path='README.md'"
     assert transcript.messages[0].status == "Running"
 
     transcript.event(
@@ -948,7 +948,7 @@ def test_tool_results_update_the_same_card_across_snapshot_and_live_events():
     )
     assert len(transcript.messages) == 1
     card = transcript.messages[0]
-    assert card.title == "Read(path='README.md')"
+    assert card.title == "Read path='README.md'"
     assert card.status == "Done"
     assert card.text == "README text"
     assert not transcript.running_tools
@@ -1025,8 +1025,8 @@ def test_highlights_every_user_line_and_paints_tokens_and_tools():
         y, row = next((y, row) for y, row in enumerate(rows) if heading in row)
         return frame.fg[y * frame.width + row.index("●")]
 
-    assert dot_color("read()") == 0x6ED391
-    assert dot_color("write()") == 0xFF707A
+    assert dot_color("● read") == 0x6ED391
+    assert dot_color("● write") == 0xFF707A
 
 
 @pytest.mark.asyncio

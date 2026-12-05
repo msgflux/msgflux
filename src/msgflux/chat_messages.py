@@ -839,6 +839,7 @@ class ChatMessages:
         include_usage: bool = False,
         include_inbox_receipts: bool = False,
         include_message_ids: bool = False,
+        include_workspace_changes: bool = False,
     ) -> List[dict[str, Any]]:
         messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
@@ -935,13 +936,22 @@ class ChatMessages:
                 content = item.get("output")
                 if not isinstance(content, str):
                     content = msgspec_dumps(content)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": item.get("call_id"),
-                        "content": content,
-                    }
-                )
+                output = {
+                    "role": "tool",
+                    "tool_call_id": item.get("call_id"),
+                    "content": content,
+                }
+                if (
+                    include_workspace_changes
+                    and (
+                        change := (stored_item.get("metadata") or {}).get(
+                            "workspace_change"
+                        )
+                    )
+                    is not None
+                ):
+                    output["workspace_change"] = change
+                messages.append(output)
                 continue
             if item_type == "message":
                 converted = self._response_message_to_chatml(

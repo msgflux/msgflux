@@ -2,9 +2,10 @@
 
 from functools import lru_cache
 from pathlib import PurePosixPath
+from re import match
 
 from termflow.ansi import bg_color, fg_color
-from termflow.ansi.utils import wrap_ansi
+from termflow.ansi.utils import visible_length, wrap_ansi
 from termflow.syntax import Highlighter
 
 from msgflux.tui.rendering.markdown import safe
@@ -17,14 +18,18 @@ _STYLES = {
 }
 
 
-@lru_cache(maxsize=8)
-def approval_diff_rows(diff, width):
+@lru_cache(maxsize=48)
+def approval_diff_rows(diff, width, *, numbered=False):
     """Show source lines with a change gutter and tint, preserving wrapped rows."""
     rows = []
     language = "text"
     in_hunk = False
+    numbered = numbered and width > 10
+    old, new = 0, 0
     highlighter = Highlighter()
-    for raw in diff.splitlines():
+    lines = diff.splitlines()
+    show_code = numbered and any(line.startswith("@@ ") for line in lines)
+    for raw in lines:
         line = safe(raw).expandtabs()
         if line.startswith("diff --git "):
             in_hunk = False
@@ -33,13 +38,28 @@ def approval_diff_rows(diff, width):
             if name != "/dev/null":
                 path = PurePosixPath(name)
                 language = (path.suffix.lstrip(".") or path.name).lower()
-        if line.startswith("@@"):
+        if (
+            show_code
+            and not in_hunk
+            and line.startswith(("diff --git ", "index ", "+++ ", "--- "))
+        ):
+            continue
+        if hunk := match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line):
             in_hunk = True
+            old, new = map(int, hunk.groups())
             rows.extend(
                 wrap_ansi(
                     f"{fg_color('#9ec1f0')}{line}{_RESET}", width, break_words=True
                 )
             )
+        elif in_hunk and numbered and line[:1] in {"+", "-", " "}:
+            mark, source = line[0], line[1:]
+            number = old if mark == "-" else new
+            rows.extend(
+                _numbered_rows(highlighter, language, number, mark, source, width)
+            )
+            old += mark != "+"
+            new += mark != "-"
         elif in_hunk and line[:1] in _STYLES:
             mark, source = line[0], line[1:]
             foreground, background = _STYLES[mark]
@@ -60,3 +80,22 @@ def approval_diff_rows(diff, width):
                 or ("",)
             )
     return tuple(rows)
+
+
+def _numbered_rows(highlighter, language, number, mark, source, width):
+    foreground, background = _STYLES.get(mark, ("#aeb8c8", None))
+    gutter = f"{number:>4} {mark} "
+    indentation = " " * len(gutter)
+    code = highlighter.highlight_lines([source, ""], language)[0]
+    code = code.replace(_RESET, _FOREGROUND_RESET)
+    lines = wrap_ansi(code, max(1, width - len(gutter)), break_words=True) or ("",)
+    tint = bg_color(background) if background else ""
+    for index, line in enumerate(lines):
+        padding = (
+            " " * max(0, width - len(gutter) - visible_length(line)) if tint else ""
+        )
+        label = gutter if index == 0 else indentation
+        yield (
+            f"{tint}{fg_color(foreground)}{label}{_FOREGROUND_RESET}"
+            f"{line}{tint}{padding}{_RESET}"
+        )

@@ -8,6 +8,13 @@ _EXPANDED_WIDTH = 0.75
 
 
 @dataclass(frozen=True)
+class PanelOption:
+    key: str
+    label: str
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class PanelContent:
     """Rendered rows for the supplied width, with optional heading and status."""
 
@@ -15,6 +22,9 @@ class PanelContent:
     heading: str = ""
     status: str = ""
     target_row: int | None = None
+    options: tuple[PanelOption, ...] = ()
+    selected_option: str | None = None
+    menu_title: str = ""
 
 
 @dataclass
@@ -27,6 +37,8 @@ class PanelTab:
     refresh: Callable[[], Awaitable[bool]] | None = None
     jump: bool = False
     scroll: int = 0
+    select_option: Callable[[str], None] | None = None
+    option_scroll: int = 0
 
 
 @dataclass(frozen=True)

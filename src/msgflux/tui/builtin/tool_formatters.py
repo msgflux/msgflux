@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from itertools import islice
-from json import loads
+from json import dumps, loads
 from reprlib import Repr
 
 import msgspec
@@ -109,6 +109,38 @@ def format_shell_result(shell: ShellResult) -> str:
     if shell.output_reference is not None:
         preview += f"\nStored result: {shell.output_reference.result_id}"
     return preview
+
+
+def full_result_text(tool_name, value):
+    if tool_name in {"bash", "bash_tool"} and (shell := _shell_result(value)):
+        return _full_shell_result(shell)
+    if isinstance(value, str):
+        if not value.lstrip().startswith(("{", "[")):
+            return value
+        try:
+            value = loads(value)
+        except (ValueError, RecursionError):
+            return value
+    try:
+        return dumps(msgspec.to_builtins(value), ensure_ascii=False, indent=2)
+    except (ValueError, TypeError, RecursionError):
+        return str(value)
+
+
+def _full_shell_result(shell):
+    sections = []
+    for index, command in enumerate(shell.results, 1):
+        status = _shell_status(command)
+        heading = f"Command {index}" + (f" · {status}" if status else "")
+        lines = [heading]
+        if command.stdout:
+            lines.extend(("stdout", command.stdout))
+        if command.stderr:
+            lines.extend(("stderr", command.stderr))
+        sections.append("\n".join(lines))
+    if shell.output_reference is not None:
+        sections.append(f"Stored result: {shell.output_reference.result_id}")
+    return "\n\n".join(sections)
 
 
 def decode_arguments(arguments, *, max_length=_MAX_TEXT):

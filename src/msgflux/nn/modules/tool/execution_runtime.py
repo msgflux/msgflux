@@ -47,6 +47,7 @@ from msgflux.tools.policy import get_tool_filter_policy
 from msgflux.tools.responses import ToolResponses
 from msgflux.tools.runtime import ToolError, ToolIntent, ToolOutcome
 from msgflux.tools.types import ToolBucket, ToolLibraryOperator
+from msgflux.tools.workspace_changes import applied_workspace_change
 from msgflux.utils.errors import exception_message
 
 
@@ -887,6 +888,7 @@ class ToolLibraryExecutionMixin:
 
     def _emit_tool_end(self, event_data: Mapping[str, Any], outcome: AfterTool) -> None:
         error = self._tool_error(outcome.error)
+        change = applied_workspace_change()
         emit_event(
             EventType.TOOL_END,
             {
@@ -896,6 +898,7 @@ class ToolLibraryExecutionMixin:
                 if error
                 else (str(outcome.error) if outcome.error is not None else None),
                 "error_info": msgspec.to_builtins(error) if error else None,
+                **({"workspace_change": change} if change is not None else {}),
             },
         )
 
@@ -1342,12 +1345,16 @@ class ToolLibraryExecutionMixin:
         *,
         feedback: Any,
         arguments: Mapping[str, Any],
+        workspace_change: dict[str, str] | None = None,
     ) -> ToolOutcome:
+        metadata = cls._outcome_metadata(arguments)
+        if workspace_change is not None:
+            metadata["workspace_change"] = workspace_change
         return ToolOutcome.completed(
             intent,
             result,
             feedback=feedback,
-            metadata=cls._outcome_metadata(arguments),
+            metadata=metadata,
         )
 
     @classmethod
@@ -1713,7 +1720,7 @@ class ToolLibraryExecutionMixin:
                     tool_call_id=current.intent.id,
                     tool_call_message_offset=message_offset,
                 ),
-                approved_tool_execution(current),
+                approved_tool_execution(current) as workspace_execution,
             ):
                 result = await self._aexecute_prepared_tool(
                     current.definition.executor,
@@ -1725,6 +1732,11 @@ class ToolLibraryExecutionMixin:
                 result,
                 feedback=current.feedback,
                 arguments=current.visible_arguments,
+                workspace_change=(
+                    workspace_execution.applied
+                    if workspace_execution is not None
+                    else None
+                ),
             )
 
         outcome = await await_with_abort(

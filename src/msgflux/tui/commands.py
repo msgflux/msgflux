@@ -7,6 +7,7 @@ from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.tui.builtin.approvals import open_approvals
 from msgflux.tui.builtin.models import open_effort_picker, open_model_picker
 from msgflux.tui.builtin.preferences import open_config
+from msgflux.tui.builtin.review import open_diff
 from msgflux.tui.builtin.status import show_status
 from msgflux.tui.builtin.update import request_update
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
@@ -27,7 +28,7 @@ def register_commands(registry, app):
         return latest + total
 
     def clear(_argument, _context):
-        app.transcript.clear()
+        app.transcript.clear(preserve_changes=True)
         app.surface.scroll = 0
 
     def quit_command(_argument, _context):
@@ -52,6 +53,11 @@ def register_commands(registry, app):
         ("clear", clear, "Clear the visible transcript"),
         ("fold", fold, "Collapse or expand a turn, optionally by number"),
         ("copy", copy_answer, "Copy the latest assistant response"),
+        (
+            "diff",
+            partial(open_diff, app),
+            "Review workspace or session changes in the side panel",
+        ),
         ("usage", usage, "Show tokens and cache for the latest model call"),
         ("extensions", extensions, "Show enabled extensions for this thread"),
         *_service_commands(app),

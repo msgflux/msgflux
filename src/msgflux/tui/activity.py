@@ -48,6 +48,45 @@ class ToolFormatter:
     result: Callable[[Any], str | None] | None = None
 
 
+@dataclass(frozen=True)
+class WorkspaceChange:
+    path: str
+    operation: str
+    diff: str
+    added: int
+    removed: int
+
+    @classmethod
+    def from_data(cls, data):
+        if not isinstance(data, dict):
+            return None
+        path, operation, diff = (data.get(key) for key in ("path", "operation", "diff"))
+        if (
+            not isinstance(path, str)
+            or not path
+            or operation not in ("create", "update", "delete")
+            or not isinstance(diff, str)
+        ):
+            return None
+        added = removed = 0
+        in_hunk = False
+        for line in diff.splitlines():
+            if line.startswith("@@ "):
+                in_hunk = True
+            elif in_hunk:
+                added += line.startswith("+")
+                removed += line.startswith("-")
+        return cls(path.lstrip("/") or path, operation, diff, added, removed)
+
+    @property
+    def summary(self):
+        return " · ".join(
+            f"{verb} {count} {'line' if count == 1 else 'lines'}"
+            for verb, count in (("Added", self.added), ("Removed", self.removed))
+            if count
+        )
+
+
 def _custom_preview(formatter, value):
     if formatter is not None:
         try:
@@ -71,7 +110,10 @@ class ToolCard:
     raw_arguments: object = None
     tool_name: str | None = None
     argument_parts: tuple[str | ShellCommand, ...] = ()
-    expanded: bool = False
+    output: Any = None
+    output_error: Any = None
+    has_output: bool = False
+    change: WorkspaceChange | None = None
     role = "tool"
 
     @property
@@ -80,7 +122,7 @@ class ToolCard:
 
     @property
     def title(self):
-        return f"{self.name}({self.arguments})"
+        return f"{self.name} {self.arguments}" if self.arguments else self.name
 
     @property
     def text(self):
@@ -132,6 +174,9 @@ class ToolCard:
             return None
 
     def finish(self, data):
+        self.output = data.get("result")
+        self.output_error = data.get("error")
+        self.has_output = self.output is not None or self.output_error is not None
         if data.get("error") is not None:
             self.status = "Failed"
             self.result = f"Error: {limit_preview(data['error'])}"

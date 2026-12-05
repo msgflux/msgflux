@@ -4,11 +4,24 @@ from abc import ABC, abstractmethod
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import dataclass
 
 from msgflux.runtime.workspace.api import AgentWorkspace, resolve_workspace
 from msgflux.runtime.workspace.changes import PreparedFileChange
 
 _PREPARED_CHANGE = ContextVar("msgflux_prepared_workspace_change", default=None)
+
+
+@dataclass
+class WorkspaceChangeExecution:
+    tool: "WorkspaceChangeTool"
+    prepared: PreparedFileChange | None
+    applied: dict[str, str] | None = None
+
+
+def applied_workspace_change():
+    execution = _PREPARED_CHANGE.get()
+    return execution.applied if execution is not None else None
 
 
 class WorkspaceChangeTool(ABC):
@@ -25,13 +38,19 @@ class WorkspaceChangeTool(ABC):
 
     def _apply(self, arguments, workspace):
         workspace = resolve_workspace(workspace)
-        prepared = _PREPARED_CHANGE.get()
-        change = (
-            prepared[1]
-            if prepared is not None and prepared[0] is self
-            else self.prepare_workspace_change(arguments, workspace)
-        )
+        execution = _PREPARED_CHANGE.get()
+        if execution is not None and execution.tool is not self:
+            execution = None
+        change = execution.prepared if execution is not None else None
+        if change is None:
+            change = self.prepare_workspace_change(arguments, workspace)
         workspace.editor.apply(change)
+        if execution is not None:
+            execution.applied = {
+                "path": change.path,
+                "operation": change.operation,
+                "diff": change.diff,
+            }
         return {"status": "completed"}
 
 
@@ -42,8 +61,9 @@ def workspace_change_tool(definition):
 
 @contextmanager
 def workspace_change_execution(impl, change):
-    token = _PREPARED_CHANGE.set((impl, change) if change is not None else None)
+    execution = WorkspaceChangeExecution(impl, change) if impl is not None else None
+    token = _PREPARED_CHANGE.set(execution)
     try:
-        yield
+        yield execution
     finally:
         _PREPARED_CHANGE.reset(token)

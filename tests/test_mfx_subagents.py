@@ -129,7 +129,9 @@ async def test_subagent_card_and_tool_result_expand_with_clicks():
     )
 
     def paint():
-        surface.paint(app.transcript, app.draft, thread, "Running", (80, 18))
+        surface.paint(
+            app.transcript, app.draft, thread, "Running", (80, 18), panel=app.panel
+        )
         return [surface.previous.row_text(y) for y in range(18)]
 
     rows = paint()

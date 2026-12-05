@@ -1245,7 +1245,9 @@ class AgentModelRuntimeMixin:
                 tool_responses_message = model_response.render_tool_outcomes(
                     tool_outcomes
                 )
-                self._extend_tool_response_history(messages, tool_responses_message)
+                self._extend_tool_response_history(
+                    messages, tool_responses_message, tool_outcomes
+                )
                 self._apply_context_scope_outcomes(messages, tool_outcomes)
                 self._append_approval_feedback(messages)
                 self._clear_approval_batch()
@@ -1334,7 +1336,9 @@ class AgentModelRuntimeMixin:
                 tool_responses_message = model_response.render_tool_outcomes(
                     tool_outcomes
                 )
-                self._extend_tool_response_history(messages, tool_responses_message)
+                self._extend_tool_response_history(
+                    messages, tool_responses_message, tool_outcomes
+                )
                 self._apply_context_scope_outcomes(messages, tool_outcomes)
                 self._append_approval_feedback(messages)
                 self._clear_approval_batch()
@@ -1395,7 +1399,9 @@ class AgentModelRuntimeMixin:
     ) -> NoReturn:
         if isinstance(control, _ToolBatchControlError):
             self._extend_tool_response_history(
-                messages, model_response.render_tool_outcomes(control.outcomes)
+                messages,
+                model_response.render_tool_outcomes(control.outcomes),
+                control.outcomes,
             )
             self._append_approval_feedback(messages)
             raise control.error from None

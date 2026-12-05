@@ -253,12 +253,46 @@ with its name.
 
 User messages appear on a shaded background. The rest of the conversation
 flows below each prompt without speaker labels. A tool card shows a status
-dot, the tool's display name when available and its arguments in parentheses.
+dot, the tool's display name in bold and its arguments in light gray.
 The dot is yellow while running, green on success and red on error. The card
 updates in place with a result or error next to `└`. Large or offloaded
 results show a preview when one is available. Bash shows a short
 preview of command output and stderr, with nonzero exit codes and timeouts
 shown explicitly. Successful commands with no output show `No output`.
+
+Click a tool card to open its output in the right panel. The panel shows all
+output received by MFX, including separate stdout and stderr for Bash. When
+the service sends a stored-result reference, the panel shows the preview and
+reference ID it received. Use Page Up, Page Down or the scrollbar to navigate.
+
+Workspace tools such as Write, Edit, Delete and ApplyPatch show a compact card
+after changing a file. For example, `Update path=src/config.py` can show
+`Added 1 line · Removed 1 line`. Click the card to open that change with
+additions in green and removals in red.
+
+In a local Git worktree, `/diff` shows the current changes relative to HEAD,
+including staged, unstaged and untracked files that Git does not ignore.
+It refreshes every three seconds while open. Select a file in the list to
+review it individually, or choose **All files** to scroll through every
+diff. Enter the same command again to close the view.
+
+Use `/diff session` to review edits recorded by workspace tools, including
+after `/resume` or after committing those edits. This is also the default
+when the service is remote or the current workspace has no Git worktree.
+
+MFX opens the diff panel automatically when it detects a new change during
+an agent run. It follows the latest edited file until you choose a file
+yourself. If another panel is in use, MFX waits until it is closed before
+showing the diff. Changes already present when MFX attaches form the initial
+Git baseline. Recorded tool edits can also open the panel outside a Git
+worktree.
+
+Choose **Auto-open diff** in `/config` to turn this behavior off, or set it
+in `~/.msgflux/mfx.toml`:
+
+```toml
+auto_open_diff = false
+```
 
 Click a turn header to collapse or expand it in terminals that send mouse
 events. The prompt and event count stay visible, and updates that arrive

@@ -31,7 +31,7 @@ from shutil import get_terminal_size
 
 from prompt_toolkit.utils import get_cwidth
 from termflow.ansi import fg_color, make_clipboard_copy
-from termflow.ansi.utils import wrap_ansi
+from termflow.ansi.utils import visible_length, wrap_ansi
 from termflow.live import DEFAULT, Rect, ScreenBuffer, render_diff
 from termflow.live.buffer import BOLD, REVERSE, WIDE_TAIL
 from termflow.tui.layout import truncate
@@ -60,6 +60,7 @@ _LEAVE = (
 )
 _TOOL_DOTS = {"Done": "#6ed391", "Failed": "#ff707a", "Running": None}
 _TOOL_HEADING_COLOR = "#c9c9c9"
+_TOOL_NAME_COLOR = "#eeeeee"
 _MUTED_COLOR = "#999999"
 
 
@@ -129,15 +130,8 @@ def _streaming_rows(text, width):
 @lru_cache(maxsize=300)
 def _tool_rows(name, parts, result, status, width, accent):
     dot = _TOOL_DOTS.get(status, "#909090") or accent
-    prefix = f"{fg_color(dot)}●{fg_color(_TOOL_HEADING_COLOR)} "
-    arguments = "".join(
-        shell_command_ansi(part.text, accent, _TOOL_HEADING_COLOR)
-        if isinstance(part, ShellCommand)
-        else one_line(part)
-        for part in parts
-    )
-    title = f"\x1b[1m{one_line(name)}\x1b[22m({arguments})"
-    heading = wrap_ansi(prefix + title, width, break_words=True)
+    title = f"{fg_color(dot)}● {_tool_title(name, parts, accent)}"
+    heading = wrap_ansi(title, width, break_words=True)
     body = (
         wrap_ansi(safe(result).expandtabs(), max(1, width - 4), break_words=True)
         if result
@@ -152,6 +146,17 @@ def _tool_rows(name, parts, result, status, width, accent):
     return (*heading, *output, "")
 
 
+def _tool_title(name, parts, accent):
+    arguments = "".join(
+        shell_command_ansi(part.text, accent, _TOOL_HEADING_COLOR)
+        if isinstance(part, ShellCommand)
+        else one_line(part)
+        for part in parts
+    )
+    name = f"{fg_color(_TOOL_NAME_COLOR)}\x1b[1m{one_line(name)}\x1b[22m"
+    return name + (f"{fg_color(_TOOL_HEADING_COLOR)} {arguments}" if arguments else "")
+
+
 def _subagent_rows(card, width, mode, accent, *, prefix=""):
     available = max(1, width - get_cwidth(prefix))
     title = truncate(one_line(card.title(mode)), available)
@@ -164,16 +169,38 @@ def _subagent_rows(card, width, mode, accent, *, prefix=""):
         if isinstance(entry, SubagentCard):
             yield from _subagent_rows(entry, width, mode, accent, prefix=branch)
         elif isinstance(entry, ToolCard):
-            mark = _TOOL_DOTS.get(entry.status) or _MUTED_COLOR
-            detail = f" {entry.arguments}" if entry.arguments else ""
-            line = truncate(one_line(f"↳ {entry.name}{detail}"), remaining)
-            yield f"{branch}{fg_color(mark)}{line}\x1b[0m", False, entry
-            if entry.expanded and entry.text:
-                for row in _plain_rows(entry.text, max(1, remaining - 2)):
-                    yield f"{branch}  {fg_color(_MUTED_COLOR)}{row}\x1b[0m", False, None
+            if entry.change is not None:
+                for row in _change_rows(entry.change, entry.status, remaining, accent):
+                    if row:
+                        yield f"{branch}{row}", False, entry
+            else:
+                mark = _TOOL_DOTS.get(entry.status) or _MUTED_COLOR
+                title = _tool_title(
+                    entry.name, entry.argument_parts or (entry.arguments,), accent
+                )
+                line = truncate(f"{fg_color(mark)}↳ {title}", remaining)
+                yield (
+                    f"{branch}{line}\x1b[0m",
+                    False,
+                    entry if entry.has_output else None,
+                )
         else:
             for line in _plain_rows(entry.text, remaining):
                 yield f"{branch}{line}", False, None
+
+
+@lru_cache(maxsize=300)
+def _change_rows(change, status, width, accent):
+    dot = fg_color(_TOOL_DOTS.get(status) or accent)
+    title = f"{dot}● " + _tool_title(
+        change.operation.capitalize(), (f"path={change.path}",), accent
+    )
+    summary = f"{fg_color(_MUTED_COLOR)}  └ {change.summary or 'View diff'}  ↗"
+    return (
+        *wrap_ansi(title, width, break_words=True),
+        *wrap_ansi(summary, width, break_words=True),
+        "",
+    )
 
 
 def _draft_rows(text, cursor, width):
@@ -223,6 +250,7 @@ class Surface:
         self.panel_page = 0
         self.panel_scrollbar = None
         self.panel_tabs = {}
+        self.panel_options = {}
         self.link_rows = {}
         self.history_rect = None
         self.clear_selection()
@@ -454,6 +482,7 @@ class Surface:
         self.picker_rows.clear()
         self.link_rows.clear()
         self.panel_tabs.clear()
+        self.panel_options.clear()
         self.panel_rect = None
         self.panel_content_rect = None
         self.panel_page = 0
@@ -497,6 +526,7 @@ class Surface:
                 raise TypeError("A panel renderer must return PanelContent.")
         except Exception as error:
             content = PanelContent(tuple(_plain_rows(exception_message(error), width)))
+        top = self.draw_panel_options(region, preview, content, top)
         heading = _plain_rows(content.heading, width) if content.heading else ()
         heading_scrolls = len(heading) > region.height - top - 2
         if not heading_scrolls:
@@ -521,6 +551,37 @@ class Surface:
             region.ansi(2, top + index, line, bg=bg)
         self.draw_panel_scrollbar(region, top, height, len(rows), preview.scroll)
         region.text(2, region.height - 1, one_line(content.status), bg=self.panel)
+
+    def draw_panel_options(self, region, preview, content, top):
+        if not content.options or region.height - top < 5:
+            return top
+        width = max(1, region.width - 4)
+        title = truncate(content.menu_title, width)
+        region.ansi(2, top, f"\x1b[1m{title}\x1b[22m", bg=self.panel)
+        count = min(len(content.options), max(1, (region.height - top - 3) // 3))
+        preview.option_scroll = min(preview.option_scroll, len(content.options) - count)
+        first = preview.option_scroll
+        for y, option in enumerate(
+            content.options[first : first + count], start=top + 1
+        ):
+            selected = option.key == content.selected_option
+            bg = self.user_panel if selected else self.panel
+            region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
+            self.panel_options[y] = option.key
+            detail_width = visible_length(option.detail)
+            detail = option.detail if detail_width + 6 <= width else ""
+            label = ("\u203a " if selected else "  ") + one_line(option.label)
+            region.text(
+                2,
+                y,
+                truncate(label, width - (detail_width + 2 if detail else 0)),
+                bg=bg,
+            )
+            if detail:
+                region.ansi(2 + width - detail_width, y, detail, bg=bg)
+        divider_y = top + count + 1
+        region.text(2, divider_y, "─" * width, fg=self.accent_color, bg=self.panel)
+        return divider_y + 1
 
     def draw_panel_scrollbar(self, region, top, height, total, scroll):
         x = region.width - 1
@@ -975,15 +1036,23 @@ class Surface:
                 )
                 continue
             if isinstance(message, ToolCard):
-                lines = _tool_rows(
-                    message.name,
-                    message.argument_parts or (message.arguments,),
-                    message.text,
-                    message.status,
-                    region.width,
-                    self.accent,
+                if message.change is not None:
+                    lines = _change_rows(
+                        message.change, message.status, region.width, self.accent
+                    )
+                else:
+                    lines = _tool_rows(
+                        message.name,
+                        message.argument_parts or (message.arguments,),
+                        message.text,
+                        message.status,
+                        region.width,
+                        self.accent,
+                    )
+                target = message if message.change or message.has_output else None
+                history.extend(
+                    (line, False, target if line else None) for line in lines
                 )
-                history.extend((line, False, None) for line in lines)
                 continue
             highlighted = message.role == "user"
             width = max(1, region.width - 4) if highlighted else region.width

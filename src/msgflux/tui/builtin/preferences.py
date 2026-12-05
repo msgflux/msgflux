@@ -2,7 +2,7 @@
 
 import asyncio
 
-from msgflux.tui.config import save_subagent_display
+from msgflux.tui.config import save_auto_open_diff, save_subagent_display
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 
 
@@ -13,9 +13,20 @@ def open_config(app, argument, _context):
         ("Collapsed · show a summary per subagent", "collapsed"),
         ("Expanded · show subagent activity", "expanded"),
         ("Hidden · hide subagent activity", "hidden"),
+        (
+            "Auto-open diff · On (turn off)"
+            if app.auto_open_diff
+            else "Auto-open diff · Off (turn on)",
+            not app.auto_open_diff,
+        ),
     )
 
     async def select(mode):
+        if isinstance(mode, bool):
+            await asyncio.to_thread(save_auto_open_diff, app.mfx_config, enabled=mode)
+            app.auto_open_diff = mode
+            app.live_diff.clear_pending()
+            return f"Auto-open diff: {'on' if mode else 'off'}."
         await asyncio.to_thread(save_subagent_display, app.mfx_config, mode)
         app.subagent_display = mode
         app.transcript.subagent_display = mode
@@ -23,9 +34,7 @@ def open_config(app, argument, _context):
             card.expanded = None
         return f"Subagent display: {mode}."
 
-    picker = ChoicePicker(
-        "Config · Subagent display", choices, select, command="/config"
-    )
+    picker = ChoicePicker("Config · Display", choices, select, command="/config")
     picker.index = next(
         index for index, (_, mode) in enumerate(choices) if mode == app.subagent_display
     )

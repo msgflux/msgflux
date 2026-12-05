@@ -23,6 +23,7 @@ def _encode_snapshot_value(value: Any) -> Any:
             include_commentary=True,
             include_inbox_receipts=True,
             include_message_ids=True,
+            include_workspace_changes=True,
         )
     return _encode_custom(value)
 

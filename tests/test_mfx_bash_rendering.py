@@ -51,15 +51,16 @@ def test_bash_command_colors_executables_and_flags(snapshot, batch):
     def color_at(fragment):
         return frame.fg[y * frame.width + row.index(fragment)]
 
-    name_start = row.index("bash(")
+    name_start = row.index("bash command=")
     name_end = name_start + len("bash")
     offset = y * frame.width
     assert all(
         attrs & BOLD for attrs in frame.attrs[offset + name_start : offset + name_end]
     )
-    for column in (name_end, row.index("diff"), row.rindex(")")):
+    for column in (name_end, row.index("diff"), row.index("timeout_ms")):
         assert not frame.attrs[offset + column] & BOLD
 
+    assert color_at("bash command=") == 0xEEEEEE
     assert color_at("git diff") == color_at("git commit") == 0xFFC300
     assert color_at("--cached") == color_at("--check") == color_at("-m") == 0xD47C70
     assert color_at("diff") == color_at("commit") == color_at("--quoted") == 0xC9C9C9

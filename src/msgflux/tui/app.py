@@ -36,6 +36,7 @@ from msgflux.tui.builtin.approvals import (
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.builtin.permissions import setup as setup_permissions
 from msgflux.tui.builtin.progress import setup as setup_progress
+from msgflux.tui.builtin.review import LiveDiff, close_review_panels, open_tool_card
 from msgflux.tui.builtin.worktrees import setup as setup_worktrees
 from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
@@ -75,6 +76,7 @@ class App:
         service_cwd=None,
         mfx_config=None,
         subagent_display="collapsed",
+        auto_open_diff=True,
     ):
         self.session = session
         self.surface = surface
@@ -83,6 +85,7 @@ class App:
         self.service_cwd = service_cwd
         self.mfx_config = mfx_config
         self.subagent_display = subagent_display
+        self.auto_open_diff = auto_open_diff
         self.draft = Buffer(multiline=True)
         self.registry = ExtensionAPI()
         setup_progress(self.registry)
@@ -91,6 +94,7 @@ class App:
             tool_presenters=self.registry.tool_presenters,
             subagent_display=self.subagent_display,
         )
+        self.live_diff = LiveDiff(self.session, self.transcript)
         self.approvals = Approvals()
         self.login_dialog = None
         self.picker = None
@@ -182,6 +186,8 @@ class App:
         self.latest_event = record
         active = self.transcript.active_run_id
         self.transcript.event(record)
+        if self.auto_open_diff:
+            self.live_diff.observe(record)
         self.approvals.observe(record)
         if record.type == "tool.approval_resolved":
             reconcile_approval_diff(self)
@@ -229,6 +235,8 @@ class App:
         self.thread_missing = True
         self.approvals.reset()
         reconcile_approval_diff(self)
+        close_review_panels(self.panel)
+        self.live_diff.clear_pending()
         self.transcript.clear()
         self.notify("Session unavailable · use /new or /resume")
 
@@ -381,10 +389,14 @@ class App:
 
     def panel_mouse(self, button, x, y):
         index = self.surface.panel_tabs.get(y)
+        option = self.surface.panel_options.get(y)
         if button in {64, 65}:
             self.surface.clear_selection()
             amount = -1 if button == 64 else 1
-            if y == 0 or index is not None:
+            if option is not None:
+                preview = self.panel.current
+                preview.option_scroll = max(0, preview.option_scroll + amount)
+            elif y == 0 or index is not None:
                 self.panel.move(amount)
             else:
                 preview = self.panel.current
@@ -402,6 +414,10 @@ class App:
                 self.panel.close(index)
             else:
                 self.panel.active = index
+        elif button == 0 and option is not None and self.panel.current.select_option:
+            self.surface.clear_selection()
+            self.panel.current.select_option(option)
+            self.panel.current.scroll = 0
         elif button == 0:
             self.surface.begin_selection(x, y)
 
@@ -439,7 +455,8 @@ class App:
             if isinstance(target, SubagentCard):
                 self.transcript.toggle_subagent(target.run_id)
             elif isinstance(target, ToolCard):
-                target.expanded = not target.expanded
+                open_tool_card(self, target)
+                return
             elif not self.transcript.fold(target):
                 return
             self.surface.fold_anchor = (target, y)
@@ -471,11 +488,12 @@ class App:
         while not self.closed.is_set():
             await asyncio.sleep(0.5)
             await asyncio.gather(
+                self.refresh_panel(lambda: self.live_diff.poll(self)),
                 *(
                     self.refresh_panel(tab.refresh)
                     for tab in self.panel.tabs
-                    if tab.refresh
-                )
+                    if tab.refresh and tab.key != self.live_diff.key
+                ),
             )
 
     async def refresh_panel(self, refresh):
@@ -767,11 +785,13 @@ class App:
         self.interrupting_run = None
         self.status_values.clear()
         self.current_snapshot = self.latest_event = None
+        close_review_panels(self.panel)
         self.transcript = Transcript(
             self.registry.tool_formatters,
             tool_presenters=self.registry.tool_presenters,
             subagent_display=self.subagent_display,
         )
+        self.live_diff = LiveDiff(self.session, self.transcript)
         self.surface.scroll = 0
         self.notify("Connecting…")
         self.session_changed.set()
@@ -1049,6 +1069,7 @@ async def run(options):
             service_cwd=cwd or Path.cwd(),
             mfx_config=options.mfx_config,
             subagent_display=preferences.subagents,
+            auto_open_diff=preferences.auto_open_diff,
         )
         await load_extensions(app.registry, preferences.extensions)
         source = create_input()

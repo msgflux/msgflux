@@ -386,5 +386,7 @@ def approved_tool_execution(plan):
     change = batch.changes.get(plan.intent.id) if batch is not None else None
     if change is not None and plan.intent.id not in batch.consumed:
         raise ApprovalConflictError("Prepared change requires a consumed approval")
-    with workspace_change_execution(workspace_change_tool(plan.definition), change):
-        yield
+    with workspace_change_execution(
+        workspace_change_tool(plan.definition), change
+    ) as execution:
+        yield execution

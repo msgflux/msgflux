@@ -18,6 +18,7 @@ SubagentDisplay = Literal["hidden", "collapsed", "expanded"]
 class MfxConfig(msgspec.Struct, forbid_unknown_fields=True):
     accent: str = "#ffc300"
     subagents: SubagentDisplay = "collapsed"
+    auto_open_diff: bool = True
     extensions: dict[str, ExtensionConfig] = msgspec.field(default_factory=dict)
 
 
@@ -40,6 +41,14 @@ def load_config(path: Path | None) -> MfxConfig:
 
 
 def save_subagent_display(path: Path | None, mode: SubagentDisplay) -> None:
+    _save_preference(path, "subagents", value=mode)
+
+
+def save_auto_open_diff(path: Path | None, *, enabled: bool) -> None:
+    _save_preference(path, "auto_open_diff", value=enabled)
+
+
+def _save_preference(path: Path | None, key: str, *, value: str | bool) -> None:
     """Atomically update one preference while preserving the rest of the TOML."""
     target = config_path(path).resolve()
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -48,7 +57,7 @@ def save_subagent_display(path: Path | None, mode: SubagentDisplay) -> None:
             document = tomlkit.parse(target.read_text(encoding="utf-8"))
         except FileNotFoundError:
             document = tomlkit.document()
-        document["subagents"] = mode
+        document[key] = value
         msgspec.convert(document.unwrap(), type=MfxConfig, strict=True)
         with NamedTemporaryFile(
             "w", encoding="utf-8", dir=target.parent, delete=False

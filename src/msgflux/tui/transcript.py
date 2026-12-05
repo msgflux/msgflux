@@ -7,7 +7,13 @@ from datetime import UTC, datetime
 from html import unescape
 from itertools import islice
 
-from msgflux.tui.activity import ToolCard, ToolFailure, ToolMessage, Usage
+from msgflux.tui.activity import (
+    ToolCard,
+    ToolFailure,
+    ToolMessage,
+    Usage,
+    WorkspaceChange,
+)
 from msgflux.tui.subagents import SubagentCard, agent_path, is_subagent
 from msgflux.utils.time import parse_utc_timestamp
 
@@ -72,6 +78,7 @@ class Transcript:
         self.subagent_display = subagent_display
         self.subagents: dict[str, SubagentCard] = {}
         self.tasks: dict[str, Message] = {}
+        self.changes = {}
         self.tool_formatters = {} if tool_formatters is None else tool_formatters
         self.tool_presenters = {} if tool_presenters is None else tool_presenters
         self.streaming = {}
@@ -199,8 +206,10 @@ class Transcript:
                 if not bound:
                     self.turn_number -= 1
 
-    def clear(self):
+    def clear(self, *, preserve_changes=False):
         self.messages.clear()
+        if not preserve_changes:
+            self.changes.clear()
         self.subagents.clear()
         self.tasks.clear()
         self.reasoning.clear()
@@ -395,7 +404,14 @@ class Transcript:
             card = calls.pop(message.get("tool_call_id"), None)
             if card is None:
                 card = self.tool_card({"tool_name": message.get("name")}, turn=turn)
-            self.finish_tool(card, {"result": message.get("content")})
+            self.finish_tool(
+                card,
+                {
+                    "result": message.get("content"),
+                    "workspace_change": message.get("workspace_change"),
+                },
+                change_id=message.get("tool_call_id"),
+            )
         if usage := Usage.from_data(message.get("usage")):
             self.context_usage = usage
             self.record_usage(usage, turn)
@@ -441,8 +457,12 @@ class Transcript:
         if card.show_pending and card not in entries:
             entries.append(card)
 
-    def finish_tool(self, card, data, entries=None):
+    def finish_tool(self, card, data, entries=None, *, change_id=None):
         entries = self.messages if entries is None else entries
+        card.change = WorkspaceChange.from_data(data.get("workspace_change"))
+        if card.change is not None:
+            key = (card.turn, change_id) if change_id is not None else object()
+            self.changes[key] = card.change
         presentation = card.presentation(data)
         if isinstance(presentation, ToolMessage):
             if presentation.text is None:
@@ -475,7 +495,7 @@ class Transcript:
             child.tool_count += 1
         if record.type == "tool.end":
             self.running_tools.pop(key, None)
-            self.finish_tool(card, data, entries)
+            self.finish_tool(card, data, entries, change_id=data.get("tool_call_id"))
         else:
             self.running_tools[key] = card
             self.show_pending_tool(card, entries)

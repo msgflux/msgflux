@@ -1,9 +1,11 @@
+import asyncio
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
+from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.models.response import ModelResponse
 from msgflux.models.tool_call_agg import ToolCallAggregator
@@ -21,6 +23,7 @@ from msgflux.runtime import (
     execution_context,
 )
 from msgflux.tools.builtin import DeleteTool, EditTool, TextEdit, WriteTool
+from msgflux.runtime.service.serialization import snapshot_record
 from msgflux.utils.msgspec import msgspec_dumps
 
 
@@ -195,7 +198,13 @@ async def test_pause_preview_restart_and_single_consumption(
     current.decide_approval(record.request_id, approved=True, decided_by="host")
     current.generator.forward = Mock(return_value=response())
     current.generator.aforward = AsyncMock(return_value=response())
-    assert await invoke() == "done"
+    async with current.watch("t") as watcher:
+        assert await invoke() == "done"
+        async with asyncio.timeout(3):
+            async for event in watcher:
+                if event.type == "tool.end" and event.data.get("tool_name") == name:
+                    assert event.data["workspace_change"]["diff"] == preview.diff
+                    break
     with execution_context(scope=scope(fs)):
         if name == "delete":
             with pytest.raises(FileNotFoundError):
@@ -212,6 +221,19 @@ async def test_pause_preview_restart_and_single_consumption(
         item for item in history if item.get("type") == "function_call_output"
     )
     assert output["output"] == '{"status":"completed"}'
+    assert output["metadata"]["workspace_change"] == {
+        "path": "/a",
+        "operation": preview.operation,
+        "diff": preview.diff,
+    }
+    assert "workspace_change" not in str(ChatMessages(history).to_chatml())
+    async with current.watch("t") as watcher:
+        tool = next(
+            item
+            for item in snapshot_record(watcher.snapshot).messages
+            if item["role"] == "tool"
+        )
+    assert tool["workspace_change"] == output["metadata"]["workspace_change"]
     if persistent:
         checkpoints.close()
         journal.close()

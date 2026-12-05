@@ -1,0 +1,273 @@
+"""Side-panel review of completed tool calls and recorded workspace changes."""
+
+from io import StringIO
+from shutil import which
+from subprocess import run
+from unittest.mock import AsyncMock
+
+import pytest
+
+from msgflux.runtime.service.records import EventRecord, ServiceThread, SnapshotRecord
+from msgflux.tools.shell import ShellCommandResult, ShellResult
+
+NOW = "2026-12-04T22:00:00Z"
+
+
+@pytest.fixture
+def app():
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.backend import TerminalSession
+    from msgflux.tui.rendering.surface import Surface
+
+    return App(
+        TerminalSession(AsyncMock(), ServiceThread("thread", "root")),
+        Surface(StringIO(), "#ffc300"),
+    )
+
+
+def paint(app):
+    app.surface.paint(
+        app.transcript,
+        app.draft,
+        app.session.thread,
+        "Ready",
+        (100, 24),
+        panel=app.panel,
+    )
+    return [app.surface.previous.row_text(y) for y in range(24)]
+
+
+def click_text(app, label):
+    y, row = next((y, row) for y, row in enumerate(paint(app)) if label in row)
+    app.click(row.index(label), y)
+
+
+@pytest.mark.asyncio
+async def test_applied_change_card_opens_colored_diff_and_lists_restored_files(app):
+    first = {
+        "path": "/config.py",
+        "operation": "update",
+        "diff": "--- a/config.py\n+++ b/config.py\n@@ -1 +1 @@\n-old = 1\n+new = 2\n",
+    }
+    second = {
+        "path": "/README.md",
+        "operation": "create",
+        "diff": "--- /dev/null\n+++ b/README.md\n@@ -0,0 +1 @@\n+# Hello\n",
+    }
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "apply_patch",
+                "tool_call_id": "edit",
+                "workspace_change": first,
+                "result": {"status": "completed"},
+            },
+            "run",
+            ("agent:root", "tool:apply_patch"),
+        )
+    )
+    assert any("Added 1 line · Removed 1 line" in row for row in paint(app))
+    click_text(app, "Update path=config.py")
+    assert app.panel.tabs[0].title == "config.py"
+    assert any("old = 1" in row for row in paint(app))
+    assert any("48;2;64;30;38" in row for row in app.panel.current.render(50, "").rows)
+
+    app.snapshot(
+        SnapshotRecord(
+            thread_id="thread",
+            messages=tuple(
+                {
+                    "role": "tool",
+                    "tool_call_id": key,
+                    "workspace_change": change,
+                    "content": '{"status":"completed"}',
+                }
+                for key, change in (("edit", first), ("create", second))
+            ),
+        )
+    )
+    assert len(app.transcript.changes) == 2
+    command = app.registry.commands["diff"]
+    assert await command.handler("session", app.context) is None
+    assert [tab.title for tab in app.panel.tabs] == ["config.py", "Changes"]
+    paint(app)
+    y = next(y for y, path in app.surface.panel_options.items() if path == "README.md")
+    app.panel_mouse(0, app.surface.panel_rect.x + 3, y)
+    assert any("# Hello" in row for row in paint(app))
+
+
+def test_click_bash_result_shows_stdout_and_stderr_beyond_preview(app):
+    result = ShellResult(
+        results=(
+            ShellCommandResult(
+                status="exited",
+                returncode=0,
+                stdout="first line\n" * 700 + "last stdout line",
+                stderr="last stderr line",
+            ),
+        )
+    )
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {"tool_name": "bash", "display_name": "Bash", "result": result},
+            "run",
+            ("agent:root", "tool:bash"),
+        )
+    )
+    assert all("last stdout line" not in row for row in paint(app))
+    click_text(app, "● Bash")
+    content = app.panel.current.render(60, "")
+    assert content.rows[-3:] == ("last stdout line", "stderr", "last stderr line")
+
+
+@pytest.mark.asyncio
+async def test_git_diff_shows_all_sources_and_refreshes_the_selected_file(
+    app, tmp_path, monkeypatch
+):
+    import msgspec
+
+    from msgflux.tui.builtin import review
+
+    git = which("git")
+    if git is None:
+        pytest.skip("Git is required")
+
+    def execute(*args):
+        run(  # noqa: S603 - fixed test commands in a temporary repository
+            [git, "-C", str(tmp_path), *args], check=True, capture_output=True
+        )
+
+    execute("init", "-q")
+    (tmp_path / ".gitignore").write_text("ignored.txt\n")
+    (tmp_path / "staged.txt").write_text("old staged\n")
+    (tmp_path / "working.txt").write_text("old working\n")
+    execute("add", ".")
+    execute(
+        "-c",
+        "user.name=MFX",
+        "-c",
+        "user.email=mfx@example.com",
+        "commit",
+        "-qm",
+        "Initial",
+    )
+    (tmp_path / "staged.txt").write_text("new staged\n")
+    execute("add", "staged.txt")
+    (tmp_path / "working.txt").write_text("new working\n")
+    (tmp_path / "untracked file.txt").write_text("untracked\n")
+    (tmp_path / "ignored.txt").write_text("ignored\n")
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    app.session.thread = msgspec.structs.replace(app.session.thread, cwd=str(subdir))
+    app.session.local = True
+    app.live_diff = review.LiveDiff(app.session, app.transcript)
+    now = 0
+    monkeypatch.setattr(review, "monotonic", lambda: now)
+    command = app.registry.commands["diff"]
+    await command.handler("", app.context)
+    tab = app.panel.current
+    content = tab.render(70, "#ffc300")
+    assert [item.label for item in content.options] == [
+        "All files",
+        "staged.txt",
+        "untracked file.txt",
+        "working.txt",
+    ]
+    assert all(
+        any(fragment in row for row in content.rows)
+        for fragment in ("new staged", "new working", "untracked")
+    )
+    assert all("ignored" not in row for row in content.rows)
+    paint(app)
+    y = next(
+        y for y, path in app.surface.panel_options.items() if path == "working.txt"
+    )
+    app.panel_mouse(0, app.surface.panel_rect.x + 3, y)
+    (tmp_path / "working.txt").write_text("more recent\n")
+    assert not await tab.refresh()
+    now = 4
+    assert await tab.refresh()
+    content = tab.render(70, "#ffc300")
+    assert content.selected_option == "working.txt"
+    assert any("more recent" in row for row in content.rows)
+    assert not any("new staged" in row for row in content.rows)
+    await command.handler("", app.context)
+    assert not app.panel
+
+
+@pytest.mark.asyncio
+async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_path):
+    from msgflux.tui.config import load_config
+
+    app.mfx_config = tmp_path / "mfx.toml"
+    app.snapshot(SnapshotRecord("thread"))
+
+    def edit(path, call):
+        app.event(
+            EventRecord(
+                "tool.end",
+                NOW,
+                {
+                    "tool_name": "apply_patch",
+                    "tool_call_id": call,
+                    "workspace_change": {
+                        "path": path,
+                        "operation": "create",
+                        "diff": "@@ -0,0 +1 @@\n+new",
+                    },
+                    "result": {"status": "completed"},
+                },
+                "run",
+                ("agent:root", "tool:apply_patch"),
+            )
+        )
+
+    edit("/first.py", "first")
+    await app.live_diff.poll(app)
+    assert app.panel.current.render(60, "").selected_option == "first.py"
+    assert not app.panel.focused
+    app.panel.current.select_option("first.py")
+    edit("/second.py", "second")
+    await app.live_diff.poll(app)
+    assert app.panel.current.render(60, "").selected_option == "first.py"
+    await app.registry.commands["diff"].handler("", app.context)
+    await app.live_diff.poll(app)
+    assert not app.panel
+
+    app.registry.commands["config"].handler("", app.context)
+    label, value = app.picker.matches[-1]
+    assert "Auto-open diff" in label
+    await app.picker.handler(value)
+    app.close_picker()
+    assert not load_config(app.mfx_config).auto_open_diff
+    edit("/third.py", "third")
+    await app.live_diff.poll(app)
+    assert not app.panel
+
+
+@pytest.mark.asyncio
+async def test_live_diff_baselines_git_before_detecting_shell_changes(app, monkeypatch):
+    from msgflux.tui.activity import WorkspaceChange
+    from msgflux.tui.builtin import review
+
+    app.snapshot(SnapshotRecord("thread"))
+    app.live_diff.review.cwd = "/workspace"
+    original = WorkspaceChange.from_data(
+        {"path": "existing.txt", "operation": "create", "diff": "@@ -0,0 +1 @@\n+old"}
+    )
+    updated = WorkspaceChange.from_data(
+        {"path": "script.txt", "operation": "create", "diff": "@@ -0,0 +1 @@\n+new"}
+    )
+    reads = iter([(original,), (original, updated)])
+    monkeypatch.setattr(review, "read_workspace_diff", lambda cwd: next(reads))
+    await app.live_diff.poll(app)
+    assert not app.panel
+    app.event(EventRecord("run.end", NOW, {}, "run", ("agent:root",)))
+    await app.live_diff.poll(app)
+    assert app.panel.current.render(60, "").selected_option == "script.txt"

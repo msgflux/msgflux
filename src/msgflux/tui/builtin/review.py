@@ -1,0 +1,285 @@
+"""Side-panel views for Git changes, applied edits, and tool output."""
+
+import asyncio
+from functools import lru_cache
+from subprocess import SubprocessError
+from time import monotonic
+
+from termflow.ansi import fg_color
+from termflow.ansi.utils import wrap_ansi
+
+from msgflux.tui.builtin.tool_formatters import full_result_text
+from msgflux.tui.builtin.workspace_diff import read_workspace_diff
+from msgflux.tui.panels import PanelContent, PanelOption, PanelTab
+from msgflux.tui.rendering.approval_diff import approval_diff_rows
+from msgflux.tui.rendering.markdown import one_line, safe
+
+_REFRESH_SECONDS = 3
+_ALL_FILES = ""
+
+
+def _stats(changes):
+    added = sum(change.added for change in changes)
+    removed = sum(change.removed for change in changes)
+    return f"{fg_color('#6ed391')}+{added} {fg_color('#ff8c8c')}-{removed}\x1b[0m"
+
+
+class DiffReview:
+    def __init__(self, transcript, cwd):
+        self.transcript = transcript
+        self.cwd = cwd
+        self.workspace = None
+        self.last_check = None
+        self.selected = _ALL_FILES
+        self.error = False
+        self.following = False
+        self.lock = asyncio.Lock()
+
+    async def refresh(self, *, force=False):
+        if self.cwd is None:
+            return False
+        async with self.lock:
+            return await self._refresh(force)
+
+    async def _refresh(self, force):
+        now = monotonic()
+        if (
+            not force
+            and self.last_check is not None
+            and now - self.last_check < _REFRESH_SECONDS
+        ):
+            return False
+        self.last_check = now
+        try:
+            workspace = await asyncio.to_thread(read_workspace_diff, self.cwd)
+        except (OSError, SubprocessError):
+            changed = not self.error
+            self.error = True
+            return changed
+        changed = self.error or workspace != self.workspace
+        self.workspace = workspace
+        self.error = False
+        return changed
+
+    def select(self, key):
+        self.selected = key
+        self.following = False
+
+    def render(self, width, accent):
+        is_git = self.workspace is not None
+        changes = self.workspace if is_git else tuple(self.transcript.changes.values())
+        return _review_content(
+            changes, is_git, self.selected, self.error, width, accent
+        )
+
+
+class LiveDiff:
+    def __init__(self, session, transcript):
+        self.key = f"diff-review:{session.thread.thread_id}:"
+        self.review = DiffReview(
+            transcript, session.thread.cwd if session.local else None
+        )
+        self.pending_path = None
+        self.check_git = False
+
+    def clear_pending(self):
+        self.pending_path = None
+        self.check_git = False
+
+    def observe(self, event):
+        if event.type in {"run.end", "run.error", "run.paused", "run.interrupted"}:
+            self.check_git = True
+        if event.type == "tool.end" and (change := event.data.get("workspace_change")):
+            if isinstance(change, dict) and isinstance(path := change.get("path"), str):
+                self.pending_path = path.lstrip("/")
+                self.check_git = True
+
+    async def poll(self, app):
+        tab = next((tab for tab in app.panel.tabs if tab.key == self.key), None)
+        detect = app.auto_open_diff and app.ready
+        force = detect and self.check_git
+        watch = detect and (
+            force or app.transcript.active_run_id or self.review.last_check is None
+        )
+        if watch or tab is not None:
+            old = self.review.workspace
+            if force:
+                self.check_git = False
+            changed = await self.review.refresh(force=force)
+            if app.live_diff is not self or not app.ready:
+                return
+            if changed and tab is not None:
+                app.dirty = True
+            if (
+                watch
+                and app.auto_open_diff
+                and old is not None
+                and self.review.workspace
+            ):
+                previous = {change.path: change for change in old}
+                updated = [
+                    change.path
+                    for change in self.review.workspace
+                    if change != previous.get(change.path)
+                ]
+                if updated and self.pending_path not in updated:
+                    self.pending_path = updated[-1]
+        if app.auto_open_diff and app.ready and not self.check_git:
+            self._show_pending(app)
+
+    def _show_pending(self, app):
+        if (
+            not self.pending_path
+            or app.picker is not None
+            or app.login_dialog is not None
+        ):
+            return
+        if app.panel:
+            tab = app.panel.current
+            if tab.key != self.key:
+                return
+        else:
+            tab = _review_tab(self.key, self.review)
+            self.review.following = True
+            app.panel.open(tab)
+        if self.review.following and self.review.selected != self.pending_path:
+            self.review.selected = self.pending_path
+            tab.scroll = 0
+        self.pending_path = None
+        app.dirty = True
+
+
+def _review_tab(key, review):
+    return PanelTab(
+        key,
+        "Changes",
+        review.render,
+        review.refresh,
+        select_option=review.select,
+    )
+
+
+@lru_cache(maxsize=2)
+def _review_content(changes, is_git, selected, error, width, accent):
+    source = "Git worktree" if is_git else "Session"
+    groups = {}
+    for change in changes:
+        groups.setdefault(change.path, []).append(change)
+    count = len(groups)
+    title = f"{count} {'file' if count == 1 else 'files'} · {source}  {_stats(changes)}"
+    status = (
+        "Git refresh unavailable"
+        if error
+        else ("/diff to close" if is_git else "Session changes")
+    )
+    if not groups:
+        return PanelContent(
+            ("No file changes",), heading=f"{source} · {count} files", status=status
+        )
+    options = (
+        PanelOption(_ALL_FILES, "All files"),
+        *(
+            PanelOption(path, path, _stats(versions))
+            for path, versions in groups.items()
+        ),
+    )
+    selected = selected if selected in groups else _ALL_FILES
+    paths = (selected,) if selected else groups
+    rows = []
+    for path in paths:
+        label = f"{fg_color(accent)}\x1b[1m{one_line(path)}\x1b[0m"
+        rows.extend(wrap_ansi(label, width, break_words=True))
+        for change in groups[path]:
+            rows.extend(approval_diff_rows(change.diff, width, numbered=True))
+        rows.append("")
+    return PanelContent(
+        tuple(rows),
+        status=status,
+        options=options,
+        selected_option=selected,
+        menu_title=title,
+    )
+
+
+def _diff_tab(app, path, *, target=None):
+    key = f"changes:{app.session.thread.thread_id}:{path}"
+    transcript = app.transcript
+
+    def render(width, _accent):
+        rows = []
+        selected = None
+        changes = (
+            change for change in transcript.changes.values() if change.path == path
+        )
+        for change in changes:
+            if change is target or (selected is None and change == target):
+                selected = len(rows)
+            summary = f" · {change.summary}" if change.summary else ""
+            label = f"{change.operation.capitalize()}{summary}"
+            rows.extend(wrap_ansi(label, width, break_words=True))
+            rows.extend(approval_diff_rows(change.diff, width, numbered=True))
+            rows.append("")
+        return PanelContent(tuple(rows), heading=path, target_row=selected)
+
+    return PanelTab(key, path, render, jump=target is not None)
+
+
+async def open_diff(app, argument, _context):
+    if argument not in {"", "session"}:
+        return "Usage: /diff [session]"
+    session = app.session
+    key = f"diff-review:{session.thread.thread_id}:{argument}"
+    if app.panel and app.panel.current.key == key:
+        app.panel.close_key(key)
+        if not argument:
+            app.live_diff.clear_pending()
+        return None
+    for index, tab in enumerate(app.panel.tabs):
+        if tab.key == key:
+            app.panel.active = index
+            app.panel.focused = True
+            return None
+    review = DiffReview(app.transcript, None) if argument else app.live_diff.review
+    await review.refresh()
+    if app.session is not session:
+        return None
+    review.following = False
+    app.panel.open(_review_tab(key, review))
+    app.panel.focused = True
+    app.dirty = True
+    return None
+
+
+def open_tool_card(app, card):
+    if card.change is not None:
+        app.panel.open(_diff_tab(app, card.change.path, target=card.change))
+    elif card.has_output:
+        output = (
+            full_result_text(card.tool_name, card.output)
+            if card.output is not None
+            else ""
+        )
+        if card.output_error is not None:
+            output = f"Error: {card.output_error}" + (f"\n\n{output}" if output else "")
+        lines = safe(output).expandtabs().split("\n")
+
+        @lru_cache(maxsize=2)
+        def render(width, _accent):
+            rows = tuple(
+                row
+                for line in lines
+                for row in (wrap_ansi(line, width, break_words=True) or ("",))
+            )
+            return PanelContent(rows, heading=card.title, status="Tool output")
+
+        app.panel.open(PanelTab(f"tool-output:{id(card)}", card.name, render))
+    else:
+        return
+    app.panel.focused = True
+    app.dirty = True
+
+
+def close_review_panels(panel):
+    for tab in tuple(panel.tabs):
+        if tab.key.startswith(("changes:", "diff-review:", "tool-output:")):
+            panel.close_key(tab.key)

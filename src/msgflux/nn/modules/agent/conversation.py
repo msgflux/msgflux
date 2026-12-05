@@ -1003,6 +1003,7 @@ class AgentConversationMixin:
         self,
         messages: Union[ChatMessages, List[Mapping[str, Any]]],
         tool_response_messages: List[Mapping[str, Any]],
+        outcomes: tuple[ToolOutcome, ...] = (),
     ) -> None:
         uses_canonical_history = isinstance(
             messages, ChatMessages
@@ -1014,6 +1015,20 @@ class AgentConversationMixin:
         call_item_types = {"function_call", *native_item_types()}
         open_call_ids = set(pending_tool_calls(messages))
         normalized = ChatMessages(tool_response_messages).to_items()
+        if isinstance(messages, ChatMessages):
+            changes = {
+                outcome.intent_id: change
+                for outcome in outcomes
+                if (change := outcome.metadata.get("workspace_change")) is not None
+            }
+            if changes:
+                output_types = {"function_call_output", *native_item_types(output=True)}
+                for item in normalized:
+                    if (
+                        item.get("type") in output_types
+                        and (change := changes.get(item.get("call_id"))) is not None
+                    ):
+                        item.setdefault("metadata", {})["workspace_change"] = change
         messages.extend(
             item
             for item in normalized
