@@ -36,7 +36,7 @@ from msgflux.tui.builtin.approvals import (
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.builtin.permissions import setup as setup_permissions
 from msgflux.tui.builtin.progress import setup as setup_progress
-from msgflux.tui.builtin.review import LiveDiff, close_review_panels, open_tool_card
+from msgflux.tui.builtin.review import LiveDiff, open_tool_card
 from msgflux.tui.builtin.worktrees import setup as setup_worktrees
 from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
@@ -186,8 +186,9 @@ class App:
         self.latest_event = record
         active = self.transcript.active_run_id
         self.transcript.event(record)
-        if self.auto_open_diff:
-            self.live_diff.observe(record)
+        if record.type in {"run.start", "run.resume"} and len(record.source_path) <= 1:
+            self.panel.allow_auto_open = True
+        self.live_diff.observe(record)
         self.approvals.observe(record)
         if record.type == "tool.approval_resolved":
             reconcile_approval_diff(self)
@@ -235,7 +236,7 @@ class App:
         self.thread_missing = True
         self.approvals.reset()
         reconcile_approval_diff(self)
-        close_review_panels(self.panel)
+        self.reset_panel()
         self.live_diff.clear_pending()
         self.transcript.clear()
         self.notify("Session unavailable · use /new or /resume")
@@ -391,35 +392,68 @@ class App:
         index = self.surface.panel_tabs.get(y)
         option = self.surface.panel_options.get(y)
         if button in {64, 65}:
-            self.surface.clear_selection()
-            amount = -1 if button == 64 else 1
-            if option is not None:
-                preview = self.panel.current
-                preview.option_scroll = max(0, preview.option_scroll + amount)
-            elif y == 0 or index is not None:
-                self.panel.move(amount)
-            else:
-                preview = self.panel.current
-                preview.scroll = max(0, preview.scroll + 3 * amount)
-        elif button == 0 and 0 < x == self.surface.panel_rect.x:
+            self.scroll_panel(button, y, index, option)
+        elif 0 < x == self.surface.panel_rect.x:
             self.surface.clear_selection()
             self.panel.resizing = True
-        elif button == 0 and y == 0:
-            self.surface.clear_selection()
-            self.panel.toggle_width()
-        elif button == 0 and index is not None and index < len(self.panel.tabs):
+        elif y == 0:
+            self.panel_header_click(x)
+        elif index is not None and index < len(self.panel.tabs):
             self.surface.clear_selection()
             rect = self.surface.panel_rect
             if x == rect.x + rect.width - 2:
                 self.panel.close(index)
             else:
-                self.panel.active = index
-        elif button == 0 and option is not None and self.panel.current.select_option:
+                self.panel.select(index)
+        elif option is not None and self.panel.current.select_option:
             self.surface.clear_selection()
             self.panel.current.select_option(option)
             self.panel.current.scroll = 0
-        elif button == 0:
+        else:
             self.surface.begin_selection(x, y)
+
+    def scroll_panel(self, button, y, index, option):
+        self.surface.clear_selection()
+        amount = -1 if button == 64 else 1
+        preview = self.panel.current
+        if option is not None:
+            preview.option_scroll = max(0, preview.option_scroll + amount)
+        elif index is not None:
+            self.panel.move(amount)
+        elif y > 0:
+            preview.scroll = max(0, preview.scroll + 3 * amount)
+
+    def panel_header_click(self, x):
+        action = self.surface.panel_header.get(x)
+        if action == "close":
+            self.hide_panel()
+        elif action == "resize":
+            self.surface.clear_selection()
+            self.panel.toggle_width()
+        elif action is not None:
+            self.select_panel_area(action)
+
+    def select_panel_area(self, area):
+        self.panel.select_area(area)
+        if area == "changes" and self.panel.active is None:
+            self.live_diff.open(self.panel)
+        self.panel.focused = True
+        if self.surface is not None:
+            self.surface.clear_selection()
+        self.dirty = True
+
+    def hide_panel(self):
+        self.panel.hide()
+        self.panel.allow_auto_open = False
+        self.live_diff.clear_pending()
+        if self.surface is not None:
+            self.surface.clear_selection()
+        self.dirty = True
+
+    def reset_panel(self):
+        width = self.panel.width_ratio
+        self.panel = Panel()
+        self.panel.width_ratio = width
 
     def transcript_mouse(self, button, pressed, x, y):
         if button == 0:
@@ -470,13 +504,16 @@ class App:
         return None
 
     async def open_panel(self, opener, uri):
+        session = self.session
         try:
             tab = opener(uri, self.context)
             if isawaitable(tab):
                 tab = await tab
             if not isinstance(tab, PanelTab):
                 raise TypeError("A panel handler must return a PanelTab.")
-            self.panel.open(tab)
+            if self.session is session:
+                self.panel.open(tab)
+                self.panel.focused = True
         except OSError as error:
             message = error.strerror or exception_message(error)
             path = error.filename or uri
@@ -492,7 +529,7 @@ class App:
                 *(
                     self.refresh_panel(tab.refresh)
                     for tab in self.panel.tabs
-                    if tab.refresh and tab.key != self.live_diff.key
+                    if self.panel and tab.refresh and tab.key != self.live_diff.key
                 ),
             )
 
@@ -521,8 +558,19 @@ class App:
         elif self.picker is not None:
             if not self.panel_page_key(key):
                 self.picker_key(key, data)
-        elif not (self.panel_page_key(key) or self.menu_key(key)):
+        elif not (self.panel_navigation_key(key) or self.menu_key(key)):
             self.composer_key(key, data)
+
+    def panel_navigation_key(self, key):
+        if self.panel and key in {"tab", "backtab"}:
+            if self.panel.focused:
+                area = self.panel.cycle_area(1 if key == "tab" else -1)
+                self.select_panel_area(area)
+                return True
+            if not self.matches:
+                self.panel.focused = True
+                return True
+        return self.panel_page_key(key)
 
     def panel_page_key(self, key):
         if (
@@ -559,6 +607,7 @@ class App:
             before = self.draft.text
             self.edit(key, data)
             if self.draft.text != before:
+                self.panel.focused = False
                 self.selection = 0
                 self.dismissed = False
                 self.update_menu()
@@ -785,7 +834,7 @@ class App:
         self.interrupting_run = None
         self.status_values.clear()
         self.current_snapshot = self.latest_event = None
-        close_review_panels(self.panel)
+        self.reset_panel()
         self.transcript = Transcript(
             self.registry.tool_formatters,
             tool_presenters=self.registry.tool_presenters,

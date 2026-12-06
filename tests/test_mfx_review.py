@@ -27,16 +27,16 @@ def app():
     )
 
 
-def paint(app):
+def paint(app, *, height=24):
     app.surface.paint(
         app.transcript,
         app.draft,
         app.session.thread,
         "Ready",
-        (100, 24),
+        (100, height),
         panel=app.panel,
     )
-    return [app.surface.previous.row_text(y) for y in range(24)]
+    return [app.surface.previous.row_text(y) for y in range(height)]
 
 
 def click_text(app, label):
@@ -167,6 +167,7 @@ async def test_git_diff_shows_all_sources_and_refreshes_the_selected_file(
     app.session.thread = msgspec.structs.replace(app.session.thread, cwd=str(subdir))
     app.session.local = True
     app.live_diff = review.LiveDiff(app.session, app.transcript)
+    app.snapshot(SnapshotRecord("thread"))
     now = 0
     monkeypatch.setattr(review, "monotonic", lambda: now)
     command = app.registry.commands["diff"]
@@ -197,6 +198,18 @@ async def test_git_diff_shows_all_sources_and_refreshes_the_selected_file(
     assert content.selected_option == "working.txt"
     assert any("more recent" in row for row in content.rows)
     assert not any("new staged" in row for row in content.rows)
+
+    app.auto_open_diff = False
+    (tmp_path / "zz_examples").mkdir()
+    (tmp_path / "zz_examples/hello_world.py").write_text("print('Hello, world!')\n")
+    app.event(EventRecord("run.end", NOW, {}, "run", ("agent:root",)))
+    await app.live_diff.poll(app)
+    content = tab.render(70, "#ffc300")
+    assert content.selected_option == "zz_examples/hello_world.py"
+    assert any("Hello, world!" in row for row in content.rows)
+    paint(app, height=14)
+    assert "zz_examples/hello_world.py" in app.surface.panel_options.values()
+
     await command.handler("", app.context)
     assert not app.panel
 
@@ -235,10 +248,17 @@ async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_
     app.panel.current.select_option("first.py")
     edit("/second.py", "second")
     await app.live_diff.poll(app)
-    assert app.panel.current.render(60, "").selected_option == "first.py"
-    await app.registry.commands["diff"].handler("", app.context)
+    assert app.panel.current.render(60, "").selected_option == "second.py"
+    toggle = app.registry.commands["panel"].handler
+    toggle("", app.context)
+    edit("/third.py", "third")
     await app.live_diff.poll(app)
     assert not app.panel
+    app.event(EventRecord("run.start", NOW, {}, "new-run", ("agent:root",)))
+    edit("/fourth.py", "fourth")
+    await app.live_diff.poll(app)
+    assert app.panel.current.render(60, "").selected_option == "fourth.py"
+    toggle("", app.context)
 
     app.registry.commands["config"].handler("", app.context)
     label, value = app.picker.matches[-1]
@@ -246,7 +266,7 @@ async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_
     await app.picker.handler(value)
     app.close_picker()
     assert not load_config(app.mfx_config).auto_open_diff
-    edit("/third.py", "third")
+    edit("/fifth.py", "fifth")
     await app.live_diff.poll(app)
     assert not app.panel
 
@@ -271,3 +291,77 @@ async def test_live_diff_baselines_git_before_detecting_shell_changes(app, monke
     app.event(EventRecord("run.end", NOW, {}, "run", ("agent:root",)))
     await app.live_diff.poll(app)
     assert app.panel.current.render(60, "").selected_option == "script.txt"
+
+
+@pytest.mark.asyncio
+async def test_panel_groups_content_and_live_edits_respect_the_selected_area(
+    app, tmp_path
+):
+    from msgflux.tui.panels import PanelContent, PanelTab
+
+    path = tmp_path / "guide.txt"
+    path.write_text("Guide")
+    app.snapshot(SnapshotRecord("thread"))
+    panel = app.registry.commands["panel"]
+    panel.handler("changes", app.context)
+    assert app.panel.current.key == app.live_diff.key
+    await app.open_panel(app.panel_opener(path.as_uri()), path.as_uri())
+    assert app.panel.area == "files"
+    app.panel.current.scroll = 20
+
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "apply_patch",
+                "tool_call_id": "create",
+                "workspace_change": {
+                    "path": "/edited.txt",
+                    "operation": "create",
+                    "diff": "@@ -0,0 +1 @@\n+updated",
+                },
+            },
+            "run",
+            ("agent:root", "tool:apply_patch"),
+        )
+    )
+    await app.live_diff.poll(app)
+    assert app.panel.current.key == path.as_uri()
+    assert app.panel.current.scroll == 20
+
+    app.key("tab", "\t")
+    await app.live_diff.poll(app)
+    assert app.panel.area == "changes"
+    assert app.panel.current.render(60, "#ffc300").selected_option == "edited.txt"
+    app.key("tab", "\t")
+    assert app.panel.area == "outputs"
+    app.panel.open(
+        PanelTab(
+            "tool-result", "Bash", lambda *_: PanelContent(("Output",)), area="outputs"
+        )
+    )
+    paint(app)
+    assert [app.panel.tabs[index].key for index in app.surface.panel_tabs.values()] == [
+        "tool-result"
+    ]
+    app.key("backtab", "")
+    assert app.panel.area == "changes"
+    app.key("backtab", "")
+    assert app.panel.current.key == path.as_uri()
+    assert app.panel.current.scroll == 20
+
+    app.key("ctrl-p", "")
+    await app.submission
+    assert not app.panel
+    app.key("ctrl-p", "")
+    await app.submission
+    assert app.panel.current.key == path.as_uri()
+    paint(app)
+    close = next(
+        x for x, action in app.surface.panel_header.items() if action == "close"
+    )
+    app.panel_mouse(0, close, 0)
+    assert not app.panel
+    panel.handler("outputs", app.context)
+    assert app.panel.current.key == "tool-result"

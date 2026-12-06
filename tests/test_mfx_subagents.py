@@ -453,6 +453,8 @@ async def test_external_approval_resolution_closes_only_its_preview_and_redraws(
     )
     assert app.picker is None
     assert [tab.title for tab in app.panel.tabs] == ["Source"]
+    assert app.panel.display_area == "files"
+    assert app.panel.current.title == "Source"
     assert surface.previous is None
     start = len(terminal.getvalue())
     surface.paint(

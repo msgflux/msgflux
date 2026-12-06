@@ -5,6 +5,12 @@ from dataclasses import dataclass
 
 _NORMAL_WIDTH = 0.4
 _EXPANDED_WIDTH = 0.75
+PANEL_AREAS = ("files", "changes", "outputs")
+_EMPTY_MESSAGES = {
+    "files": "Open a file link to preview it here.",
+    "changes": "No changes to show.",
+    "outputs": "Click a tool result to open it here.",
+}
 
 
 @dataclass(frozen=True)
@@ -39,6 +45,8 @@ class PanelTab:
     scroll: int = 0
     select_option: Callable[[str], None] | None = None
     option_scroll: int = 0
+    area: str = "files"
+    reveal_option: bool = False
 
 
 @dataclass(frozen=True)
@@ -73,37 +81,105 @@ class PanelScrollbar:
 class Panel:
     def __init__(self):
         self.tabs = []
-        self.active = 0
+        self.area = "files"
+        self._selected = {}
+        self._preview = None
+        self._visible = False
+        self.allow_auto_open = True
         self.width_ratio = _NORMAL_WIDTH
         self.resizing = False
         self.focused = False
         self.scroll_drag = None
 
     def __bool__(self):
-        return bool(self.tabs)
+        return self._visible or self._preview is not None
+
+    @property
+    def display_area(self):
+        return self._preview.area if self._preview is not None else self.area
+
+    @property
+    def items(self):
+        return [
+            index
+            for index, tab in enumerate(self.tabs)
+            if tab.area == self.display_area
+        ]
+
+    @property
+    def active(self):
+        if self._preview is not None:
+            return self.tabs.index(self._preview)
+        key = self._selected.get(self.area)
+        return next(
+            (index for index, tab in enumerate(self.tabs) if tab.key == key), None
+        )
 
     @property
     def current(self):
-        return self.tabs[self.active]
+        if (index := self.active) is not None:
+            return self.tabs[index]
+        area = self.area
+        return PanelTab(
+            f"empty:{area}",
+            area,
+            lambda *_: PanelContent((_EMPTY_MESSAGES[area],)),
+            area=area,
+        )
 
-    def open(self, tab):
+    def open(self, tab, *, activate=True):
+        if tab.area not in PANEL_AREAS:
+            raise ValueError(f"Unknown panel area: {tab.area}")
         for index, existing in enumerate(self.tabs):
             if existing.key == tab.key:
                 tab.scroll = existing.scroll
+                tab.option_scroll = existing.option_scroll
                 self.tabs[index] = tab
-                self.active = index
-                return
-        self.active = len(self.tabs)
-        self.tabs.append(tab)
+                break
+        else:
+            index = len(self.tabs)
+            self.tabs.append(tab)
+        self._selected.setdefault(tab.area, tab.key)
+        if activate:
+            self.select(index)
+
+    def preview(self, tab):
+        self.open(tab, activate=False)
+        self._preview = tab
+
+    def select(self, index):
+        tab = self.tabs[index]
+        if self._preview is tab:
+            return
+        self.select_area(tab.area)
+        self._selected[tab.area] = tab.key
+
+    def select_area(self, area):
+        self.area = area
+        self._preview = None
+        self._visible = True
+
+    def cycle_area(self, amount):
+        index = PANEL_AREAS.index(self.display_area)
+        return PANEL_AREAS[(index + amount) % len(PANEL_AREAS)]
+
+    def hide(self):
+        self._visible = False
+        self._preview = None
+        self.focused = self.resizing = False
+        self.scroll_drag = None
 
     def close(self, index):
-        self.tabs.pop(index)
-        self.active = max(
-            0, min(self.active - (index < self.active), len(self.tabs) - 1)
-        )
+        tab = self.tabs.pop(index)
+        if self._preview is tab:
+            self._preview = None
+        if self._selected.get(tab.area) == tab.key:
+            same_area = [item for item in self.tabs if item.area == tab.area]
+            self._selected.pop(tab.area, None)
+            if same_area:
+                self._selected[tab.area] = same_area[0].key
         if not self.tabs:
-            self.focused = False
-            self.scroll_drag = None
+            self.hide()
 
     def close_key(self, key):
         for index, tab in enumerate(self.tabs):
@@ -113,7 +189,10 @@ class Panel:
         return False
 
     def move(self, amount):
-        self.active = max(0, min(self.active + amount, len(self.tabs) - 1))
+        items = self.items
+        if items:
+            active = items.index(self.active) if self.active in items else 0
+            self.select(items[max(0, min(active + amount, len(items) - 1))])
 
     def toggle_width(self):
         self.width_ratio = _NORMAL_WIDTH if self.expanded else _EXPANDED_WIDTH

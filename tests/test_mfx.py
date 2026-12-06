@@ -1444,13 +1444,13 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     column = surface.previous.row_text(code).index("def message")
     assert surface.previous.fg[code * 90 + column] != DEFAULT
     normal = surface.panel_rect.width
-    mouse(0, surface.panel_rect.x + 2, 0)
+    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 4, 0)
     paint()
     assert surface.panel_rect.width > normal
     assert surface.panel_rect.x > 0
     assert surface.panel_rect.x + surface.panel_rect.width == 90
     assert app.panel.current.key == second.as_uri()
-    mouse(0, surface.panel_rect.x + 2, 0)
+    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 4, 0)
     paint()
     assert surface.panel_rect.width == normal
     mouse(0, surface.panel_rect.x, 5)

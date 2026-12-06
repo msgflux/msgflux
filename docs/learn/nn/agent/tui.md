@@ -40,6 +40,8 @@ agent factory must support model overrides.
 | Mouse wheel | Scroll the transcript or move through the thread picker. |
 | Click on a turn header | Collapse or expand that turn. |
 | Ctrl+O | Copy the latest assistant response like `/copy`. |
+| Ctrl+P | Show or hide the side panel like `/panel`. |
+| Tab / Shift+Tab | Switch tabs when the side panel has focus. |
 | Ctrl+Q | Close mfx and leave admitted work running. Ctrl+C also detaches. |
 
 The composer grows as you type, up to 20 visible lines when the terminal has
@@ -280,12 +282,13 @@ Use `/diff session` to review edits recorded by workspace tools, including
 after `/resume` or after committing those edits. This is also the default
 when the service is remote or the current workspace has no Git worktree.
 
-MFX opens the diff panel automatically when it detects a new change during
-an agent run. It follows the latest edited file until you choose a file
-yourself. If another panel is in use, MFX waits until it is closed before
-showing the diff. Changes already present when MFX attaches form the initial
-Git baseline. Recorded tool edits can also open the panel outside a Git
-worktree.
+MFX opens the side panel on **Changes** when it detects a new change during
+an agent run and the panel is hidden. Its live changes view selects the
+latest edited file, even after you select another file. While **Files** or **Outputs**
+is selected, the changes update in the background. Closing the panel with
+the header button or `/panel` pauses automatic opening until the next run.
+Changes already present when MFX attaches form the initial Git baseline.
+Recorded tool edits can also open **Changes** outside a Git worktree.
 
 Choose **Auto-open diff** in `/config` to turn this behavior off, or set it
 in `~/.msgflux/mfx.toml`:
@@ -314,8 +317,18 @@ the thread stays accessible.
 
 Click a Markdown link to a local file, such as
 `[README](file:///home/user/project/README.md)`, to preview the file in the
-right panel. Relative links such as `[README](docs/README.md)` resolve from
+**Files** tab. Clicking a tool result opens **Outputs**. Relative links such
+as `[README](docs/README.md)` resolve from
 the current thread's working directory. A failed open displays a brief notice
+## Navigate The Side Panel
+
+Use `/panel` or Ctrl+P to show or hide the side panel. Click the **×**
+in the header to close it. Reopening it restores the selected tab and open items for
+the current session. Click **Files**, **Changes** or **Outputs** in the
+header, or open a specific tab with `/panel files`, `/panel changes` or
+`/panel outputs`. With the panel focused, Tab and Shift+Tab cycle tabs.
+While typing a slash command, Tab completes the command.
+
 with the path. Click a filename to switch files and its **×** to close it.
 The full path wraps below the tab list. When it takes up too much space,
 it scrolls together with the file.
@@ -323,8 +336,8 @@ Scroll over the file to read more or over the list to switch through open
 files. Click the scrollbar track to jump or drag its thumb to scroll.
 Click inside the panel to send Page Up and Page Down to the file, or click
 the transcript to page through the conversation again.
-Closing the last file hides the panel. On very narrow terminals the
-preview fills the screen. Click **Expand** or **Shrink** in the header to
+Closing the last open item hides the panel. On very narrow terminals the
+preview fills the screen. Click **↔** in the header to
 change the panel width, or drag the divider. The preview renders Markdown
 and highlights recognized code formats based on the filename. It reads up to
 512 KiB from each file.
@@ -515,9 +528,11 @@ def setup(mfx):
 ```
 
 With this extension enabled, clicking `[Open notes](notes://current)` opens
-the Notes tab. Opening the same key replaces its content and keeps the scroll
-position. The host provides resizing, paging, mouse scrolling, text selection
-and copying for every tab.
+the Notes preview under **Files**. Set `area="outputs"` or
+`area="changes"` on a `PanelTab` to route previews to those tabs.
+Opening the same key replaces its content and keeps the scroll position.
+The host provides resizing, paging, mouse scrolling, text selection and
+copying for every preview.
 
 The handler receives the URI and current thread context and can be async.
 Renderers receive the available width and accent color. `PanelContent` can

@@ -42,7 +42,7 @@ from msgflux.tui.builtin.tool_formatters import ShellCommand
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.dialogs.effort_picker import EffortPicker
 from msgflux.tui.dialogs.model_picker import AccountPicker, ModelPicker
-from msgflux.tui.panels import PanelContent, PanelScrollbar
+from msgflux.tui.panels import PANEL_AREAS, PanelContent, PanelScrollbar
 from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
 from msgflux.tui.rendering.shell import shell_command_ansi
 from msgflux.tui.subagents import SubagentCard
@@ -250,6 +250,7 @@ class Surface:
         self.panel_page = 0
         self.panel_scrollbar = None
         self.panel_tabs = {}
+        self.panel_header = {}
         self.panel_options = {}
         self.link_rows = {}
         self.history_rect = None
@@ -482,6 +483,7 @@ class Surface:
         self.picker_rows.clear()
         self.link_rows.clear()
         self.panel_tabs.clear()
+        self.panel_header.clear()
         self.panel_options.clear()
         self.panel_rect = None
         self.panel_content_rect = None
@@ -502,21 +504,50 @@ class Surface:
         region.fill(bg=self.panel)
         for y in range(region.height):
             region.text(0, y, "│", fg=self.accent_color, bg=self.panel)
-        action = "Shrink" if panel.expanded else "Expand"
-        region.text(
-            2, 0, f"Panel · {action}", fg=self.accent_color, bg=self.panel, attrs=BOLD
-        )
-        count = min(len(panel.tabs), max(1, (region.height - 2) // 3))
-        first = min(panel.active, len(panel.tabs) - count)
-        for y, index in enumerate(range(first, first + count), start=1):
+        self.draw_panel_header(region, panel)
+        items = panel.items
+        active = panel.active
+        count = min(len(items), max(1, (region.height - 2) // 3))
+        position = items.index(active) if active in items else 0
+        first = min(position, len(items) - count)
+        for y, index in enumerate(items[first : first + count], start=1):
             tab = panel.tabs[index]
             self.panel_tabs[y] = index
-            bg = self.user_panel if index == panel.active else self.panel
+            bg = self.user_panel if index == active else self.panel
             region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
-            label = f"{index + 1}/{len(panel.tabs)} {tab.title}"
-            region.ansi(2, y, truncate(one_line(label), region.width - 5), bg=bg)
+            region.ansi(2, y, truncate(one_line(tab.title), region.width - 5), bg=bg)
             region.text(region.width - 2, y, "\u00d7", fg=self.accent_color, bg=bg)
         self.draw_panel_content(region, panel.current, count + 1)
+
+    def draw_panel_header(self, region, panel):
+        labels = (
+            ("Files", "Changes", "Outputs")
+            if region.width >= 30
+            else ("Files", "Diff", "Out")
+        )
+        x = 2
+        for area, label in zip(PANEL_AREAS, labels):
+            if x + len(label) > region.width - 5:
+                break
+            selected = panel.display_area == area
+            region.text(
+                x,
+                0,
+                label,
+                fg=self.accent_color if selected else self.paper,
+                bg=self.user_panel if selected else self.panel,
+                attrs=BOLD if selected else 0,
+            )
+            for column in range(x, x + len(label)):
+                self.panel_header[region.rect.x + column] = area
+            x += len(label) + 1
+        for column, label, action in (
+            (region.width - 4, "↔", "resize"),
+            (region.width - 2, "\u00d7", "close"),
+        ):
+            if column > 0:
+                region.text(column, 0, label, fg=self.accent_color, bg=self.panel)
+                self.panel_header[region.rect.x + column] = action
 
     def draw_panel_content(self, region, preview, top):
         width = max(1, region.width - 3)
@@ -559,6 +590,14 @@ class Surface:
         title = truncate(content.menu_title, width)
         region.ansi(2, top, f"\x1b[1m{title}\x1b[22m", bg=self.panel)
         count = min(len(content.options), max(1, (region.height - top - 3) // 3))
+        if preview.reveal_option:
+            for index, option in enumerate(content.options):
+                if option.key == content.selected_option:
+                    preview.option_scroll = max(
+                        index - count + 1, min(index, preview.option_scroll)
+                    )
+                    break
+            preview.reveal_option = False
         preview.option_scroll = min(preview.option_scroll, len(content.options) - count)
         first = preview.option_scroll
         for y, option in enumerate(

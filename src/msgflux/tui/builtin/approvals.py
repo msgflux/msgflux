@@ -370,5 +370,5 @@ def _show_diff(app, target, diff):
             heading=one_line(target.label),
         )
 
-    app.panel.open(PanelTab(key, "Approval diff", render))
+    app.panel.preview(PanelTab(key, "Approval diff", render, area="changes"))
     return key

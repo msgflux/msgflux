@@ -11,6 +11,7 @@ from msgflux.tui.builtin.review import open_diff
 from msgflux.tui.builtin.status import show_status
 from msgflux.tui.builtin.update import request_update
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
+from msgflux.tui.panels import PANEL_AREAS
 from msgflux.tui.terminal.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
 
@@ -47,12 +48,16 @@ def register_commands(registry, app):
 
     registry.register_shortcut("ctrl-o", lambda context: copy_answer("", context))
     registry.register_shortcut("ctrl-t", lambda context: fold("", context))
+    registry.register_shortcut(
+        "ctrl-p", lambda context: _panel_command(app, "", context)
+    )
     for name, handler, description in (
         ("help", help_command, "List commands"),
         ("status", partial(show_status, app), "Show model, access and context usage"),
         ("clear", clear, "Clear the visible transcript"),
         ("fold", fold, "Collapse or expand a turn, optionally by number"),
         ("copy", copy_answer, "Copy the latest assistant response"),
+        ("panel", partial(_panel_command, app), "Open or close the side panel"),
         (
             "diff",
             partial(open_diff, app),
@@ -73,6 +78,16 @@ def register_commands(registry, app):
         registry.register_command(name, handler, description=description)
     resume = registry.commands["resume"].handler
     registry.register_shortcut("ctrl-r", lambda context: resume("", context))
+
+
+def _panel_command(app, argument, _context):
+    area = argument.casefold()
+    if area and area not in PANEL_AREAS:
+        return "Usage: /panel [files|changes|outputs]"
+    if app.panel and not area:
+        app.hide_panel()
+    else:
+        app.select_panel_area(area or app.panel.area)
 
 
 async def _set_title(app, argument, context):
