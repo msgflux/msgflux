@@ -17,7 +17,7 @@ from msgflux.runtime.workspace.filesystem import (
 )
 from msgflux.tools.config import tool_config
 from msgflux.tools.handles import ToolLibraryHandle
-from msgflux.tools.shell import ShellCommandResult, ShellResult
+from msgflux.tools.shell import ShellCommandResult, ShellResult, decode_shell_command
 from msgflux.tools.specs import ContextBinding
 from msgflux.tools.types import Hidden
 from msgflux.tools.workspace_changes import WorkspaceChangeTool
@@ -319,6 +319,7 @@ class BashTool:
         shell_capture: Hidden[object] = None,
     ) -> ShellResult:
         workspace = resolve_workspace(workspace)
+        command = decode_shell_command(command)
         commands = [command] if isinstance(command, str) else command
         if (
             not isinstance(commands, list)
