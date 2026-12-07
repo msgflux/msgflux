@@ -1603,7 +1603,7 @@ Python or `--runtime-dir` on the command line.
 | `daemon.json` | Versioned instance ID, factory or manifest path/digest, cwd, loopback URL, informational PID, and private connection token |
 | `daemon.lock` | Kernel lock held for the daemon's process lifetime |
 | `startup.lock` | Coordinates frontend discovery, spawn and readiness |
-| `daemon.log` | Startup/server diagnostics for on-demand launches |
+| `daemon.log` | Startup, server, and run failure diagnostics for on-demand launches |
 
 The selected directory is owned by the current user and secured to mode 0700.
 Metadata and lock/log files use mode 0600; metadata is published atomically and

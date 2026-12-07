@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import closing
+import logging
 import sqlite3
 
 import httpx2
@@ -18,6 +19,7 @@ from msgflux.models.tool_call_agg import ToolCallAggregator
 from msgflux.models.response import ModelResponse
 from msgflux.nn import Agent
 from msgflux.runtime.service import AgentSession, ServiceRecoveryRequiredError
+from msgflux.runtime.service import api as service_api
 from msgflux.runtime.service.http import AgentServiceClient, AgentSessionClient
 from tests.models._stream_disconnect import partial_text, tool_call
 from tests.test_agent_service_http_integration import (
@@ -43,7 +45,9 @@ class _DroppingStream(httpx2.AsyncByteStream):
             yield tool_call(self.api_mode, complete=False)
         self.entered.set()
         await self.release.wait()
-        raise httpx2.ReadError("synthetic upstream connection dropped")
+        raise httpx2.ReadError("") from ConnectionResetError(
+            "synthetic upstream connection dropped"
+        )
 
     async def aclose(self):
         self.closed = True
@@ -83,9 +87,12 @@ def _assert_partial_text(events, api_mode, incomplete_tool):
 )
 @pytest.mark.asyncio
 async def test_upstream_stream_drop_preserves_history_without_replaying_tool(
-    tmp_path, monkeypatch, api_mode, after_tool, incomplete_tool
+    tmp_path, monkeypatch, caplog, api_mode, after_tool, incomplete_tool
 ):
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-fault-test-key")
+    logger = logging.Logger(__name__)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(service_api, "logger", logger)
     body = _DroppingStream(api_mode, incomplete_tool)
     sibling_entered, sibling_release = asyncio.Event(), asyncio.Event()
     requests = []
@@ -167,7 +174,16 @@ async def test_upstream_stream_drop_preserves_history_without_replaying_tool(
                             await asyncio.gather(drain, return_exceptions=True)
                     settled = await asyncio.wait_for(broken.wait("drop"), 3)
                     assert settled.status == "failed"
-                    assert "synthetic upstream connection dropped" in settled.error
+                    assert settled.error == "ReadError"
+                    assert f"thread_id=broken run_id={receipt.run_id}" in caplog.text
+                    assert "request_id=drop admission_revision=" in caplog.text
+                    assert "error_type=ReadError" in caplog.text
+                    assert (
+                        "ConnectionResetError: synthetic upstream connection dropped"
+                        in caplog.text
+                    )
+                    assert "Traceback (most recent call last)" in caplog.text
+                    assert "record then answer" not in caplog.text
                     assert events[-1].type == "run.error"
                     _assert_partial_text(events, api_mode, incomplete_tool)
                     snapshot = await broken.snapshot()
