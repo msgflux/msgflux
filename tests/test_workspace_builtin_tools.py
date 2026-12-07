@@ -1,4 +1,5 @@
 import base64
+import json
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -256,6 +257,39 @@ async def test_workspace_tools_invocation(workspace_tools, asynchronous):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("encoded", [False, True])
+async def test_agent_dispatches_a_bash_batch_as_independent_commands(
+    workspace_tools, encoded
+):
+    _, scope, executor = workspace_tools
+    commands = ["cat README.md", "sed -n '1,20p' README.md", "rg -n 'setup' src"]
+    argument = json.dumps(commands) if encoded else commands
+    agent = Agent(
+        name="batch", model=Mock(model_type="chat_completion"), tools=[BashTool()]
+    )
+    calls = ToolCallAggregator()
+    calls.process(0, "bash:1", "bash", json.dumps({"command": argument}))
+    first, final = ModelResponse(), ModelResponse()
+    first.set_response_type("tool_call")
+    first.add(calls)
+    final.set_response_type("text_generation")
+    final.add("done")
+    agent.generator.aforward = AsyncMock(side_effect=[first, final])
+
+    assert await agent.acall("Run the commands", scope=scope) == "done"
+    assert [call.args[0].argv for call in executor.execute.await_args_list] == [
+        ("bash", "--noprofile", "--norc", "-c", command) for command in commands
+    ]
+
+
+@pytest.mark.parametrize("command", ['[ "$a" = "$b" ]', "[[ -e README.md ]]"])
+def test_bash_array_handling_preserves_shell_tests(command):
+    from msgflux.tools.shell import decode_shell_command
+
+    assert decode_shell_command(command) == command
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "name,binding,args",
     [
@@ -351,6 +385,9 @@ async def test_bash_requires_executor_and_never_retries(workspace_tools):
     [
         {"command": " "},
         {"command": "bad\0command"},
+        {"command": "[cat README.md, rg -n setup src]"},
+        {"command": "[1, 2]"},
+        {"command": ["true", None]},
     ],
 )
 async def test_bash_invalid_requests_never_dispatch(workspace_tools, args):

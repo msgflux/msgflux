@@ -7,6 +7,35 @@ import msgspec
 from msgflux._private.tool_result_reference import ToolResultRef
 
 
+def decode_shell_command(command: str | list[str]) -> str | list[str]:
+    """Unwrap a JSON-encoded command array at the Bash tool boundary."""
+    if not isinstance(command, str):
+        return command
+    stripped = command.lstrip()
+    if not stripped.startswith("["):
+        return command
+    try:
+        decoded = msgspec.json.decode(stripped)
+    except msgspec.DecodeError as error:
+        # Preserve literal shell tests such as `[ -f README.md ]` and `[[ ... ]]`.
+        first = stripped[1:2]
+        looks_like_batch = first in {'"', "'"} or (
+            first
+            and not first.isspace()
+            and first != "["
+            and stripped.rstrip().endswith("]")
+            and ", " in stripped
+        )
+        if looks_like_batch:
+            raise ValueError("command batch must be a JSON array of strings") from error
+        return command
+    if not isinstance(decoded, list) or any(
+        not isinstance(item, str) for item in decoded
+    ):
+        raise ValueError("command batch must be a JSON array of strings")
+    return decoded
+
+
 class ShellCommandResult(msgspec.Struct, frozen=True, kw_only=True):
     status: Literal["exited", "timed_out", "not_executed"]
     stdout: str = ""
