@@ -788,6 +788,11 @@ incremental path below. Offload cannot recover bytes discarded by a backend.
 
 ### Incremental Bash Capture
 
+`BashTool` accepts one command string or an ordered array of command strings.
+For example, `["cat README.md", "sed -n '1,20p' README.md"]` runs two
+independent Bash invocations and returns both outcomes in order. The tool also
+accepts a JSON-encoded array when a model supplies the batch as a string.
+
 ```python
 from msgflux.nn import ToolLibrary
 from msgflux.nn.extensions import ToolOutputOffloadExtension
