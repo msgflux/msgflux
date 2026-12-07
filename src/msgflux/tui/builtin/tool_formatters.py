@@ -8,7 +8,7 @@ from reprlib import Repr
 import msgspec
 
 from msgflux.runtime.tool_results import get_tool_result_reference
-from msgflux.tools.shell import ShellResult
+from msgflux.tools.shell import ShellResult, decode_shell_command
 
 _MAX_TEXT = 2000
 _MAX_SHELL_JSON = 6_100_000
@@ -47,7 +47,7 @@ def result_preview(value):
     return f"{limit_preview(preview)}\nStored result: {reference.result_id}"
 
 
-def _shell_result(value):
+def parse_shell_result(value):
     if isinstance(value, ShellResult):
         return value
     if isinstance(value, str):
@@ -112,7 +112,7 @@ def format_shell_result(shell: ShellResult) -> str:
 
 
 def full_result_text(tool_name, value):
-    if tool_name in {"bash", "bash_tool"} and (shell := _shell_result(value)):
+    if tool_name in {"bash", "bash_tool"} and (shell := parse_shell_result(value)):
         return _full_shell_result(shell)
     if isinstance(value, str):
         if not value.lstrip().startswith(("{", "[")):
@@ -169,6 +169,10 @@ def format_arguments(arguments):
 def tool_argument_parts(name, arguments):
     if name in {"bash", "bash_tool"} and isinstance(arguments, dict):
         command = arguments.get("command")
+        try:
+            command = decode_shell_command(command)
+        except ValueError:
+            return (format_arguments(arguments),)
         if isinstance(command, str):
             return _shell_arguments(arguments, [command], batch=False)
         if (
@@ -202,7 +206,7 @@ def _shell_arguments(arguments, commands, *, batch):
 
 def format_result(value, *, preview=None):
     """Return the result preview and whether a shell command failed."""
-    if shell := _shell_result(value):
+    if shell := parse_shell_result(value):
         failed = any(_shell_status(command) for command in shell.results)
         return (format_shell_result(shell) if preview is None else preview), failed
     return (result_preview(value) if preview is None else preview), False

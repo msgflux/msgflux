@@ -31,6 +31,8 @@ class PanelContent:
     options: tuple[PanelOption, ...] = ()
     selected_option: str | None = None
     menu_title: str = ""
+    menu_action: PanelOption | None = None
+    fill_options: bool = False
 
 
 @dataclass
@@ -90,6 +92,8 @@ class Panel:
         self.resizing = False
         self.focused = False
         self.scroll_drag = None
+        self.directory: PanelTab | None = None
+        self.directory_visible = False
 
     def __bool__(self):
         return self._visible or self._preview is not None
@@ -117,6 +121,9 @@ class Panel:
 
     @property
     def current(self):
+        if self.display_area == "files" and self.directory is not None:
+            if self.directory_visible or self.active is None:
+                return self.directory
         if (index := self.active) is not None:
             return self.tabs[index]
         area = self.area
@@ -152,6 +159,8 @@ class Panel:
         if self._preview is tab:
             return
         self.select_area(tab.area)
+        if tab.area == "files":
+            self.directory_visible = False
         self._selected[tab.area] = tab.key
 
     def select_area(self, area):
@@ -169,8 +178,9 @@ class Panel:
         self.focused = self.resizing = False
         self.scroll_drag = None
 
-    def close(self, index):
+    def close(self, index, *, keep_visible=False):
         tab = self.tabs.pop(index)
+        keep_visible = keep_visible or (self._preview is tab and self._visible)
         if self._preview is tab:
             self._preview = None
         if self._selected.get(tab.area) == tab.key:
@@ -178,7 +188,7 @@ class Panel:
             self._selected.pop(tab.area, None)
             if same_area:
                 self._selected[tab.area] = same_area[0].key
-        if not self.tabs:
+        if not self.tabs and not keep_visible:
             self.hide()
 
     def close_key(self, key):

@@ -315,11 +315,6 @@ Markdown tables wrap when their rendered rows exceed the terminal width.
 If Markdown rendering fails, mfx displays the affected answer as text so
 the thread stays accessible.
 
-Click a Markdown link to a local file, such as
-`[README](file:///home/user/project/README.md)`, to preview the file in the
-**Files** tab. Clicking a tool result opens **Outputs**. Relative links such
-as `[README](docs/README.md)` resolve from
-the current thread's working directory. A failed open displays a brief notice
 ## Navigate The Side Panel
 
 Use `/panel` or Ctrl+P to show or hide the side panel. Click the **×**
@@ -333,10 +328,16 @@ with the path. Click a filename to switch files and its **×** to close it.
 The full path wraps below the tab list. When it takes up too much space,
 it scrolls together with the file.
 Scroll over the file to read more or over the list to switch through open
+Click a Markdown link to a local file, such as
+`[README](file:///home/user/project/README.md)`, to preview the file in the
+**Files** tab. Clicking a tool result opens **Outputs**. Relative links such
+as `[README](docs/README.md)` resolve from
+the current thread's working directory. A failed open displays a brief notice
 files. Click the scrollbar track to jump or drag its thumb to scroll.
 Click inside the panel to send Page Up and Page Down to the file, or click
 the transcript to page through the conversation again.
-Closing the last open item hides the panel. On very narrow terminals the
+Closing the last file shows the current turn's activity when available.
+Closing the last open item otherwise hides the panel. On very narrow terminals the
 preview fills the screen. Click **↔** in the header to
 change the panel width, or drag the divider. The preview renders Markdown
 and highlights recognized code formats based on the filename. It reads up to
@@ -353,6 +354,36 @@ The transcript shows input tokens, output tokens and cache hit for each
 observed model response that reports those counters. `/usage` also shows the
 latest cached token count and the input and output totals reported since
 attaching. To add the latest usage to a status bar, register a field that
+### Browse Files And Turn Activity
+
+Open `/panel files` to see **This turn** when there is no file preview.
+The tree groups the agent's reads, searches, matches and edits by path.
+The latest path is highlighted in the tree. Click a file to open its preview.
+An open preview stays selected as activity arrives.
+
+Click **Directory** to browse the local thread's working directory. The
+tree loads each folder when expanded. Use **This turn** or **Show all** to
+switch views, and **Back** to return to an open preview.
+
+For example, a prompt that runs `cat README.md`, `sed -n '1,20p' README.md`
+and `rg -n 'setup' src` shows two reads next to `README.md` and **Searched**
+next to `src` and each matching file whose path is in the tool output. MFX
+also marks matching paths returned by native workspace tools. For shell
+searches, it recognizes output with file prefixes such as `rg -n`, filename
+lists such as `grep -l`, positive per-file counts such as `grep -rc`, and
+`rg --json`. A `wc -l` call records a read, `stat` records a metadata
+lookup, and a simple `find` records the directory and the paths it returns.
+Bash calls with
+ambiguous paths, pipelines or scripts count as shell activity. A recognized
+`sed -i` command is labeled **Edit command**. Workspace edit tools report
+applied edits directly. The panel counts timeouts, skipped commands and
+unattributed commands with nonzero exit codes separately.
+
+Activity remains visible after the run finishes and resets when the next
+root run starts. A resumed run keeps the activity already seen by the
+current MFX instance. The tree starts with live events observed after
+attaching.
+
 reads `context.usage` in an mfx extension.
 
 `/extensions` lists the Agent extensions enabled for new runs in the current

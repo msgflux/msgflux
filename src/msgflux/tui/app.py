@@ -33,6 +33,7 @@ from msgflux.tui.builtin.approvals import (
     reconcile_approval_diff,
     show_approval_notice,
 )
+from msgflux.tui.builtin.directory import DirectoryView
 from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.builtin.permissions import setup as setup_permissions
 from msgflux.tui.builtin.progress import setup as setup_progress
@@ -81,6 +82,8 @@ class App:
         self.session = session
         self.surface = surface
         self.panel = Panel()
+        self.directory = DirectoryView(session, self.open_directory_file)
+        self.panel.directory = self.directory.tab
         self.service_config = service_config
         self.service_cwd = service_cwd
         self.mfx_config = mfx_config
@@ -171,6 +174,7 @@ class App:
         self.current_snapshot = record
         self.latest_event = None
         self.transcript.snapshot(record)
+        self.directory.activity.snapshot(record.active_runs)
         self.approvals.restore(record.approvals)
         reconcile_approval_diff(self)
         for notification_id in self.transcript.inbox_receipts:
@@ -186,6 +190,7 @@ class App:
         self.latest_event = record
         active = self.transcript.active_run_id
         self.transcript.event(record)
+        self.directory.observe(record)
         if record.type in {"run.start", "run.resume"} and len(record.source_path) <= 1:
             self.panel.allow_auto_open = True
         self.live_diff.observe(record)
@@ -398,11 +403,23 @@ class App:
             self.panel.resizing = True
         elif y == 0:
             self.panel_header_click(x)
+        elif self.surface.directory_at(x, y):
+            self.panel.directory_visible = not self.panel.directory_visible
+            self.directory.show_all = (
+                self.panel.directory_visible and self.directory.root is not None
+            )
+            self.directory.last_check = None
+            self.directory.tab.option_scroll = 0
+            self.surface.clear_selection()
         elif index is not None and index < len(self.panel.tabs):
             self.surface.clear_selection()
             rect = self.surface.panel_rect
             if x == rect.x + rect.width - 2:
-                self.panel.close(index)
+                activity = self.directory.activity
+                keep_visible = self.panel.display_area == "files" and bool(
+                    activity.paths or activity.shell_outcomes
+                )
+                self.panel.close(index, keep_visible=keep_visible)
             else:
                 self.panel.select(index)
         elif option is not None and self.panel.current.select_option:
@@ -454,6 +471,14 @@ class App:
         width = self.panel.width_ratio
         self.panel = Panel()
         self.panel.width_ratio = width
+        self.directory = DirectoryView(self.session, self.open_directory_file)
+        self.panel.directory = self.directory.tab
+
+    def open_directory_file(self, uri):
+        if self.submission is None and (opener := self.panel_opener(uri)):
+            self.submission = asyncio.create_task(
+                self.run_action(self.open_panel, opener, uri)
+            )
 
     def transcript_mouse(self, button, pressed, x, y):
         if button == 0:
@@ -526,12 +551,17 @@ class App:
             await asyncio.sleep(0.5)
             await asyncio.gather(
                 self.refresh_panel(lambda: self.live_diff.poll(self)),
+                self.refresh_directory(),
                 *(
                     self.refresh_panel(tab.refresh)
                     for tab in self.panel.tabs
                     if self.panel and tab.refresh and tab.key != self.live_diff.key
                 ),
             )
+
+    async def refresh_directory(self):
+        if self.panel and self.panel.current is self.directory.tab:
+            await self.refresh_panel(self.directory.refresh)
 
     async def refresh_panel(self, refresh):
         try:
@@ -577,13 +607,20 @@ class App:
             key not in {"pageup", "pagedown"}
             or not self.panel
             or not self.panel.focused
-            or not self.surface.panel_page
+            or not (self.surface.panel_page or self.surface.panel_option_page)
         ):
             return False
         self.surface.clear_selection()
-        amount = self.surface.panel_page * (-1 if key == "pageup" else 1)
+        direction = -1 if key == "pageup" else 1
         preview = self.panel.current
-        preview.scroll = max(0, preview.scroll + amount)
+        if self.surface.panel_option_page:
+            preview.option_scroll = max(
+                0, preview.option_scroll + self.surface.panel_option_page * direction
+            )
+        else:
+            preview.scroll = max(
+                0, preview.scroll + self.surface.panel_page * direction
+            )
         return True
 
     def composer_key(self, key, data):

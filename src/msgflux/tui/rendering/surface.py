@@ -248,9 +248,11 @@ class Surface:
         self.panel_rect = None
         self.panel_content_rect = None
         self.panel_page = 0
+        self.panel_option_page = 0
         self.panel_scrollbar = None
         self.panel_tabs = {}
         self.panel_header = {}
+        self.directory_button = None
         self.panel_options = {}
         self.link_rows = {}
         self.history_rect = None
@@ -484,10 +486,12 @@ class Surface:
         self.link_rows.clear()
         self.panel_tabs.clear()
         self.panel_header.clear()
+        self.directory_button = None
         self.panel_options.clear()
         self.panel_rect = None
         self.panel_content_rect = None
         self.panel_page = 0
+        self.panel_option_page = 0
         self.panel_scrollbar = None
 
     def transcript_layout(self, frame, panel):
@@ -517,7 +521,10 @@ class Surface:
             region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
             region.ansi(2, y, truncate(one_line(tab.title), region.width - 5), bg=bg)
             region.text(region.width - 2, y, "\u00d7", fg=self.accent_color, bg=bg)
-        self.draw_panel_content(region, panel.current, count + 1)
+        directory = ""
+        if panel.display_area == "files" and panel.directory is not None:
+            directory = "Back" if panel.directory_visible else "Directory"
+        self.draw_panel_content(region, panel.current, count + 1, directory=directory)
 
     def draw_panel_header(self, region, panel):
         labels = (
@@ -549,7 +556,7 @@ class Surface:
                 region.text(column, 0, label, fg=self.accent_color, bg=self.panel)
                 self.panel_header[region.rect.x + column] = action
 
-    def draw_panel_content(self, region, preview, top):
+    def draw_panel_content(self, region, preview, top, *, directory=""):
         width = max(1, region.width - 3)
         try:
             content = preview.render(width, self.accent)
@@ -581,15 +588,41 @@ class Surface:
             bg = self.user_panel if preview.scroll + index == target else self.panel
             region.ansi(2, top + index, line, bg=bg)
         self.draw_panel_scrollbar(region, top, height, len(rows), preview.scroll)
-        region.text(2, region.height - 1, one_line(content.status), bg=self.panel)
+        footer = region.height - 1
+        status_width = width
+        if directory and region.width >= len(directory) + 4:
+            start = region.width - len(directory) - 2
+            self.directory_button = (
+                region.rect.x + start,
+                region.rect.x + start + len(directory),
+                footer,
+            )
+            region.text(start, footer, directory, fg=self.accent_color, bg=self.panel)
+            status_width = max(0, start - 3)
+        region.text(
+            2, footer, truncate(one_line(content.status), status_width), bg=self.panel
+        )
+
+    def directory_at(self, x, y):
+        if self.directory_button is None:
+            return False
+        left, right, row = self.directory_button
+        return row == y and left <= x < right
 
     def draw_panel_options(self, region, preview, content, top):
-        if not content.options or region.height - top < 5:
+        if not (content.options or content.menu_action) or region.height - top < 5:
             return top
         width = max(1, region.width - 4)
-        title = truncate(content.menu_title, width)
-        region.ansi(2, top, f"\x1b[1m{title}\x1b[22m", bg=self.panel)
-        count = min(len(content.options), max(1, (region.height - top - 3) // 3))
+        self.panel_menu_heading(region, content, top, width)
+        if not content.options:
+            return top + 1
+        remaining = region.height - top - 2
+        count = min(
+            len(content.options),
+            remaining if content.fill_options else max(1, (remaining - 1) // 3),
+        )
+        if content.fill_options:
+            self.panel_option_page = count
         if preview.reveal_option:
             for index, option in enumerate(content.options):
                 if option.key == content.selected_option:
@@ -603,24 +636,49 @@ class Surface:
         for y, option in enumerate(
             content.options[first : first + count], start=top + 1
         ):
-            selected = option.key == content.selected_option
-            bg = self.user_panel if selected else self.panel
-            region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
-            self.panel_options[y] = option.key
-            detail_width = visible_length(option.detail)
-            detail = option.detail if detail_width + 6 <= width else ""
-            label = ("\u203a " if selected else "  ") + one_line(option.label)
-            region.text(
-                2,
-                y,
-                truncate(label, width - (detail_width + 2 if detail else 0)),
-                bg=bg,
-            )
-            if detail:
-                region.ansi(2 + width - detail_width, y, detail, bg=bg)
+            self.draw_panel_option(region, content, option, y, width)
         divider_y = top + count + 1
+        if content.fill_options:
+            return divider_y
         region.text(2, divider_y, "─" * width, fg=self.accent_color, bg=self.panel)
         return divider_y + 1
+
+    def draw_panel_option(self, region, content, option, y, width):
+        selected = option.key == content.selected_option
+        bg = self.user_panel if selected else self.panel
+        region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
+        self.panel_options[y] = option.key
+        label = ("\u203a " if selected else "  ") + one_line(option.label)
+        detail_space = max(0, width - min(visible_length(label), width // 2) - 2)
+        detail = (
+            truncate(option.detail, detail_space)
+            if content.fill_options
+            else option.detail
+        )
+        detail_width = visible_length(detail)
+        if detail_width + 6 > width:
+            detail, detail_width = "", 0
+        region.text(
+            2,
+            y,
+            truncate(label, width - (detail_width + 2 if detail else 0)),
+            bg=bg,
+        )
+        if detail:
+            region.ansi(2 + width - detail_width, y, detail, bg=bg)
+
+    def panel_menu_heading(self, region, content, top, width):
+        title_width = width
+        if (action := content.menu_action) is not None:
+            label = truncate(one_line(action.label), width)
+            size = visible_length(label)
+            title_width = max(0, width - size - 2)
+            region.text(
+                2 + width - size, top, label, fg=self.accent_color, bg=self.panel
+            )
+            self.panel_options[top] = action.key
+        title = truncate(content.menu_title, title_width)
+        region.ansi(2, top, f"\x1b[1m{title}\x1b[22m", bg=self.panel)
 
     def draw_panel_scrollbar(self, region, top, height, total, scroll):
         x = region.width - 1

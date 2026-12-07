@@ -1,0 +1,366 @@
+"""Project workspace tool events onto the files of the current turn."""
+
+from collections import Counter
+from itertools import chain, islice
+from pathlib import Path
+from posixpath import normpath
+from re import fullmatch, match
+from shlex import shlex
+
+import msgspec
+
+from msgflux.tools.shell import decode_shell_command
+from msgflux.tui.builtin.tool_formatters import decode_arguments, parse_shell_result
+from msgflux.tui.subagents import is_subagent
+
+_LIMIT = 500
+_COMMAND_FLAGS = {
+    "cat": "AbEnstTuv",
+    "head": "qv",
+    "tail": "qv",
+    "sed": "nE",
+    "ls": "aAhl1d",
+    "wc": "clmwL",
+    "stat": "fLt",
+}
+_SEARCH_FLAGS = frozenset("inHFwlLvcqxsrR")
+_VALUE_OPTIONS = {
+    "grep": {"-e", "--regexp"},
+    "rg": {"-e", "--regexp", "-g", "--glob"},
+    "head": {"-n", "--lines"},
+    "tail": {"-n", "--lines"},
+    "stat": {"-c", "--format", "--printf"},
+}
+_FIND_VALUE_OPTIONS = {
+    "-name",
+    "-iname",
+    "-path",
+    "-ipath",
+    "-type",
+    "-maxdepth",
+    "-mindepth",
+}
+_SEARCH_OPTIONS = {
+    "--line-number": "n",
+    "--files-with-matches": "l",
+    "--files-without-match": "L",
+    "--count": "c",
+    "--with-filename": "H",
+    "--no-filename": "h",
+}
+_NO_MATCH = {"grep", "rg"}
+_EDITS = {"create": "Created", "update": "Edited", "delete": "Deleted"}
+
+
+def _path(value, cwd, *, host_absolute_only=False):
+    if not isinstance(value, str) or not value or "\0" in value:
+        return None
+    if value.startswith("/"):
+        if cwd:
+            try:
+                value = str(Path(value).relative_to(cwd))
+            except ValueError:
+                pass
+        if value.startswith("/"):
+            if host_absolute_only:
+                return None
+            value = value.lstrip("/")
+    normalized = normpath(value or ".")
+    if len(normalized) > 4096 or normalized.count("/") > 128:
+        return None
+    if normalized == ".." or normalized.startswith("../"):
+        return None
+    return normalized
+
+
+def _shell_operands(words, command, *, search):
+    operands = []
+    options = set()
+    pattern = False
+    flags = _SEARCH_FLAGS if command in _NO_MATCH else _COMMAND_FLAGS[command]
+    values = _VALUE_OPTIONS.get(command, ())
+    named_options = dict(_SEARCH_OPTIONS) if search else {}
+    if search and command == "rg":
+        named_options["--json"] = "json"
+    iterator = iter(words)
+    for word in iterator:
+        if word == "--":
+            operands.extend(iterator)
+            break
+        if word in values:
+            value = next(iterator, None)
+            if value is None:
+                return None
+            pattern |= word in {"-e", "--regexp"}
+        elif word in named_options:
+            options.add(named_options[word])
+        elif word.startswith("-") and word != "-":
+            if not word[1:] or not all(char in flags for char in word[1:]):
+                return None
+            options.update(word[1:])
+        else:
+            operands.append(word)
+    if search and not pattern:
+        return (operands[1:], options) if operands else None
+    return operands, options
+
+
+def _shell_entries(source, returncode, cwd, *, stdout=""):
+    if (
+        not isinstance(source, str)
+        or len(source) > 8192
+        or not isinstance(returncode, int)
+    ):
+        return ()
+    if any(char in source for char in ("\n", "\r", "`", "$(", "${", "\\", "#")):
+        return ()
+    try:
+        lexer = shlex(source, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        lexer.commenters = ""
+        words = list(lexer)
+    except ValueError:
+        return ()
+    # shlex keeps quoted arguments together. Reject compound shell syntax and
+    # leave expansion-dependent paths unattributed.
+    if not words or any(word and all(c in "();<>|&" for c in word) for word in words):
+        return ()
+    command = words[0]
+    if command == "find" and returncode == 0:
+        return _find_entries(words[1:], cwd, stdout)
+    if command not in _COMMAND_FLAGS and command not in _NO_MATCH:
+        return ()
+    if returncode and not (command in _NO_MATCH and returncode == 1):
+        return ()
+    return _shell_targets(command, words[1:], cwd, stdout if returncode == 0 else "")
+
+
+def _shell_targets(command, arguments, cwd, stdout):
+    listing = command == "ls" or (command == "rg" and arguments[:1] == ["--files"])
+    search = command in _NO_MATCH and not listing
+    editing = command == "sed" and arguments[:1] == ["-i"]
+    parsed = _shell_operands(
+        arguments[1:] if (command == "rg" and listing) or editing else arguments,
+        command,
+        search=search,
+    )
+    if parsed is None:
+        return ()
+    operands, options = parsed
+    if command == "sed" and not _sed_script(operands, editing=editing):
+        return ()
+    action = "Listed" if listing else ("Searched" if search else "Read")
+    if editing:
+        action = "Edit command"
+    elif command == "stat":
+        action = "Metadata"
+    values = operands or (["."] if command in {"rg", "ls"} else [])
+    paths = _literal_paths(values, cwd)
+    matches = _search_matches(command, stdout, options, paths, cwd) if search else ()
+    return (
+        *((path, action) for path in paths),
+        *((path, "Searched") for path in matches),
+    )
+
+
+def _literal_paths(values, cwd):
+    return tuple(
+        path
+        for value in values
+        if value != "-" and not any(char in value for char in "$*?[~{}#")
+        if (path := _path(value, cwd, host_absolute_only=True)) is not None
+    )
+
+
+def _find_entries(arguments, cwd, stdout):
+    roots = []
+    predicates = iter(arguments)
+    for word in predicates:
+        if word.startswith("-") or word == "!":
+            predicates = chain((word,), predicates)
+            break
+        roots.append(word)
+    separator = "\n"
+    for option in predicates:
+        if option in _FIND_VALUE_OPTIONS:
+            if next(predicates, None) is None:
+                return ()
+        elif option == "-print0":
+            separator = "\0"
+        elif option != "-print":
+            return ()
+    paths = _literal_paths(roots or ["."], cwd)
+    found = _paths_in_scope(stdout.split(separator) if stdout else (), paths, cwd)
+    return (
+        *((path, "Listed") for path in paths),
+        *((path, "Found") for path in found if path not in paths),
+    )
+
+
+def _search_matches(command, stdout, options, roots, cwd):
+    if not stdout or not roots or options & {"L", "q", "h"}:
+        return ()
+    if "json" in options:
+        candidates = (_rg_json_path(line) for line in stdout.splitlines())
+    elif "l" in options:
+        candidates = iter(stdout.splitlines())
+    elif "c" in options:
+        candidates = (
+            parsed[1]
+            for line in stdout.splitlines()
+            if (parsed := fullmatch(r"(.+):[1-9]\d*", line))
+        )
+    elif "n" in options:
+        candidates = (
+            parsed[1]
+            for line in stdout.splitlines()
+            if (parsed := match(r"(.+?):[1-9]\d*:", line))
+        )
+    elif command == "rg" or options & {"H", "r", "R"}:
+        candidates = (
+            path
+            for line in stdout.splitlines()
+            if (path := line.partition(":")[0]) != line
+        )
+    else:
+        return ()
+    return _paths_in_scope(candidates, roots, cwd)
+
+
+def _paths_in_scope(candidates, roots, cwd):
+    paths = {}
+    for value in candidates:
+        path = _path(value, cwd, host_absolute_only=True)
+        if path is not None and any(
+            root in {".", path} or path.startswith(f"{root}/") for root in roots
+        ):
+            paths[path] = None
+            if len(paths) >= _LIMIT:
+                break
+    return tuple(paths)
+
+
+def _rg_json_path(line):
+    try:
+        record = msgspec.json.decode(line)
+    except msgspec.DecodeError:
+        return None
+    if isinstance(record, dict) and record.get("type") == "match":
+        data = record.get("data")
+        path = data.get("path") if isinstance(data, dict) else None
+        if isinstance(path, dict):
+            return path.get("text")
+    return None
+
+
+def _sed_script(operands, *, editing):
+    pattern = r"s/[^/]+/[^/]*/[gI]*" if editing else r"(?:[0-9]+(?:,[0-9]+|,\$)?)?p"
+    return operands and fullmatch(pattern, operands.pop(0))
+
+
+class WorkspaceActivity:
+    def __init__(self, cwd):
+        self.cwd = cwd
+        self.root_run = None
+        self.runs = set()
+        self.paths = {}
+        self.latest = None
+        self.shell_outcomes: Counter[str] = Counter()
+
+    def snapshot(self, runs):
+        for run in runs:
+            run_id = run.get("run_id")
+            if run_id and not is_subagent(run_id, run.get("source_path", ()), run):
+                self.start(run_id)
+        self.runs.update(
+            run["run_id"]
+            for run in runs
+            if self.root_run
+            and run.get("run_id")
+            and run.get("root_run_id") == self.root_run
+        )
+
+    def start(self, run_id):
+        if run_id == self.root_run:
+            return
+        self.root_run = run_id
+        self.runs = {run_id}
+        self.paths.clear()
+        self.latest = None
+        self.shell_outcomes.clear()
+
+    def observe(self, event):
+        if event.type in {"run.start", "run.resume"} and event.run_id:
+            if is_subagent(event.run_id, event.source_path, event.data):
+                if (
+                    event.data.get("root_run_id") or event.data.get("parent_run_id")
+                ) in self.runs:
+                    self.runs.add(event.run_id)
+            elif event.type == "run.start" or self.root_run is None:
+                self.start(event.run_id)
+        if event.type != "tool.end" or event.run_id not in self.runs:
+            return
+        for path, action in dict.fromkeys(self._entries(event.data)):
+            if path not in self.paths and len(self.paths) >= _LIMIT:
+                self.paths.pop(next(iter(self.paths)))
+            actions = self.paths.pop(path, Counter())
+            actions[action] += 1
+            self.paths[path] = actions
+            self.latest = path
+
+    def _entries(self, data):
+        if isinstance(change := data.get("workspace_change"), dict):
+            if (path := _path(change.get("path"), self.cwd)) is not None:
+                if action := _EDITS.get(change.get("operation")):
+                    yield path, action
+        if data.get("error") is not None:
+            return
+        name = data.get("tool_name")
+        arguments = decode_arguments(data.get("arguments"))
+        arguments = arguments if isinstance(arguments, dict) else {}
+        result = data.get("result")
+        if name in {"bash", "bash_tool"}:
+            yield from self._shell(arguments.get("command"), result)
+        elif name in {"read", "grep", "glob", "ls"}:
+            yield from self._native(name, arguments, result)
+
+    def _shell(self, command, result):
+        try:
+            command = decode_shell_command(command)
+        except ValueError:
+            return
+        commands = command if isinstance(command, list) else [command]
+        shell = parse_shell_result(result)
+        if shell is None:
+            return
+        for source, output in zip(commands, shell.results):
+            if output.status != "exited":
+                self.shell_outcomes[output.status] += 1
+                continue
+            entries = _shell_entries(
+                source, output.returncode, self.cwd, stdout=output.stdout
+            )
+            if entries:
+                yield from entries
+            else:
+                self.shell_outcomes[
+                    "nonzero" if output.returncode else "unattributed"
+                ] += 1
+
+    def _native(self, name, arguments, result):
+        action = {
+            "read": "Read",
+            "grep": "Searched",
+            "glob": "Searched",
+            "ls": "Listed",
+        }[name]
+        value = result.get("path") if isinstance(result, dict) else None
+        if (path := _path(value or arguments.get("path", "."), self.cwd)) is not None:
+            yield path, action
+        if name in {"grep", "glob"} and isinstance(result, dict):
+            matches = result.get("matches")
+            if isinstance(matches, (list, tuple)):
+                for match in islice(matches, _LIMIT):
+                    if isinstance(match, dict):
+                        if (path := _path(match.get("path"), self.cwd)) is not None:
+                            yield path, "Searched"
