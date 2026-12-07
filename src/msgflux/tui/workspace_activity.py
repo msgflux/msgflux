@@ -24,6 +24,12 @@ _COMMAND_FLAGS = {
     "stat": "fLt",
 }
 _SEARCH_FLAGS = frozenset("inHFwlLvcqxsrR")
+_SEARCH_COUNT_OPTIONS = {
+    "--after-context",
+    "--before-context",
+    "--context",
+    "--max-count",
+}
 _VALUE_OPTIONS = {
     "grep": {"-e", "--regexp"},
     "rg": {"-e", "--regexp", "-g", "--glob"},
@@ -82,6 +88,7 @@ def _shell_operands(words, command, *, search):
     named_options = dict(_SEARCH_OPTIONS) if search else {}
     if search and command == "rg":
         named_options["--json"] = "json"
+        named_options["--stats"] = "stats"
     iterator = iter(words)
     for word in iterator:
         if word == "--":
@@ -95,14 +102,37 @@ def _shell_operands(words, command, *, search):
         elif word in named_options:
             options.add(named_options[word])
         elif word.startswith("-") and word != "-":
-            if not word[1:] or not all(char in flags for char in word[1:]):
+            parsed = _shell_flags(word, flags, iterator, search=search)
+            if parsed is None:
                 return None
-            options.update(word[1:])
+            options.update(parsed)
         else:
             operands.append(word)
     if search and not pattern:
         return (operands[1:], options) if operands else None
     return operands, options
+
+
+def _shell_flags(word, flags, iterator, *, search):
+    short_flags = word[1:]
+    if search and (count := _search_count_option(word)):
+        short_flags, value = count
+        if value is None:
+            value = next(iterator, None)
+        if value is None or not fullmatch(r"[0-9]+", value):
+            return None
+    return short_flags if all(char in flags for char in short_flags) else None
+
+
+def _search_count_option(word):
+    name, separator, value = word.partition("=")
+    if name in _SEARCH_COUNT_OPTIONS:
+        return "", value if separator else None
+    if short := fullmatch(r"-([A-Za-z]*)[ABCm]([0-9]*)", name):
+        if separator and short[2]:
+            return None
+        return short[1], value if separator else short[2] or None
+    return None
 
 
 def _shell_entries(source, returncode, cwd, *, stdout=""):

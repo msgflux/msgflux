@@ -35,6 +35,11 @@ def tool(name, arguments, result, **extra):
         ("sed -n '1,20p' src/util.py", 0, (("src/util.py", "Read"),)),
         ("sed -i 's/foo/bar/g' a.txt", 0, (("a.txt", "Edit command"),)),
         ("grep -rn -e 'needle' src", 1, (("src", "Searched"),)),
+        ("rg -n -A 3 needle src", 1, (("src", "Searched"),)),
+        ("grep -rn -B 2 -m3 -e needle src", 1, (("src", "Searched"),)),
+        ("rg -n -A needle src", 0, ()),
+        ("rg --context= needle src", 0, ()),
+        ("rg -A", 0, ()),
         ("rg --files src", 0, (("src", "Listed"),)),
         ("rg -n 'needle' ./src", 0, (("src", "Searched"),)),
         ("tail -n 20 /workspace/src/util.py", 0, (("src/util.py", "Read"),)),
@@ -63,6 +68,22 @@ def test_shell_attribution_is_limited_to_supported_commands(command, code, expec
         (
             "rg -n needle src",
             "src/a.py:1:needle\nsrc/a.py:2:needle\nsrc/b.py:3:needle\n",
+        ),
+        (
+            "rg -n -A3 needle src",
+            "src/a.py:1:needle\nsrc/a.py-2-context\n--\nsrc/b.py:3:needle\n",
+        ),
+        (
+            "grep -rnC 2 -m1 -e needle src",
+            "src/a.py-1-context\nsrc/a.py:2:needle\n--\nsrc/b.py:3:needle\n",
+        ),
+        (
+            "rg -n --stats --before-context=2 --max-count 2 needle src",
+            "src/a.py:1:needle\n--\nsrc/b.py:3:needle\n\n2 matches\n",
+        ),
+        (
+            "rg -nA=3 --context 2 needle src",
+            "src/a.py:1:needle\nsrc/a.py-2-context\n--\nsrc/b.py:3:needle\n",
         ),
         ("grep -rl needle src", "src/a.py\nsrc/b.py\n"),
         ("grep -rc needle src", "src/a.py:2\nsrc/zero.py:0\nsrc/b.py:1\n"),
