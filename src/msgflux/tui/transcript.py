@@ -82,6 +82,7 @@ class Transcript:
         self.tool_formatters = {} if tool_formatters is None else tool_formatters
         self.tool_presenters = {} if tool_presenters is None else tool_presenters
         self.streaming = {}
+        self.snapshot_message_ids = set()
         self.reasoning = {}
         self.commentary = {}
         self.run_status = ""
@@ -148,9 +149,7 @@ class Transcript:
             entry.turn for entry in self.messages if entry.turn in self.turn_prompts
         }
         turns.update(
-            turn
-            for run_id, _ in self.streaming
-            if (turn := self.run_turns.get(run_id)) in self.turn_prompts
+            turn for turn, _ in self.streaming.values() if turn in self.turn_prompts
         )
         if not turns:
             return False
@@ -162,8 +161,8 @@ class Transcript:
 
     def visible_messages(self):
         streamed = [
-            Message("streaming", "".join(chunks), self.run_turns.get(run_id))
-            for (run_id, _), chunks in self.streaming.items()
+            Message("streaming", "".join(chunks), turn)
+            for turn, chunks in self.streaming.values()
         ]
         entries = (
             entry
@@ -222,6 +221,7 @@ class Transcript:
         self.tasks.clear()
         self.turn_prompts.clear()
         self.streaming.clear()
+        self.snapshot_message_ids.clear()
         self.reasoning.clear()
         self.commentary.clear()
         self.usage = None
@@ -364,8 +364,14 @@ class Transcript:
             source = tuple(run.get("source_path", ()))
             if len(source) <= 1 and run.get("run_id") not in self.subagents:
                 key = (run.get("run_id"), source)
-                if text := message_text(run.get("streaming_message")):
-                    self.streaming[key] = [text]
+                message_id = run.get("message_id")
+                if message_id not in self.snapshot_message_ids and (
+                    text := message_text(run.get("streaming_message"))
+                ):
+                    self.streaming[(*key, message_id)] = (
+                        self.run_turns.get(key[0]),
+                        [text],
+                    )
                 for field in _REASONING_EVENTS.values():
                     if text := message_text(run.get(field)):
                         self.add_reasoning((*key, field), text)
@@ -385,6 +391,8 @@ class Transcript:
                 self.restore_user(text, message.get("inbox_receipts"))
             else:
                 self.add(presentation, text, turn=turn)
+                if message_id := message.get("message_id"):
+                    self.snapshot_message_ids.add(message_id)
         if role == "assistant":
             for call in message.get("tool_calls") or ():
                 function = call.get("function") or {}
@@ -622,7 +630,9 @@ class Transcript:
     def run_event(self, record):
         if len(record.source_path) > 1:
             return
-        key = (record.run_id, record.source_path)
+        source = (record.run_id, record.source_path)
+        message_id = record.data.get("message_id")
+        key = (*source, message_id)
         kind = record.type
         turn = self.run_turns.get(record.run_id)
         if kind == "run.start":
@@ -630,20 +640,35 @@ class Transcript:
             self.run_status = "Running"
             started_at = parse_utc_timestamp(record.timestamp)
             if record.run_id is not None and started_at is not None:
-                self._run_starts.setdefault(key, started_at)
-        elif kind == "message.delta":
+                self._run_starts.setdefault(source, started_at)
+        elif kind == "message.delta" and message_id not in self.snapshot_message_ids:
             if text := message_text(record.data.get("delta")):
-                self.streaming.setdefault(key, []).append(text)
+                _, chunks = self.streaming.setdefault(key, (turn, []))
+                chunks.append(text)
         elif kind == "message.end":
-            chunks = self.streaming.pop(key, ())
-            if text := message_text(record.data.get("content")) or "".join(chunks):
-                self.add("assistant", text, turn=turn)
+            self.end_message(record, key, turn)
         elif kind in _RUN_END:
-            self.end_run(record, key, turn)
+            self.end_run(record, source, turn)
 
-    def end_run(self, record, key, turn):
-        if text := "".join(self.streaming.pop(key, ())):
-            self.add("assistant", text, turn=turn)
+    def end_message(self, record, key, turn):
+        turn, chunks = self.streaming.pop(key, (turn, ()))
+        if key[2] not in self.snapshot_message_ids and (
+            text := message_text(record.data.get("content")) or "".join(chunks)
+        ):
+            role = (
+                "commentary"
+                if record.data.get("phase") == "commentary"
+                else "assistant"
+            )
+            self.add(role, text, turn=turn)
+
+    def end_run(self, record, source, turn):
+        for key in tuple(self.streaming):
+            if key[:2] == source:
+                message_turn, chunks = self.streaming.pop(key)
+                if text := "".join(chunks):
+                    role = "assistant" if key[2] is None else "streaming"
+                    self.add(role, text, turn=message_turn)
         if self.active_run_id in {None, record.run_id}:
             self.active_run_id = None
             self.run_status = _RUN_END[record.type]
@@ -655,7 +680,7 @@ class Transcript:
             self.add("interruption", f"⏸ Run interrupted{detail}", turn=turn)
         elif error:
             self.add("service", error, turn=turn)
-        started_at = self._run_starts.pop(key, None)
+        started_at = self._run_starts.pop(source, None)
         if (
             record.type == "run.end"
             and record.data.get("outcome", "completed") == "completed"

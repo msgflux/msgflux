@@ -48,6 +48,10 @@ The composer grows as you type, up to 20 visible lines when the terminal has
 room. The line above the composer shows `Ready`, `Running`, or `Interrupting`. Longer
 drafts scroll inside the composer with the cursor.
 
+When the Agent streams assistant text, MFX updates the current message as
+chunks arrive. If the model goes on to call a tool, the same text becomes a
+commentary entry in the transcript.
+
 ## Interrupt Or Steer A Run
 
 Press Esc during a run to request interruption. MFX stays attached and keeps
@@ -350,10 +354,6 @@ first line. Markdown links with a line fragment open the highlighted source.
 Open previews check for disk changes periodically and reuse their rendered
 rows while the file contents stay the same.
 
-The transcript shows input tokens, output tokens and cache hit for each
-observed model response that reports those counters. `/usage` also shows the
-latest cached token count and the input and output totals reported since
-attaching. To add the latest usage to a status bar, register a field that
 ### Browse Files And Turn Activity
 
 Open `/panel files` to see **This turn** when there is no file preview.
@@ -384,6 +384,10 @@ root run starts. A resumed run keeps the activity already seen by the
 current MFX instance. The tree starts with live events observed after
 attaching.
 
+The transcript shows input tokens, output tokens and cache hit for each
+observed model response that reports those counters. `/usage` also shows the
+latest cached token count and the input and output totals reported since
+attaching. To add the latest usage to a status bar, register a field that
 reads `context.usage` in an mfx extension.
 
 `/extensions` lists the Agent extensions enabled for new runs in the current

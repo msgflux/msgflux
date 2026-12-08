@@ -37,7 +37,10 @@ def test_snapshot_replaces_live_preview_and_final_message_appears_once():
     transcript.event(
         EventRecord("message.delta", "", {"delta": " second"}, "run", source)
     )
-    assert transcript.streaming == {("run", source): ["First", " second"]}
+    assert [(item.role, item.text) for item in transcript.visible_messages()][-1] == (
+        "streaming",
+        "First second",
+    )
 
     transcript.event(
         EventRecord("message.end", "", {"content": "First second"}, "run", source)
@@ -48,6 +51,131 @@ def test_snapshot_replaces_live_preview_and_final_message_appears_once():
         ("assistant", "First second"),
     ]
     assert not transcript.streaming
+
+
+def test_snapshot_stream_reclassifies_text_and_keeps_the_next_message():
+    transcript = Transcript()
+    source = ("agent:main",)
+    transcript.snapshot(
+        SnapshotRecord(
+            "thread",
+            messages=({"role": "user", "content": "Question"},),
+            active_runs=(
+                {
+                    "run_id": "run",
+                    "source_path": source,
+                    "message_id": "first",
+                    "streaming_message": "Checking",
+                },
+            ),
+        )
+    )
+    for kind, data in (
+        ("message.delta", {"message_id": "first", "delta": " files"}),
+        ("message.delta", {"message_id": "second", "delta": "Found it"}),
+        ("message.end", {"message_id": "first", "phase": "commentary"}),
+    ):
+        transcript.event(EventRecord(kind, "", data, "run", source))
+    assert [(item.role, item.text) for item in transcript.visible_messages()][-2:] == [
+        ("commentary", "Checking files"),
+        ("streaming", "Found it"),
+    ]
+    assert transcript.latest_answer() == ""
+
+    transcript.event(
+        EventRecord("message.end", "", {"message_id": "second"}, "run", source)
+    )
+    assert transcript.latest_answer() == "Found it"
+    assert not transcript.streaming
+
+
+def test_interrupted_message_keeps_visible_text_without_settling_an_answer():
+    transcript = Transcript()
+    source = ("agent:main",)
+    transcript.event(
+        EventRecord(
+            "message.delta",
+            "",
+            {"message_id": "first", "delta": "Partial text"},
+            "run",
+            source,
+        )
+    )
+    transcript.event(EventRecord("run.interrupted", "", {}, "run", source))
+    assert [item.text for item in transcript.visible_messages()] == [
+        "Partial text",
+        "⏸ Run interrupted",
+    ]
+    assert not transcript.run_status
+    assert transcript.latest_answer() == ""
+    assert not transcript.streaming
+
+
+def test_snapshot_prefers_saved_message_with_matching_live_id():
+    transcript = Transcript()
+    source = ("agent:main",)
+    transcript.snapshot(
+        SnapshotRecord(
+            "thread",
+            messages=({"role": "assistant", "content": "Saved", "message_id": "same"},),
+            active_runs=(
+                {
+                    "run_id": "run",
+                    "source_path": source,
+                    "message_id": "same",
+                    "streaming_message": "Partial",
+                },
+            ),
+        )
+    )
+    for kind, data in (
+        ("message.delta", {"message_id": "same", "delta": " update"}),
+        ("message.end", {"message_id": "same", "content": "Saved"}),
+    ):
+        transcript.event(EventRecord(kind, "", data, "run", source))
+    assert [item.text for item in transcript.visible_messages()] == ["Saved"]
+    assert not transcript.streaming
+
+
+def test_identified_stream_keeps_its_turn_when_steering_is_consumed():
+    transcript = Transcript()
+    source = ("agent:main",)
+    transcript.snapshot(
+        SnapshotRecord(
+            "thread",
+            messages=({"role": "user", "content": "Question"},),
+            active_runs=({"run_id": "run", "source_path": source},),
+        )
+    )
+    transcript.event(
+        EventRecord(
+            "message.delta",
+            "",
+            {"message_id": "first", "delta": "Answer"},
+            "run",
+            source,
+        )
+    )
+    transcript.insert_steer("run", "Repeat that")
+    for kind, data in (
+        ("message.delta", {"message_id": "second", "delta": "Answer"}),
+        ("message.end", {"message_id": "first", "phase": "final", "content": "Answer"}),
+        (
+            "message.end",
+            {"message_id": "second", "phase": "final", "content": "Answer"},
+        ),
+    ):
+        transcript.event(EventRecord(kind, "", data, "run", source))
+    assert [
+        (item.role, item.text, item.turn)
+        for item in transcript.visible_messages()
+        if item.role != "fold"
+    ] == [
+        ("user", "Question", 1),
+        ("assistant", "Answer", 1),
+        ("user", "Repeat that", 2),
+        ("assistant", "Answer", 2),
+    ]
 
 
 def test_reasoning_resumes_and_keeps_separate_model_calls_in_the_transcript():
@@ -1094,7 +1222,9 @@ def test_folded_turns_keep_receiving_events_and_expand_independently():
     assert transcript.fold(first.turn)
     assert transcript.fold(second.turn)
     shown = [item.text for item in transcript.visible_messages()]
-    (child,) = (item for item in transcript.visible_messages() if item.role == "subagent")
+    (child,) = (
+        item for item in transcript.visible_messages() if item.role == "subagent"
+    )
     assert child.entries[0].text == "First tool result"
     assert "First tool result" not in shown
     assert "Still running" in shown
