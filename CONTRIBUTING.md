@@ -362,6 +362,9 @@ uv run pytest -v --cov=src/msgflux --cov-report=html
 
 # Fast (no coverage)
 uv run pytest
+
+# Same test collection as the standard CI job, without coverage
+uv run --extra service pytest --ignore=tests/integration
 ```
 
 ## 🎨 Code Quality
