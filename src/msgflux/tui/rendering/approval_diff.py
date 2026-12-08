@@ -74,6 +74,14 @@ def _highlight_source(language, source):
     return _highlight_line(language, source)
 
 
+def _wrap_diff_line(text, width):
+    # For ASCII the width check agrees with wrap_ansi's per-character count.
+    # Unicode clusters can have different widths under those two calculations.
+    if text.isascii() and "\n" not in text and visible_length(text) <= width:
+        return (text,)
+    return wrap_ansi(text, width, break_words=True) or ("",)
+
+
 def _diff_rows(diff, width, *, numbered):
     language = "text"
     in_hunk = False
@@ -99,9 +107,7 @@ def _diff_rows(diff, width, *, numbered):
         if hunk := match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line):
             in_hunk = True
             old, new = map(int, hunk.groups())
-            yield from wrap_ansi(
-                f"{fg_color('#9ec1f0')}{line}{_RESET}", width, break_words=True
-            )
+            yield from _wrap_diff_line(f"{fg_color('#9ec1f0')}{line}{_RESET}", width)
         elif in_hunk and numbered and line[:1] in {"+", "-", " "}:
             mark, source = line[0], line[1:]
             number = old if mark == "-" else new
@@ -113,17 +119,12 @@ def _diff_rows(diff, width, *, numbered):
             foreground, background = _STYLES[mark]
             code = _highlight_source(language, source)
             gutter = f"{fg_color(foreground)}{mark} {_FOREGROUND_RESET}"
-            yield from wrap_ansi(
-                f"{bg_color(background)}{gutter}{code}{_RESET}",
-                width,
-                break_words=True,
+            yield from _wrap_diff_line(
+                f"{bg_color(background)}{gutter}{code}{_RESET}", width
             )
         else:
             color = "#d4d4d4" if in_hunk else "#aeb8c8"
-            yield from (
-                wrap_ansi(f"{fg_color(color)}{line}{_RESET}", width, break_words=True)
-                or ("",)
-            )
+            yield from _wrap_diff_line(f"{fg_color(color)}{line}{_RESET}", width)
 
 
 def _numbered_rows(language, number, mark, source, width):
@@ -131,7 +132,7 @@ def _numbered_rows(language, number, mark, source, width):
     gutter = f"{number:>4} {mark} "
     indentation = " " * len(gutter)
     code = _highlight_source(language, source)
-    lines = wrap_ansi(code, max(1, width - len(gutter)), break_words=True) or ("",)
+    lines = _wrap_diff_line(code, max(1, width - len(gutter)))
     tint = bg_color(background) if background else ""
     for index, line in enumerate(lines):
         padding = (

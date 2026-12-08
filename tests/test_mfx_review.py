@@ -5,7 +5,7 @@ from io import StringIO
 from itertools import count
 from shutil import which
 from subprocess import run
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -44,6 +44,32 @@ def paint(app, *, height=24):
 def click_text(app, label):
     y, row = next((y, row) for y, row in enumerate(paint(app)) if label in row)
     app.click(row.index(label), y)
+
+
+@pytest.mark.parametrize("numbered", [False, True])
+@pytest.mark.parametrize("width", [18, 80])
+def test_diff_wrap_fast_path_preserves_the_full_renderer(monkeypatch, numbered, width):
+    pytest.importorskip("termflow")
+    from msgflux.tui.rendering import approval_diff
+
+    diff = (
+        "--- a/demo.py\n+++ b/demo.py\n@@ -1,2 +1,5 @@\n"
+        " unchanged\n-old = 1\n+new = 2\n"
+        "+\n+word = '日本語 👩‍💻 é 🇧🇷'\n+" + "long_text" * 12 + "\n"
+    )
+    wrap = approval_diff.wrap_ansi
+    slow_wrap = Mock(wraps=wrap)
+    monkeypatch.setattr(approval_diff, "wrap_ansi", slow_wrap)
+    actual = tuple(approval_diff._diff_rows(diff, width, numbered=numbered))
+    assert any("👩‍💻" in text for (text, _), _kwargs in slow_wrap.call_args_list)
+    assert not any("new" in text for (text, _), _kwargs in slow_wrap.call_args_list)
+
+    monkeypatch.setattr(
+        approval_diff,
+        "_wrap_diff_line",
+        lambda text, width: wrap(text, width, break_words=True),
+    )
+    assert actual == tuple(approval_diff._diff_rows(diff, width, numbered=numbered))
 
 
 @pytest.mark.asyncio
