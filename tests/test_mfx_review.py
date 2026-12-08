@@ -1,6 +1,8 @@
 """Side-panel review of completed tool calls and recorded workspace changes."""
 
+import asyncio
 from io import StringIO
+from itertools import count
 from shutil import which
 from subprocess import run
 from unittest.mock import AsyncMock
@@ -42,6 +44,49 @@ def paint(app, *, height=24):
 def click_text(app, label):
     y, row = next((y, row) for y, row in enumerate(paint(app)) if label in row)
     app.click(row.index(label), y)
+
+
+@pytest.mark.asyncio
+async def test_approval_diff_keeps_rendering_across_idle_frames(app, monkeypatch):
+    from msgflux.tui.builtin.approvals import ApprovalTarget, _show_diff
+    from msgflux.tui.rendering import approval_diff
+
+    ticks = count()
+    monkeypatch.setattr(approval_diff, "monotonic", lambda: next(ticks) / 1000)
+    monkeypatch.setattr(app.surface, "dimensions", lambda: (100, 24))
+    diff = "--- /dev/null\n+++ b/demo.py\n@@ -0,0 +1,60 @@\n" + "".join(
+        f"+value_{line} = {line}\n" for line in range(60)
+    )
+    _show_diff(app, ApprovalTarget("run", "request", "root", "write"), diff)
+    tab = app.panel.current
+    first_frame = paint(app)
+    first_width = app.surface.panel_rect.width - 3
+    assert tab.rendering
+    assert any("Rendering diff" in row for row in first_frame)
+
+    painter = asyncio.create_task(app.paint())
+    try:
+        async with asyncio.timeout(2):
+            while tab.rendering:
+                await asyncio.sleep(0.01)
+        tab.scroll = 10_000
+        assert any("value_59" in row for row in paint(app))
+    finally:
+        app.closed.set()
+        await painter
+
+    # After both widths finish, returning to the first reuses those rows.
+    first_rows = tab.render(first_width, "").rows
+    width = 50
+    for _ in range(60):
+        content = tab.render(width, "")
+        if not tab.rendering:
+            break
+    assert tuple(content.rows) == approval_diff.approval_diff_rows(diff, width)
+    before = next(ticks)
+    assert tab.render(width, "").rows is content.rows
+    assert tab.render(first_width, "").rows is first_rows
+    assert next(ticks) == before + 1
 
 
 @pytest.mark.asyncio

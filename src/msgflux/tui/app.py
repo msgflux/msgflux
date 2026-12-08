@@ -1168,6 +1168,7 @@ class App:
             )
             if (
                 self.dirty
+                or (self.panel and self.panel.current.rendering)
                 or animation != previous_animation
                 or size != self.surface.size
                 or now >= min(self.next_status_refresh, self.flash_until)

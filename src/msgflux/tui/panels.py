@@ -1,6 +1,6 @@
 """Panel content contracts and viewport state for mfx."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 
 _NORMAL_WIDTH = 0.4
@@ -25,7 +25,7 @@ class PanelOption:
 class PanelContent:
     """Rendered rows for the supplied width, with optional heading and status."""
 
-    rows: tuple[str, ...]
+    rows: Sequence[str]
     heading: str = ""
     status: str = ""
     target_row: int | None = None
@@ -53,6 +53,7 @@ class PanelTab:
     reveal_option: bool = False
     find: Callable[[str], None] | None = None
     next_match: Callable[[], None] | None = None
+    rendering: bool = False
 
 
 @dataclass(frozen=True)

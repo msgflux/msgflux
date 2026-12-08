@@ -415,7 +415,9 @@ them. mfx's own UI extensions are configured separately.
 An approval request opens a dialog above the prompt, with the agent and tool
 name. Press Esc or choose **Later** to defer the request. Run `/approvals`
 to reopen it. When the service provides a verified file preview, MFX shows a
-colored diff in the right panel beside the dialog.
+colored diff in the right panel beside the dialog. Large diffs fill in
+progressively. You can scroll the rendered lines while the rest loads, and the
+panel status indicates when rendering is still in progress.
 
 Choose **Approve** or **Deny**, with optional feedback. MFX closes the diff
 after the decision and presents the next request in the batch. The run

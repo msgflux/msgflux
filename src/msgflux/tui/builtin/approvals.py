@@ -8,7 +8,7 @@ from msgflux.runtime.service import ServiceBusyError, ServiceRecoveryRequiredErr
 from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.panels import PanelContent, PanelTab
-from msgflux.tui.rendering.approval_diff import approval_diff_rows
+from msgflux.tui.rendering.approval_diff import ProgressiveDiff
 from msgflux.tui.rendering.markdown import one_line
 from msgflux.tui.subagents import agent_path, is_subagent
 from msgflux.utils.errors import exception_message
@@ -379,12 +379,16 @@ def close_approval_diff(app, key):
 
 def _show_diff(app, target, diff):
     key = f"approval:{target.request_id}"
+    preview = ProgressiveDiff(diff)
 
     def render(width, _accent):
+        rows, tab.rendering = preview.rows(max(1, width))
         return PanelContent(
-            approval_diff_rows(diff, max(1, width)),
+            rows,
             heading=one_line(target.label),
+            status="Rendering diff…" if tab.rendering else "",
         )
 
-    app.panel.preview(PanelTab(key, "Approval diff", render, area="changes"))
+    tab = PanelTab(key, "Approval diff", render, area="changes")
+    app.panel.preview(tab)
     return key

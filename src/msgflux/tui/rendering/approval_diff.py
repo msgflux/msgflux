@@ -1,8 +1,10 @@
 """Render a verified unified diff with change colors and code highlighting."""
 
+from collections import OrderedDict
 from functools import lru_cache
 from pathlib import PurePosixPath
 from re import match
+from time import monotonic
 
 from termflow.ansi import bg_color, fg_color
 from termflow.ansi.utils import visible_length, wrap_ansi
@@ -17,17 +19,66 @@ _STYLES = {
     "+": (DIFF_ADD, "#183721"),
     "-": (DIFF_REMOVE, "#401e26"),
 }
+_RENDER_SLICE_SECONDS = 0.006
 
 
 @lru_cache(maxsize=48)
 def approval_diff_rows(diff, width, *, numbered=False):
     """Show source lines with a change gutter and tint, preserving wrapped rows."""
-    rows = []
+    return tuple(_diff_rows(diff, width, numbered=numbered))
+
+
+class ProgressiveDiff:
+    """Render and retain a diff in small batches as the panel is painted."""
+
+    def __init__(self, diff):
+        self.diff = diff
+        self.frames = OrderedDict()
+
+    def rows(self, width):
+        if width not in self.frames:
+            if len(self.frames) == 2:
+                self.frames.popitem(last=False)
+            self.frames[width] = ([], _diff_rows(self.diff, width, numbered=False))
+        self.frames.move_to_end(width)
+        rows, pending = self.frames[width]
+        if pending is None:
+            return rows, False
+
+        deadline = monotonic() + _RENDER_SLICE_SECONDS
+        for row in pending:
+            rows.append(row)
+            if monotonic() >= deadline:
+                return rows, True
+        self.frames[width] = rows, None
+        return rows, False
+
+
+@lru_cache(maxsize=16)
+def _language_highlighter(_language):
+    # Each entry owns one lexer's cache, so file extensions cannot grow it.
+    return Highlighter()
+
+
+def _highlight_line(language, source):
+    code = _language_highlighter(language).highlight_lines([source, ""], language)[0]
+    return code.replace(_RESET, _FOREGROUND_RESET)
+
+
+_cached_highlight = lru_cache(maxsize=2048)(_highlight_line)
+
+
+def _highlight_source(language, source):
+    if len(source) <= 512:
+        return _cached_highlight(language, source)
+    return _highlight_line(language, source)
+
+
+def _diff_rows(diff, width, *, numbered):
     language = "text"
     in_hunk = False
     numbered = numbered and width > 10
     old, new = 0, 0
-    highlighter = Highlighter()
     lines = diff.splitlines()
     show_code = numbered and any(line.startswith("@@ ") for line in lines)
     for raw in lines:
@@ -48,47 +99,38 @@ def approval_diff_rows(diff, width, *, numbered=False):
         if hunk := match(r"@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@", line):
             in_hunk = True
             old, new = map(int, hunk.groups())
-            rows.extend(
-                wrap_ansi(
-                    f"{fg_color('#9ec1f0')}{line}{_RESET}", width, break_words=True
-                )
+            yield from wrap_ansi(
+                f"{fg_color('#9ec1f0')}{line}{_RESET}", width, break_words=True
             )
         elif in_hunk and numbered and line[:1] in {"+", "-", " "}:
             mark, source = line[0], line[1:]
             number = old if mark == "-" else new
-            rows.extend(
-                _numbered_rows(highlighter, language, number, mark, source, width)
-            )
+            yield from _numbered_rows(language, number, mark, source, width)
             old += mark != "+"
             new += mark != "-"
         elif in_hunk and line[:1] in _STYLES:
             mark, source = line[0], line[1:]
             foreground, background = _STYLES[mark]
-            code = highlighter.highlight_lines([source, ""], language)[0]
-            code = code.replace(_RESET, _FOREGROUND_RESET)
+            code = _highlight_source(language, source)
             gutter = f"{fg_color(foreground)}{mark} {_FOREGROUND_RESET}"
-            rows.extend(
-                wrap_ansi(
-                    f"{bg_color(background)}{gutter}{code}{_RESET}",
-                    width,
-                    break_words=True,
-                )
+            yield from wrap_ansi(
+                f"{bg_color(background)}{gutter}{code}{_RESET}",
+                width,
+                break_words=True,
             )
         else:
             color = "#d4d4d4" if in_hunk else "#aeb8c8"
-            rows.extend(
+            yield from (
                 wrap_ansi(f"{fg_color(color)}{line}{_RESET}", width, break_words=True)
                 or ("",)
             )
-    return tuple(rows)
 
 
-def _numbered_rows(highlighter, language, number, mark, source, width):
+def _numbered_rows(language, number, mark, source, width):
     foreground, background = _STYLES.get(mark, ("#aeb8c8", None))
     gutter = f"{number:>4} {mark} "
     indentation = " " * len(gutter)
-    code = highlighter.highlight_lines([source, ""], language)[0]
-    code = code.replace(_RESET, _FOREGROUND_RESET)
+    code = _highlight_source(language, source)
     lines = wrap_ansi(code, max(1, width - len(gutter)), break_words=True) or ("",)
     tint = bg_color(background) if background else ""
     for index, line in enumerate(lines):
