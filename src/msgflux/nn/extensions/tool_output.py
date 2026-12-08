@@ -15,7 +15,7 @@ from msgflux.nn.extensions.tool_library import ToolLibraryExtension
 from msgflux.nn.hooks import Hook
 from msgflux.nn.hooks.events import AfterTool
 from msgflux.nn.modules.tool.extensions import ToolContextProvider
-from msgflux.runtime.shell_capture import ShellOutputCapture
+from msgflux.runtime.shell_capture import ShellOutputCapture, _ShellPreviewBudget
 from msgflux.runtime.tool_results import (
     ToolOutputOffloadConfig,
     ToolResultStore,
@@ -178,14 +178,13 @@ class ToolOutputOffloadExtension(ToolLibraryExtension):
         if offloaded is None:
             return outcome
         reference, _ = offloaded
-        per_field = self.preview_bytes // (2 * len(result.results))
+        budget = _ShellPreviewBudget(
+            self.preview_bytes,
+            sum(bool(part.stdout) + bool(part.stderr) for part in result.results),
+        )
 
         def preview(text):
-            return (
-                text[:per_field]
-                .encode("utf-8")[:per_field]
-                .decode("utf-8", errors="ignore")
-            )
+            return budget.take(lambda limit: text[:limit]) if text else ""
 
         return replace(
             outcome,
@@ -336,7 +335,8 @@ class ManagedToolOutputOffloadExtension(AgentExtension):
                 "output_reference, use <tool_results>/<result_id>/1/stdout or "
                 "<tool_results>/<result_id>/1/stderr, with the command number "
                 "starting at 1. Offset and limit count lines of that channel. "
-                "Previews are excerpts; do not invent result IDs. These paths "
+                "An empty preview may still have stored output. Do not invent "
+                "result IDs. These paths "
                 "are read-only artifacts, not project files."
             ),
         }
