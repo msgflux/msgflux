@@ -63,9 +63,11 @@ _TOOL_DOTS = {"Done": "#6ed391", "Failed": "#ff707a", "Running": None}
 _TOOL_HEADING_COLOR = "#c9c9c9"
 _TOOL_NAME_COLOR = "#eeeeee"
 _MUTED_COLOR = "#999999"
+# Keep multiple layouts of the 300-entry history across terminal resizes.
+_HISTORY_ROWS_CACHE_SIZE = 1024
 
 
-@lru_cache(maxsize=300)
+@lru_cache(maxsize=_HISTORY_ROWS_CACHE_SIZE)
 def _message_rows(role, text, width, accent):
     if role in {"assistant", "commentary"}:
         return markdown_rows(text, width, accent)
@@ -106,7 +108,12 @@ def _status_rows(text, width):
 
 
 def _plain_rows(text, width):
-    return wrap_ansi(safe(text).expandtabs(), width, break_words=True)
+    text = safe(text).expandtabs()
+    if width > 0 and text.isascii():
+        lines = text.removesuffix("\n").split("\n")
+        if all(len(line) <= width for line in lines):
+            return lines
+    return wrap_ansi(text, width, break_words=True)
 
 
 @lru_cache(maxsize=512)
@@ -128,7 +135,7 @@ def _streaming_rows(text, width):
     return (*rows, "")
 
 
-@lru_cache(maxsize=300)
+@lru_cache(maxsize=_HISTORY_ROWS_CACHE_SIZE)
 def _tool_rows(name, parts, result, status, width, accent):
     dot = _TOOL_DOTS.get(status, "#909090") or accent
     title = f"{fg_color(dot)}● {_tool_title(name, parts, accent)}"
@@ -190,7 +197,7 @@ def _subagent_rows(card, width, mode, accent, *, prefix=""):
                 yield f"{branch}{line}", False, None
 
 
-@lru_cache(maxsize=300)
+@lru_cache(maxsize=_HISTORY_ROWS_CACHE_SIZE)
 def _change_rows(change, status, width, accent):
     dot = fg_color(_TOOL_DOTS.get(status) or accent)
     title = f"{dot}● " + _tool_title(
