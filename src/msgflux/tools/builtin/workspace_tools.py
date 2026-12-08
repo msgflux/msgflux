@@ -29,6 +29,8 @@ from msgflux.tools.types import Hidden
 from msgflux.tools.workspace_changes import WorkspaceChangeTool
 from msgflux.utils.inspect import get_mime_type
 
+_SHELL_RESULT_HEADER = b'{"results":[{"status"'
+
 
 def _tool_path(path: str, workspace: AgentWorkspace) -> str:
     if not isinstance(path, str) or not path:
@@ -59,7 +61,7 @@ def _read_offloaded_tool_result(
     limit: int,
     max_bytes: int = 1_000_000,
 ) -> bytes | None:
-    """Read a result only when path names content in the active thread store."""
+    """Read content or a paged shell channel in the active thread store."""
     # This private import avoids making the workspace runtime depend on Agent.
     from msgflux.nn.modules.agent.resources import (  # noqa: PLC0415
         _get_tool_result_store,
@@ -82,9 +84,21 @@ def _read_offloaded_tool_result(
         relative = Path(path).relative_to(store.root)
     except ValueError:
         return None
-    if len(relative.parts) != 2 or relative.parts[1] != "content":
+    parts = relative.parts
+    shell_channel = None
+    if len(parts) == 3 and parts[2] in {"stdout", "stderr"}:
+        number = parts[1]
+        if (
+            not number.isascii()
+            or not number.isdecimal()
+            or len(number) > 9
+            or int(number) < 1
+        ):
+            raise ValueError("Shell result command numbers start at 1")
+        shell_channel = int(number), parts[2]
+    elif len(parts) != 2 or parts[1] != "content":
         return None
-    result_id = relative.parts[0]
+    result_id = parts[0]
 
     # The artifact is outside the project filesystem. Preserve the current
     # workspace binding and live read capability, but do not grant filesystem
@@ -96,12 +110,27 @@ def _read_offloaded_tool_result(
         if not isinstance(reference, ToolResultRef):
             raise TypeError("Tool result store returned an invalid reference")
         store.verify(reference)
-        return store._read_lines(
-            reference,
-            offset=offset,
-            limit=limit,
-            max_bytes=max_bytes,
-        )
+        try:
+            return store._read_lines(
+                reference,
+                offset=offset,
+                limit=limit,
+                max_bytes=max_bytes,
+                shell_channel=shell_channel,
+            )
+        except ValueError as error:
+            if (
+                shell_channel is None
+                and reference.media_type == "application/json"
+                and store.read(reference, limit=len(_SHELL_RESULT_HEADER))
+                == _SHELL_RESULT_HEADER
+            ):
+                raise ValueError(
+                    "Shell result content is stored as JSON. To page output, "
+                    "replace /content with /1/stdout or /1/stderr, using the "
+                    "command number starting at 1."
+                ) from error
+            raise
 
 
 @tool_config(runtime_inputs=["workspace", "handle"], retry=False)
