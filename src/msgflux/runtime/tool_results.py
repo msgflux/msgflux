@@ -21,6 +21,7 @@ from msgflux._private.tool_result_reference import (
 from msgflux._private.tool_result_reference import (
     validate_result_id as _validate_id,
 )
+from msgflux.runtime.shell_result_read import shell_channel_stream
 from msgflux.runtime.workspace.local import (
     LocalWorkspace,
     _check_posix,
@@ -31,6 +32,14 @@ from msgflux.runtime.workspace.local import (
 def _positive(value: int, name: str) -> None:
     if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
+
+
+def _validate_preview_bytes(preview_bytes: int, max_inline_bytes: int) -> None:
+    if type(preview_bytes) is not int or not 0 <= preview_bytes <= max_inline_bytes:
+        raise ValueError(
+            "preview_bytes must be between zero and max_inline_bytes. "
+            "Reduce preview_bytes or increase max_inline_bytes."
+        )
 
 
 def get_tool_result_reference(result: object) -> ToolResultRef | None:
@@ -83,11 +92,7 @@ class ToolOutputOffloadConfig(msgspec.Struct, frozen=True, forbid_unknown_fields
             "max_store_bytes",
         ):
             _positive(getattr(self, name), name)
-        if (
-            type(self.preview_bytes) is not int
-            or not 0 <= self.preview_bytes <= self.max_inline_bytes
-        ):
-            raise ValueError("preview_bytes must be between zero and max_inline_bytes")
+        _validate_preview_bytes(self.preview_bytes, self.max_inline_bytes)
 
 
 class ToolResultIntegrityError(ValueError):
@@ -512,6 +517,7 @@ class LocalToolResultStore(ToolResultStore):
         offset: int,
         limit: int,
         max_bytes: int,
+        shell_channel: tuple[int, str] | None = None,
     ) -> bytes:
         """Read a bounded line page from a local result reference."""
         if not isinstance(reference, ToolResultRef):
@@ -528,4 +534,13 @@ class LocalToolResultStore(ToolResultStore):
             with self._file(directory, "content") as stream:
                 if os.fstat(stream.fileno()).st_size != reference.size_bytes:
                     raise ToolResultIntegrityError("Tool result size mismatch")
-                return LocalWorkspace._select_lines(stream, offset, limit, max_bytes)
+                if shell_channel is None:
+                    return LocalWorkspace._select_lines(
+                        stream, offset, limit, max_bytes
+                    )
+                if reference.media_type != "application/json":
+                    raise ValueError("Shell channels require a structured shell result")
+                with shell_channel_stream(stream, *shell_channel) as channel:
+                    return LocalWorkspace._select_lines(
+                        channel, offset, limit, max_bytes
+                    )

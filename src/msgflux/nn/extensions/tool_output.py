@@ -19,6 +19,7 @@ from msgflux.runtime.shell_capture import ShellOutputCapture
 from msgflux.runtime.tool_results import (
     ToolOutputOffloadConfig,
     ToolResultStore,
+    _validate_preview_bytes,
     get_tool_result_reference,
 )
 from msgflux.tools.shell import ShellResult
@@ -106,8 +107,7 @@ class ToolOutputOffloadExtension(ToolLibraryExtension):
             raise TypeError("store must implement ToolResultStore")
         if type(max_inline_bytes) is not int or max_inline_bytes <= 0:
             raise ValueError("max_inline_bytes must be a positive integer")
-        if type(preview_bytes) is not int or not 0 <= preview_bytes <= max_inline_bytes:
-            raise ValueError("preview_bytes must be between zero and max_inline_bytes")
+        _validate_preview_bytes(preview_bytes, max_inline_bytes)
         self.store = store
         self.max_inline_bytes = max_inline_bytes
         self.preview_bytes = preview_bytes
@@ -333,7 +333,9 @@ class ManagedToolOutputOffloadExtension(AgentExtension):
             "instructions": (
                 "Large tool outputs are saved as files. Use read with the returned "
                 "path and offset/limit to retrieve more lines. For a shell "
-                "output_reference, read <tool_results>/<result_id>/content. "
+                "output_reference, use <tool_results>/<result_id>/1/stdout or "
+                "<tool_results>/<result_id>/1/stderr, with the command number "
+                "starting at 1. Offset and limit count lines of that channel. "
                 "Previews are excerpts; do not invent result IDs. These paths "
                 "are read-only artifacts, not project files."
             ),

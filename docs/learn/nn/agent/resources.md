@@ -778,6 +778,14 @@ their previous shape. Already-offloaded Shell results are not offloaded again.
 In native Responses history the reference is retained in internal metadata;
 projection to function-call history preserves it as `output_reference`.
 
+For a managed thread, the `read` tool can page the original shell streams.
+For example, given the thread's `tool_results` directory and a shell result ID,
+`read(path="<tool_results>/<result_id>/1/stdout", offset=101, limit=50)`
+reads up to 50 stdout lines starting at line 101 of the first command.
+Use `/2/stderr` for the second command's stderr. These are virtual read-only
+paths. The store still exposes the canonical JSON byte-for-byte at `/content`.
+The channel paths also work for previously stored shell results.
+
 The [OpenAI shell protocol](https://developers.openai.com/api/docs/guides/tools-shell)
 uses stdout/stderr strings and per-command outcomes. The adapter retains that
 wire shape, with a compact JSON offload notice in the first stdout for the model.
@@ -823,10 +831,15 @@ files close on success, failure and cancellation. Timeouts preserve bytes alread
 received. Commands after an exhausted batch budget are `not_executed`; exceeding
 the current command's budget fails instead of reporting a complete result.
 
-`max_capture_bytes` defaults to 1,000,000 raw bytes. This differs from the inline
-threshold and the store's `max_result_bytes`: JSON escaping can increase size.
-Budget for temporary captures and staged JSON coexisting, and concurrent calls;
-these are per-call limits, not an aggregate disk quota.
+`max_capture_bytes` defaults to 1,000,000 raw bytes across the Bash batch when
+incremental capture is active. The executor's `ProcessRequest.max_output_bytes`
+is the remaining raw byte budget for each command. The default inline threshold
+of 32 KiB is a separate host policy for how much serialized JSON goes directly
+to the model. Raise `max_inline_bytes` to keep larger results inline.
+`preview_bytes` sets the excerpt size after offload, and must fit within that
+inline threshold. `max_result_bytes` limits a stored artifact after encoding.
+JSON escaping can expand content. Budget separately for per-call temporary
+capture and the store's aggregate quota.
 
 For bounded executor memory, implement
 `ProcessExecutor.execute_stream(..., on_output=...)`. Await
