@@ -1,6 +1,7 @@
 import os
 from contextlib import contextmanager
 
+import msgspec
 import pytest
 
 from msgflux.nn.modules.agent.resources import (
@@ -51,6 +52,58 @@ def _workspace(tmp_path, *, read=True):
 
 def _write(store, text):
     return store.put([text.encode("utf-8")], media_type="text/plain; charset=utf-8")
+
+
+@pytest.mark.parametrize("incremental_layout", [False, True])
+@pytest.mark.asyncio
+async def test_read_pages_previously_stored_shell_output(tmp_path, incremental_layout):
+    _, scope = _workspace(tmp_path)
+    read = ReadFileTool(max_text_bytes=32)
+    # Exercise both compact layouts written by the shell capture and by the
+    # post-execution ShellResult transformer, including escapes across reads.
+    stdout = "x" * (16 * 1024 - 49) + '\\quoted"\nβ second\r\nthird'
+
+    def command(status, returncode, stdout, stderr):
+        if incremental_layout:
+            return {
+                "status": status,
+                "returncode": returncode,
+                "stdout": stdout,
+                "stderr": stderr,
+            }
+        return {
+            "status": status,
+            "stdout": stdout,
+            "stderr": stderr,
+            "returncode": returncode,
+        }
+
+    content = msgspec.json.encode(
+        {
+            "results": [
+                command("exited", 0, stdout, ""),
+                command("timed_out", None, "", "one\ntwo"),
+            ]
+        }
+    )
+    with _active_thread(tmp_path):
+        store = _get_tool_result_store()
+        reference = store.put([content], media_type="application/json")
+        root = store.root / reference.result_id
+        with execution_context(scope=scope):
+            assert (
+                await read.acall(str(root / "1/stdout"), offset=2, limit=1)
+                == "β second\r\n"
+            )
+            assert read(str(root / "2/stderr"), offset=2, limit=1) == "two"
+            assert read(str(root / "1/stderr")) == ""
+            with pytest.raises(ValueError, match="single line"):
+                read(str(root / "1/stdout"), limit=1)
+            with pytest.raises(ValueError, match="no command 3"):
+                read(str(root / "3/stdout"))
+            with pytest.raises(ValueError, match="/1/stdout"):
+                read(str(root / "content"), offset=2)
+        assert store.read(reference, limit=len(content)) == content
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
