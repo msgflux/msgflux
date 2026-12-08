@@ -1,7 +1,7 @@
 """Project service snapshots and live events into a terminal transcript."""
 
 import re
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html import unescape
@@ -240,9 +240,7 @@ class Transcript:
             for source, start in self._run_starts.items()
             if source in active_sources
         }
-        calls = {}
-        for message in record.messages or ():
-            self.history_message(message, calls)
+        calls = self.restore_history(record.messages)
         self.folded.intersection_update(range(1, self.turn_number + 1))
         current = self.turn_number or None
         for run in record.active_runs:
@@ -376,7 +374,19 @@ class Transcript:
                     if text := message_text(run.get(field)):
                         self.add_reasoning((*key, field), text)
 
-    def history_message(self, message, calls):
+    def restore_history(self, messages):
+        # Snapshots may lack run IDs. Match each saved change to at most one
+        # entry already seen live by its call ID and diff.
+        live_changes = defaultdict(deque)
+        for key, change in self.changes.items():
+            if isinstance(key, tuple) and len(key) == 3:
+                live_changes[key[-1], change].append(key)
+        calls = {}
+        for message in messages or ():
+            self.history_message(message, calls, live_changes)
+        return calls
+
+    def history_message(self, message, calls, live_changes):
         role = message.get("role")
         turn = self.turn_number or None
         if role in {"user", "assistant"} and (
@@ -419,6 +429,7 @@ class Transcript:
                     "workspace_change": message.get("workspace_change"),
                 },
                 change_id=message.get("tool_call_id"),
+                live_changes=live_changes,
             )
         if usage := Usage.from_data(message.get("usage")):
             self.context_usage = usage
@@ -465,12 +476,20 @@ class Transcript:
         if card.show_pending and card not in entries:
             entries.append(card)
 
-    def finish_tool(self, card, data, entries=None, *, change_id=None):
+    def finish_tool(
+        self,
+        card,
+        data,
+        entries=None,
+        *,
+        change_id=None,
+        source=None,
+        live_changes=None,
+    ):
         entries = self.messages if entries is None else entries
         card.change = WorkspaceChange.from_data(data.get("workspace_change"))
         if card.change is not None:
-            key = (card.turn, change_id) if change_id is not None else object()
-            self.changes[key] = card.change
+            self.record_change(card, change_id, source, live_changes)
         presentation = card.presentation(data)
         if isinstance(presentation, ToolMessage):
             if presentation.text is None:
@@ -490,6 +509,27 @@ class Transcript:
         if card not in entries:
             entries.append(card)
 
+    def record_change(self, card, change_id, source, live_changes):
+        if change_id is None:
+            self.changes[object()] = card.change
+            return
+        history_key = (card.turn, change_id)
+        if source is not None:
+            key = (*source, change_id)
+            if (
+                key not in self.changes
+                and card.turn is not None
+                and self.changes.get(history_key) == card.change
+            ):
+                del self.changes[history_key]
+        elif live_changes is not None and (
+            matching := live_changes.get((change_id, card.change))
+        ):
+            key = matching.popleft()
+        else:
+            key = history_key
+        self.changes[key] = card.change
+
     def tool_event(self, record):
         data = record.data
         turn = self.run_turns.get(record.run_id)
@@ -503,7 +543,13 @@ class Transcript:
             child.tool_count += 1
         if record.type == "tool.end":
             self.running_tools.pop(key, None)
-            self.finish_tool(card, data, entries, change_id=data.get("tool_call_id"))
+            self.finish_tool(
+                card,
+                data,
+                entries,
+                change_id=data.get("tool_call_id"),
+                source=(record.run_id, record.source_path) if record.run_id else None,
+            )
         else:
             self.running_tools[key] = card
             self.show_pending_tool(card, entries)

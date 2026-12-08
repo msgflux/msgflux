@@ -100,6 +100,68 @@ async def test_applied_change_card_opens_colored_diff_and_lists_restored_files(a
     assert any("# Hello" in row for row in paint(app))
 
 
+@pytest.mark.asyncio
+async def test_workspace_change_ids_are_scoped_to_runs_and_survive_snapshots(app):
+    def change(old, new):
+        return {
+            "path": "/config.py",
+            "operation": "update",
+            "diff": f"--- a/config.py\n+++ b/config.py\n@@ -1 +1 @@\n-{old}\n+{new}\n",
+        }
+
+    first = change("old", "first edit")
+    second = change("first edit", "second edit")
+
+    def finish(run_id, delta):
+        app.event(
+            EventRecord(
+                "tool.end",
+                NOW,
+                {
+                    "tool_name": "edit",
+                    "tool_call_id": "reused",
+                    "workspace_change": delta,
+                },
+                run_id,
+                ("agent:root", "tool:edit"),
+            )
+        )
+
+    finish("first-run", first)
+    finish("second-run", second)
+    finish("second-run", second)
+    assert not app.transcript.run_turns
+    assert [entry.diff for entry in app.transcript.changes.values()] == [
+        first["diff"],
+        second["diff"],
+    ]
+
+    snapshot = SnapshotRecord(
+        thread_id="thread",
+        messages=tuple(
+            message
+            for delta in (first, second)
+            for message in (
+                {"role": "user", "content": "Edit config.py"},
+                {
+                    "role": "tool",
+                    "tool_call_id": "reused",
+                    "workspace_change": delta,
+                },
+            )
+        ),
+    )
+    app.snapshot(snapshot)
+    finish("second-run", second)
+    app.snapshot(snapshot)
+    assert len(app.transcript.changes) == 2
+    command = app.registry.commands["diff"]
+    assert await command.handler("session", app.context) is None
+    rows = paint(app)
+    assert any("old" in row for row in rows)
+    assert any("second edit" in row for row in rows)
+
+
 def test_click_bash_result_shows_stdout_and_stderr_beyond_preview(app):
     result = ShellResult(
         results=(
