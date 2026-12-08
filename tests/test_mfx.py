@@ -1145,6 +1145,10 @@ def test_bash_preview_keeps_output_and_signals_failures():
     assert bash.status == "Done"
     assert bash.text == "No output"
 
+    bash.finish({"result": '{"results":[{"status":"exited","returncode":-15}]}'})
+    assert bash.status == "Failed"
+    assert "Terminated by SIGTERM" in bash.text
+
 
 def test_bash_preview_limits_large_output():
     from msgflux.tui.activity import ToolCard

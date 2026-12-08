@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from itertools import islice
 from json import dumps, loads
 from reprlib import Repr
+from signal import Signals
 
 import msgspec
 
@@ -72,6 +73,13 @@ def parse_shell_result(value):
 def _shell_status(command):
     if command.status == "exited":
         return f"Exit {command.returncode}" if command.returncode else ""
+    if command.status == "signaled":
+        number = -command.returncode
+        try:
+            signal_name = Signals(number).name
+        except ValueError:
+            return f"Terminated by signal {number}"
+        return f"Terminated by {signal_name}"
     return {"timed_out": "Timed out", "not_executed": "Not executed"}[command.status]
 
 

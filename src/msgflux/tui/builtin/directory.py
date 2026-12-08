@@ -14,6 +14,7 @@ _ENTRY_LIMIT = 1000
 _DIRECTORY_LIMIT = 64
 _SHELL_LABELS = {
     "timed_out": "Timeout",
+    "signaled": "Signal",
     "not_executed": "Skipped",
     "nonzero": "Nonzero exit",
     "unattributed": "Shell",

@@ -133,13 +133,14 @@ def test_directory_displays_unattributed_bash_outcomes_as_distinct_counts():
     view.observe(
         tool(
             "bash",
-            {"command": ["cat a.py", "cat b.py", "cat missing.py", "true"]},
+            {"command": ["cat a.py", "cat b.py", "cat missing.py", "true", "cat c.py"]},
             {
                 "results": [
                     {"status": "timed_out"},
                     {"status": "not_executed"},
                     {"status": "exited", "returncode": 3},
                     {"status": "exited", "returncode": 0},
+                    {"status": "exited", "returncode": -15},
                 ],
             },
         )
@@ -147,6 +148,7 @@ def test_directory_displays_unattributed_bash_outcomes_as_distinct_counts():
     assert not view.activity.paths
     assert view.render(80, "").rows == (
         "Timeout \u00d71",
+        "Signal \u00d71",
         "Skipped \u00d71",
         "Nonzero exit \u00d71",
         "Shell \u00d71",
