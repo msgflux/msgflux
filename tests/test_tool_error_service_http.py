@@ -253,7 +253,14 @@ async def test_missing_read_error_and_bash_exit_are_preserved_over_http(tmp_path
         histories.append(kwargs["messages"].to_chatml())
         if request_count == 2:
             return _tool_call(
-                "bash", {"command": "printf stdout; printf stderr >&2; exit 7"}
+                "bash",
+                {
+                    "command": [
+                        "if then",
+                        "cat shell-missing.txt",
+                        "printf stdout; printf stderr >&2; exit 7",
+                    ]
+                },
             )
         return _text_response("Recovered from the read error and command exit.")
 
@@ -291,7 +298,12 @@ async def test_missing_read_error_and_bash_exit_are_preserved_over_http(tmp_path
                 for event in events
                 if event.type == "tool.end" and event.data["tool_name"] == "bash"
             )
-            command = bash_end.data["result"]["results"][0]
+            syntax, missing, command = bash_end.data["result"]["results"]
+            assert syntax["status"] == missing["status"] == "exited"
+            assert syntax["returncode"] == 2
+            assert "syntax error" in syntax["stderr"]
+            assert missing["returncode"] != 0
+            assert "shell-missing.txt" in missing["stderr"]
             assert command == {
                 "status": "exited",
                 "stdout": "stdout",
@@ -303,6 +315,8 @@ async def test_missing_read_error_and_bash_exit_are_preserved_over_http(tmp_path
 
             feedback = "\n".join(str(history) for history in histories)
             assert read_info["message"] in feedback
+            assert "syntax error" in feedback
+            assert "shell-missing.txt" in feedback
             assert "returncode" in feedback and "7" in feedback
             snapshot = await session.snapshot()
             history = str(snapshot.messages)

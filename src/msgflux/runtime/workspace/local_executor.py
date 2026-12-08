@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import signal
+from pathlib import Path
 
 from msgflux.exceptions import AbortRequestedError
 from msgflux.runtime.abort import AbortSignal
@@ -35,10 +37,33 @@ from msgflux.runtime.workspace.receipts import (
 from msgflux.utils.errors import exception_message
 
 
+def _command_environment(argv0: str, root: str):
+    env = {name: value for name, value in os.environ.items() if name != "PYTHONPATH"}
+    if argv0 != "bash" and not (
+        os.path.isabs(argv0) and os.path.basename(argv0) == "bash"
+    ):
+        return None, env
+    venv = Path(root) / ".venv"
+    bin_dir = venv / "bin"
+    if not (venv / "pyvenv.cfg").is_file() or not os.access(
+        bin_dir / "python3", os.X_OK
+    ):
+        return None, env
+    host_path = env.get("PATH", os.defpath)
+    # Resolve Bash before adding workspace executables to its child environment.
+    launcher = shutil.which(argv0, path=host_path)
+    if launcher is None or not os.path.isabs(launcher):
+        return None, env
+    env["PATH"] = os.pathsep.join((str(bin_dir), host_path))
+    env["VIRTUAL_ENV"] = str(venv)
+    return launcher, env
+
+
 class LocalProcessExecutor(ProcessExecutor):
     """Execute argv on the host, mapping virtual cwd to a local workspace.
 
-    This executor inherits the host environment and provides no OS isolation.
+    This executor inherits the host environment except PYTHONPATH and provides
+    no OS isolation.
     ``process.execute`` authorizes commands with normal host access, including
     paths outside the workspace. Output, deadlines and cancellation are bounded
     by the existing subprocess capture helper.
@@ -76,10 +101,13 @@ class LocalProcessExecutor(ProcessExecutor):
         # Verify that the host-owned root still identifies the selected resource.
         os.close(self.filesystem._open_root())
         cwd = os.path.join(filesystem.host_root, request.cwd.lstrip("/"))
+        executable, env = _command_environment(request.argv[0], filesystem.host_root)
         launch = asyncio.create_task(
             asyncio.create_subprocess_exec(
                 *request.argv,
                 cwd=cwd,
+                executable=executable,
+                env=env,
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
