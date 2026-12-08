@@ -13,6 +13,7 @@ from msgflux.tui.builtin.workspace_diff import read_workspace_diff
 from msgflux.tui.panels import PanelContent, PanelOption, PanelTab
 from msgflux.tui.rendering.approval_diff import approval_diff_rows
 from msgflux.tui.rendering.markdown import one_line, safe
+from msgflux.tui.rendering.palette import DIFF_ADD, DIFF_REMOVE
 
 _REFRESH_SECONDS = 3
 _ALL_FILES = ""
@@ -21,7 +22,7 @@ _ALL_FILES = ""
 def _stats(changes):
     added = sum(change.added for change in changes)
     removed = sum(change.removed for change in changes)
-    return f"{fg_color('#6ed391')}+{added} {fg_color('#ff8c8c')}-{removed}\x1b[0m"
+    return f"{fg_color(DIFF_ADD)}+{added} {fg_color(DIFF_REMOVE)}-{removed}\x1b[0m"
 
 
 class DiffReview:

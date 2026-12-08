@@ -7,7 +7,19 @@ from itertools import islice
 from pathlib import Path, PurePosixPath
 from time import monotonic
 
+from termflow.ansi import fg_color
+
 from msgflux.tui.panels import PanelContent, PanelOption, PanelTab
+from msgflux.tui.rendering.markdown import one_line
+from msgflux.tui.rendering.palette import (
+    DIRECTORY,
+    ERROR,
+    MUTED,
+    READ,
+    SEARCH,
+    SUCCESS,
+    semantic_color,
+)
 from msgflux.tui.workspace_activity import WorkspaceActivity
 
 _ENTRY_LIMIT = 1000
@@ -19,6 +31,20 @@ _SHELL_LABELS = {
     "nonzero": "Nonzero exit",
     "unattributed": "Shell",
 }
+_ACTIVITY_STYLE = {
+    "Searched": ("⌕", SEARCH, "Searching"),
+    "Read": ("≡", READ, "Reading"),
+    "Metadata": ("≡", READ, "Inspecting"),
+    "Edited": ("✎", SUCCESS, "Updating"),
+    "Edit command": ("✎", SUCCESS, "Updating"),
+    "Listed": ("☷", DIRECTORY, "Listing"),
+    "Found": ("⌕", SEARCH, "Finding"),
+    "Created": ("+", SUCCESS, "Creating"),
+    "Deleted": ("\u2212", ERROR, "Deleting"),
+    "Delete command": ("\u2212", ERROR, "Deleting"),
+    "Shell": (">_", MUTED, "Executing"),
+}
+_SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 
 
 def _read_directory(root, relative):
@@ -38,11 +64,14 @@ def _ancestors(path):
 
 
 class DirectoryView:
-    def __init__(self, session, open_file):
+    def __init__(self, session, open_file, *, light=False):
         cwd = session.thread.cwd
         self.root = Path(cwd).resolve() if cwd and session.local else None
         self.activity = WorkspaceActivity(cwd)
         self.open_file = open_file
+        self.light = light
+        self.query = ""
+        self.accent = "#ffc300"
         self.show_all = False
         self.collapsed = set()
         self.expanded = {"."}
@@ -55,7 +84,12 @@ class DirectoryView:
             self.render,
             self.refresh,
             select_option=self.select,
+            find=self.find,
         )
+
+    def find(self, query):
+        self.query = query.casefold()
+        self.tab.option_scroll = 0
 
     def observe(self, event):
         previous = self.activity.latest
@@ -81,7 +115,10 @@ class DirectoryView:
             else:
                 self.collapsed.symmetric_difference_update({relative})
         elif action == "file" and self.root is not None:
-            self.open_file((self.root / relative).as_uri())
+            self.open_file(
+                (self.root / relative).as_uri(),
+                tuple(self.activity.line_ranges.get(relative, ())),
+            )
 
     def toggle_directory(self, path):
         if path in self.expanded:
@@ -121,10 +158,19 @@ class DirectoryView:
         self.directories, self.errors = directories, errors
         return changed
 
-    def render(self, _width, _accent):
+    def render(self, _width, accent):
+        self.accent = semantic_color(DIRECTORY, light=True) if self.light else accent
         options = tuple(
             self.workspace_rows() if self.show_all else self.activity_rows()
         )
+        if self.query:
+            options = tuple(
+                option
+                for option in options
+                if self.query in option.key.partition(":")[2].casefold()
+            )
+            if not options:
+                return PanelContent(("No matching files",))
         latest = self.activity.latest
         selected = next(
             (
@@ -135,7 +181,7 @@ class DirectoryView:
             None,
         )
         shell_status = tuple(
-            f"{label} \u00d7{count}"
+            f">_ {label} \u00d7{count}"
             for outcome, label in _SHELL_LABELS.items()
             if (count := self.activity.shell_outcomes[outcome])
         )
@@ -167,19 +213,42 @@ class DirectoryView:
         )
 
     def _detail(self, path):
-        return " · ".join(
-            action if count == 1 else f"{action} \u00d7{count}"
-            for action, count in self.activity.paths.get(path, {}).items()
+        pending = next(
+            (
+                action
+                for entries in self.activity.pending.values()
+                for target, action in entries
+                if target == path
+            ),
+            None,
         )
+        parts = []
+        if pending:
+            spinner = _SPINNER[int(monotonic() * 10) % len(_SPINNER)]
+            parts.append(
+                f"{fg_color(self.accent)}{spinner} {_ACTIVITY_STYLE[pending][2]}\x1b[0m"
+            )
+        for action, count in self.activity.paths.get(path, {}).items():
+            icon, color, _ = _ACTIVITY_STYLE[action]
+            fg = fg_color(semantic_color(color, light=self.light))
+            parts.append(f"{fg}{icon}{count if count > 1 else ''}\x1b[0m")
+        if actors := self.activity.actors.get(path):
+            muted = fg_color(semantic_color(MUTED, light=self.light))
+            parts.append(f"{muted}↳ {one_line(actors[-1])}\x1b[0m")
+        return " ".join(parts)
 
     def _row(self, path, name, depth, *, directory=False, expanded=False, link=False):
         mark = ("▾ " if expanded else "▸ ") if directory else ""
         action = "dir" if directory else ("link" if link else "file")
         label = "  " * min(depth, 8) + mark + name
-        return PanelOption(f"{action}:{path}", label, self._detail(path))
+        return PanelOption(
+            f"{action}:{path}", label, self._detail(path), workspace_path=True
+        )
 
     def activity_rows(self):
-        paths = self.activity.paths
+        paths = dict.fromkeys(self.activity.paths)
+        for entries in self.activity.pending.values():
+            paths.update(dict.fromkeys(path for path, _ in entries))
         children = defaultdict(set)
         for path in paths:
             if path == ".":
@@ -189,7 +258,7 @@ class DirectoryView:
                 children[str(node.parent)].add(node.name)
                 node = node.parent
         if "." in paths:
-            yield PanelOption("root:.", ".", self._detail("."))
+            yield PanelOption("root:.", ".", self._detail("."), workspace_path=True)
         yield from self._activity_children(children, ".", 0)
 
     def _activity_children(self, children, parent, depth):

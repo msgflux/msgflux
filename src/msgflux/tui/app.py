@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from functools import partial
 from inspect import isawaitable
 from math import inf
 from pathlib import Path
@@ -48,6 +49,7 @@ from msgflux.tui.dialogs.login import LoginDialog
 from msgflux.tui.dialogs.thread_picker import ThreadPicker
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
 from msgflux.tui.panels import Panel, PanelTab
+from msgflux.tui.rendering.palette import prefer_light_panel
 from msgflux.tui.rendering.surface import Surface
 from msgflux.tui.subagents import SubagentCard
 from msgflux.tui.terminal.keys import PromptKeys
@@ -84,7 +86,11 @@ class App:
         self.session = session
         self.surface = surface
         self.panel = Panel()
-        self.directory = DirectoryView(session, self.open_directory_file)
+        self.directory = DirectoryView(
+            session,
+            self.open_directory_file,
+            light=bool(getattr(surface, "panel_light", False)),
+        )
         self.panel.directory = self.directory.tab
         self.service_config = service_config
         self.service_cwd = service_cwd
@@ -121,7 +127,7 @@ class App:
         self.update_requested = False
         self.dirty = True
         register_commands(self.registry, self)
-        setup_file_preview(self.registry)
+        setup_file_preview(self.registry, light=self.directory.light)
         setup_permissions(self.registry, self)
         setup_worktrees(self.registry, self)
         self.session_changed = asyncio.Event()
@@ -405,7 +411,10 @@ class App:
             self.panel.resizing = True
         elif y == 0:
             self.panel_header_click(x)
+        elif self.surface.panel_find_at(x, y):
+            self.begin_panel_find()
         elif self.surface.directory_at(x, y):
+            self.close_panel_find()
             self.panel.directory_visible = not self.panel.directory_visible
             self.directory.show_all = (
                 self.panel.directory_visible and self.directory.root is not None
@@ -414,6 +423,7 @@ class App:
             self.directory.tab.option_scroll = 0
             self.surface.clear_selection()
         elif index is not None and index < len(self.panel.tabs):
+            self.close_panel_find()
             self.surface.clear_selection()
             rect = self.surface.panel_rect
             if x == rect.x + rect.width - 2:
@@ -453,6 +463,7 @@ class App:
             self.select_panel_area(action)
 
     def select_panel_area(self, area):
+        self.close_panel_find()
         self.panel.select_area(area)
         if area == "changes" and self.panel.active is None:
             self.live_diff.open(self.panel)
@@ -462,6 +473,7 @@ class App:
         self.dirty = True
 
     def hide_panel(self):
+        self.close_panel_find()
         self.panel.hide()
         self.panel.allow_auto_open = False
         self.live_diff.clear_pending()
@@ -473,13 +485,19 @@ class App:
         width = self.panel.width_ratio
         self.panel = Panel()
         self.panel.width_ratio = width
-        self.directory = DirectoryView(self.session, self.open_directory_file)
+        self.directory = DirectoryView(
+            self.session,
+            self.open_directory_file,
+            light=bool(getattr(self.surface, "panel_light", False)),
+        )
         self.panel.directory = self.directory.tab
 
-    def open_directory_file(self, uri):
+    def open_directory_file(self, uri, highlights=()):
         if self.submission is None and (opener := self.panel_opener(uri)):
             self.submission = asyncio.create_task(
-                self.run_action(self.open_panel, opener, uri)
+                self.run_action(
+                    self.open_panel, partial(opener, highlights=highlights), uri
+                )
             )
 
     def transcript_mouse(self, button, pressed, x, y):
@@ -516,6 +534,7 @@ class App:
             if isinstance(target, SubagentCard):
                 self.transcript.toggle_subagent(target.run_id)
             elif isinstance(target, ToolCard):
+                self.close_panel_find()
                 open_tool_card(self, target)
                 return
             elif not self.transcript.fold(target):
@@ -539,6 +558,7 @@ class App:
             if not isinstance(tab, PanelTab):
                 raise TypeError("A panel handler must return a PanelTab.")
             if self.session is session:
+                self.close_panel_find()
                 self.panel.open(tab)
                 self.panel.focused = True
         except OSError as error:
@@ -590,8 +610,57 @@ class App:
         elif self.picker is not None:
             if not self.panel_page_key(key):
                 self.picker_key(key, data)
-        elif not (self.panel_navigation_key(key) or self.menu_key(key)):
+        elif not (
+            self.panel_find_key(key, data)
+            or self.panel_navigation_key(key)
+            or self.menu_key(key)
+        ):
             self.composer_key(key, data)
+
+    def begin_panel_find(self):
+        if self.panel.current.find is not None:
+            self.panel.find_query = ""
+            self.panel.current.find("")
+            self.panel.focused = True
+
+    def close_panel_find(self):
+        if self.panel.find_query is not None:
+            self.panel.find_query = None
+            if self.panel.current.find is not None:
+                self.panel.current.find("")
+                self.panel.current.jump = False
+
+    def panel_find_key(self, key, data):
+        if not self.panel or self.panel.display_area != "files":
+            return False
+        if key == "ctrl-f" and self.panel.current.find is not None:
+            self.begin_panel_find()
+            return True
+        query = self.panel.find_query
+        if query is None:
+            if key == "escape" and self.panel.focused:
+                self.hide_panel()
+                return True
+            return False
+        if key == "escape":
+            self.close_panel_find()
+        elif key == "enter" and self.panel.current.next_match:
+            self.panel.current.next_match()
+            self.panel.current.jump = True
+        elif key == "backspace":
+            self.update_panel_find(query[:-1])
+        elif key == "paste" or (len(key) == len(data) == 1 and data.isprintable()):
+            self.update_panel_find(
+                (query + "".join(c for c in data if c.isprintable()))[:256]
+            )
+        else:
+            return key not in {"pageup", "pagedown", "tab", "backtab"}
+        return True
+
+    def update_panel_find(self, query):
+        self.panel.find_query = query
+        self.panel.current.find(query)
+        self.panel.current.jump = bool(query)
 
     def panel_navigation_key(self, key):
         if self.panel and key in {"tab", "backtab"}:
@@ -1080,6 +1149,11 @@ class App:
                 self.transcript.run_status == "Running"
                 or self.notice == "Submitting…"
                 or (
+                    self.panel
+                    and self.panel.current is self.directory.tab
+                    and self.directory.activity.pending
+                )
+                or (
                     self.subagent_display != "hidden"
                     and any(
                         card.status == "running"
@@ -1173,7 +1247,11 @@ async def run(options):
         )
         app = App(
             session,
-            Surface(sys.stdout, preferences.accent),
+            Surface(
+                sys.stdout,
+                preferences.accent,
+                panel_light=await asyncio.to_thread(prefer_light_panel),
+            ),
             service_config=options.config or default_service_config_path(),
             service_cwd=cwd or Path.cwd(),
             mfx_config=options.mfx_config,

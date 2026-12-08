@@ -18,6 +18,7 @@ class PanelOption:
     key: str
     label: str
     detail: str = ""
+    workspace_path: bool = False
 
 
 @dataclass(frozen=True)
@@ -33,6 +34,7 @@ class PanelContent:
     menu_title: str = ""
     menu_action: PanelOption | None = None
     fill_options: bool = False
+    highlight_rows: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -49,6 +51,8 @@ class PanelTab:
     option_scroll: int = 0
     area: str = "files"
     reveal_option: bool = False
+    find: Callable[[str], None] | None = None
+    next_match: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +98,7 @@ class Panel:
         self.scroll_drag = None
         self.directory: PanelTab | None = None
         self.directory_visible = False
+        self.find_query: str | None = None
 
     def __bool__(self):
         return self._visible or self._preview is not None

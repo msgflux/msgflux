@@ -46,7 +46,11 @@ def tool(name, arguments, result, **extra):
         ("wc -l src/util.py", 0, (("src/util.py", "Read"),)),
         ("stat -c '%s' src/util.py", 0, (("src/util.py", "Metadata"),)),
         ("find src -type f -name '*.py'", 0, (("src", "Listed"),)),
+        ("find . -name '*.py' 2>/dev/null", 0, ((".", "Listed"),)),
+        ("find . -newer pyproject.toml", 0, ((".", "Listed"),)),
+        ("find . -name '*.py' > paths.txt", 0, ()),
         ("find src -delete", 0, ()),
+        ("rm -- src/util.py", 0, (("src/util.py", "Delete command"),)),
         ("grep -c needle src/util.py", 1, (("src/util.py", "Searched"),)),
         ("cat /workspace/../outside.txt", 0, ()),
         ("cat missing.txt", 1, ()),
@@ -147,11 +151,11 @@ def test_directory_displays_unattributed_bash_outcomes_as_distinct_counts():
     )
     assert not view.activity.paths
     assert view.render(80, "").rows == (
-        "Timeout \u00d71",
-        "Signal \u00d71",
-        "Skipped \u00d71",
-        "Nonzero exit \u00d71",
-        "Shell \u00d71",
+        ">_ Timeout \u00d71",
+        ">_ Signal \u00d71",
+        ">_ Skipped \u00d71",
+        ">_ Nonzero exit \u00d71",
+        ">_ Shell \u00d71",
     )
 
 
@@ -213,7 +217,7 @@ async def test_files_activity_and_lazy_directory_preserve_the_preview(tmp_path):
     )
     app.event(event("run.end", {}))
     rows = paint()
-    assert any("util.py" in row and "Read" in row for row in rows)
+    assert any("util.py" in row and "≡2" in row for row in rows)
     assert all("other.py" not in row for row in rows)
     assert app.panel.current is app.directory.tab
     assert app.directory.activity.paths["utils/util.py"] == {
@@ -245,3 +249,72 @@ async def test_files_activity_and_lazy_directory_preserve_the_preview(tmp_path):
     app.event(event("run.start", {}, "next"))
     app.event(tool("read", {"path": "utils/old.py"}, "late previous run"))
     assert not app.directory.activity.paths
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("light", [False, True])
+async def test_files_palette_live_activity_highlights_and_find(tmp_path, light):
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from termflow.live import DEFAULT
+    from termflow.live.buffer import BOLD
+
+    from msgflux.tui.app import App
+    from msgflux.tui.backend import TerminalSession
+    from msgflux.tui.rendering.surface import Surface
+
+    path = tmp_path / "util.py"
+    path.write_text("first\nneedle\nthird\nneedle again\nfifth\n")
+    surface = Surface(StringIO(), "#ffc300", panel_light=light)
+    thread = ServiceThread("thread", "root", str(tmp_path))
+    app = App(TerminalSession(AsyncMock(), thread, local=True), surface)
+    app.snapshot(SnapshotRecord("thread"))
+    app.select_panel_area("files")
+
+    def paint():
+        surface.paint(
+            app.transcript, app.draft, thread, "Ready", (142, 26), panel=app.panel
+        )
+        return surface.previous
+
+    app.event(event("run.start", {}))
+    child = (*SOURCE, "agent:reviewer")
+    app.event(event("run.start", {"root_run_id": "root"}, "child", child))
+    data = {
+        "tool_name": "read",
+        "arguments": {"path": "util.py", "offset": 2, "limit": 2},
+    }
+    app.event(event("tool.start", data, "child", child))
+    frame = paint()
+    row = next(y for y, key in surface.panel_options.items() if key == "file:util.py")
+    assert "Reading" in frame.row_text(row)
+    app.event(event("tool.end", {**data, "result": "needle\nthird"}, "child", child))
+    frame = paint()
+    text = frame.row_text(row)
+    assert "≡" in text and "reviewer" in text
+    x = text.index("util.py")
+    assert frame.fg[row * frame.width + x] == surface.panel_directory
+    assert frame.attrs[row * frame.width + x] & BOLD
+    bg = DEFAULT if light else 0x181619
+    assert frame.bg[row * frame.width + x] == bg
+    assert frame.bg[frame.row_text(0).index("Files")] == bg
+    assert frame.row_text(1)[surface.panel_rect.x + 1 :].strip() == ""
+
+    app.panel_mouse(0, surface.panel_rect.x + 3, row)
+    await app.submission
+    view = app.panel.current
+    assert view.render(46, "#ffc300").highlight_rows == {1, 2}
+    paint()
+    left, _, y = surface.panel_find_button
+    app.panel_mouse(0, left, y)
+    app.key("paste", "needle")
+    content = view.render(46, "#ffc300")
+    assert content.highlight_rows == {1, 2, 3}
+    assert content.target_row == 1
+    app.key("enter", "")
+    assert view.render(46, "#ffc300").target_row == 3
+    app.key("escape", "")
+    assert app.panel and app.panel.find_query is None
+    assert view.render(46, "#ffc300").highlight_rows == {1, 2}
+    app.key("escape", "")
+    assert not app.panel

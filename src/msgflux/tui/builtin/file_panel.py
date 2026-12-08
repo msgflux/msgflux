@@ -48,6 +48,10 @@ class FilePreview:
     version: tuple = ()
     target_line: int | None = None
     unavailable: bool = False
+    activity_ranges: tuple[tuple[int, int], ...] = ()
+    query: str = ""
+    match_index: int = 0
+    light: bool = False
 
     @classmethod
     def read(cls, path):
@@ -96,6 +100,13 @@ class FilePreview:
         self.update(revision)
         return True
 
+    def find(self, query):
+        self.query = query.casefold()
+        self.match_index = 0
+
+    def next_match(self):
+        self.match_index += 1
+
     def render(self, width, accent):
         language = (self.path.suffix.removeprefix(".") or self.path.name).lower()
         rows, starts = _file_rows(
@@ -103,7 +114,8 @@ class FilePreview:
             language,
             width,
             accent,
-            source_view=self.target_line is not None,
+            source_view=bool(self.target_line or self.activity_ranges or self.query),
+            light=self.light,
         )
         target = None
         status = []
@@ -116,38 +128,78 @@ class FilePreview:
             if line:
                 target = starts[line - 1]
             status.append(f"Line {line}" if line else "Empty file")
-        return PanelContent(rows, str(self.path), " · ".join(status), target)
+        highlighted = set()
+        for first, last in self.activity_ranges:
+            highlighted.update(_source_rows(starts, len(rows), first, last))
+        if self.query:
+            matches = [
+                index
+                for index, line in enumerate(self.lines, 1)
+                if self.query in line.casefold()
+            ]
+            for line in matches:
+                highlighted.update(_source_rows(starts, len(rows), line, line))
+            if matches:
+                current = self.match_index % len(matches)
+                target = starts[matches[current] - 1]
+                status.insert(0, f"{current + 1}/{len(matches)} matches")
+            else:
+                status.insert(0, "No matches")
+        return PanelContent(
+            rows,
+            str(self.path),
+            " · ".join(status),
+            target,
+            highlight_rows=frozenset(highlighted),
+        )
 
 
-def setup(mfx):
+def _source_rows(starts, row_count, first, last):
+    if first > len(starts):
+        return range(0)
+    stop = starts[last] if last < len(starts) else row_count
+    return range(starts[first - 1], stop)
+
+
+def setup(mfx, *, light=False):
     previews = WeakValueDictionary()
 
-    async def open_file(uri, context):
+    async def open_file(uri, context, *, highlights=()):
         path, line = file_target(uri, context.thread.cwd)
         preview = previews.get(path)
         if preview is None:
             preview = await asyncio.to_thread(FilePreview.read, path)
+            preview.light = light
             previews[path] = preview
         if line is not None:
             preview.target_line = line
+        elif highlights:
+            preview.target_line = highlights[0][0]
+        elif preview.activity_ranges:
+            preview.target_line = None
+        preview.activity_ranges = highlights
+        preview.find("")
         return PanelTab(
             path.as_uri(),
             path.name,
             preview.render,
             preview.refresh,
-            jump=line is not None,
+            jump=line is not None or bool(highlights),
+            find=preview.find,
+            next_match=preview.next_match,
         )
 
     mfx.register_panel("file", open_file)
 
 
 @lru_cache(maxsize=4)
-def _file_rows(lines, language, width, accent, *, source_view):
+def _file_rows(lines, language, width, accent, *, source_view, light=False):
     if language in {"md", "markdown", "mdown"} and not source_view:
         return markdown_rows("\n".join(lines), width, accent), ()
     clean = [safe(line).expandtabs() for line in lines]
     # The highlighter drops its final empty row. Keep real trailing blank lines.
-    highlighted = Highlighter().highlight_lines([*clean, ""], language)[: len(clean)]
+    highlighter = Highlighter(style="default" if light else "monokai")
+    highlighted = highlighter.highlight_lines([*clean, ""], language)[: len(clean)]
     rows, starts = [], []
     for line in highlighted:
         starts.append(len(rows))

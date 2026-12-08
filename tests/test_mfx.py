@@ -838,7 +838,9 @@ def setup(mfx):
     clipboard.assert_awaited_once_with("Note 0")
     app.key("pagedown", "")
     assert app.panel.current.scroll == surface.panel_page
-    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 2, 1)
+    mouse(
+        0, surface.panel_rect.x + surface.panel_rect.width - 2, min(surface.panel_tabs)
+    )
     paint()
     assert surface.panel_rect is None
 
@@ -1536,7 +1538,7 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     content = surface.panel_content_rect
     path_text = "".join(
         surface.previous.row_text(row)[content.x : content.x + content.width]
-        for row in range(2, content.y)
+        for row in range(max(surface.panel_tabs) + 2, content.y)
     )
     assert content.y > 3
     assert path_text.rstrip() == str(first)
@@ -1594,16 +1596,20 @@ async def test_file_links_open_and_close_independent_previews(tmp_path):
     mouse(0, 30, 5, "m")
     paint()
     assert surface.panel_rect.x == 30
-    mouse(0, surface.panel_rect.x + 2, 1)
+    mouse(0, surface.panel_rect.x + 2, min(surface.panel_tabs))
     assert app.panel.current.key == first.as_uri()
     assert app.panel.current.scroll == 3
     await open_link(first)
     assert len(app.panel.tabs) == 2
     paint()
-    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 2, 1)
+    mouse(
+        0, surface.panel_rect.x + surface.panel_rect.width - 2, min(surface.panel_tabs)
+    )
     paint()
     assert app.panel.current.key == second.as_uri()
-    mouse(0, surface.panel_rect.x + surface.panel_rect.width - 2, 1)
+    mouse(
+        0, surface.panel_rect.x + surface.panel_rect.width - 2, min(surface.panel_tabs)
+    )
     paint()
     assert surface.panel_rect is None
 

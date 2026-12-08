@@ -328,15 +328,15 @@ header, or open a specific tab with `/panel files`, `/panel changes` or
 `/panel outputs`. With the panel focused, Tab and Shift+Tab cycle tabs.
 While typing a slash command, Tab completes the command.
 
-with the path. Click a filename to switch files and its **×** to close it.
-The full path wraps below the tab list. When it takes up too much space,
-it scrolls together with the file.
-Scroll over the file to read more or over the list to switch through open
 Click a Markdown link to a local file, such as
 `[README](file:///home/user/project/README.md)`, to preview the file in the
 **Files** tab. Clicking a tool result opens **Outputs**. Relative links such
 as `[README](docs/README.md)` resolve from
 the current thread's working directory. A failed open displays a brief notice
+with the path. Click a filename to switch files and its **×** to close it.
+The full path wraps below the tab list. When it takes up too much space,
+it scrolls together with the file.
+Scroll over the file to read more or over the list to switch through open
 files. Click the scrollbar track to jump or drag its thumb to scroll.
 Click inside the panel to send Page Up and Page Down to the file, or click
 the transcript to page through the conversation again.
@@ -361,9 +361,22 @@ The tree groups the agent's reads, searches, matches and edits by path.
 The latest path is highlighted in the tree. Click a file to open its preview.
 An open preview stays selected as activity arrives.
 
+The tree uses `⌕` for search, `≡` for read or metadata, `✎` for edits,
+`☷` for listing, `+` for creation and `−` for deletion. A number beside
+an icon counts repeated activity. A spinner marks a running operation, and
+`↳ NAME` identifies activity from a subagent. Native file deletions are
+reported after they are applied. Simple `rm` and `rmdir` calls identify
+their explicit targets.
+
 Click **Directory** to browse the local thread's working directory. The
 tree loads each folder when expanded. Use **This turn** or **Show all** to
 switch views, and **Back** to return to an open preview.
+
+Click **Find** or press Ctrl+F in **Files** to filter the loaded tree or
+search the open file. Enter jumps to the next text match in a file.
+Esc closes Find, or closes the panel when Files has focus.
+Opening a file from the activity tree highlights known source ranges from
+workspace reads, simple `sed -n` calls and searches that report line numbers.
 
 For example, a prompt that runs `cat README.md`, `sed -n '1,20p' README.md`
 and `rg -n 'setup' src` shows two reads next to `README.md` and **Searched**
@@ -373,6 +386,8 @@ searches, it recognizes output with file prefixes such as `rg -n`, filename
 lists such as `grep -l`, positive per-file counts such as `grep -rc`, and
 `rg --json`. A `wc -l` call records a read, `stat` records a metadata
 lookup, and a simple `find` records the directory and the paths it returns.
+For example, `find src -name '*.py' -newer pyproject.toml 2>/dev/null`
+keeps the returned files in the activity tree and suppresses stderr.
 Bash calls with
 ambiguous paths, pipelines or scripts count as shell activity. A recognized
 `sed -i` command is labeled **Edit command**. Workspace edit tools report

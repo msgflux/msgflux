@@ -4,14 +4,14 @@ from collections import Counter
 from itertools import chain, islice
 from pathlib import Path
 from posixpath import normpath
-from re import fullmatch, match
+from re import fullmatch, match, sub
 from shlex import shlex
 
 import msgspec
 
 from msgflux.tools.shell import decode_shell_command
 from msgflux.tui.builtin.tool_formatters import decode_arguments, parse_shell_result
-from msgflux.tui.subagents import is_subagent
+from msgflux.tui.subagents import agent_path, is_subagent
 
 _LIMIT = 500
 _COMMAND_FLAGS = {
@@ -22,6 +22,8 @@ _COMMAND_FLAGS = {
     "ls": "aAhl1d",
     "wc": "clmwL",
     "stat": "fLt",
+    "rm": "fivIrRd",
+    "rmdir": "pv",
 }
 _SEARCH_FLAGS = frozenset("inHFwlLvcqxsrR")
 _SEARCH_COUNT_OPTIONS = {
@@ -45,6 +47,7 @@ _FIND_VALUE_OPTIONS = {
     "-type",
     "-maxdepth",
     "-mindepth",
+    "-newer",
 }
 _SEARCH_OPTIONS = {
     "--line-number": "n",
@@ -144,6 +147,8 @@ def _shell_entries(source, returncode, cwd, *, stdout=""):
         return ()
     if any(char in source for char in ("\n", "\r", "`", "$(", "${", "\\", "#")):
         return ()
+    if match(r"\s*find(?:\s|$)", source):
+        source = sub(r"\s+2>\s*/dev/null\s*$", "", source)
     try:
         lexer = shlex(source, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -184,6 +189,8 @@ def _shell_targets(command, arguments, cwd, stdout):
         action = "Edit command"
     elif command == "stat":
         action = "Metadata"
+    elif command in {"rm", "rmdir"}:
+        action = "Delete command"
     values = operands or (["."] if command in {"rg", "ls"} else [])
     paths = _literal_paths(values, cwd)
     matches = _search_matches(command, stdout, options, paths, cwd) if search else ()
@@ -294,6 +301,9 @@ class WorkspaceActivity:
         self.root_run = None
         self.runs = set()
         self.paths = {}
+        self.actors = {}
+        self.line_ranges = {}
+        self.pending = {}
         self.latest = None
         self.shell_outcomes: Counter[str] = Counter()
 
@@ -316,6 +326,9 @@ class WorkspaceActivity:
         self.root_run = run_id
         self.runs = {run_id}
         self.paths.clear()
+        self.actors.clear()
+        self.line_ranges.clear()
+        self.pending.clear()
         self.latest = None
         self.shell_outcomes.clear()
 
@@ -328,15 +341,92 @@ class WorkspaceActivity:
                     self.runs.add(event.run_id)
             elif event.type == "run.start" or self.root_run is None:
                 self.start(event.run_id)
-        if event.type != "tool.end" or event.run_id not in self.runs:
+        if event.run_id not in self.runs:
             return
+        if event.type in {"run.end", "run.error", "run.paused", "run.interrupted"}:
+            self.pending = {
+                key: value
+                for key, value in self.pending.items()
+                if key[0] != event.run_id
+            }
+        if event.type not in {"tool.start", "tool.end"}:
+            return
+        key = (
+            event.run_id,
+            event.source_path,
+            event.data.get("tool_call_id") or event.data.get("tool_name"),
+        )
+        if event.type == "tool.start":
+            if entries := self._started(event.data):
+                self.pending[key] = entries
+                self.latest = entries[-1][0]
+            return
+        self.pending.pop(key, None)
+        self.record_completed(event)
+
+    def record_completed(self, event):
+        sources = agent_path(event.source_path)
+        actor = sources[-1] if event.run_id != self.root_run and sources else None
         for path, action in dict.fromkeys(self._entries(event.data)):
             if path not in self.paths and len(self.paths) >= _LIMIT:
-                self.paths.pop(next(iter(self.paths)))
+                oldest = next(iter(self.paths))
+                self.paths.pop(oldest)
+                self.actors.pop(oldest, None)
+                self.line_ranges.pop(oldest, None)
             actions = self.paths.pop(path, Counter())
             actions[action] += 1
             self.paths[path] = actions
+            if actor:
+                actors = self.actors.setdefault(path, [])
+                if actor not in actors and len(actors) < 8:
+                    actors.append(actor)
             self.latest = path
+
+    def _started(self, data):
+        name = data.get("tool_name")
+        args = decode_arguments(data.get("arguments"))
+        if not isinstance(args, dict):
+            return ()
+        actions = {
+            "read": "Read",
+            "grep": "Searched",
+            "glob": "Searched",
+            "ls": "Listed",
+            "write": "Edited",
+            "edit": "Edited",
+            "apply_patch": "Edited",
+            "delete": "Deleted",
+        }
+        if (
+            name in actions
+            and (path := _path(args.get("path", "."), self.cwd)) is not None
+        ):
+            action = (
+                _EDITS.get(args.get("operation"), "Edited")
+                if name == "apply_patch"
+                else actions[name]
+            )
+            return ((path, action),)
+        if name in {"bash", "bash_tool"}:
+            try:
+                commands = decode_shell_command(args.get("command"))
+            except ValueError:
+                return ()
+            commands = commands if isinstance(commands, list) else [commands]
+            entries = tuple(
+                entry
+                for command in islice(commands, 16)
+                for entry in _shell_entries(command, 0, self.cwd)
+            )
+            return entries or ((".", "Shell"),)
+        return ()
+
+    def record_lines(self, path, start, end):
+        if type(start) is int and type(end) is int and 1 <= start <= end:
+            ranges = self.line_ranges.setdefault(path, [])
+            pair = (start, end)
+            if pair not in ranges and len(ranges) < 128:
+                ranges.append(pair)
 
     def _entries(self, data):
         if isinstance(change := data.get("workspace_change"), dict):
@@ -371,11 +461,29 @@ class WorkspaceActivity:
                 source, output.returncode, self.cwd, stdout=output.stdout
             )
             if entries:
+                self.record_shell_lines(source, output.stdout, entries)
                 yield from entries
             else:
                 self.shell_outcomes[
                     "nonzero" if output.returncode else "unattributed"
                 ] += 1
+
+    def record_shell_lines(self, source, stdout, entries):
+        if span := match(r"""\s*sed\s+-n\s+['"](\d+)(?:,(\d+))?p['"]\s""", source):
+            start = int(span[1])
+            for path, action in entries:
+                if action == "Read":
+                    self.record_lines(path, start, int(span[2] or span[1]))
+        if match(r"\s*(?:rg|grep)\s", source) and match(
+            r".*\s(?:-[A-Za-z]*n[A-Za-z]*|--line-number)(?:\s|$)", source
+        ):
+            paths = {path for path, action in entries if action == "Searched"}
+            for line in stdout.splitlines():
+                if part := match(r"(.+?):([1-9]\d*):", line):
+                    path = _path(part[1], self.cwd, host_absolute_only=True)
+                    if path in paths:
+                        number = int(part[2])
+                        self.record_lines(path, number, number)
 
     def _native(self, name, arguments, result):
         action = {
@@ -387,6 +495,10 @@ class WorkspaceActivity:
         value = result.get("path") if isinstance(result, dict) else None
         if (path := _path(value or arguments.get("path", "."), self.cwd)) is not None:
             yield path, action
+            if name == "read" and type(limit := arguments.get("limit")) is int:
+                start = arguments.get("offset") or 1
+                if type(start) is int and limit > 0:
+                    self.record_lines(path, start, start + limit - 1)
         if name in {"grep", "glob"} and isinstance(result, dict):
             matches = result.get("matches")
             if isinstance(matches, (list, tuple)):
@@ -394,3 +506,5 @@ class WorkspaceActivity:
                     if isinstance(match, dict):
                         if (path := _path(match.get("path"), self.cwd)) is not None:
                             yield path, "Searched"
+                            line = match.get("line")
+                            self.record_lines(path, line, line)

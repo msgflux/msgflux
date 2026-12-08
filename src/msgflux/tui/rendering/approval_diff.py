@@ -9,12 +9,13 @@ from termflow.ansi.utils import visible_length, wrap_ansi
 from termflow.syntax import Highlighter
 
 from msgflux.tui.rendering.markdown import safe
+from msgflux.tui.rendering.palette import DIFF_ADD, DIFF_REMOVE
 
 _RESET = "\x1b[0m"
 _FOREGROUND_RESET = "\x1b[39m"
 _STYLES = {
-    "+": ("#6ed391", "#183721"),
-    "-": ("#ff8c8c", "#401e26"),
+    "+": (DIFF_ADD, "#183721"),
+    "-": (DIFF_REMOVE, "#401e26"),
 }
 
 
