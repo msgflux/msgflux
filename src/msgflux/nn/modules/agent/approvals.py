@@ -216,10 +216,8 @@ class AgentApprovalMixin:
         policy = self._get_effective_approvals(approvals)
         if store is None or policy is None:
             return ()
-        state = store.load_latest_run(self.get_module_name(), thread_id)
-        if state is None:
-            return ()
-        pending = state.get("runtime", {}).get("extensions", {}).get(_KEY, {})
+        runtime = store.load_latest_runtime(self.get_module_name(), thread_id)
+        pending = runtime.get("extensions", {}).get(_KEY, {})
         records = [
             policy.store.get(self.get_module_name(), request_id)
             for request_id in pending.get("requests", {}).values()

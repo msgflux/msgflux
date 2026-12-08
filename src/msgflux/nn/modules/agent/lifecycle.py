@@ -19,6 +19,7 @@ from typing import (
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores.base import CheckpointConflictError
+from msgflux.data.stores.history import validate_history_window
 from msgflux.data.stores.observation import observe_checkpoints
 from msgflux.exceptions import (
     AbortRequestedError,
@@ -834,34 +835,60 @@ class AgentLifecycleMixin:
                 return base.with_overrides(workspace=workspace)
         return scope
 
+    def _load_observation_messages(self, thread_id, limit, at_item_id=None):
+        checkpoint_store = self._get_effective_checkpoint_store(thread_id)
+        if checkpoint_store is None:
+            if at_item_id is not None:
+                raise ValueError("at_item_id no longer exists in this thread's history")
+            return None
+        namespace = self.get_module_name()
+        if limit is not None:
+            return checkpoint_store.load_history_page(
+                namespace, thread_id, limit=limit, at_item_id=at_item_id
+            )
+        state = checkpoint_store.load_latest_run(namespace, thread_id)
+        if not isinstance(state, Mapping):
+            return None
+        messages_state = state.get("messages")
+        if not isinstance(messages_state, Mapping):
+            return None
+        messages = ChatMessages()
+        messages._hydrate_state(messages_state)
+        return messages
+
     def watch(
-        self, thread_id: str, *, approvals=_UNSET, event_buffer_limit: int | None = None
+        self,
+        thread_id: str,
+        *,
+        approvals=_UNSET,
+        event_buffer_limit: int | None = None,
+        limit: int | None = None,
     ) -> ThreadWatcher:
         """Observe a thread snapshot and its future process-local events."""
+        validate_history_window(limit)
         policy = self._get_effective_approvals(approvals)
-
-        def load_messages() -> ChatMessages | None:
-            checkpoint_store = self._get_effective_checkpoint_store(thread_id)
-            if checkpoint_store is None:
-                return None
-            state = checkpoint_store.load_latest_run(
-                self.get_module_name(),
-                thread_id,
-            )
-            if not isinstance(state, Mapping):
-                return None
-            messages_state = state.get("messages")
-            if not isinstance(messages_state, Mapping):
-                return None
-            messages = ChatMessages()
-            messages._hydrate_state(messages_state)
-            return messages
-
         return get_event_hub().watch(
             thread_id,
             namespace=self.get_module_name(),
             event_buffer_limit=event_buffer_limit,
-            load_messages=load_messages,
+            load_messages=lambda: self._load_observation_messages(thread_id, limit),
+            load_approvals=lambda: self._load_approval_snapshot(
+                thread_id, approvals=policy
+            ),
+        )
+
+    async def observation_snapshot(
+        self, thread_id, *, approvals=_UNSET, limit=None, at_item_id=None
+    ):
+        """Read the current presentation state without allocating a watcher."""
+        validate_history_window(limit, at_item_id)
+        policy = self._get_effective_approvals(approvals)
+        return await get_event_hub().snapshot(
+            thread_id,
+            namespace=self.get_module_name(),
+            load_messages=lambda: self._load_observation_messages(
+                thread_id, limit, at_item_id
+            ),
             load_approvals=lambda: self._load_approval_snapshot(
                 thread_id, approvals=policy
             ),

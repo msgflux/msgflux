@@ -1,0 +1,66 @@
+"""Read-only pages of the durable conversation timeline."""
+
+from typing import Any, Iterable, Mapping
+
+import msgspec
+
+from msgflux._private.chat_items import legacy_item_id
+
+
+class HistoryPage(msgspec.Struct, frozen=True):
+    items: tuple[Mapping[str, Any], ...]
+    at_item_id: str | None = None
+
+
+def validate_history_window(limit, at_item_id=None):
+    if limit is not None and (type(limit) is not int or limit < 1):
+        raise ValueError("limit must be a positive integer")
+    if at_item_id is not None and (
+        not isinstance(at_item_id, str) or not at_item_id or limit is None
+    ):
+        raise ValueError("at_item_id must be a nonempty item ID used with limit")
+
+
+def history_before(items, at_item_id):
+    """Yield items strictly older than the cursor from newest-first input."""
+    items = iter(items)
+    if at_item_id is not None:
+        for item in items:
+            if item.get("item_id") == at_item_id:
+                break
+        else:
+            raise ValueError("at_item_id no longer exists in this thread's history")
+    yield from items
+
+
+def recent_history(items: Iterable[Mapping[str, Any]], limit: int) -> HistoryPage:
+    """Consume newest-first items, keeping whole user-initiated turns."""
+    page = []
+    turns = 0
+    boundary = None
+    for item in items:
+        if turns == limit:
+            return HistoryPage(tuple(reversed(page)), boundary)
+        if item.get("role") == "user" and item.get("type") in {None, "message"}:
+            turns += 1
+            boundary = item["item_id"]
+        page.append(item)
+    return HistoryPage(tuple(reversed(page)))
+
+
+def restored_history_items(state, namespace, thread_id):
+    messages = (state or {}).get("messages") or {}
+    items = messages.get("items") or ()
+    for index in range(len(items) - 1, -1, -1):
+        item = items[index]
+        if not isinstance(item, Mapping):
+            continue
+        item_id = item.get("item_id")
+        if not isinstance(item_id, str) or not item_id:
+            item = {
+                **item,
+                "item_id": legacy_item_id(
+                    namespace=namespace, thread_id=thread_id, index=index, item=item
+                ),
+            }
+        yield item

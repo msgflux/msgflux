@@ -5,7 +5,7 @@ import gc
 import os
 import socket
 import weakref
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
@@ -14,6 +14,7 @@ import pytest
 pytest.importorskip("litestar")
 uvicorn = pytest.importorskip("uvicorn")
 
+from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.models.providers.opencode import OpenCodeGoChatCompletion
 from msgflux.models.response import ModelResponse
@@ -29,6 +30,7 @@ from msgflux.runtime import (
 )
 from msgflux.runtime.context import get_execution_scope
 from msgflux.runtime.event_hub import get_event_hub
+from msgflux.runtime.events import ExecutionEvent
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 from msgflux.tools.builtin import BashTool, ReadFileTool
 from msgflux.runtime.service.http import (
@@ -45,6 +47,91 @@ def _response(text):
     response.set_response_type("text_generation")
     response.add(text)
     return response
+
+
+@pytest.mark.asyncio
+async def test_recent_snapshots_page_before_item_without_detaching_watch(
+    tmp_path, monkeypatch
+):
+    store = SQLiteCheckpointStore(str(tmp_path / "checkpoints.sqlite3"))
+    agent = _agent(lambda *_: _response("answer"), checkpoints=store)
+    namespace = agent.get_module_name()
+    hub = get_event_hub()
+    subscribe = Mock(wraps=hub._subscribe)
+    monkeypatch.setattr(hub, "_subscribe", subscribe)
+    fetch = Mock(wraps=store._fetch_item_texts)
+    monkeypatch.setattr(store, "_fetch_item_texts", fetch)
+
+    try:
+        async with _server(lambda _: AgentSession(agent)) as (_, url):
+            async with aclosing(AgentServiceClient(url, token=TOKEN)) as client:
+                thread_id = (await client.open_thread("main")).thread_id
+                messages = ChatMessages(thread_id=thread_id, namespace=namespace)
+                for index in range(70):
+                    messages.add_user(f"Prompt {index}")
+                    messages.append(
+                        {
+                            "type": "function_call",
+                            "call_id": f"call-{index}",
+                            "name": "read",
+                            "arguments": "{}",
+                        }
+                    )
+                    messages.add_tool(f"call-{index}", f"Result {index}")
+                    messages.add_assistant(f"Answer {index}")
+
+                def save():
+                    store.save_state(
+                        namespace,
+                        thread_id,
+                        "saved",
+                        {"status": "completed", "messages": messages._to_state()},
+                    )
+
+                save()
+                full = await client.snapshot(thread_id)
+                assert len(full.messages) == 280
+                subscribe.assert_not_called()
+                fetch.reset_mock()
+                recent = await client.snapshot(thread_id, limit=2)
+                assert recent.messages == full.messages[-8:]
+                assert isinstance(recent.at_item_id, str)
+                subscribe.assert_not_called()
+                assert sum(len(call.args[2]) for call in fetch.call_args_list) < 60
+                before_answer = await client.snapshot(
+                    thread_id, limit=1, at_item_id=full.messages[-1]["message_id"]
+                )
+                assert before_answer.messages == full.messages[-4:-1]
+
+                async with client.watch(thread_id, limit=2) as watch:
+                    assert watch.snapshot.messages == recent.messages
+                    assert watch.snapshot.at_item_id == recent.at_item_id
+                    subscribe.assert_called_once()
+                    messages.add_user("New prompt")
+                    messages.add_assistant("New answer")
+                    save()
+                    hub.publish(
+                        thread_id,
+                        ExecutionEvent("message.end", "", {"content": "New answer"}),
+                    )
+                    earlier = await client.snapshot(
+                        thread_id, limit=2, at_item_id=recent.at_item_id
+                    )
+                    assert earlier.messages == full.messages[-16:-8]
+                    event = await asyncio.wait_for(anext(watch), 2)
+                    assert event.data["content"] == "New answer"
+                    subscribe.assert_called_once()
+
+                oldest = await client.snapshot(
+                    thread_id, limit=100, at_item_id=earlier.at_item_id
+                )
+                assert oldest.messages == full.messages[:-16]
+                assert not isinstance(oldest.at_item_id, str)
+                with pytest.raises(AgentServiceHTTPError) as error:
+                    await client.snapshot(thread_id, limit=2, at_item_id="unknown")
+                assert error.value.code == "invalid_request"
+    finally:
+        store.close()
 
 
 def _agent(

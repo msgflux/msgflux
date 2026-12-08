@@ -229,19 +229,27 @@ class CodingSession:
             if self._owns_service_store:
                 self._service_store.close()
 
-    async def snapshot(self) -> SnapshotRecord:
+    async def snapshot(
+        self, *, limit: int | None = None, at_item_id: str | None = None
+    ) -> SnapshotRecord:
         """Return the service's durable and live projection for this thread."""
-        return snapshot_record(await self.service.snapshot(self._thread_id))
+        return snapshot_record(
+            await self.service.snapshot(
+                self._thread_id, limit=limit, at_item_id=at_item_id
+            )
+        )
 
-    def watch(self) -> AbstractAsyncContextManager[_SessionWatcher]:
+    def watch(
+        self, *, limit: int | None = None
+    ) -> AbstractAsyncContextManager[_SessionWatcher]:
         """Observe a portable snapshot and future events, as with an HTTP session."""
-        return self._watch()
+        return self._watch(limit)
 
     @asynccontextmanager
-    async def _watch(self):
+    async def _watch(self, limit):
         # Subscribe before projecting the snapshot, preserving the service's
         # atomic attach boundary. Conversion failures still close the observer.
-        async with self.service.watch(self.thread_id) as watcher:
+        async with self.service.watch(self.thread_id, limit=limit) as watcher:
             yield _SessionWatcher(watcher)
 
     async def runs(self) -> tuple[RunSummary, ...]:

@@ -840,13 +840,17 @@ class ChatMessages:
         include_inbox_receipts: bool = False,
         include_message_ids: bool = False,
         include_workspace_changes: bool = False,
+        _observer_items: Iterable[Mapping[str, Any]] | None = None,
     ) -> List[dict[str, Any]]:
         messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
         pending_tool_commentary = False
-        for stored_item in self._materialized_items(
-            provider=provider, api_mode=api_mode
-        ):
+        items = (
+            self._materialized_items(provider=provider, api_mode=api_mode)
+            if _observer_items is None
+            else _observer_items
+        )
+        for stored_item in items:
             item = stored_item
             item_type = item.get("type")
             usage = self._chatml_usage(item) if include_usage else None

@@ -1,10 +1,12 @@
 """Convert runtime presentation state to portable service records."""
 
+from dataclasses import replace
 from typing import Any
 
 import msgspec
 
 from msgflux.chat_messages import ChatMessages
+from msgflux.data.stores.history import HistoryPage
 from msgflux.runtime.event_hub import ThreadSnapshot
 from msgflux.runtime.events import ExecutionEvent
 from msgflux.runtime.service.records import EventRecord, SnapshotRecord
@@ -17,13 +19,16 @@ def _encode_custom(value: Any) -> Any:
 
 
 def _encode_snapshot_value(value: Any) -> Any:
-    if isinstance(value, ChatMessages):
-        return value.to_chatml(
+    if isinstance(value, (ChatMessages, HistoryPage)):
+        page = value if isinstance(value, HistoryPage) else None
+        messages = ChatMessages() if page is not None else value
+        return messages.to_chatml(
             include_usage=True,
             include_commentary=True,
             include_inbox_receipts=True,
             include_message_ids=True,
             include_workspace_changes=True,
+            _observer_items=page.items if page is not None else None,
         )
     return _encode_custom(value)
 
@@ -39,7 +44,14 @@ def _portable(value: Any, *, enc_hook=_encode_custom) -> Any:
 
 def snapshot_record(snapshot: ThreadSnapshot) -> SnapshotRecord:
     """Project an in-process thread snapshot into its portable record."""
-    messages = _portable(snapshot.messages, enc_hook=_encode_snapshot_value)
+    history = snapshot.messages
+    cursor = history.at_item_id if isinstance(history, HistoryPage) else None
+    messages = _portable(
+        _encode_snapshot_value(history)
+        if isinstance(history, HistoryPage)
+        else history,
+        enc_hook=_encode_snapshot_value,
+    )
     return SnapshotRecord(
         thread_id=snapshot.thread_id,
         namespace=snapshot.namespace,
@@ -48,6 +60,7 @@ def snapshot_record(snapshot: ThreadSnapshot) -> SnapshotRecord:
         running_tools=tuple(_portable(snapshot.running_tools)),
         background_tasks=tuple(_portable(snapshot.background_tasks)),
         approvals=tuple(_portable(snapshot.approvals)),
+        at_item_id=cursor if cursor is not None else msgspec.UNSET,
     )
 
 
@@ -58,10 +71,15 @@ def encode_snapshot(snapshot: ThreadSnapshot) -> bytes:
     record. Container conversion preserves JSON representations while sharing
     immutable strings instead of decoding a second full history into memory.
     """
-    record = msgspec.convert(
-        msgspec.to_builtins(snapshot, str_keys=True, enc_hook=_encode_snapshot_value),
-        type=SnapshotRecord,
+    history = snapshot.messages
+    if isinstance(history, HistoryPage):
+        snapshot = replace(snapshot, messages=_encode_snapshot_value(history))
+    values = msgspec.to_builtins(
+        snapshot, str_keys=True, enc_hook=_encode_snapshot_value
     )
+    if isinstance(history, HistoryPage) and history.at_item_id is not None:
+        values["at_item_id"] = history.at_item_id
+    record = msgspec.convert(values, type=SnapshotRecord)
     return encode_json(record)
 
 

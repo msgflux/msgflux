@@ -285,7 +285,7 @@ class AgentService:
         self._workers: dict[tuple[str, str], _Worker] = {}
         self._maintenance_tasks: dict[str, asyncio.Task] = {}
         self._watchers = set()
-        self._watch_attachments: set[asyncio.Event] = set()
+        self._observation_reads: set[asyncio.Event] = set()
         self._lock = asyncio.Lock()
         self._closed = False
         self._shutdown_task: asyncio.Task | None = None
@@ -1408,36 +1408,55 @@ class AgentService:
         return self._wait_receipt(thread_id, request_id)
 
     @asynccontextmanager
-    async def watch(self, thread_id: str, *, event_buffer_limit: int | None = None):
+    async def watch(
+        self,
+        thread_id: str,
+        *,
+        event_buffer_limit: int | None = None,
+        limit: int | None = None,
+    ):
         """Attach to existing Agent watch; observer disposal has no execution effect."""
-        watcher = await self._attach_watcher(thread_id, event_buffer_limit)
+        watcher = await self._attach_watcher(thread_id, event_buffer_limit, limit)
         try:
             yield watcher
         finally:
             self._watchers.discard(watcher)
             await watcher.aclose()
 
-    async def _attach_watcher(self, thread_id, event_buffer_limit):
-        """Pin dependencies only while subscribing and reading the snapshot."""
+    @staticmethod
+    def _observation_policy(session):
+        if not session._managed:
+            return session.agent._get_effective_approvals()
+        if session.checkpoint_store is not None:
+            return session.agent._get_workspace_approvals(force=True)
+        return None
+
+    @asynccontextmanager
+    async def _observation_session(self, thread_id):
+        """Keep the read's session alive through cancellation and shutdown."""
         self._require_open()
-        attachment = asyncio.Event()
-        self._watch_attachments.add(attachment)
-        watcher = None
+        finished = asyncio.Event()
+        self._observation_reads.add(finished)
         try:
             async with self._use_session(thread_id) as session:
                 self._require_open()
+                yield session
+        finally:
+            self._observation_reads.discard(finished)
+            finished.set()
+
+    async def _attach_watcher(self, thread_id, event_buffer_limit, limit=None):
+        """Pin dependencies only while subscribing and reading the snapshot."""
+        watcher = None
+        try:
+            async with self._observation_session(thread_id) as session:
                 with session.context(session.scope(thread_id)):
-                    policy = (
-                        session.agent._get_workspace_approvals(force=True)
-                        if session._managed and session.checkpoint_store is not None
-                        else None
-                        if session._managed
-                        else session.agent._get_effective_approvals()
-                    )
+                    options = {"limit": limit} if limit is not None else {}
                     watcher = session.agent.watch(
                         thread_id,
-                        approvals=policy,
+                        approvals=self._observation_policy(session),
                         event_buffer_limit=event_buffer_limit,
+                        **options,
                     )
                     await watcher.__aenter__()
                 self._require_open()
@@ -1449,18 +1468,27 @@ class AgentService:
                 self._watchers.discard(watcher)
                 await watcher.aclose()
             raise
-        finally:
-            self._watch_attachments.discard(attachment)
-            attachment.set()
 
     async def thread_extensions(self, thread_id: str) -> tuple[str, ...]:
         """Return the names of Agent extensions enabled for new runs on a thread."""
         async with self._use_session(thread_id) as session:
             return session.agent._enabled_extension_names()
 
-    async def snapshot(self, thread_id: str):
-        async with self.watch(thread_id) as watcher:
-            return watcher.snapshot
+    async def snapshot(
+        self, thread_id: str, *, limit: int | None = None, at_item_id: str | None = None
+    ):
+        """Read the thread's current projection without attaching a watcher."""
+        async with self._observation_session(thread_id) as session:
+            with session.context(session.scope(thread_id)):
+                snapshot = await session.agent.observation_snapshot(
+                    thread_id,
+                    approvals=self._observation_policy(session),
+                    limit=limit,
+                    at_item_id=at_item_id,
+                )
+            self._require_open()
+            self.store.thread(thread_id)
+            return snapshot
 
     async def active_runs(self) -> tuple[AdmissionReceipt, ...]:
         """Snapshot root runs executing in this service, without loading sessions.
@@ -1789,10 +1817,8 @@ class AgentService:
         ):
             if isinstance(result, Exception):
                 errors.append(result)
-        # An attachment may still be reading a session's checkpoint store.
-        await asyncio.gather(
-            *(attachment.wait() for attachment in self._watch_attachments)
-        )
+        # An observation may still be reading a session's checkpoint store.
+        await asyncio.gather(*(read.wait() for read in self._observation_reads))
         for watcher in tuple(self._watchers):
             await watcher.aclose()
         self._watchers.clear()

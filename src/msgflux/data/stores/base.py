@@ -12,6 +12,13 @@ from msgflux._private.model_metadata import (
     last_model_metadata,
 )
 from msgflux._private.store_routing import process_routing_id
+from msgflux.data.stores.history import (
+    HistoryPage,
+    history_before,
+    recent_history,
+    restored_history_items,
+    validate_history_window,
+)
 from msgflux.data.stores.incremental import CheckpointBase, CheckpointTail
 from msgflux.models.configuration import ModelConfiguration
 
@@ -321,6 +328,25 @@ class CheckpointStore(ABC):
         if not runs:
             return None
         return self.load_state(namespace, thread_id, runs[0]["run_id"])
+
+    def load_history_page(
+        self,
+        namespace: str,
+        thread_id: str,
+        *,
+        limit: int,
+        at_item_id: str | None = None,
+    ) -> HistoryPage:
+        """Read recent turns, optionally ending before a stable item ID."""
+        validate_history_window(limit, at_item_id)
+        state = self.load_latest_run(namespace, thread_id)
+        items = restored_history_items(state, namespace, thread_id)
+        return recent_history(history_before(items, at_item_id), limit)
+
+    def load_latest_runtime(self, namespace: str, thread_id: str) -> Mapping[str, Any]:
+        """Read runtime metadata from the newest checkpoint."""
+        state = self.load_latest_run(namespace, thread_id)
+        return (state or {}).get("runtime", {})
 
     def get_model_configuration(
         self, namespace: str, thread_id: str, run_id: str | None = None

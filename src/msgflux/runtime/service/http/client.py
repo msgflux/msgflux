@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal, NoReturn
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 
 import httpx2
 import msgspec
@@ -440,10 +440,18 @@ class AgentServiceClient:
             WorktreeCreateRequest(branch, base, directory),
         )
 
-    async def snapshot(self, thread_id: str) -> SnapshotRecord:
-        return await self._json(
-            "GET", self._thread_path(thread_id) + "/snapshot", SnapshotRecord
-        )
+    async def snapshot(
+        self, thread_id: str, *, limit: int | None = None, at_item_id: str | None = None
+    ) -> SnapshotRecord:
+        path = self._thread_path(thread_id) + "/snapshot"
+        query = {}
+        if limit is not None:
+            query["limit"] = limit
+        if at_item_id is not None:
+            query["at_item_id"] = at_item_id
+        if query:
+            path += "?" + urlencode(query)
+        return await self._json("GET", path, SnapshotRecord)
 
     async def runs(self, thread_id: str) -> tuple[RunSummary, ...]:
         """Return typed saved-run metadata without exposing checkpoint state."""
@@ -626,13 +634,15 @@ class AgentServiceClient:
         return await self._json("POST", path, ApprovalReview, request)
 
     @asynccontextmanager
-    async def watch(self, thread_id: str):
+    async def watch(self, thread_id: str, *, limit: int | None = None):
         """Connect and yield a watcher after receiving its atomic first snapshot.
 
         Reconnection is caller controlled; each new connection starts with a
         fresh snapshot and does not replay missed deltas.
         """
         path = self._thread_path(thread_id) + "/watch"
+        if limit is not None:
+            path += "?" + urlencode({"limit": limit})
         async with self._client.sse(
             self.base_url + path,
             headers={
