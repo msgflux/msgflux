@@ -1611,6 +1611,9 @@ symlink metadata/lock paths are rejected. The token is local runtime authenticat
 not a provider credential. Do not share the metadata file. Metadata representations
 redact the token.
 
+The startup entry in `daemon.log` includes the path to the imported msgFlux
+package. Use it to verify which installed package or checkout is serving runs.
+
 The backend binds only to `127.0.0.1` on an available port. `GET /v1/health` requires
 the bearer token and returns the runtime instance ID and protocol version without
 constructing an Agent. A PID from a discovery file is never used to signal or kill

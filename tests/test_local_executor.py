@@ -3,6 +3,7 @@ import asyncio
 import os
 import sys
 import time
+from venv import EnvBuilder
 
 import pytest
 
@@ -95,6 +96,59 @@ async def test_local_executor_maps_workspace_cwd_and_runs_argv(tmp_path):
     assert bash_result.stderr == b""
     assert argv_result.returncode == 0
     assert argv_result.stdout == b"first arg|second\n"
+
+
+@pytest.mark.asyncio
+async def test_local_executor_drops_host_pythonpath_and_keeps_other_env(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "daemon-src"))
+    monkeypatch.setenv("MSGFLUX_EXECUTOR_TEST_MARKER", "inherited")
+    _, _, environment, scope = _environment(tmp_path)
+    request = ProcessRequest(
+        (
+            sys.executable,
+            "-c",
+            "import os; assert 'PYTHONPATH' not in os.environ; "
+            "print(os.environ['MSGFLUX_EXECUTOR_TEST_MARKER'])",
+        )
+    )
+
+    with execution_context(scope=scope):
+        result = await environment.arun(request)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"inherited\n"
+    assert os.environ["PYTHONPATH"] == str(tmp_path / "daemon-src")
+
+
+@pytest.mark.asyncio
+async def test_local_bash_uses_workspace_venv_without_shadowing_its_launcher(
+    tmp_path, monkeypatch
+):
+    venv = tmp_path / ".venv"
+    EnvBuilder(with_pip=False).create(venv)
+    fake_bash = venv / "bin/bash"
+    fake_bash.write_text("#!/bin/sh\nexit 42\n")
+    fake_bash.chmod(0o755)
+    monkeypatch.setenv("VIRTUAL_ENV", str(tmp_path / "daemon-venv"))
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "daemon-src"))
+    _, _, environment, scope = _environment(tmp_path)
+    request = ProcessRequest(
+        (
+            "bash",
+            "--noprofile",
+            "--norc",
+            "-c",
+            """python3 -c 'import os, sys; assert "PYTHONPATH" not in os.environ; print(sys.prefix); print(os.environ["VIRTUAL_ENV"])'""",
+        )
+    )
+
+    with execution_context(scope=scope):
+        result = await environment.arun(request)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [os.fsencode(venv)] * 2
 
 
 @pytest.mark.asyncio
