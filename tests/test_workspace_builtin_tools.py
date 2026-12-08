@@ -445,6 +445,40 @@ async def test_reader_line_windows_and_configured_cwd(asynchronous):
             library.run("read", {"path": "file.txt", "offset": 4})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_local_reader_reports_input_path_and_rejects_binary(
+    tmp_path, asynchronous
+):
+    project = tmp_path / ".mfx_probe"
+    project.mkdir()
+    (project / "binary.dat").write_bytes(b"hello\0world\n")
+    (project / "text.txt").write_bytes(b"first\r\nsecond\r\n")
+    (project / "empty.txt").touch()
+    reader = ReadFileTool()
+    workspace = AgentWorkspace.local(tmp_path)
+
+    async def read(path):
+        with execution_context(scope=ExecutionScope(workspace=workspace)):
+            if asynchronous:
+                return await reader.acall(path, workspace=workspace)
+            return reader(path, workspace=workspace)
+
+    try:
+        with pytest.raises(IsADirectoryError) as directory:
+            await read(".mfx_probe")
+        assert directory.value.filename == ".mfx_probe"
+        with pytest.raises(FileNotFoundError) as missing:
+            await read(".mfx_probe/missing.txt")
+        assert missing.value.filename == ".mfx_probe/missing.txt"
+        with pytest.raises(ValueError, match=r"binary file as text.*binary\.dat"):
+            await read(".mfx_probe/binary.dat")
+        assert await read(".mfx_probe/text.txt") == "first\r\nsecond\r\n"
+        assert await read(".mfx_probe/empty.txt") == ""
+    finally:
+        await workspace.aclose()
+
+
 @pytest.mark.parametrize(
     "arguments",
     [

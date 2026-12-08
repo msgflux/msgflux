@@ -2897,9 +2897,11 @@ text, preserving LF/CRLF line endings, without a metadata wrapper. `offset` is
 Both must be positive integers when supplied. An offset past EOF is an error;
 an empty file at offset 1 returns an empty string. Multiple ranges are not exposed.
 
-Only the selected text is decoded as UTF-8 and checked against the 1,000,000-byte
-output ceiling. A small window of a larger file is allowed. A selected window
-that exceeds the byte ceiling is rejected rather than silently cutting a line.
+Only the selected text is decoded as UTF-8 and checked against the configured
+read byte limit, which defaults to 32 KiB. A selected window containing NUL
+bytes or invalid UTF-8 produces a tool error. File access errors identify the
+path supplied to the tool. A small window of a larger file is allowed. A
+selected window that exceeds the byte ceiling is rejected as a tool error.
 Image reads reject explicit offset/limit and retain their existing size ceiling.
 
 `WorkspaceFilesystem.read_lines`/`aread_lines` authorize the same `filesystem.read`
@@ -2930,11 +2932,36 @@ The host ceilings are 30 seconds per command and 1,000,000 combined output bytes
 per batch. The requested timeout may reduce the deadline, never increase it. A
 single command and a batch both return `ShellResult`, a `msgspec.Struct` from
 `msgflux.tools.shell`. Its `results` tuple contains `ShellCommandResult` records
-with `status` (`exited`, `timed_out`, or `not_executed`), `stdout`, `stderr`, and
-`returncode` (only set for an exited process). Function calling serializes this
-canonical result as JSON. Commands in a batch execute in order,
+with `status` (`exited`, `signaled`, `timed_out`, or `not_executed`), `stdout`,
+`stderr`, and `returncode`. Ordinary exits return their exit code, and a
+signal returns its negative signal number, for example `-15` for SIGTERM.
+`timed_out` means the executor's deadline expired. A command that runs the
+shell utility `timeout` can exit with its own code, such as `124`.
+Function calling serializes the result as JSON. Commands in a batch execute in order,
 in independent Bash processes with the same initial virtual cwd; `cd` and shell
-variables do not persist between commands. After the output budget is exhausted,
+variables do not persist between commands. For example, `["cd /tmp && pwd", "pwd"]`
+prints `/tmp` for the first command and the workspace directory for the second.
+Each element reports Bash's final status. In `build; echo done`, the status is
+that of `echo`. Use `build && echo done` to preserve a build failure, and use
+`set -o pipefail` before a pipeline to propagate a failing stage. The executor
+captures stdout and stderr separately. Use `2>&1` when the combined order
+matters.
+
+Direct local Bash commands have no terminal and read EOF from stdin by default.
+A command can supply its own input, for example through a heredoc. Use the
+project's interpreter explicitly when it differs from the one on `PATH`:
+
+```bash
+.venv/bin/python - <<'PY'
+import sys
+print(sys.executable)
+PY
+```
+
+This prints the project's Python path. Run code that uses spawn-based
+multiprocessing from an importable script with a main guard.
+
+After the output budget is exhausted,
 remaining commands are not started and receive an explanatory error result.
 Invalid UTF-8 in process output is
 replaced for display. Automatic retries are disabled to avoid duplicating shell

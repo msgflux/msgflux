@@ -98,6 +98,43 @@ def test_small_shell_results_keep_existing_wire_shape(tmp_path):
     assert "metadata" not in shell_output("call", original)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offloaded", [False, True])
+async def test_local_shell_distinguishes_signals_timeouts_and_exits(
+    tmp_path, offloaded
+):
+    from msgflux.runtime.shell_capture import ShellOutputCapture
+
+    workspace = AgentWorkspace.local(tmp_path)
+    store = LocalToolResultStore(tmp_path)
+    capture = (
+        ShellOutputCapture(
+            store, max_inline_bytes=1, preview_bytes=16, max_capture_bytes=4096
+        )
+        if offloaded
+        else None
+    )
+    try:
+        with execution_context(scope=ExecutionScope(workspace=workspace)):
+            result = await BashTool().acall(
+                ["kill -TERM $$", "sleep 5", "exit 42"],
+                timeout_ms=250,
+                workspace=workspace,
+                shell_capture=capture,
+            )
+        expected = [("signaled", -15), ("timed_out", None), ("exited", 42)]
+        assert [(part.status, part.returncode) for part in result.results] == expected
+        if capture is not None:
+            stored = msgspec.json.decode(
+                store.read(result.output_reference, limit=4096)
+            )
+            assert [
+                (part["status"], part["returncode"]) for part in stored["results"]
+            ] == expected
+    finally:
+        await workspace.aclose()
+
+
 @pytest.mark.parametrize("api_mode", ["responses", "chat_completions"])
 @pytest.mark.parametrize("shell", [True, False])
 def test_function_feedback_preserves_structured_reference_in_history(

@@ -54,7 +54,7 @@ def shell_output(
                 if part.status == "timed_out"
                 else {
                     "type": "exit",
-                    "exit_code": part.returncode if part.status == "exited" else 1,
+                    "exit_code": part.returncode if part.returncode is not None else 1,
                 },
             }
             for part in result.results

@@ -1,6 +1,7 @@
 """Workspace tools using only host-bound runtime dependencies."""
 
 import asyncio
+from contextlib import contextmanager
 from copy import deepcopy
 from pathlib import Path
 from typing import Optional, Union
@@ -17,7 +18,12 @@ from msgflux.runtime.workspace.filesystem import (
 )
 from msgflux.tools.config import tool_config
 from msgflux.tools.handles import ToolLibraryHandle
-from msgflux.tools.shell import ShellCommandResult, ShellResult, decode_shell_command
+from msgflux.tools.shell import (
+    ShellCommandResult,
+    ShellResult,
+    decode_shell_command,
+    shell_exit_status,
+)
 from msgflux.tools.specs import ContextBinding
 from msgflux.tools.types import Hidden
 from msgflux.tools.workspace_changes import WorkspaceChangeTool
@@ -28,6 +34,21 @@ def _tool_path(path: str, workspace: AgentWorkspace) -> str:
     if not isinstance(path, str) or not path:
         raise ValueError("path must be a non-empty string")
     return workspace.resolve(path, host_paths=True)
+
+
+@contextmanager
+def _read_path_errors(path):
+    try:
+        yield
+    except (
+        FileNotFoundError,
+        IsADirectoryError,
+        NotADirectoryError,
+        PermissionError,
+    ) as error:
+        if error.errno is None or error.filename == path:
+            raise
+        raise OSError(error.errno, error.strerror, path) from error
 
 
 def _read_offloaded_tool_result(
@@ -160,11 +181,12 @@ class ReadFileTool:
     ) -> str:
         first, count, is_image = self._read_options(path, offset, limit)
         workspace = resolve_workspace(workspace)
-        path = _tool_path(path, workspace)
-        if is_image:
-            data = workspace.read_prefix(path, max_bytes=self.max_image_bytes + 1)
-        else:
-            data = self._read_text(workspace, path, first, count)
+        target = _tool_path(path, workspace)
+        with _read_path_errors(path):
+            if is_image:
+                data = workspace.read_prefix(target, max_bytes=self.max_image_bytes + 1)
+            else:
+                data = self._read_text(workspace, target, first, count)
         return self._result(path, data, handle)
 
     async def acall(
@@ -178,15 +200,16 @@ class ReadFileTool:
     ) -> str:
         first, count, is_image = self._read_options(path, offset, limit)
         workspace = resolve_workspace(workspace)
-        path = _tool_path(path, workspace)
-        if is_image:
-            data = await workspace.aread_prefix(
-                path, max_bytes=self.max_image_bytes + 1
-            )
-        else:
-            data = await asyncio.to_thread(
-                self._read_text, workspace, path, first, count
-            )
+        target = _tool_path(path, workspace)
+        with _read_path_errors(path):
+            if is_image:
+                data = await workspace.aread_prefix(
+                    target, max_bytes=self.max_image_bytes + 1
+                )
+            else:
+                data = await asyncio.to_thread(
+                    self._read_text, workspace, target, first, count
+                )
         return self._result(path, data, handle)
 
     def _text_budget_error(self, error: _ReadByteLimitError):
@@ -255,6 +278,8 @@ class ReadFileTool:
             if published is None:
                 raise RuntimeError("Image reading requires an agent inbox")
             return "Image attached as a subsequent user-role message."
+        if b"\0" in data:
+            raise ValueError(f"Cannot read binary file as text: {path!r}")
         return data.decode("utf-8")
 
 
@@ -372,7 +397,7 @@ class BashTool:
             remaining -= len(result.stdout) + len(result.stderr)
             outputs.append(
                 ShellCommandResult(
-                    status="exited",
+                    status=shell_exit_status(result.returncode),
                     returncode=result.returncode,
                     stdout=result.stdout.decode("utf-8", errors="replace"),
                     stderr=result.stderr.decode("utf-8", errors="replace"),
