@@ -68,6 +68,28 @@ def _batch_chunks(parts):
     yield b"]}"
 
 
+class _ShellPreviewBudget:
+    """Share the UTF-8 preview budget between nonempty channels in batch order."""
+
+    def __init__(self, remaining, channels):
+        self.remaining = remaining
+        self.channels = channels
+
+    def take(self, prefix):
+        if not self.remaining:
+            return ""
+        share = (self.remaining + self.channels - 1) // self.channels
+        self.channels -= 1
+        # A character may need up to four bytes even when the fair share is one.
+        text = prefix(min(self.remaining, max(share, 4)))
+        if not text:
+            return ""
+        limit = min(self.remaining, max(share, len(text[0].encode())))
+        excerpt = text.encode()[:limit].decode("utf-8", errors="ignore")
+        self.remaining -= len(excerpt.encode())
+        return excerpt
+
+
 class ShellOutputCapture:
     """Host policy used by the offload extension, not a sandbox or access grant.
 
@@ -105,18 +127,22 @@ class ShellOutputCapture:
                 return msgspec.json.decode(prefix, type=ShellResult)
         finally:
             chunks.close()
-        per_field = self.preview_bytes // (2 * len(parts))
+        budget = _ShellPreviewBudget(
+            self.preview_bytes,
+            sum(bool(channel[2]) for part in parts for channel in part[2:]),
+        )
 
         def preview(captured):
             stream, offset, size = captured
-            stream.seek(offset)
-            # Replacement decoding can expand invalid input; bound encoded text.
-            return (
-                stream.read(min(per_field, size))
-                .decode("utf-8", errors="replace")
-                .encode("utf-8")[:per_field]
-                .decode("utf-8", errors="ignore")
-            )
+            if not size:
+                return ""
+
+            def prefix(limit):
+                stream.seek(offset)
+                raw = stream.read(min(limit, size))
+                return codecs.utf_8_decode(raw, "replace", len(raw) == size)[0]
+
+            return budget.take(prefix)
 
         return ShellResult(
             results=tuple(
