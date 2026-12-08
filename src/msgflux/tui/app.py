@@ -14,6 +14,7 @@ from prompt_toolkit.input import create_input
 from msgflux.accounts import Accounts
 from msgflux.accounts.providers import api_key_providers, oauth_providers
 from msgflux.coding.config import validate_model_path
+from msgflux.runtime.service import ServiceRecoveryRequiredError
 from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.runtime.service.local import connect_local_service
 from msgflux.runtime.service.local.manifest import (
@@ -30,6 +31,7 @@ from msgflux.tui.builtin.approvals import (
     ApprovalPicker,
     Approvals,
     close_approval_diff,
+    continue_latest_run,
     reconcile_approval_diff,
     show_approval_notice,
 )
@@ -772,6 +774,11 @@ class App:
             self.notice = (
                 f"Admission unconfirmed ({request_id}) · Enter to retry the same draft"
             )
+        except ServiceRecoveryRequiredError as error:
+            self.transcript.discard(message)
+            self.transcript.pending_turn = None
+            self.pending = None
+            await self.recover_draft(text, error)
         except Exception as error:
             self.transcript.discard(message)
             self.pending = None
@@ -794,6 +801,22 @@ class App:
             self.transcript.pending_turn = None
             self.submission = None
             self.dirty = True
+
+    async def recover_draft(self, text, error):
+        self.notice = exception_message(error)
+        if text.strip().casefold() != "continue":
+            self.notice += " · Type continue to resume or use /approvals"
+            return
+        try:
+            resumed = await continue_latest_run(self)
+        except Exception as recovery_error:
+            self.notice = exception_message(recovery_error)
+            return
+        if resumed:
+            self.notice = resumed
+            if self.draft.text == text:
+                self.draft.reset()
+                self.update_menu()
 
     def request_interrupt(self, run_id):
         if self.interrupt_task is None and self.interrupting_run != run_id:

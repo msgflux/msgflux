@@ -405,8 +405,10 @@ colored diff in the right panel beside the dialog.
 Choose **Approve** or **Deny**, with optional feedback. MFX closes the diff
 after the decision and presents the next request in the batch. The run
 continues automatically after the last decision. On reconnect, MFX can finish
-continuing a run whose approval decisions are already recorded. If recovery
-needs attention, use `/approvals` to see the available action.
+continuing a run whose approval decisions are already recorded. When the
+service requires recovery, type `continue` in the prompt to resume the saved
+run. Use `/approvals` if a tool decision is still pending. In an idle session
+that needs no recovery, `continue` is sent as a regular prompt.
 
 Approvals remain visible with subagent activity hidden. Child-run notices
 identify the requesting subagent. The current service can review checkpoints

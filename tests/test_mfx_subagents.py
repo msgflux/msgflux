@@ -2,6 +2,7 @@
 
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -352,6 +353,56 @@ async def test_approvals_offers_explicit_recovery_without_pending_requests():
     app.key("enter", "")
     await app.submission
     client.resume_checkpoint.assert_awaited_once_with("thread", "run")
+
+
+@pytest.mark.parametrize("status", ["failed", "paused", "approval", "idle"])
+@pytest.mark.asyncio
+async def test_continue_prompt_recovers_only_when_required(status):
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.runtime.service import ServiceRecoveryRequiredError
+    from msgflux.runtime.service.records import AdmissionReceipt, RunResult
+    from msgflux.tui.app import App
+    from msgflux.tui.backend import TerminalSession
+    from msgflux.tui.builtin.approvals import ApprovalTarget
+
+    client = AsyncMock()
+    app = App(TerminalSession(client, ServiceThread("thread", "root")), None)
+    app.ready = True
+    app.surface = SimpleNamespace(scroll=0)
+    if status == "idle":
+        client.prompt.return_value = AdmissionReceipt(
+            "thread", "request", "new-run", "accepted"
+        )
+    else:
+        client.prompt.side_effect = ServiceRecoveryRequiredError("Recovery required")
+        client.thread_result.return_value = RunResult(
+            "thread", "saved-run", "paused" if status == "approval" else status
+        )
+        if status == "approval":
+            app.approvals.requests["request"] = ApprovalTarget(
+                "child-run", "request", "child", "edit", nested=True
+            )
+
+    app.draft.text = "continue"
+    app.send_draft()
+    await app.submission
+
+    client.prompt.assert_awaited_once()
+    if status == "idle":
+        client.thread_result.assert_not_awaited()
+        client.resume_checkpoint.assert_not_awaited()
+        assert [entry.text for entry in app.transcript.messages] == ["continue"]
+        assert app.draft.text == ""
+    elif status == "approval":
+        client.resume_checkpoint.assert_not_awaited()
+        assert "/approvals" in app.notice
+        assert app.draft.text == "continue"
+        assert not app.transcript.messages
+    else:
+        client.resume_checkpoint.assert_awaited_once_with("thread", "saved-run")
+        assert app.draft.text == ""
+        assert not app.transcript.messages
 
 
 @pytest.mark.asyncio

@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass, replace
 
 from msgflux.runtime.approvals.records import MAX_APPROVAL_FEEDBACK_LENGTH
-from msgflux.runtime.service import ServiceBusyError
+from msgflux.runtime.service import ServiceBusyError, ServiceRecoveryRequiredError
 from msgflux.runtime.service.http import AgentServiceHTTPError
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.panels import PanelContent, PanelTab
@@ -204,6 +204,23 @@ async def open_approvals(app, _argument, _context):
 
 
 async def _offer_recovery(app, service):
+    if latest := await _latest_recoverable_run(service):
+        _show_continue(app, service, latest.run_id, f"Latest run · {latest.status}")
+        return
+    return "No approvals awaiting review or continuation."
+
+
+async def continue_latest_run(app):
+    service = app.session
+    latest = await _latest_recoverable_run(service)
+    if latest is None:
+        return None
+    if any(item.status == "pending" for item in app.approvals.requests.values()):
+        raise ServiceRecoveryRequiredError("Review pending approvals with /approvals.")
+    return await _continue_run(app, service, latest.run_id)
+
+
+async def _latest_recoverable_run(service):
     try:
         latest = await service.client.thread_result(service.thread.thread_id)
     except AgentServiceHTTPError as error:
@@ -211,9 +228,8 @@ async def _offer_recovery(app, service):
             raise
     else:
         if latest.status in {"paused", "failed"}:
-            _show_continue(app, service, latest.run_id, f"Latest run · {latest.status}")
-            return
-    return "No approvals awaiting review or continuation."
+            return latest
+    return None
 
 
 async def _resume_reviewed(app, service, run_id, agent):
