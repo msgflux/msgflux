@@ -75,10 +75,14 @@ class _ShellPreviewBudget:
         self.remaining = remaining
         self.channels = channels
 
-    def take(self, prefix):
+    def take(self, prefix, *, diagnostic=False):
         if not self.remaining:
             return ""
-        share = (self.remaining + self.channels - 1) // self.channels
+        share = (
+            min(self.remaining, 64)
+            if diagnostic
+            else (self.remaining + self.channels - 1) // self.channels
+        )
         self.channels -= 1
         # A character may need up to four bytes even when the fair share is one.
         text = prefix(min(self.remaining, max(share, 4)))
@@ -132,7 +136,7 @@ class ShellOutputCapture:
             sum(bool(channel[2]) for part in parts for channel in part[2:]),
         )
 
-        def preview(captured):
+        def preview(captured, *, diagnostic=False):
             stream, offset, size = captured
             if not size:
                 return ""
@@ -142,7 +146,19 @@ class ShellOutputCapture:
                 raw = stream.read(min(limit, size))
                 return codecs.utf_8_decode(raw, "replace", len(raw) == size)[0]
 
-            return budget.take(prefix)
+            return budget.take(prefix, diagnostic=diagnostic)
+
+        skipped = next(
+            (
+                index
+                for index, (status, _, _, stderr) in enumerate(parts)
+                if status == "not_executed" and stderr[2]
+            ),
+            None,
+        )
+        diagnostic = (
+            preview(parts[skipped][3], diagnostic=True) if skipped is not None else ""
+        )
 
         return ShellResult(
             results=tuple(
@@ -150,9 +166,9 @@ class ShellOutputCapture:
                     status=status,
                     returncode=code,
                     stdout=preview(stdout),
-                    stderr=preview(stderr),
+                    stderr=diagnostic if index == skipped else preview(stderr),
                 )
-                for status, code, stdout, stderr in parts
+                for index, (status, code, stdout, stderr) in enumerate(parts)
             ),
             output_reference=ref,
         )

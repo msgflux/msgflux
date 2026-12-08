@@ -837,7 +837,8 @@ is the remaining raw byte budget for each command. The default inline threshold
 of 32 KiB is a separate host policy for how much serialized JSON goes directly
 to the model. Raise `max_inline_bytes` to keep larger results inline.
 `preview_bytes` sets the shared excerpt budget after offload and must fit within
-the inline threshold. The shell preview shares those bytes among nonempty
+the inline threshold. The shell preview reserves up to 64 bytes for the first
+skipped command's stderr, then shares the remaining bytes among nonempty
 channels in command order. A channel may have stored output even when its
 preview is empty. `max_result_bytes` limits a stored artifact after encoding.
 JSON escaping can expand content. Budget separately for per-call temporary

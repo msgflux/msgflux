@@ -183,17 +183,37 @@ class ToolOutputOffloadExtension(ToolLibraryExtension):
             sum(bool(part.stdout) + bool(part.stderr) for part in result.results),
         )
 
-        def preview(text):
-            return budget.take(lambda limit: text[:limit]) if text else ""
+        def preview(text, *, diagnostic=False):
+            return (
+                budget.take(lambda limit: text[:limit], diagnostic=diagnostic)
+                if text
+                else ""
+            )
+
+        skipped = next(
+            (
+                index
+                for index, part in enumerate(result.results)
+                if part.status == "not_executed" and part.stderr
+            ),
+            None,
+        )
+        diagnostic = (
+            preview(result.results[skipped].stderr, diagnostic=True)
+            if skipped is not None
+            else ""
+        )
 
         return replace(
             outcome,
             result=ShellResult(
                 results=tuple(
                     msgspec.structs.replace(
-                        part, stdout=preview(part.stdout), stderr=preview(part.stderr)
+                        part,
+                        stdout=preview(part.stdout),
+                        stderr=diagnostic if index == skipped else preview(part.stderr),
                     )
-                    for part in result.results
+                    for index, part in enumerate(result.results)
                 ),
                 output_reference=reference,
             ),
