@@ -38,7 +38,8 @@ from msgflux.utils.errors import exception_message
 class LocalProcessExecutor(ProcessExecutor):
     """Execute argv on the host, mapping virtual cwd to a local workspace.
 
-    This executor inherits the host environment and provides no OS isolation.
+    This executor inherits the host environment except PYTHONPATH and provides
+    no OS isolation.
     ``process.execute`` authorizes commands with normal host access, including
     paths outside the workspace. Output, deadlines and cancellation are bounded
     by the existing subprocess capture helper.
@@ -80,6 +81,12 @@ class LocalProcessExecutor(ProcessExecutor):
             asyncio.create_subprocess_exec(
                 *request.argv,
                 cwd=cwd,
+                # The server's import path must not shadow the child's project.
+                env={
+                    name: value
+                    for name, value in os.environ.items()
+                    if name != "PYTHONPATH"
+                },
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,

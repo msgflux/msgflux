@@ -98,6 +98,30 @@ async def test_local_executor_maps_workspace_cwd_and_runs_argv(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_local_executor_drops_host_pythonpath_and_keeps_other_env(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path / "daemon-src"))
+    monkeypatch.setenv("MSGFLUX_EXECUTOR_TEST_MARKER", "inherited")
+    _, _, environment, scope = _environment(tmp_path)
+    request = ProcessRequest(
+        (
+            sys.executable,
+            "-c",
+            "import os; assert 'PYTHONPATH' not in os.environ; "
+            "print(os.environ['MSGFLUX_EXECUTOR_TEST_MARKER'])",
+        )
+    )
+
+    with execution_context(scope=scope):
+        result = await environment.arun(request)
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == b"inherited\n"
+    assert os.environ["PYTHONPATH"] == str(tmp_path / "daemon-src")
+
+
+@pytest.mark.asyncio
 async def test_local_executor_supports_streamed_and_buffered_results(tmp_path):
     _, _, environment, scope = _environment(tmp_path)
     request = ProcessRequest(

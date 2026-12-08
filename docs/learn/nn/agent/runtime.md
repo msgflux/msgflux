@@ -2762,7 +2762,9 @@ asyncio.run(main())
 The example explicitly selects an unsandboxed environment and executes Bash in
 the project directory. Virtual cwd `/` maps to `filesystem.host_root`, and
 `/src` maps to its `src` directory. Commands inherit the process environment,
-including its configured credentials; stdin is disconnected. The executor is
+including its configured credentials, with `PYTHONPATH` removed. For a project
+that needs an explicit import path, run `PYTHONPATH=src python -m pytest` from
+its root. The executor disconnects stdin and is
 bound to that exact filesystem instance and rejects isolation requirements it
 cannot enforce. Use file resource grants separately for workspace read/edit
 tools. `process.execute` authorizes commands with host access, including paths
