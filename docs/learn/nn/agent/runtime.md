@@ -2823,7 +2823,10 @@ excluded from model schemas; model arguments cannot replace it.
 `ReadFileTool` is exposed as `read(path, offset=None, limit=None)`. It accepts an
 absolute virtual path and returns strict UTF-8 text by default. With a local
 workspace, a host-absolute path beneath its root is also accepted as an alias
-for the corresponding virtual path. There is no separate `read_file` Python
+for the corresponding virtual path. Other absolute paths are interpreted from
+the virtual workspace root, and a missing path is reported as missing in the
+workspace. The local filesystem backend rejects both symlinks and hard links.
+There is no separate `read_file` Python
 function or shared default instance.
 
 For host-configured instructions, use a separate `ReadFileTool` instance for each
@@ -2934,14 +2937,17 @@ grants and isolation requirements, and prevent inherited host environment or
 startup hooks such as `BASH_ENV`. `process.execute` alone does not grant file or
 network access. No command inspection here establishes which resources it uses.
 
-The host ceilings are 30 seconds per command and 1,000,000 combined output bytes
-per batch. The requested timeout may reduce the deadline, never increase it. A
+The default deadline is 120 seconds per command, and a caller can request up to
+600 seconds with `timeout_ms`. The inline output budget is 1,000,000 combined
+stdout and stderr bytes per batch. A
 single command and a batch both return `ShellResult`, a `msgspec.Struct` from
 `msgflux.tools.shell`. Its `results` tuple contains `ShellCommandResult` records
 with `status` (`exited`, `signaled`, `timed_out`, or `not_executed`), `stdout`,
 `stderr`, and `returncode`. Ordinary exits return their exit code, and a
 signal returns its negative signal number, for example `-15` for SIGTERM.
-`timed_out` means the executor's deadline expired. A command that runs the
+`timed_out` means the executor's deadline expired. The result includes stdout
+and stderr captured before that point. A batch can continue after a confirmed
+timeout. A command that runs the
 shell utility `timeout` can exit with its own code, such as `124`.
 Function calling serializes the result as JSON. Commands in a batch execute in order,
 in independent Bash processes with the same initial virtual cwd; `cd` and shell
@@ -2966,6 +2972,13 @@ PY
 
 This prints the project's Python path. Run code that uses spawn-based
 multiprocessing from an importable script with a main guard.
+
+On Linux hosts that delegate cgroup v2 to the daemon, each local command runs
+in its own cgroup. When the command ends, the executor stops remaining
+descendants and verifies that the cgroup is empty. This covers processes that
+start another session with `setsid`. On hosts without delegation, cleanup
+uses the original POSIX process group. The command receipt requires host
+reconciliation if the executor cannot confirm termination.
 
 After the output budget is exhausted,
 remaining commands are not started and receive an explanatory error result.

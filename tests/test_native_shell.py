@@ -263,7 +263,12 @@ async def test_native_approval_resume_uses_same_executor(model, name, approval_m
         {"filesystem", "network", "process", "resource_limits"}
     )
     executor.supports_workspace.return_value = True
-    executor.execute.return_value = ProcessResult(0, b"ok")
+
+    async def stream(_request, *, on_output, **_kwargs):
+        await on_output("stdout", b"ok")
+        return ProcessResult(0)
+
+    executor.execute_stream.side_effect = stream
     workspace = InMemoryWorkspace("shell")
     scope = ExecutionScope(
         namespace="shell",
@@ -299,12 +304,12 @@ async def test_native_approval_resume_uses_same_executor(model, name, approval_m
     agent.generator.aforward = AsyncMock(side_effect=[first, final])
     if approval_mode != "required":
         assert await agent.acall("run", scope=scope) == "done"
-        assert executor.execute.await_count == 2
+        assert executor.execute_stream.await_count == 2
         assert not journal.pending("shell", "t", "r")
         return
     with pytest.raises(TaskPauseRequestedError):
         await agent.acall("run", scope=scope)
-    executor.execute.assert_not_called()
+    executor.execute_stream.assert_not_called()
     checkpoint = store.load_state("shell", "t", "r")
     transport = checkpoint["runtime"]["extensions"]["pending_approvals"][
         "native_calls"
@@ -316,7 +321,7 @@ async def test_native_approval_resume_uses_same_executor(model, name, approval_m
     pending = journal.pending("shell", "t", "r")[0]
     agent.decide_approval(pending.request_id, approved=True, decided_by="host")
     assert await agent.acall("", scope=scope) == "done"
-    assert executor.execute.await_count == 2
+    assert executor.execute_stream.await_count == 2
     history = store.load_state("shell", "t", "r")["messages"]["items"]
     assert sum(item.get("type") == "shell_call_output" for item in history) == 1
     assert not any(item.get("type") == "function_call_output" for item in history)
@@ -397,10 +402,17 @@ async def test_batch_limits_and_timeout_do_not_escape_environment():
         {"filesystem", "network", "process", "resource_limits"}
     )
     executor.supports_workspace.return_value = True
-    executor.execute.side_effect = [
-        asyncio.TimeoutError(),
-        ProcessResult(3, b"x", b"err"),
-    ]
+
+    async def stream(request, *, on_output, **_kwargs):
+        if request.argv[-1] == "first":
+            await on_output("stdout", b"partial")
+            await on_output("stderr", b"progress")
+            raise asyncio.TimeoutError()
+        await on_output("stdout", b"x")
+        await on_output("stderr", b"err")
+        return ProcessResult(3)
+
+    executor.execute_stream.side_effect = stream
     environment = ExecutionEnvironment(InMemoryWorkspace("shell"), executor)
     with execution_context(
         scope=ExecutionScope(
@@ -413,10 +425,12 @@ async def test_batch_limits_and_timeout_do_not_escape_environment():
             ["first", "second"],
             timeout_ms=999999,
         )
-    assert result.results[0].status == "timed_out"
+    assert result.results[0] == ShellCommandResult(
+        status="timed_out", stdout="partial", stderr="progress"
+    )
     assert result.results[1].returncode == 3
-    for call in executor.execute.call_args_list:
-        assert call.args[0].timeout_seconds == 30
+    for call in executor.execute_stream.call_args_list:
+        assert call.args[0].timeout_seconds == 600
         assert call.args[0].max_output_bytes <= 1_000_000
 
 

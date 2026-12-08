@@ -12,6 +12,7 @@ from msgflux.exceptions import AbortRequestedError
 from msgflux.runtime.abort import AbortSignal
 from msgflux.runtime.isolation import SandboxCapabilities, SandboxRequirements
 from msgflux.runtime.permissions import PermissionSet
+from msgflux.runtime.workspace.cgroups import CommandCgroup
 from msgflux.runtime.workspace.command_inspection import (
     command_inspection,
     local_identity_matches,
@@ -62,8 +63,9 @@ def _command_environment(argv0: str, root: str):
 class LocalProcessExecutor(ProcessExecutor):
     """Execute argv on the host, mapping virtual cwd to a local workspace.
 
-    This executor inherits the host environment except PYTHONPATH and provides
-    no OS isolation.
+    This executor inherits the host environment except PYTHONPATH. On Linux
+    with delegated cgroup v2, each command gets its own process containment.
+    This provides no filesystem or network isolation.
     ``process.execute`` authorizes commands with normal host access, including
     paths outside the workspace. Output, deadlines and cancellation are bounded
     by the existing subprocess capture helper.
@@ -102,23 +104,37 @@ class LocalProcessExecutor(ProcessExecutor):
         os.close(self.filesystem._open_root())
         cwd = os.path.join(filesystem.host_root, request.cwd.lstrip("/"))
         executable, env = _command_environment(request.argv[0], filesystem.host_root)
-        launch = asyncio.create_task(
-            asyncio.create_subprocess_exec(
-                *request.argv,
-                cwd=cwd,
-                executable=executable,
-                env=env,
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                start_new_session=True,
-            )
+        execution = get_command_execution()
+        cgroup = CommandCgroup.create()
+        if cgroup is not None and execution is not None:
+            try:
+                await execution.update("intent", resource={"cgroup": cgroup.record()})
+            except BaseException as error:
+                try:
+                    await cgroup.close()
+                except Exception as cleanup_error:
+                    error.add_note(f"Command cgroup cleanup failed: {cleanup_error}")
+                raise
+        options = {
+            "cwd": cwd,
+            "executable": executable,
+            "env": env,
+            "stdin": asyncio.subprocess.DEVNULL,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "start_new_session": True,
+        }
+        spawn = (
+            cgroup.spawn(request.argv, **options)
+            if cgroup is not None
+            else asyncio.create_subprocess_exec(*request.argv, **options)
         )
+        launch = asyncio.create_task(spawn)
         try:
             process = await asyncio.shield(launch)
         except BaseException as error:
             # Cancellation may win while the OS is still creating the child.
-            cleanup = asyncio.create_task(_cleanup_launch(launch, request))
+            cleanup = asyncio.create_task(_cleanup_launch(launch, request, cgroup))
             while not cleanup.done():
                 try:
                     await asyncio.shield(cleanup)
@@ -131,8 +147,10 @@ class LocalProcessExecutor(ProcessExecutor):
             except BaseException as cleanup_error:
                 error.add_note(f"Process launch cleanup failed: {cleanup_error}")
             raise
-        execution = get_command_execution()
         resource = local_process_identity(process.pid) or {"pid": process.pid}
+        if cgroup is not None:
+            resource["cgroup"] = cgroup.record()
+        kill_descendants = cgroup.kill if cgroup is not None else None
         stdout = bytearray()
         stderr = bytearray()
 
@@ -157,8 +175,12 @@ class LocalProcessExecutor(ProcessExecutor):
                 timeout_seconds=request.timeout_seconds,
                 abort_signal=abort_signal,
                 owns_process_group=True,
+                kill_descendants=kill_descendants,
             )
             drain_completed = True
+            if cgroup is not None:
+                await cgroup.close()
+                cgroup = None
             if execution is not None:
                 await execution.update(
                     "completed",
@@ -184,23 +206,28 @@ class LocalProcessExecutor(ProcessExecutor):
                         timeout_seconds=max(1, request.timeout_seconds),
                         abort_signal=signal,
                         owns_process_group=True,
+                        kill_descendants=kill_descendants,
                     )
                 except BaseException as cleanup_error:
                     error.add_note(f"Local process cleanup failed: {cleanup_error}")
+            containment_settled = True
+            if cgroup is not None:
+                try:
+                    await cgroup.close()
+                except BaseException as cleanup_error:
+                    containment_settled = False
+                    error.add_note(f"Command cgroup cleanup failed: {cleanup_error}")
             if execution is not None:
-                # A local deadline, abort or output bound is settled by killing
-                # this executor's own process group. The receipt records
-                # ``terminated`` only when the drain failed from that cleanup,
-                # the leader was reaped with a known status, both pipes reached
-                # EOF and no member of the owned group survives. A custom
-                # executor, a failed completion persistence, an unconfirmed
-                # descendant or a crash stays ``unknown`` and keeps blocking.
+                # Certify termination only after cleanup, a reaped leader and
+                # EOF on both pipes. Failed persistence or uncertain process
+                # cleanup keeps the command blocked for host reconciliation.
                 settled = None
-                if not drain_completed:
+                if not drain_completed and containment_settled:
                     try:
                         settled = _confirmed_local_termination(
                             process,
                             launched=execution.receipt.state == "launched",
+                            contained=kill_descendants is not None,
                         )
                     except BaseException as settlement_error:
                         settled = None
@@ -255,6 +282,8 @@ class LocalProcessExecutor(ProcessExecutor):
                 "unchecked",
                 "command has no persisted process resource identity",
             )
+        if "cgroup" in resource:
+            return await _observe_cgroup(receipt, resource["cgroup"])
         matches, status, reason = local_identity_matches(resource)
         if matches is True:
             return command_inspection(receipt, "running", "present", reason)
@@ -283,6 +312,8 @@ class LocalProcessExecutor(ProcessExecutor):
                 "unchecked",
                 "command has no persisted process resource identity",
             )
+        if "cgroup" in resource:
+            return await _observe_cgroup(receipt, resource["cgroup"], terminate=True)
         matches, status, reason = local_identity_matches(resource)
         if matches is not True:
             classification = "blocked" if status == "mismatch" else "unknown"
@@ -345,7 +376,9 @@ class LocalProcessExecutor(ProcessExecutor):
             os.close(pidfd)
 
 
-def _confirmed_local_termination(process, *, launched: bool) -> int | None:
+def _confirmed_local_termination(
+    process, *, launched: bool, contained=False
+) -> int | None:
     """Return the reaped leader status only for a fully settled local group.
 
     ``terminated`` needs four pieces of evidence: this executor launched the
@@ -361,9 +394,34 @@ def _confirmed_local_termination(process, *, launched: bool) -> int | None:
     for stream in (process.stdout, process.stderr):
         if stream is None or not stream.at_eof():
             return None
-    if process_group_present(process.pid):
+    if not contained and process_group_present(process.pid):
         return None
     return returncode
+
+
+async def _observe_cgroup(receipt, record, *, terminate=False):
+    try:
+        group = CommandCgroup.from_record(record)
+        if terminate:
+            await group.close()
+        elif group.populated():
+            return command_inspection(
+                receipt, "running", "present", "Command cgroup is populated"
+            )
+    except FileNotFoundError:
+        pass
+    except (KeyError, TypeError, ValueError) as error:
+        return command_inspection(receipt, "blocked", "mismatch", str(error))
+    except OSError as error:
+        return command_inspection(
+            receipt, "unknown", "unavailable", exception_message(error)
+        )
+    return command_inspection(
+        receipt,
+        "unknown",
+        "missing",
+        "Command cgroup stopped; its exit status is unavailable",
+    )
 
 
 async def _wait_for_local_exit(resource, *, timeout):
@@ -376,7 +434,15 @@ async def _wait_for_local_exit(resource, *, timeout):
     return "present", "recorded local process remains present"
 
 
-async def _cleanup_launch(launch, request):
+async def _cleanup_launch(launch, request, cgroup):
+    try:
+        await _cleanup_unclaimed_process(launch, request, cgroup)
+    finally:
+        if cgroup is not None:
+            await cgroup.close()
+
+
+async def _cleanup_unclaimed_process(launch, request, cgroup):
     try:
         process = await launch
     except Exception:
@@ -395,6 +461,7 @@ async def _cleanup_launch(launch, request):
             timeout_seconds=request.timeout_seconds,
             abort_signal=signal,
             owns_process_group=True,
+            kill_descendants=cgroup.kill if cgroup is not None else None,
         )
     except AbortRequestedError:
         pass

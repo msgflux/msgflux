@@ -48,7 +48,13 @@ def _read_path_errors(path):
         NotADirectoryError,
         PermissionError,
     ) as error:
-        if error.errno is None or error.filename == path:
+        if error.errno is None:
+            raise
+        if isinstance(error, FileNotFoundError) and path.startswith("/"):
+            raise FileNotFoundError(
+                error.errno, f"{error.strerror} in the workspace", path
+            ) from error
+        if error.filename == path:
             raise
         raise OSError(error.errno, error.strerror, path) from error
 
@@ -146,10 +152,11 @@ class ReadFileTool:
     name = "read"
     display_name = "Read"
     default_usage_guidance = (
-        "Read only needed lines; paginate with offset and limit. If a page "
-        "exceeds the byte budget, lower limit. If one line exceeds it, use "
-        "another available tool to extract a smaller portion. Rejected reads "
-        "return no content."
+        "Use workspace-relative paths when possible. Absolute paths are resolved "
+        "within the workspace. Read only needed lines; paginate with offset and "
+        "limit. If a page exceeds the byte budget, lower limit. If one line "
+        "exceeds it, use another available tool to extract a smaller portion. "
+        "Rejected reads return no content."
     )
     annotations = {
         "path": str,
@@ -328,7 +335,8 @@ class BashTool:
 
     Args:
         command: One command or an ordered batch of independent commands.
-        timeout_ms: Per-command deadline in milliseconds (maximum 30000).
+        timeout_ms: Deadline per command in milliseconds. Defaults to 120000
+            and is capped at 600000.
     """
 
     name = "bash"
@@ -386,7 +394,7 @@ class BashTool:
             raise ValueError("command must be a non-empty string or list of commands")
         if timeout_ms is not None and (type(timeout_ms) is not int or timeout_ms <= 0):
             raise ValueError("timeout_ms must be a positive integer")
-        timeout = min(timeout_ms or 30_000, 30_000) / 1000
+        timeout = min(timeout_ms or 120_000, 600_000) / 1000
         remaining = 1_000_000
         outputs = []
         # Validate every request before the first possible external effect.
@@ -416,20 +424,25 @@ class BashTool:
                 timeout_seconds=timeout,
                 max_output_bytes=remaining,
             )
+            stdout, stderr = bytearray(), bytearray()
+
+            async def capture(channel, data, stdout=stdout, stderr=stderr):
+                (stdout if channel == "stdout" else stderr).extend(data)
+
             try:
-                result = await workspace.arun(request)
+                result = await workspace.arun(request, on_output=capture)
             except asyncio.TimeoutError:
-                outputs.append(
-                    ShellCommandResult(status="timed_out", stderr="Command timed out.")
-                )
-                continue
-            remaining -= len(result.stdout) + len(result.stderr)
+                status, code = "timed_out", None
+            else:
+                code = result.returncode
+                status = shell_exit_status(code)
+            remaining -= len(stdout) + len(stderr)
             outputs.append(
                 ShellCommandResult(
-                    status=shell_exit_status(result.returncode),
-                    returncode=result.returncode,
-                    stdout=result.stdout.decode("utf-8", errors="replace"),
-                    stderr=result.stderr.decode("utf-8", errors="replace"),
+                    status=status,
+                    returncode=code,
+                    stdout=stdout.decode("utf-8", errors="replace"),
+                    stderr=stderr.decode("utf-8", errors="replace"),
                 )
             )
         return ShellResult(results=tuple(outputs))

@@ -386,7 +386,12 @@ async def test_local_timeout_with_failed_settlement_keeps_unknown(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_descendant_outside_owned_group_with_open_pipes_remains_unknown(tmp_path):
+async def test_descendant_outside_owned_group_with_open_pipes_remains_unknown(
+    tmp_path, monkeypatch
+):
+    from msgflux.runtime.workspace.cgroups import CommandCgroup
+
+    monkeypatch.setattr(CommandCgroup, "create", lambda: None)
     environment, _, scope, run = _local_setup(tmp_path)
     marker, stop = tmp_path / "detached.pid", tmp_path / "stop-detached"
     program = """
@@ -429,3 +434,40 @@ time.sleep(60)
             else:
                 os.kill(pid, signal.SIGKILL)
                 pytest.fail("Detached test process did not observe its stop marker")
+
+
+@pytest.mark.asyncio
+async def test_delegated_cgroup_reaps_setsid_descendant_and_settles_receipt(tmp_path):
+    from msgflux.runtime.workspace.cgroups import CommandCgroup
+    from msgflux.runtime.workspace.command_inspection import local_process_identity
+
+    probe = CommandCgroup.create()
+    if probe is None:
+        pytest.skip("Delegated cgroup v2 required")
+    await probe.close()
+    environment, _, scope, run = _local_setup(tmp_path)
+    marker = tmp_path / "detached.pid"
+    program = """
+import os, pathlib, sys, time
+if os.fork() == 0:
+    os.setsid()
+    pathlib.Path(sys.argv[1]).write_text(str(os.getpid()))
+    print("detached ready", flush=True)
+    time.sleep(10)
+    os._exit(0)
+time.sleep(10)
+"""
+    request = ProcessRequest(
+        (sys.executable, "-c", program, str(marker)), timeout_seconds=0.75
+    )
+    with _scope_context(scope, run, _persist(run)):
+        with pytest.raises(asyncio.TimeoutError):
+            await environment.arun(request)
+        (receipt,) = run.get_extension("command_receipts")
+        assert receipt["state"] == "terminated", receipt
+        assert "detached ready" in receipt["stdout"]
+        assert not os.path.exists(receipt["resource"]["cgroup"]["path"])
+        identity = local_process_identity(int(marker.read_text()))
+        assert identity is None or identity["state"] == "Z"
+        following = await environment.arun(ProcessRequest((sys.executable, "-V")))
+        assert following.returncode == 0

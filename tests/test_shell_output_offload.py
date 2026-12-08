@@ -109,7 +109,7 @@ async def test_local_shell_distinguishes_signals_timeouts_and_exits(
     store = LocalToolResultStore(tmp_path)
     capture = (
         ShellOutputCapture(
-            store, max_inline_bytes=1, preview_bytes=16, max_capture_bytes=4096
+            store, max_inline_bytes=1, preview_bytes=128, max_capture_bytes=4096
         )
         if offloaded
         else None
@@ -117,13 +117,19 @@ async def test_local_shell_distinguishes_signals_timeouts_and_exits(
     try:
         with execution_context(scope=ExecutionScope(workspace=workspace)):
             result = await BashTool().acall(
-                ["kill -TERM $$", "sleep 5", "exit 42"],
-                timeout_ms=250,
+                [
+                    "kill -TERM $$",
+                    "printf progress; printf warning >&2; sleep 5",
+                    "exit 124",
+                ],
+                timeout_ms=500,
                 workspace=workspace,
                 shell_capture=capture,
             )
-        expected = [("signaled", -15), ("timed_out", None), ("exited", 42)]
+        expected = [("signaled", -15), ("timed_out", None), ("exited", 124)]
         assert [(part.status, part.returncode) for part in result.results] == expected
+        assert result.results[1].stdout == "progress"
+        assert result.results[1].stderr == "warning"
         if capture is not None:
             stored = msgspec.json.decode(
                 store.read(result.output_reference, limit=4096)
@@ -131,6 +137,8 @@ async def test_local_shell_distinguishes_signals_timeouts_and_exits(
             assert [
                 (part["status"], part["returncode"]) for part in stored["results"]
             ] == expected
+            assert stored["results"][1]["stdout"] == "progress"
+            assert stored["results"][1]["stderr"] == "warning"
     finally:
         await workspace.aclose()
 
