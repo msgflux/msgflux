@@ -226,7 +226,7 @@ async def test_tool_errors_explain_existing_wrong_kind_targets(backend, tmp_path
         assert "Is a directory" in outcomes[0].error.message
         assert "Not a directory" in outcomes[1].error.message
         assert "Not a directory" in outcomes[2].error.message
-        assert "/directory" in outcomes[0].error.message
+        assert outcomes[0].error.message.endswith(": 'directory'")
         assert "/file.txt" in outcomes[1].error.message
         assert "/file.txt" in outcomes[2].error.message
     finally:

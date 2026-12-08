@@ -36,20 +36,29 @@ def decode_shell_command(command: str | list[str]) -> str | list[str]:
     return decoded
 
 
+def shell_exit_status(returncode: int) -> Literal["exited", "signaled"]:
+    return "signaled" if returncode < 0 else "exited"
+
+
 class ShellCommandResult(msgspec.Struct, frozen=True, kw_only=True):
-    status: Literal["exited", "timed_out", "not_executed"]
+    status: Literal["exited", "signaled", "timed_out", "not_executed"]
     stdout: str = ""
     stderr: str = ""
     returncode: int | None = None
 
     def __post_init__(self):
-        if self.status not in {"exited", "timed_out", "not_executed"}:
+        if self.status not in {"exited", "signaled", "timed_out", "not_executed"}:
             raise ValueError("Invalid shell command status")
         if not isinstance(self.stdout, str) or not isinstance(self.stderr, str):
             raise ValueError("Shell stdout/stderr must be strings")
-        if self.status == "exited":
+        if self.status in {"exited", "signaled"}:
             if type(self.returncode) is not int:
-                raise ValueError("Exited command requires an integer returncode")
+                raise ValueError("Finished command requires an integer returncode")
+            if self.status == "signaled" and self.returncode >= 0:
+                raise ValueError("Signaled command requires a negative returncode")
+            if self.status == "exited" and self.returncode < 0:
+                # Checkpoints from older versions encoded signals as exit statuses.
+                msgspec.structs.force_setattr(self, "status", "signaled")
         elif self.returncode is not None:
             raise ValueError("Unfinished command cannot have a returncode")
 

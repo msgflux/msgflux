@@ -17,7 +17,7 @@ from msgflux.exceptions import (
     TaskPauseRequestedError,
 )
 from msgflux.runtime.tool_results import ToolResultStore
-from msgflux.tools.shell import ShellCommandResult, ShellResult
+from msgflux.tools.shell import ShellCommandResult, ShellResult, shell_exit_status
 
 
 async def _disk_call(fn, *args):
@@ -166,7 +166,8 @@ class ShellOutputCapture:
                 except asyncio.TimeoutError:
                     status, code = "timed_out", None
                 else:
-                    status, code = "exited", result.returncode
+                    code = result.returncode
+                    status = shell_exit_status(code)
                 parts.append(
                     (
                         status,

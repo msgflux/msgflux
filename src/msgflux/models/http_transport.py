@@ -78,8 +78,9 @@ class HTTPTransport:
                 self._wait(owner, self._retry_delay(attempt, response.headers))
             except httpx2.HTTPStatusError:
                 raise
-            except httpx2.RequestError:
+            except httpx2.RequestError as error:
                 if attempt == attempts:
+                    _describe_connection_error(error, owner)
                     raise
                 self._wait(owner, self._retry_delay(attempt))
         raise RuntimeError("HTTP retry loop ended without a response")
@@ -121,8 +122,9 @@ class HTTPTransport:
                 await self._await(owner, self._retry_delay(attempt, response.headers))
             except httpx2.HTTPStatusError:
                 raise
-            except httpx2.RequestError:
+            except httpx2.RequestError as error:
                 if attempt == attempts:
+                    _describe_connection_error(error, owner)
                     raise
                 await self._await(owner, self._retry_delay(attempt))
         raise RuntimeError("HTTP retry loop ended without a response")
@@ -144,6 +146,7 @@ class HTTPTransport:
         attempts = self._max_retries()
         for attempt in range(attempts + 1):
             emitted = False
+            reading_stream = False
             owner._raise_if_aborted()
             try:
                 attempt_credentials = (
@@ -177,6 +180,7 @@ class HTTPTransport:
                         # Read errors only; successful SSE/audio must stay lazy.
                         response.read()
                     _raise_for_status(response, owner)
+                    reading_stream = True
                     for item in iterate(response):
                         owner._raise_if_aborted()
                         emitted = True
@@ -184,8 +188,11 @@ class HTTPTransport:
                     return
             except httpx2.HTTPStatusError:
                 raise
-            except httpx2.RequestError:
+            except httpx2.RequestError as error:
                 if emitted or attempt == attempts:
+                    _describe_connection_error(
+                        error, owner, reading_stream=reading_stream
+                    )
                     raise
                 self._wait(owner, self._retry_delay(attempt))
 
@@ -206,6 +213,7 @@ class HTTPTransport:
         attempts = self._max_retries()
         for attempt in range(attempts + 1):
             emitted = False
+            reading_stream = False
             owner._raise_if_aborted()
             try:
                 attempt_credentials = (
@@ -237,6 +245,7 @@ class HTTPTransport:
                     if not 200 <= response.status_code < 300:
                         await response.aread()
                     _raise_for_status(response, owner)
+                    reading_stream = True
                     async for item in iterate(response):
                         owner._raise_if_aborted()
                         emitted = True
@@ -244,8 +253,11 @@ class HTTPTransport:
                     return
             except httpx2.HTTPStatusError:
                 raise
-            except httpx2.RequestError:
+            except httpx2.RequestError as error:
                 if emitted or attempt == attempts:
+                    _describe_connection_error(
+                        error, owner, reading_stream=reading_stream
+                    )
                     raise
                 await self._await(owner, self._retry_delay(attempt))
 
@@ -412,6 +424,45 @@ def _retry_after_seconds(headers: Any) -> float | None:
         return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _describe_connection_error(error, owner, *, reading_stream=False):
+    if not isinstance(
+        error,
+        (
+            httpx2.NetworkError,
+            httpx2.TimeoutException,
+            httpx2.RemoteProtocolError,
+            httpx2.ProxyError,
+        ),
+    ):
+        return
+    provider = getattr(owner, "provider", None)
+    model = getattr(owner, "model_id", None)
+    route = "/".join(
+        part for part in (provider, model) if isinstance(part, str) and part
+    )
+    target = f" ({route})" if route else ""
+    phase = " while reading the response stream" if reading_stream else ""
+    reason = _connection_failure_reason(error)
+    # Keep the original HTTPX type, message and causal chain for callers and logs.
+    error._msgflux_public_message = (
+        f"Model provider connection failed{target}{phase}{reason}."
+    )
+    error.add_note(error._msgflux_public_message)
+
+
+def _connection_failure_reason(error):
+    if isinstance(error, httpx2.TimeoutException):
+        return ": timed out"
+    cause = error.__cause__
+    for _ in range(8):
+        if isinstance(cause, ConnectionResetError):
+            return ": connection reset by peer"
+        if cause is None:
+            break
+        cause = cause.__cause__
+    return ""
 
 
 def _raise_for_status(response: Any, owner: Any) -> None:
