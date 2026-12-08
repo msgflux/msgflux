@@ -1168,6 +1168,7 @@ class App:
             )
             if (
                 self.dirty
+                or self.surface.history_pending
                 or (self.panel and self.panel.current.rendering)
                 or animation != previous_animation
                 or size != self.surface.size

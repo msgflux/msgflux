@@ -28,6 +28,7 @@ import os
 from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from shutil import get_terminal_size
+from time import monotonic
 
 from prompt_toolkit.utils import get_cwidth
 from termflow.ansi import fg_color, make_clipboard_copy
@@ -65,6 +66,7 @@ _TOOL_NAME_COLOR = "#eeeeee"
 _MUTED_COLOR = "#999999"
 # Keep multiple layouts of the 300-entry history across terminal resizes.
 _HISTORY_ROWS_CACHE_SIZE = 1024
+_HISTORY_SLICE_SECONDS = 0.006
 
 
 @lru_cache(maxsize=_HISTORY_ROWS_CACHE_SIZE)
@@ -279,6 +281,10 @@ class Surface:
         self.panel_options = {}
         self.link_rows = {}
         self.history_rect = None
+        self.history_pending = False
+        self._history_revision = None
+        self._history_depth = None
+        self._history_width = None
         self.clear_selection()
 
     def clear_selection(self):
@@ -499,6 +505,7 @@ class Surface:
         return None
 
     def prepare_frame(self, size, *, modal):
+        self.history_pending = False
         if size != self.size or modal:
             self.clear_selection()
             self.history_rect = None
@@ -1208,44 +1215,75 @@ class Surface:
         rows[-1] = (last, fields)
         return rows
 
+    def history_entry_rows(self, message, width, subagent_display):
+        if isinstance(message, SubagentCard):
+            yield from _subagent_rows(message, width, subagent_display, self.accent)
+            return
+        if isinstance(message, ToolCard):
+            if message.change is not None:
+                lines = _change_rows(message.change, message.status, width, self.accent)
+            else:
+                lines = _tool_rows(
+                    message.name,
+                    message.argument_parts or (message.arguments,),
+                    message.text,
+                    message.status,
+                    width,
+                    self.accent,
+                )
+            target = message if message.change or message.has_output else None
+            yield from ((line, False, target if line else None) for line in lines)
+            return
+        highlighted = message.role == "user"
+        width = max(1, width - 4) if highlighted else width
+        lines = (
+            _streaming_rows(message.text, width)
+            if message.role == "streaming"
+            else _message_rows(message.role, message.text, width, self.accent)
+        )
+        turn = message.turn if message.role == "fold" else None
+        yield from ((line, highlighted and bool(line), turn) for line in lines)
+
+    def history_rows(self, transcript, width, height):
+        if self._history_revision is not transcript.history_revision:
+            self._history_revision = transcript.history_revision
+            self._history_depth = 0 if self._history_revision is not None else None
+            self._history_width = None
+        entries = transcript.visible_messages()
+        mode = transcript.subagent_display
+        if self._history_depth is None:
+            return [
+                row
+                for entry in entries
+                for row in self.history_entry_rows(entry, width, mode)
+            ]
+
+        first_frame = self._history_width != width
+        depth = 0 if first_frame else self._history_depth
+        self._history_width = width
+        entries = tuple(entries)
+        deadline = monotonic() + _HISTORY_SLICE_SECONDS
+        # Scroll is measured from the newest row, so prepending older rows
+        # keeps the current viewport anchored. Read live entries on every frame.
+        required_rows = height + self.scroll
+        rows = []
+        for index, entry in enumerate(reversed(entries), 1):
+            rows.extend(reversed(tuple(self.history_entry_rows(entry, width, mode))))
+            if (
+                index > depth
+                and len(rows) >= required_rows
+                and (first_frame or monotonic() >= deadline)
+            ):
+                break
+        else:
+            index = len(entries)
+        self.history_pending = index < len(entries)
+        self._history_depth = index if self.history_pending else None
+        rows.reverse()
+        return rows
+
     def history(self, region, transcript, start, height, margin):
-        history = []
-        for message in transcript.visible_messages():
-            if isinstance(message, SubagentCard):
-                history.extend(
-                    _subagent_rows(
-                        message, region.width, transcript.subagent_display, self.accent
-                    )
-                )
-                continue
-            if isinstance(message, ToolCard):
-                if message.change is not None:
-                    lines = _change_rows(
-                        message.change, message.status, region.width, self.accent
-                    )
-                else:
-                    lines = _tool_rows(
-                        message.name,
-                        message.argument_parts or (message.arguments,),
-                        message.text,
-                        message.status,
-                        region.width,
-                        self.accent,
-                    )
-                target = message if message.change or message.has_output else None
-                history.extend(
-                    (line, False, target if line else None) for line in lines
-                )
-                continue
-            highlighted = message.role == "user"
-            width = max(1, region.width - 4) if highlighted else region.width
-            lines = (
-                _streaming_rows(message.text, width)
-                if message.role == "streaming"
-                else _message_rows(message.role, message.text, width, self.accent)
-            )
-            turn = message.turn if message.role == "fold" else None
-            history.extend((line, highlighted and bool(line), turn) for line in lines)
+        history = self.history_rows(transcript, region.width, height)
         self.anchor_fold(history, start, height)
         self.scroll = min(self.scroll, max(0, len(history) - height))
         end = len(history) - self.scroll

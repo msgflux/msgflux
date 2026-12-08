@@ -82,6 +82,7 @@ class Transcript:
         self.tool_formatters = {} if tool_formatters is None else tool_formatters
         self.tool_presenters = {} if tool_presenters is None else tool_presenters
         self.streaming = {}
+        self.history_revision = None
         self.snapshot_message_ids = set()
         self.reasoning = {}
         self.commentary = {}
@@ -274,6 +275,7 @@ class Transcript:
         for card in calls.values():
             card.status = "Recorded"
         self.run_status = "Running" if record.active_runs else ""
+        self.history_revision = object()
 
     def task_activity(self, data, *, run_id=None, ended=False):
         task_id = data.get("task_id")
