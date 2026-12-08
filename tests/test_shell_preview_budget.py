@@ -12,16 +12,30 @@ from msgflux.tools.shell import ShellCommandResult, ShellResult
 
 @pytest.mark.parametrize("incremental", [False, True])
 @pytest.mark.parametrize(
-    "dense, preview_bytes", [(False, 2048), (True, 2048), (True, 0)]
+    "batch, preview_bytes",
+    [
+        ("sparse", 2048),
+        ("dense", 2048),
+        ("dense", 0),
+        ("skipped", 2048),
+        ("skipped", 0),
+    ],
 )
 def test_large_shell_batches_preserve_useful_previews(
-    tmp_path, incremental, dense, preview_bytes
+    tmp_path, incremental, batch, preview_bytes
 ):
     first = ShellCommandResult(
         status="exited", returncode=0, stdout="🌍 important\n", stderr="warning\n"
     )
-    other = ShellCommandResult(
-        status="exited", returncode=0, stdout="second\n" if dense else ""
+    other = (
+        ShellCommandResult(
+            status="not_executed",
+            stderr="Batch output limit exhausted; command not executed.",
+        )
+        if batch == "skipped"
+        else ShellCommandResult(
+            status="exited", returncode=0, stdout="second\n" if batch == "dense" else ""
+        )
     )
     original = ShellResult(results=(first, *(other for _ in range(2048))))
     store = LocalToolResultStore(tmp_path)
@@ -57,10 +71,13 @@ def test_large_shell_batches_preserve_useful_previews(
     assert preview_size <= preview_bytes
     if not preview_bytes:
         assert preview_size == 0
-    elif dense:
+    elif batch == "dense":
         assert result.results[0].stdout == "🌍"
         assert result.results[0].stderr == "w"
         assert result.results[1].stdout == "s"
         assert preview_size == preview_bytes
+    elif batch == "skipped":
+        assert result.results[0].stdout == "🌍"
+        assert result.results[1] == other
     else:
         assert result.results[0] == first
