@@ -16,6 +16,7 @@ from litestar.middleware import DefineMiddleware
 from litestar.params import FromPath, FromQuery
 from litestar.response.sse import ServerSentEvent, ServerSentEventMessage
 
+from msgflux.data.stores.history import validate_history_window
 from msgflux.exceptions import EventBufferOverflowError
 from msgflux.logger import logger
 from msgflux.runtime.approvals import ApprovalConflictError
@@ -282,8 +283,16 @@ def create_service_app(  # noqa: C901
         return _response(policy)
 
     @get("/v1/threads/{thread_id:str}/snapshot")
-    async def get_snapshot(thread_id: PathValue) -> Response:
-        return _response(await service.snapshot(thread_id), encoder=encode_snapshot)
+    async def get_snapshot(
+        thread_id: PathValue,
+        *,
+        limit: FromQuery[int | None] = None,
+        at_item_id: FromQuery[str | None] = None,
+    ) -> Response:
+        return _response(
+            await service.snapshot(thread_id, limit=limit, at_item_id=at_item_id),
+            encoder=encode_snapshot,
+        )
 
     @get("/v1/threads/{thread_id:str}/runs")
     async def list_runs(thread_id: PathValue) -> Response:
@@ -392,7 +401,9 @@ def create_service_app(  # noqa: C901
         return _response(review)
 
     @get("/v1/threads/{thread_id:str}/watch")
-    async def watch(request: Request, thread_id: PathValue) -> Response:
+    async def watch(
+        request: Request, thread_id: PathValue, *, limit: FromQuery[int | None] = None
+    ) -> Response:
         if request.headers.get("last-event-id") is not None:
             return _error(
                 "invalid_request",
@@ -401,6 +412,7 @@ def create_service_app(  # noqa: C901
             )
 
         try:
+            validate_history_window(limit)
             # Resolve the thread and trusted session before sending SSE headers.
             # The watcher captures the live projection atomically with attach.
             lease = await service.acquire_session(thread_id)
@@ -410,7 +422,7 @@ def create_service_app(  # noqa: C901
 
         async def records() -> AsyncIterator[ServerSentEventMessage]:
             async with service.watch(
-                thread_id, event_buffer_limit=event_buffer_limit
+                thread_id, event_buffer_limit=event_buffer_limit, limit=limit
             ) as watcher:
                 # Live events are queued at attach, while durable history loads.
                 initial = ServerSentEventMessage(
