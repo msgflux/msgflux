@@ -98,6 +98,8 @@ async def test_real_daemon_status_checks_identity_and_never_exposes_token(
         finally:
             write_record(runtime, record)
     finally:
-        await client.aclose()
-    await _shutdown_record(runtime)
+        try:
+            await client.aclose()
+        finally:
+            await _shutdown_record(runtime)
     assert (await inspect_local_service(runtime_dir=runtime)).status == "stopped"

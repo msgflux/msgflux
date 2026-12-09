@@ -202,7 +202,13 @@ def workspace_tools():
         {"filesystem", "network", "process", "resource_limits"}
     )
     executor.supports_workspace.return_value = True
-    executor.execute.return_value = ProcessResult(7, b"output\xff", b"error")
+
+    async def stream(_request, *, on_output, **_kwargs):
+        await on_output("stdout", b"output\xff")
+        await on_output("stderr", b"error")
+        return ProcessResult(7)
+
+    executor.execute_stream.side_effect = stream
     scope = ExecutionScope(
         workspace=AgentWorkspace.from_environment(
             ExecutionEnvironment(fs, executor),
@@ -235,7 +241,7 @@ async def test_workspace_tools_invocation(workspace_tools, asynchronous):
         assert result.results[0].returncode == 7
         assert result.results[0].stdout == "output\ufffd"
         assert result.results[0].stderr == "error"
-    request = executor.execute.call_args.args[0]
+    request = executor.execute_stream.call_args.args[0]
     assert request.argv == (
         "bash",
         "--noprofile",
@@ -244,16 +250,17 @@ async def test_workspace_tools_invocation(workspace_tools, asynchronous):
         "printf output; exit 7",
     )
     assert request.cwd == "/"
-    assert request.timeout_seconds == 30
+    assert request.timeout_seconds == 120
     assert request.max_output_bytes == 1_000_000
     assert (
-        executor.execute.call_args.kwargs["filesystem"]
+        executor.execute_stream.call_args.kwargs["filesystem"]
         is scope.workspace._environment.filesystem
     )
     assert (
-        executor.execute.call_args.kwargs["permissions"] == scope.workspace.permissions
+        executor.execute_stream.call_args.kwargs["permissions"]
+        == scope.workspace.permissions
     )
-    executor.execute.assert_awaited_once()
+    executor.execute_stream.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -277,7 +284,7 @@ async def test_agent_dispatches_a_bash_batch_as_independent_commands(
     agent.generator.aforward = AsyncMock(side_effect=[first, final])
 
     assert await agent.acall("Run the commands", scope=scope) == "done"
-    assert [call.args[0].argv for call in executor.execute.await_args_list] == [
+    assert [call.args[0].argv for call in executor.execute_stream.await_args_list] == [
         ("bash", "--noprofile", "--norc", "-c", command) for command in commands
     ]
 
@@ -308,15 +315,15 @@ async def test_runtime_dependencies_not_model_arguments(
         # Public annotations exclude bindings; forged collisions fail closed.
         with pytest.raises(ValueError, match="both visible and runtime-provided"):
             await library.arun(name, {**args, binding: "forged"})
-        executor.execute.assert_not_called()
+        executor.execute_stream.assert_not_called()
         result = await library.arun(name, args)
     if name == "read":
         assert result == "hello"
-        executor.execute.assert_not_called()
+        executor.execute_stream.assert_not_called()
     else:
         assert result.results[0].returncode == 7
         assert (
-            executor.execute.call_args.kwargs["filesystem"]
+            executor.execute_stream.call_args.kwargs["filesystem"]
             is scope.workspace._environment.filesystem
         )
 
@@ -356,7 +363,7 @@ async def test_missing_live_context_cannot_be_supplied_by_vars(workspace_tools):
     ):
         with pytest.raises(RuntimeError, match=r"process\.execute"):
             await library.arun("bash", {"command": "true"})
-    executor.execute.assert_not_called()
+    executor.execute_stream.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -372,11 +379,11 @@ async def test_bash_requires_executor_and_never_retries(workspace_tools):
     ):
         with pytest.raises(PermissionError, match="No process executor"):
             await library.arun("bash", {"command": "true"})
-    executor.execute.side_effect = RuntimeError("backend failed after an effect")
+    executor.execute_stream.side_effect = RuntimeError("backend failed after an effect")
     with execution_context(scope=scope):
         with pytest.raises(RuntimeError, match="backend failed"):
             await library.arun("bash", {"command": "true"})
-    executor.execute.assert_awaited_once()
+    executor.execute_stream.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -395,7 +402,7 @@ async def test_bash_invalid_requests_never_dispatch(workspace_tools, args):
     with execution_context(scope=scope):
         with pytest.raises(ValueError):
             await library.arun("bash", args)
-    executor.execute.assert_not_called()
+    executor.execute_stream.assert_not_called()
 
 
 def test_workspace_public_annotations_and_ui_labels():
@@ -471,9 +478,14 @@ async def test_local_reader_reports_input_path_and_rejects_binary(
         with pytest.raises(FileNotFoundError) as missing:
             await read(".mfx_probe/missing.txt")
         assert missing.value.filename == ".mfx_probe/missing.txt"
+        with pytest.raises(FileNotFoundError, match="in the workspace") as absolute:
+            await read("/etc/hostname")
+        assert absolute.value.filename == "/etc/hostname"
         with pytest.raises(ValueError, match=r"binary file as text.*binary\.dat"):
             await read(".mfx_probe/binary.dat")
         assert await read(".mfx_probe/text.txt") == "first\r\nsecond\r\n"
+        assert await read("/.mfx_probe/text.txt") == "first\r\nsecond\r\n"
+        assert await read(str(project / "text.txt")) == "first\r\nsecond\r\n"
         assert await read(".mfx_probe/empty.txt") == ""
     finally:
         await workspace.aclose()
@@ -545,9 +557,9 @@ async def test_bash_configured_cwd_cannot_be_overridden_by_model(workspace_tools
     with execution_context(scope=scope):
         with pytest.raises(TypeError, match="cwd"):
             await library.arun("bash", {"command": "true", "cwd": "/elsewhere"})
-        executor.execute.assert_not_called()
+        executor.execute_stream.assert_not_called()
         await library.arun("bash", {"command": "true"})
-    assert executor.execute.call_args.args[0].cwd == "/project"
+    assert executor.execute_stream.call_args.args[0].cwd == "/project"
 
 
 @pytest.mark.asyncio
@@ -556,4 +568,4 @@ async def test_bash_output_budget_is_not_a_model_argument(workspace_tools):
     with execution_context(scope=scope):
         with pytest.raises(TypeError, match="max_output_bytes"):
             await library.arun("bash", {"command": "true", "max_output_bytes": 10})
-    executor.execute.assert_not_called()
+    executor.execute_stream.assert_not_called()

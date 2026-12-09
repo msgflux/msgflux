@@ -50,6 +50,7 @@ async def drain_subprocess(  # noqa: C901
     abort_signal: AbortSignal | None = None,
     chunk_size: int = 65536,
     owns_process_group: bool = False,
+    kill_descendants: Callable[[], None] | None = None,
 ) -> int:
     """Drain both pipes concurrently and return the process return code.
 
@@ -58,8 +59,8 @@ async def drain_subprocess(  # noqa: C901
     failure the process is terminated and reaped before the error is re-raised.
     On POSIX, set ``owns_process_group=True`` only for a process launched with
     ``start_new_session=True``. This also terminates descendants in that group.
-    Otherwise the executor must manage descendants itself. Neither option is a
-    sandbox: descendants may escape a process group without OS-level isolation.
+    An executor with broader containment can supply ``kill_descendants``.
+    The executor remains responsible for verifying the containment's cleanup.
     """
     if not callable(on_output):
         raise TypeError("on_output must be callable")
@@ -126,7 +127,11 @@ async def drain_subprocess(  # noqa: C901
         # Retrieve an exception from the aggregate even if abort won the race.
         if completion.done() and not completion.cancelled():
             completion.exception()
-        await _cleanup_process(process, owns_process_group=owns_process_group)
+        await _cleanup_process(
+            process,
+            owns_process_group=owns_process_group,
+            kill_descendants=kill_descendants,
+        )
 
     try:
         return await asyncio.wait_for(
@@ -148,7 +153,7 @@ async def drain_subprocess(  # noqa: C901
         raise
 
 
-async def _cleanup_process(process, *, owns_process_group):  # noqa: C901
+async def _cleanup_process(process, *, owns_process_group, kill_descendants=None):  # noqa: C901
     def send(force):
         try:
             if owns_process_group:
@@ -159,6 +164,12 @@ async def _cleanup_process(process, *, owns_process_group):  # noqa: C901
             pass
 
     send(False)
+    if kill_descendants is not None:
+        # The owner verifies containment after the capture pipes are reaped.
+        try:
+            kill_descendants()
+        except (OSError, ValueError):
+            pass
 
     async def discard(stream):
         if stream is None:
@@ -190,7 +201,7 @@ async def _cleanup_process(process, *, owns_process_group):  # noqa: C901
             completion.exception()
         # A descendant may close stdio and ignore SIGTERM while the leader and
         # both pipes are already settled, so reap the owned group explicitly.
-        if owns_process_group:
+        if owns_process_group and kill_descendants is None:
             await _settle_process_group(process, send)
 
 
