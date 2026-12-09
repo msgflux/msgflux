@@ -292,8 +292,8 @@ when the service is remote or the current workspace has no Git worktree.
 
 MFX opens the side panel on **Changes** when it detects a new change during
 an agent run and the panel is hidden. Its live changes view selects the
-latest edited file, even after you select another file. While **Files** or **Outputs**
-is selected, the changes update in the background. Closing the panel with
+latest edited file, even after you select another file. While you browse
+files or inspect tool output, changes update in the background. Closing the panel with
 the header button or `/panel` pauses automatic opening until the next run.
 Changes already present when MFX attaches form the initial Git baseline.
 Recorded tool edits can also open **Changes** outside a Git worktree.
@@ -327,9 +327,9 @@ the thread stays accessible.
 
 Use `/panel` or Ctrl+P to show or hide the side panel. Click the **×**
 in the header to close it. Reopening it restores the selected tab and open items for
-the current session. Click **Files**, **Changes** or **Outputs** in the
-header, or open a specific tab with `/panel files`, `/panel changes` or
-`/panel outputs`. With the panel focused, Tab and Shift+Tab cycle tabs.
+the current session. Click an area in the header or open it by name, for
+example with `/panel files` or `/panel changes`. With the panel focused, Tab
+and Shift+Tab cycle the main areas.
 While typing a slash command, Tab completes the command.
 
 Open `/panel live` to follow the agent in three sections. **Execution**
@@ -369,7 +369,9 @@ available output. You can also open this inspector by clicking an operation in
 **Execution**, a preview heading in **Exploration**, or an operation in a
 file's **Activity** view. The inspector updates when the selected tool
 finishes. Press Esc or click **Back** to restore the previous view and its
-scroll position. Workspace edit cards in the transcript continue to open the
+scroll position. Use `/panel outputs` to reopen the last inspected output.
+If an extension has opened an Outputs tab, the command selects that area.
+Workspace edit cards in the transcript continue to open the
 diff directly. Relative links such
 as `[README](docs/README.md)` resolve from
 the current thread's working directory. A failed open displays a brief notice
@@ -632,6 +634,10 @@ navigation. A narrow header uses the supplied short label.
 
 A `PanelTab` uses **Files** by default. Set `area="outputs"` or
 `area="changes"` to route previews to another built-in area.
+Set `contextual=True` on a `PanelArea` to include it in the header only while
+selected. For example, an area registered as
+`PanelArea("details", "Details", "Info", "", contextual=True)` remains
+available through `/panel details` and links, and Tab skips it when cycling.
 Opening the same key replaces its content and keeps the scroll position.
 The host provides resizing, paging, mouse scrolling, text selection and
 copying for every preview.

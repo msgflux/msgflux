@@ -684,7 +684,7 @@ class Surface:
 
     def draw_panel_header(self, region, panel):
         x = 2
-        areas = tuple(panel.areas.values())
+        areas = panel.header_areas
         labels = tuple(one_line(area.label) for area in areas)
         available = region.width - 7
         if (

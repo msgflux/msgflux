@@ -19,6 +19,7 @@ class PanelArea(msgspec.Struct, frozen=True):
     label: str
     short_label: str
     empty_message: str
+    contextual: bool = False
 
 
 DEFAULT_PANEL_AREAS = MappingProxyType(
@@ -30,7 +31,11 @@ DEFAULT_PANEL_AREAS = MappingProxyType(
             ),
             PanelArea("changes", "Changes", "Diff", "No changes to show."),
             PanelArea(
-                "outputs", "Outputs", "Out", "Click a tool result to open it here."
+                "outputs",
+                "Outputs",
+                "Out",
+                "Click a tool result to open it here.",
+                contextual=True,
             ),
         )
     }
@@ -160,6 +165,7 @@ class Panel:
         self._selected = {}
         self._preview = None
         self._inspector = None
+        self._last_inspectors = {}
         self._inspector_focus = False
         self._visible = False
         self.allow_auto_open = True
@@ -184,7 +190,16 @@ class Panel:
         if self._inspector is None:
             self._inspector_focus = self.focused
         self._inspector = tab
+        self._last_inspectors[tab.area] = tab
         self.focused = True
+
+    def reopen_inspector(self, area):
+        if self._preview is not None or any(tab.area == area for tab in self.tabs):
+            return False
+        if tab := self._last_inspectors.get(area):
+            self.inspect(tab)
+            return True
+        return False
 
     def close_inspector(self):
         if not self.inspecting:
@@ -196,6 +211,14 @@ class Panel:
     @property
     def display_area(self):
         return self._preview.area if self._preview is not None else self.area
+
+    @property
+    def header_areas(self):
+        return tuple(
+            area
+            for area in self.areas.values()
+            if not area.contextual or area.key == self.display_area
+        )
 
     @property
     def items(self):
@@ -298,7 +321,17 @@ class Panel:
     def cycle_area(self, amount):
         areas = tuple(self.areas)
         index = areas.index(self.display_area)
-        return areas[(index + amount) % len(areas)]
+        if not amount:
+            return self.display_area
+        direction = 1 if amount > 0 else -1
+        ordered = (
+            areas[(index + direction * step) % len(areas)]
+            for step in range(1, len(areas) + 1)
+        )
+        visible = tuple(key for key in ordered if not self.areas[key].contextual)
+        return (
+            visible[(abs(amount) - 1) % len(visible)] if visible else self.display_area
+        )
 
     def hide(self):
         self._visible = False

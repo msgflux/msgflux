@@ -501,8 +501,18 @@ class App:
             self.select_panel_area(action.key)
 
     def select_panel_area(self, area):
-        self.close_panel_find()
-        self.panel.select_area(area)
+        if not (
+            self.panel.areas[area].contextual and self.panel.reopen_inspector(area)
+        ):
+            self.close_panel_find()
+            self.panel.select_area(area)
+            self.prepare_panel_area(area)
+        self.panel.focused = True
+        if self.surface is not None:
+            self.surface.clear_selection()
+        self.dirty = True
+
+    def prepare_panel_area(self, area):
         factory = self.registry.panel_views.get(area)
         if factory is not None and area not in self.panel.default_tabs:
             view = factory(self.context)
@@ -513,10 +523,6 @@ class App:
             self.panel.default_tabs[area] = view
         if area == "changes" and self.panel.active is None:
             self.live_diff.open(self.panel)
-        self.panel.focused = True
-        if self.surface is not None:
-            self.surface.clear_selection()
-        self.dirty = True
 
     def hide_panel(self):
         self.close_panel_find()

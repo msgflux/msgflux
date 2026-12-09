@@ -606,8 +606,16 @@ def test_click_bash_result_shows_stdout_and_stderr_beyond_preview(app):
     )
     assert all("last stdout line" not in row for row in paint(app))
     click_text(app, "● Bash")
+    original = app.panel.current
     content = app.panel.current.render(60, "")
     assert content.rows[-3:] == ("last stdout line", "stderr", "last stderr line")
+    app.key("escape", "")
+    assert not app.panel
+    app.registry.commands["panel"].handler("outputs", app.context)
+    assert app.panel.current is original
+    assert app.panel.inspecting
+    app.key("escape", "")
+    assert not app.panel
 
 
 def test_inspector_follows_the_selected_operation_and_restores_live(app):
@@ -874,13 +882,14 @@ async def test_panel_groups_content_and_live_edits_respect_the_selected_area(
     assert app.panel.area == "changes"
     assert app.panel.current.render(60, "#ffc300").selected_option == "edited.txt"
     app.key("tab", "\t")
-    assert app.panel.area == "outputs"
+    assert app.panel.area == "live"
     app.panel.open(
         PanelTab(
             "tool-result", "Bash", lambda *_: PanelContent(("Output",)), area="outputs"
         )
     )
     paint(app)
+    assert app.registry.panel_areas["outputs"] in app.surface.panel_header.values()
     assert [app.panel.tabs[index].key for index in app.surface.panel_tabs.values()] == [
         "tool-result"
     ]

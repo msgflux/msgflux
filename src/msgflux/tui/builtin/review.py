@@ -336,6 +336,7 @@ def _output_inspector(app, original, key):
         original.name,
         render,
         select_option=lambda _key: app.close_panel_inspector(),
+        area="outputs",
     )
 
 
