@@ -439,7 +439,7 @@ class App:
     def panel_mouse(self, button, x, y):
         index = self.surface.panel_tabs.get(y)
         view = self.surface.panel_view_at(y)
-        option = view.options.get(y)
+        option = view.menu_choices.get((x, y)) or view.options.get(y)
         if button in {64, 65}:
             self.scroll_panel(button, y, index, option, view)
         elif 0 < x == self.surface.panel_rect.x:
@@ -791,7 +791,17 @@ class App:
                 section.collapsed = key == "left"
                 self.surface.clear_selection()
                 return True
-        return self.panel_page_key(key)
+        return self.panel_menu_key(key) or self.panel_page_key(key)
+
+    def panel_menu_key(self, key):
+        if not self.panel or not self.panel.focused or key not in {"left", "right"}:
+            return False
+        move = self.panel.current.move_menu_selection
+        if move is None:
+            return False
+        self.surface.clear_selection()
+        move(-1 if key == "left" else 1)
+        return True
 
     def panel_page_key(self, key):
         if (

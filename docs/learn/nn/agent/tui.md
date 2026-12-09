@@ -361,8 +361,9 @@ Manually scrolling **Exploration** or **Changes** pauses that section on
 the current preview. Other sections continue to update. Select **Follow
 latest** to catch up with the agent.
 
-Open `/panel workspace` and use **Switch view** to cycle between **All files**,
-**Changed** and **Explored**. All files browses the local working directory.
+Open `/panel workspace` and select **All files**, **Changed** or **Explored**
+in the directory header. With the panel focused, Left and Right cycle those
+views. All files browses the local working directory.
 Changed shows Git changes or, when Git is unavailable, edits recorded by
 the session. Explored shows paths the agent accessed in the current turn.
 Remote threads offer Changed and Explored.
@@ -667,6 +668,11 @@ Live uses this callback to pin the preview while you scroll.
 `PanelTab.select_option`. Use `None` for a row without an action. For example,
 `PanelContent(("First result", "Details"), row_actions=("first", None))`
 makes the first row selectable and leaves the second available as plain text.
+`PanelContent.menu_choices` puts options side by side in the menu heading
+and highlights the key in `selected_choice`. For example, set
+`menu_choices=(PanelOption("all", "All files", short_label="All"),)` and
+`selected_choice="all"` to show a selectable view with a compact label.
+`PanelTab.move_menu_selection` can handle Left and Right for that menu.
 
 ### Compose A Side Panel Area
 

@@ -29,13 +29,13 @@ def app():
     )
 
 
-def paint(app, *, height=24):
+def paint(app, *, width=100, height=24):
     app.surface.paint(
         app.transcript,
         app.draft,
         app.session.thread,
         "Ready",
-        (100, height),
+        (width, height),
         panel=app.panel,
     )
     return [app.surface.previous.row_text(y) for y in range(height)]
@@ -462,9 +462,9 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
 
 def test_live_identifies_workspace_mutations_and_explored_has_its_own_empty_state(app):
     app.select_panel_area("workspace")
-    assert app.panel.current.render(60, "#ffc300").rows == (
-        "No files explored this turn.",
-    )
+    content = app.panel.current.render(60, "#ffc300")
+    assert content.rows == ("No files explored this turn.",)
+    assert [choice.label for choice in content.menu_choices] == ["Changed", "Explored"]
     app.select_panel_area("live")
     execution, exploration, _ = (section.tab for section in app.panel.current.sections)
     app.event(EventRecord("run.start", NOW, {}, "run", ("agent:root",)))
@@ -553,8 +553,13 @@ async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
         "file:guide.txt",
         "file:unrelated.txt",
     }
-    tree.select_option("mode:")
-    assert tree.render(60, "#ffc300").menu_title == "Changed"
+    assert "All files Changed Explored" in "\n".join(paint(app))
+    view = app.surface.panel_view
+    x, y = next(
+        point for point, key in view.menu_choices.items() if key == "mode:Changed"
+    )
+    app.panel_mouse(0, x, y)
+    assert tree.render(60, "#ffc300").selected_choice == "mode:Changed"
     assert [option.key for option in tree.render(60, "#ffc300").options] == [
         "file:guide.txt"
     ]
@@ -573,11 +578,18 @@ async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
     assert app.panel.current is inspector
     inspector.select_option("directory")
     assert app.panel.current is tree
-    tree.select_option("mode:")
-    assert tree.render(60, "#ffc300").menu_title == "Explored"
+    app.key("right", "")
+    assert tree.render(60, "#ffc300").selected_choice == "mode:Explored"
     assert [option.key for option in tree.render(60, "#ffc300").options] == [
         "file:guide.txt"
     ]
+    assert "All Chg Expl" in "\n".join(paint(app, width=52, height=6))
+    view = app.surface.panel_view
+    x, y = next(
+        point for point, key in view.menu_choices.items() if key == "mode:All files"
+    )
+    app.panel_mouse(0, x, y)
+    assert tree.render(60, "#ffc300").selected_choice == "mode:All files"
 
 
 @pytest.mark.parametrize("numbered", [False, True])

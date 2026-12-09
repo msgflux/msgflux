@@ -26,6 +26,9 @@ _WORKSPACE = "workspace"
 _FOLLOW = "follow-latest"
 _TREE = "toggle-tree"
 _WORKSPACE_MODES = ("All files", "Changed", "Explored")
+_WORKSPACE_MODE_LABELS = dict(
+    zip(_WORKSPACE_MODES, ("All", "Chg", "Expl"), strict=True)
+)
 _EXECUTION_ROWS = 5
 
 
@@ -58,6 +61,11 @@ def _workspace(app):
     mode = modes[0] if directory.root is not None else "Explored"
     collapsed = {name: set() for name in modes}
     offsets = dict.fromkeys(modes, 0)
+    selections = dict.fromkeys(modes)
+    choices = tuple(
+        PanelOption(f"mode:{name}", name, short_label=_WORKSPACE_MODE_LABELS[name])
+        for name in modes
+    )
     pane = directory.tab
     directory.show_all = mode == "All files"
     directory.collapsed = collapsed[mode]
@@ -65,11 +73,13 @@ def _workspace(app):
     def select(key):
         nonlocal mode
         action, _, path = key.partition(":")
-        if action == "mode":
+        if action == "mode" and path in modes and path != mode:
             offsets[mode] = pane.option_scroll
-            mode = modes[(modes.index(mode) + 1) % len(modes)]
+            selections[mode] = directory.selected_path
+            mode = path
             directory.show_all = mode == "All files"
             directory.collapsed = collapsed[mode]
+            directory.selected_path = selections[mode]
             pane.option_scroll = offsets[mode]
         elif action == "file":
             directory.selected_path = path
@@ -96,8 +106,14 @@ def _workspace(app):
                 selected_option=f"file:{directory.selected_path}",
             )
         return replace(
-            content, menu_title=mode, menu_action=PanelOption("mode:", "Switch view")
+            content,
+            menu_action=None,
+            menu_choices=choices,
+            selected_choice=f"mode:{mode}",
         )
+
+    def move_menu(direction):
+        select(f"mode:{modes[(modes.index(mode) + direction) % len(modes)]}")
 
     async def refresh():
         if mode == "Changed":
@@ -110,6 +126,7 @@ def _workspace(app):
     pane.render = render
     pane.refresh = refresh
     pane.select_option = select
+    pane.move_menu_selection = move_menu
     return pane
 
 

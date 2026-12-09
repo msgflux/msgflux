@@ -55,6 +55,7 @@ class PanelOption:
     label: str
     detail: str = ""
     workspace_path: bool = False
+    short_label: str = ""
 
 
 @dataclass(frozen=True)
@@ -72,6 +73,8 @@ class PanelContent:
     fill_options: bool = False
     highlight_rows: frozenset[int] = frozenset()
     row_actions: tuple[str | None, ...] = ()
+    menu_choices: tuple[PanelOption, ...] = ()
+    selected_choice: str | None = None
 
 
 @dataclass
@@ -94,6 +97,7 @@ class PanelTab:
     sections: tuple[PanelSection, ...] = ()
     reset_scroll_on_option: bool = True
     on_scroll: Callable[[], None] | None = None
+    move_menu_selection: Callable[[int], None] | None = None
 
     def choose(self, key):
         if self.reset_scroll_on_option:

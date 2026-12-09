@@ -249,6 +249,7 @@ class PanelViewport(msgspec.Struct):
     rect: Rect | None = None
     content_rect: Rect | None = None
     options: dict[int, str] = msgspec.field(default_factory=dict)
+    menu_choices: dict[tuple[int, int], str] = msgspec.field(default_factory=dict)
     actions: dict[int, str] = msgspec.field(default_factory=dict)
     page: int = 0
     option_page: int = 0
@@ -847,7 +848,7 @@ class Surface:
         remaining = region.height - top
         if remaining < 5:
             return self.draw_compact_panel_options(region, view, content, top)
-        if not (content.options or content.menu_action):
+        if not (content.options or content.menu_action or content.menu_choices):
             return top
         width = max(1, region.width - 4)
         self.panel_menu_heading(region, view, content, top, width)
@@ -883,6 +884,11 @@ class Surface:
         return divider_y + 1
 
     def draw_compact_panel_options(self, region, view, content, top):
+        if content.menu_choices and region.height - top >= 2:
+            self.draw_panel_menu_choices(
+                region, view, content, top, max(1, region.width - 4)
+            )
+            return top + 1
         if (
             view.section is None
             or content.menu_action is None
@@ -922,6 +928,9 @@ class Surface:
             region.ansi(2 + width - detail_width, y, detail, bg=bg)
 
     def panel_menu_heading(self, region, view, content, top, width):
+        if content.menu_choices:
+            self.draw_panel_menu_choices(region, view, content, top, width)
+            return
         title_width = width
         if (action := content.menu_action) is not None:
             label = truncate(one_line(action.label), width)
@@ -933,6 +942,35 @@ class Surface:
             view.options[region.rect.y + top] = action.key
         title = truncate(content.menu_title, title_width)
         region.ansi(2, top, f"\x1b[1m{title}\x1b[22m", bg=self.panel_bg)
+
+    def draw_panel_menu_choices(self, region, view, content, top, width):
+        choices = content.menu_choices
+        labels = tuple(one_line(choice.label) for choice in choices)
+        available = width - len(choices) + 1
+        if sum(map(get_cwidth, labels)) > available:
+            labels = tuple(
+                one_line(choice.short_label or choice.label) for choice in choices
+            )
+        x = 2
+        for index, (choice, label) in enumerate(zip(choices, labels)):
+            limit = max(0, region.width - x - 1)
+            room = min(limit, max(1, available - len(choices) + index + 1))
+            selected = choice.key == content.selected_choice
+            text = label[:1] if room == 1 else truncate(label, room)
+            end = region.text(
+                x,
+                top,
+                text,
+                fg=self.panel_accent if selected else self.panel_fg,
+                attrs=BOLD if selected else 0,
+                bg=self.panel_bg,
+            )
+            for column in range(x, end):
+                view.menu_choices[(region.rect.x + column, region.rect.y + top)] = (
+                    choice.key
+                )
+            available -= end - x
+            x = end + 1
 
     def draw_panel_scrollbar(self, region, top, height, total, scroll):
         x = region.width - 1
