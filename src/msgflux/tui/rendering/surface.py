@@ -30,6 +30,7 @@ from functools import lru_cache
 from shutil import get_terminal_size
 from time import monotonic
 
+import msgspec
 from prompt_toolkit.utils import get_cwidth
 from termflow.ansi import fg_color, make_clipboard_copy
 from termflow.ansi.utils import visible_length, wrap_ansi
@@ -43,7 +44,13 @@ from msgflux.tui.builtin.tool_formatters import ShellCommand
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.dialogs.effort_picker import EffortPicker
 from msgflux.tui.dialogs.model_picker import AccountPicker, ModelPicker
-from msgflux.tui.panels import PanelContent, PanelScrollbar
+from msgflux.tui.panels import (
+    PanelContent,
+    PanelScrollbar,
+    PanelSection,
+    PanelTab,
+    section_heights,
+)
 from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
 from msgflux.tui.rendering.palette import ACCENT, DIRECTORY, MUTED, semantic_color
 from msgflux.tui.rendering.shell import shell_command_ansi
@@ -236,6 +243,17 @@ def _draft_rows(text, cursor, width):
     return rows, position
 
 
+class PanelViewport(msgspec.Struct):
+    tab: PanelTab | None = None
+    section: PanelSection | None = None
+    rect: Rect | None = None
+    content_rect: Rect | None = None
+    options: dict[int, str] = msgspec.field(default_factory=dict)
+    page: int = 0
+    option_page: int = 0
+    scrollbar: PanelScrollbar | None = None
+
+
 class Surface:
     def __init__(self, output, accent, *, panel_light=False):
         self.output = output
@@ -269,16 +287,13 @@ class Surface:
         self.picker_rows = {}
         self.approval_rect = None
         self.panel_rect = None
-        self.panel_content_rect = None
-        self.panel_page = 0
-        self.panel_option_page = 0
-        self.panel_scrollbar = None
+        self.panel_view = PanelViewport()
+        self.panel_sections = []
         self.panel_tabs = {}
         self.panel_header = {}
         self.directory_button = None
         self.panel_find_button = None
         self.panel_find_cursor = None
-        self.panel_options = {}
         self.link_rows = {}
         self.history_rect = None
         self.history_pending = False
@@ -294,7 +309,8 @@ class Surface:
 
     def begin_selection(self, x, y):
         self.clear_selection()
-        for rect in (self.history_rect, self.panel_content_rect):
+        viewport = self.panel_view_at(y)
+        for rect in (self.history_rect, viewport.content_rect):
             if rect and (
                 rect.x <= x < rect.x + rect.width and rect.y <= y < rect.y + rect.height
             ):
@@ -302,6 +318,46 @@ class Surface:
                 self.selection_anchor = (y, x)
                 self.selecting = True
                 return
+
+    @property
+    def panel_content_rect(self):
+        return self.panel_view.content_rect
+
+    @property
+    def panel_options(self):
+        return self.panel_view.options
+
+    @property
+    def panel_page(self):
+        return self.panel_view.page
+
+    @property
+    def panel_option_page(self):
+        return self.panel_view.option_page
+
+    @property
+    def panel_scrollbar(self):
+        return self.panel_view.scrollbar
+
+    def panel_view_at(self, y):
+        return next(
+            (
+                view
+                for view in self.panel_sections
+                if view.rect.y <= y < view.rect.y + view.rect.height
+            ),
+            self.panel_view,
+        )
+
+    def panel_view_for(self, key):
+        return next(
+            (
+                view
+                for view in (self.panel_view, *self.panel_sections)
+                if view.tab and view.tab.key == key
+            ),
+            None,
+        )
 
     def drag_selection(self, x, y):
         if self.selecting:
@@ -519,12 +575,9 @@ class Surface:
         self.directory_button = None
         self.panel_find_button = None
         self.panel_find_cursor = None
-        self.panel_options.clear()
         self.panel_rect = None
-        self.panel_content_rect = None
-        self.panel_page = 0
-        self.panel_option_page = 0
-        self.panel_scrollbar = None
+        self.panel_view = PanelViewport()
+        self.panel_sections.clear()
 
     def transcript_layout(self, frame, panel):
         width = frame.width
@@ -573,7 +626,39 @@ class Surface:
             and top < region.height - 2
         ):
             top = self.draw_panel_find(region, panel.find_query, top)
-        self.draw_panel_content(region, panel.current, top, directory=directory)
+        current = panel.current
+        if current.sections:
+            self.draw_panel_sections(region, panel, current.sections, top)
+        else:
+            self.panel_view.tab = current
+            self.draw_panel_content(region, self.panel_view, top, directory=directory)
+
+    def draw_panel_sections(self, region, panel, sections, top):
+        height = max(0, region.height - top)
+        for section, rows in zip(sections, section_heights(sections, height)):
+            if not rows:
+                break
+            block = region.sub(Rect(0, top, region.width, rows))
+            view = PanelViewport(section.tab, section, block.rect)
+            self.panel_sections.append(view)
+            focused = section is panel.focused_section
+            if focused:
+                self.panel_view = view
+            indicator = "▸" if section.collapsed else "▾"
+            block.text(
+                2,
+                0,
+                truncate(
+                    f"{indicator} {one_line(section.tab.title)}",
+                    max(0, block.width - 3),
+                ),
+                fg=self.panel_accent if panel.focused and focused else self.panel_fg,
+                attrs=BOLD,
+                bg=self.panel_bg,
+            )
+            if rows > 1:
+                self.draw_panel_content(block, view, 1)
+            top += rows
 
     def draw_panel_find(self, region, query, top):
         available = max(0, region.width - 9)
@@ -589,8 +674,23 @@ class Surface:
 
     def draw_panel_header(self, region, panel):
         x = 2
-        for area in panel.areas.values():
-            label = one_line(area.label if region.width >= 30 else area.short_label)
+        areas = tuple(panel.areas.values())
+        labels = tuple(one_line(area.label) for area in areas)
+        available = region.width - 7
+        if (
+            region.width < 30
+            or sum(map(get_cwidth, labels)) + len(labels) - 1 > available
+        ):
+            labels = tuple(one_line(area.short_label) for area in areas)
+        active = next(
+            i for i, area in enumerate(areas) if area.key == panel.display_area
+        )
+        start = 0
+        used = sum(get_cwidth(label) + 1 for label in labels[: active + 1]) - 1
+        while start < active and used > available:
+            used -= get_cwidth(labels[start]) + 1
+            start += 1
+        for area, label in zip(areas[start:], labels[start:]):
             if x + get_cwidth(label) > region.width - 5:
                 break
             selected = panel.display_area == area.key
@@ -613,7 +713,8 @@ class Surface:
                 region.text(column, 0, label, fg=self.panel_accent, bg=self.panel_bg)
                 self.panel_header[region.rect.x + column] = action
 
-    def draw_panel_content(self, region, preview, top, *, directory=""):
+    def draw_panel_content(self, region, view, top, *, directory=""):
+        preview = view.tab
         width = max(1, region.width - 3)
         try:
             content = preview.render(width, f"#{self.panel_accent:06x}")
@@ -621,15 +722,16 @@ class Surface:
                 raise TypeError("A panel renderer must return PanelContent.")
         except Exception as error:
             content = PanelContent(tuple(_plain_rows(exception_message(error), width)))
-        top = self.draw_panel_options(region, preview, content, top)
+        top = self.draw_panel_options(region, view, content, top)
         heading = _plain_rows(content.heading, width) if content.heading else ()
         heading_scrolls = len(heading) > region.height - top - 2
         if not heading_scrolls:
             for line in heading:
                 region.text(2, top, line, fg=self.panel_muted, bg=self.panel_bg)
                 top += 1
-        height = max(0, region.height - top - 1)
-        self.panel_page = height
+        footer = view.section is None or bool(content.status or preview.find)
+        height = max(0, region.height - top - footer)
+        view.page = height
         rows, target = content.rows, content.target_row
         highlighted = content.highlight_rows
         if heading_scrolls:
@@ -642,7 +744,9 @@ class Surface:
             preview.jump = False
         preview.scroll = max(0, min(preview.scroll, len(rows) - height))
         visible = rows[preview.scroll : preview.scroll + height]
-        self.panel_content_rect = Rect(region.rect.x + 2, top, width, len(visible))
+        view.content_rect = Rect(
+            region.rect.x + 2, region.rect.y + top, width, len(visible)
+        )
         for index, line in enumerate(visible):
             row = preview.scroll + index
             marked = row == target or row in highlighted
@@ -650,10 +754,16 @@ class Surface:
             if marked:
                 region.sub(Rect(2, top + index, width, 1)).fill(bg=bg)
             region.ansi(2, top + index, line, bg=bg)
-        self.draw_panel_scrollbar(region, top, height, len(rows), preview.scroll)
-        self.draw_panel_footer(region, preview, content.status, directory, width)
+        view.scrollbar = self.draw_panel_scrollbar(
+            region, top, height, len(rows), preview.scroll
+        )
+        self.draw_panel_footer(
+            region, preview, content.status, directory, width, visible=footer
+        )
 
-    def draw_panel_footer(self, region, preview, status, directory, width):
+    def draw_panel_footer(self, region, preview, status, directory, width, *, visible):
+        if not visible:
+            return
         footer = region.height - 1
         start = region.width - 2
         if directory and region.width >= len(directory) + 4:
@@ -671,7 +781,7 @@ class Surface:
             self.panel_find_button = (
                 region.rect.x + start,
                 region.rect.x + start + 4,
-                footer,
+                region.rect.y + footer,
             )
             region.text(start, footer, "Find", fg=self.panel_accent, bg=self.panel_bg)
         status_width = min(width, max(0, start - 3))
@@ -692,11 +802,12 @@ class Surface:
     def panel_footer_at(button, x, y):
         return button is not None and button[2] == y and button[0] <= x < button[1]
 
-    def draw_panel_options(self, region, preview, content, top):
+    def draw_panel_options(self, region, view, content, top):
+        preview = view.tab
         if not (content.options or content.menu_action) or region.height - top < 5:
             return top
         width = max(1, region.width - 4)
-        self.panel_menu_heading(region, content, top, width)
+        self.panel_menu_heading(region, view, content, top, width)
         if not content.options:
             return top + 1
         gap = int(region.height - top >= 10)
@@ -706,7 +817,7 @@ class Surface:
             remaining if content.fill_options else max(1, (remaining - 1) // 3),
         )
         if content.fill_options:
-            self.panel_option_page = count
+            view.option_page = count
         if preview.reveal_option:
             for index, option in enumerate(content.options):
                 if option.key == content.selected_option:
@@ -720,18 +831,18 @@ class Surface:
         for y, option in enumerate(
             content.options[first : first + count], start=top + 1 + gap
         ):
-            self.draw_panel_option(region, content, option, y, width)
+            self.draw_panel_option(region, view, content, option, y, width)
         divider_y = top + count + 1 + gap
         if content.fill_options:
             return divider_y
         region.text(2, divider_y, "─" * width, fg=self.panel_accent, bg=self.panel_bg)
         return divider_y + 1
 
-    def draw_panel_option(self, region, content, option, y, width):
+    def draw_panel_option(self, region, view, content, option, y, width):
         selected = option.key == content.selected_option
         bg = self.panel_bg
         region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
-        self.panel_options[y] = option.key
+        view.options[region.rect.y + y] = option.key
         label = one_line(option.label)
         color = self.panel_directory if option.workspace_path else self.panel_fg
         detail_space = max(0, width - min(visible_length(label), width // 2) - 2)
@@ -756,7 +867,7 @@ class Surface:
         if detail:
             region.ansi(2 + width - detail_width, y, detail, bg=bg)
 
-    def panel_menu_heading(self, region, content, top, width):
+    def panel_menu_heading(self, region, view, content, top, width):
         title_width = width
         if (action := content.menu_action) is not None:
             label = truncate(one_line(action.label), width)
@@ -765,17 +876,18 @@ class Surface:
             region.text(
                 2 + width - size, top, label, fg=self.panel_accent, bg=self.panel_bg
             )
-            self.panel_options[top] = action.key
+            view.options[region.rect.y + top] = action.key
         title = truncate(content.menu_title, title_width)
         region.ansi(2, top, f"\x1b[1m{title}\x1b[22m", bg=self.panel_bg)
 
     def draw_panel_scrollbar(self, region, top, height, total, scroll):
         x = region.width - 1
-        bar = PanelScrollbar.for_view(region.rect.x + x, top, height, total, scroll)
-        self.panel_scrollbar = bar
+        bar = PanelScrollbar.for_view(
+            region.rect.x + x, region.rect.y + top, height, total, scroll
+        )
         if bar is not None:
             for y in range(top, top + height):
-                thumb = bar.thumb <= y < bar.thumb + bar.thumb_size
+                thumb = bar.thumb <= region.rect.y + y < bar.thumb + bar.thumb_size
                 region.text(
                     x,
                     y,
@@ -783,6 +895,7 @@ class Surface:
                     fg=self.panel_accent if thumb else 0x909090,
                     bg=self.panel_bg,
                 )
+        return bar
 
     def picker_at(self, x, y):
         box = self.approval_rect

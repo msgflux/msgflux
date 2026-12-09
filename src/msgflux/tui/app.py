@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from dataclasses import replace
 from functools import partial
 from inspect import isawaitable
 from math import inf
@@ -41,6 +42,7 @@ from msgflux.tui.builtin.file_panel import setup as setup_file_preview
 from msgflux.tui.builtin.permissions import setup as setup_permissions
 from msgflux.tui.builtin.progress import setup as setup_progress
 from msgflux.tui.builtin.review import LiveDiff, open_tool_card
+from msgflux.tui.builtin.workspace import setup as setup_workspace
 from msgflux.tui.builtin.worktrees import setup as setup_worktrees
 from msgflux.tui.commands import copy_text, register_commands, suggestions
 from msgflux.tui.config import load_config
@@ -130,6 +132,7 @@ class App:
         setup_file_preview(self.registry, light=self.directory.light)
         setup_permissions(self.registry, self)
         setup_worktrees(self.registry, self)
+        setup_workspace(self.registry, self)
         self.session_changed = asyncio.Event()
         self.current_snapshot = None
         self.latest_event = None
@@ -386,40 +389,51 @@ class App:
             self.surface.scroll = max(0, self.surface.scroll + delta)
 
     def panel_scrollbar_mouse(self, button, pressed, x, y):
-        bar = self.surface.panel_scrollbar
-        if bar is None or not self.panel:
+        if not self.panel:
             self.panel.scroll_drag = None
             return False
         if self.panel.scroll_drag is not None and button in {0, 32}:
-            offset, previous = self.panel.scroll_drag
+            key, offset, previous = self.panel.scroll_drag
+            view = self.surface.panel_view_for(key)
+            if view is None or view.scrollbar is None:
+                self.panel.scroll_drag = None
+                return False
             if y != previous:
-                self.panel.current.scroll = bar.scroll_at(y, offset)
-            self.panel.scroll_drag = (offset, y) if pressed else None
+                view.tab.scroll = view.scrollbar.scroll_at(y, offset)
+            self.panel.scroll_drag = (key, offset, y) if pressed else None
             return True
+        view = self.surface.panel_view_at(y)
+        bar = view.scrollbar
         if (
-            button == 0
+            bar is not None
+            and button == 0
             and pressed
             and x == bar.x
             and bar.top <= y < bar.top + bar.height
         ):
             self.surface.clear_selection()
             offset = bar.offset(y)
-            self.panel.scroll_drag = (offset, y)
+            if view.section is not None:
+                self.panel.focus_section(view.section)
+            self.panel.scroll_drag = (view.tab.key, offset, y)
             if not bar.thumb <= y < bar.thumb + bar.thumb_size:
-                self.panel.current.scroll = bar.scroll_at(y, offset)
+                view.tab.scroll = bar.scroll_at(y, offset)
             return True
         return False
 
     def panel_mouse(self, button, x, y):
         index = self.surface.panel_tabs.get(y)
-        option = self.surface.panel_options.get(y)
+        view = self.surface.panel_view_at(y)
+        option = view.options.get(y)
         if button in {64, 65}:
-            self.scroll_panel(button, y, index, option)
+            self.scroll_panel(button, y, index, option, view)
         elif 0 < x == self.surface.panel_rect.x:
             self.surface.clear_selection()
             self.panel.resizing = True
         elif y == 0:
             self.panel_header_click(x)
+        elif view.section is not None:
+            self.panel_section_mouse(view, option, x, y)
         elif self.surface.panel_find_at(x, y):
             self.begin_panel_find()
         elif self.surface.directory_at(x, y):
@@ -450,10 +464,23 @@ class App:
         else:
             self.surface.begin_selection(x, y)
 
-    def scroll_panel(self, button, y, index, option):
+    def panel_section_mouse(self, view, option, x, y):
+        section = view.section
+        self.panel.focus_section(section)
+        if y == view.rect.y:
+            self.surface.clear_selection()
+            section.collapsed = not section.collapsed
+        elif option is not None and view.tab.select_option:
+            self.surface.clear_selection()
+            view.tab.select_option(option)
+            view.tab.scroll = 0
+        else:
+            self.surface.begin_selection(x, y)
+
+    def scroll_panel(self, button, y, index, option, view):
         self.surface.clear_selection()
         amount = -1 if button == 64 else 1
-        preview = self.panel.current
+        preview = view.tab or self.panel.current
         if option is not None:
             preview.option_scroll = max(0, preview.option_scroll + amount)
         elif index is not None:
@@ -474,6 +501,14 @@ class App:
     def select_panel_area(self, area):
         self.close_panel_find()
         self.panel.select_area(area)
+        factory = self.registry.panel_views.get(area)
+        if factory is not None and area not in self.panel.default_tabs:
+            view = factory(self.context)
+            if not isinstance(view, PanelTab) or view.area != area:
+                raise ValueError(
+                    "A panel area's default view must belong to that area."
+                )
+            self.panel.default_tabs[area] = view
         if area == "changes" and self.panel.active is None:
             self.live_diff.open(self.panel)
         self.panel.focused = True
@@ -501,11 +536,14 @@ class App:
         )
         self.panel.directory = self.directory.tab
 
-    def open_directory_file(self, uri, highlights=()):
+    def open_directory_file(self, uri, highlights=(), *, area=None):
         if self.submission is None and (opener := self.panel_opener(uri)):
             self.submission = asyncio.create_task(
                 self.run_action(
-                    self.open_panel, partial(opener, highlights=highlights), uri
+                    self.open_panel,
+                    partial(opener, highlights=highlights),
+                    uri,
+                    area=area,
                 )
             )
 
@@ -558,7 +596,7 @@ class App:
             return self.registry.panels.get("file")
         return None
 
-    async def open_panel(self, opener, uri):
+    async def open_panel(self, opener, uri, *, area=None):
         session = self.session
         try:
             tab = opener(uri, self.context)
@@ -566,6 +604,8 @@ class App:
                 tab = await tab
             if not isinstance(tab, PanelTab):
                 raise TypeError("A panel handler must return a PanelTab.")
+            if area is not None and area != tab.area:
+                tab = replace(tab, key=f"{area}:{tab.key}", area=area)
             if self.session is session:
                 self.close_panel_find()
                 self.panel.open(tab)
@@ -587,6 +627,16 @@ class App:
                     self.refresh_panel(tab.refresh)
                     for tab in self.panel.tabs
                     if self.panel and tab.refresh and tab.key != self.live_diff.key
+                ),
+                *(
+                    self.refresh_panel(section.tab.refresh)
+                    for section in self.panel.current.sections
+                    if self.panel and section.tab.refresh
+                ),
+                *(
+                    self.refresh_panel(tab.refresh)
+                    for tab in self.panel.default_tabs.values()
+                    if self.panel and tab.refresh and self.panel.current is tab
                 ),
             )
 
@@ -640,7 +690,9 @@ class App:
                 self.panel.current.jump = False
 
     def panel_find_key(self, key, data):
-        if not self.panel or self.panel.display_area != "files":
+        if not self.panel or (
+            self.panel.current.find is None and self.panel.display_area != "files"
+        ):
             return False
         if key == "ctrl-f" and self.panel.current.find is not None:
             self.begin_panel_find()
@@ -680,6 +732,18 @@ class App:
             if not self.matches:
                 self.panel.focused = True
                 return True
+        if (
+            self.panel
+            and self.panel.focused
+            and (section := self.panel.focused_section)
+        ):
+            if key in {"up", "down"}:
+                self.panel.move_section(-1 if key == "up" else 1)
+                return True
+            if key in {"left", "right"}:
+                section.collapsed = key == "left"
+                self.surface.clear_selection()
+                return True
         return self.panel_page_key(key)
 
     def panel_page_key(self, key):
@@ -687,20 +751,25 @@ class App:
             key not in {"pageup", "pagedown"}
             or not self.panel
             or not self.panel.focused
-            or not (self.surface.panel_page or self.surface.panel_option_page)
         ):
+            return False
+        section = self.panel.focused_section
+        view = (
+            self.surface.panel_view_for(section.tab.key)
+            if section
+            else self.surface.panel_view
+        )
+        if view is None or not (view.page or view.option_page):
             return False
         self.surface.clear_selection()
         direction = -1 if key == "pageup" else 1
-        preview = self.panel.current
-        if self.surface.panel_option_page:
+        preview = view.tab or self.panel.current
+        if view.option_page:
             preview.option_scroll = max(
-                0, preview.option_scroll + self.surface.panel_option_page * direction
+                0, preview.option_scroll + view.option_page * direction
             )
         else:
-            preview.scroll = max(
-                0, preview.scroll + self.surface.panel_page * direction
-            )
+            preview.scroll = max(0, preview.scroll + view.page * direction)
         return True
 
     def composer_key(self, key, data):
@@ -1180,6 +1249,12 @@ class App:
                 self.dirty
                 or self.surface.history_pending
                 or (self.panel and self.panel.current.rendering)
+                or (
+                    self.panel
+                    and any(
+                        section.tab.rendering for section in self.panel.current.sections
+                    )
+                )
                 or animation != previous_animation
                 or size != self.surface.size
                 or now >= min(self.next_status_refresh, self.flash_until)

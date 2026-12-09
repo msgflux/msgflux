@@ -64,10 +64,12 @@ def _ancestors(path):
 
 
 class DirectoryView:
-    def __init__(self, session, open_file, *, light=False):
+    def __init__(self, session, open_file, *, light=False, activity=None, follow=True):
         cwd = session.thread.cwd
         self.root = Path(cwd).resolve() if cwd and session.local else None
-        self.activity = WorkspaceActivity(cwd)
+        self.activity = WorkspaceActivity(cwd) if activity is None else activity
+        self.follow = follow
+        self.selected_path = None
         self.open_file = open_file
         self.light = light
         self.query = ""
@@ -94,6 +96,9 @@ class DirectoryView:
     def observe(self, event):
         previous = self.activity.latest
         self.activity.observe(event)
+        self.reveal_activity(previous)
+
+    def reveal_activity(self, previous):
         latest = self.activity.latest
         if latest != previous:
             if latest:
@@ -115,6 +120,7 @@ class DirectoryView:
             else:
                 self.collapsed.symmetric_difference_update({relative})
         elif action == "file" and self.root is not None:
+            self.selected_path = relative
             self.open_file(
                 (self.root / relative).as_uri(),
                 tuple(self.activity.line_ranges.get(relative, ())),
@@ -171,7 +177,7 @@ class DirectoryView:
             )
             if not options:
                 return PanelContent(("No matching files",))
-        latest = self.activity.latest
+        latest = self.activity.latest if self.follow else self.selected_path
         selected = next(
             (
                 option.key

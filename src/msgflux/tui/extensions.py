@@ -37,6 +37,7 @@ CompletionHandler = Callable[[str, Context], tuple[str, ...] | list[str]]
 WidgetRenderer = Callable[[Context, int], tuple[str, ...] | list[str]]
 ShortcutHandler = Callable[[Context], str | None | Awaitable[str | None]]
 PanelHandler = Callable[[str, Context], PanelTab | Awaitable[PanelTab]]
+PanelViewFactory = Callable[[Context], PanelTab]
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class ExtensionAPI:
         self.observers: list[Callable[[Context], None]] = []
         self.panels: dict[str, PanelHandler] = {}
         self.panel_areas: dict[str, PanelArea] = dict(DEFAULT_PANEL_AREAS)
+        self.panel_views: dict[str, PanelViewFactory] = {}
         self.tool_formatters: dict[str, ToolFormatter] = {}
         self.tool_presenters: dict[str, ToolPresenter] = {}
 
@@ -109,7 +111,9 @@ class ExtensionAPI:
             raise ValueError(f"Invalid mfx panel scheme {scheme!r}")
         self._register(self.panels, scheme, open_link)
 
-    def register_panel_area(self, area: PanelArea) -> None:
+    def register_panel_area(
+        self, area: PanelArea, *, default_view: PanelViewFactory | None = None
+    ) -> None:
         """Append an area that can be addressed by tabs and the panel command."""
         if not isinstance(area, PanelArea):
             raise TypeError("area must be a PanelArea")
@@ -123,6 +127,8 @@ class ExtensionAPI:
         if not isinstance(area.empty_message, str):
             raise TypeError("Panel area empty message must be a string")
         self._register(self.panel_areas, area.key, area)
+        if default_view is not None:
+            self.panel_views[area.key] = default_view
 
     def register_tool_formatter(
         self,

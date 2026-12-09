@@ -64,11 +64,16 @@ class DiffReview:
     def select(self, key):
         self.selected = key
 
-    def render(self, width, accent):
+    def render(self, width, accent, *, selected=None):
         is_git = self.workspace is not None
         changes = self.workspace if is_git else tuple(self.transcript.changes.values())
         return _review_content(
-            changes, is_git, self.selected, self.error, width, accent
+            changes,
+            is_git,
+            self.selected if selected is None else selected,
+            self.error,
+            width,
+            accent,
         )
 
 
@@ -79,6 +84,8 @@ class LiveDiff:
             transcript, session.thread.cwd if session.local else None
         )
         self.pending_path = None
+        self.latest_path = None
+        self.section = None
         self.check_git = False
 
     def open(self, panel):
@@ -94,15 +101,28 @@ class LiveDiff:
         if event.type == "tool.end" and (change := event.data.get("workspace_change")):
             if isinstance(change, dict) and isinstance(path := change.get("path"), str):
                 self.pending_path = path.lstrip("/")
+                self.latest_path = self.pending_path
                 self.check_git = True
 
     async def poll(self, app):
         tab = next((tab for tab in app.panel.tabs if tab.key == self.key), None)
-        visible = bool(app.panel and app.panel.current is tab)
+        visible = bool(
+            app.panel
+            and (
+                app.panel.current is tab
+                or any(
+                    section.tab is self.section
+                    for section in app.panel.current.sections
+                )
+            )
+        )
         detect = app.ready and (app.auto_open_diff or visible)
         force = detect and self.check_git
         watch = detect and (
-            force or app.transcript.active_run_id or self.review.last_check is None
+            force
+            or visible
+            or app.transcript.active_run_id
+            or self.review.last_check is None
         )
         if watch or (tab is not None and app.panel):
             old = self.review.workspace
@@ -111,7 +131,7 @@ class LiveDiff:
             changed = await self.review.refresh(force=force)
             if app.live_diff is not self or not app.ready:
                 return
-            if changed and tab is not None:
+            if changed and (visible or tab is not None):
                 app.dirty = True
             if watch and old is not None and self.review.workspace:
                 previous = {change.path: change for change in old}
@@ -122,6 +142,7 @@ class LiveDiff:
                 ]
                 if updated and self.pending_path not in updated:
                     self.pending_path = updated[-1]
+                    self.latest_path = self.pending_path
         if detect and app.ready and not self.check_git:
             self._show_pending(app)
 

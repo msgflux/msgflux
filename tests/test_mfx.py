@@ -830,17 +830,24 @@ def setup(mfx):
         app.key("enter", "")
         await app.submission
 
-    assert tuple(app.panel.areas) == ("files", "changes", "outputs", "notes")
+    assert tuple(app.panel.areas) == (
+        "files",
+        "changes",
+        "outputs",
+        "live",
+        "workspace",
+        "notes",
+    )
     assert app.registry.commands["panel"].handler("unknown", app.context) == (
-        "Usage: /panel [files|changes|outputs|notes]"
+        "Usage: /panel [files|changes|outputs|live|workspace|notes]"
     )
     await command("/panel notes")
     assert app.panel.display_area == "notes"
     assert app.panel.current.render(20, "").rows == ("No notes opened.",)
-    paint()
-    assert "Files Changes Outputs Notes" in surface.previous.row_text(0)
+    paint(140)
+    assert "Files Changes Outputs Live Workspace Notes" in surface.previous.row_text(0)
     paint(60)
-    assert "Files Diff Out 注" in surface.previous.row_text(0)
+    assert "Out Live Work 注" in surface.previous.row_text(0)
     notes = app.registry.panel_areas["notes"]
     columns = [x for x, action in surface.panel_header.items() if action is notes]
     assert len(columns) == 2
@@ -849,7 +856,7 @@ def setup(mfx):
     app.key("backtab", "")
     assert app.panel.display_area == "notes"
     app.key("backtab", "")
-    assert app.panel.display_area == "outputs"
+    assert app.panel.display_area == "workspace"
     paint(60)
     mouse(0, columns[-1], 0)
     assert app.panel.display_area == "notes"

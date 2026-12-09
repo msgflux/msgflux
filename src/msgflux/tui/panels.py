@@ -1,5 +1,7 @@
 """Panel content contracts and viewport state for mfx."""
 
+from __future__ import annotations
+
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -77,6 +79,41 @@ class PanelTab:
     find: Callable[[str], None] | None = None
     next_match: Callable[[], None] | None = None
     rendering: bool = False
+    sections: tuple[PanelSection, ...] = ()
+
+
+class PanelSection(msgspec.Struct, kw_only=True):
+    """One independently navigable view in a vertical panel composition."""
+
+    tab: PanelTab
+    minimum: int = 3
+    preferred: int | None = None
+    collapsed: bool = False
+
+
+def section_heights(sections, height):
+    """Allocate headers first, then minimums, preferred and flexible space."""
+    sizes = [int(index < height) for index in range(len(sections))]
+    remaining = max(0, height - len(sections))
+    expanded = [
+        index for index, section in enumerate(sections) if not section.collapsed
+    ]
+    for index in expanded:
+        extra = min(remaining, max(0, sections[index].minimum - 1))
+        sizes[index] += extra
+        remaining -= extra
+    for index in expanded:
+        preferred = sections[index].preferred
+        if preferred is not None:
+            extra = min(remaining, max(0, preferred - sizes[index]))
+            sizes[index] += extra
+            remaining -= extra
+    flexible = [index for index in expanded if sections[index].preferred is None]
+    if flexible:
+        share, remainder = divmod(remaining, len(flexible))
+        for order, index in enumerate(flexible):
+            sizes[index] += share + (order < remainder)
+    return sizes
 
 
 @dataclass(frozen=True)
@@ -124,6 +161,8 @@ class Panel:
         self.directory: PanelTab | None = None
         self.directory_visible = False
         self.find_query: str | None = None
+        self.default_tabs: dict[str, PanelTab] = {}
+        self._focused_sections: dict[str, str] = {}
 
     def __bool__(self):
         return self._visible or self._preview is not None
@@ -157,6 +196,8 @@ class Panel:
         if (index := self.active) is not None:
             return self.tabs[index]
         area = self.area
+        if tab := self.default_tabs.get(area):
+            return tab
         empty_message = self.areas[area].empty_message
         return PanelTab(
             f"empty:{area}",
@@ -164,6 +205,25 @@ class Panel:
             lambda *_: PanelContent((empty_message,)),
             area=area,
         )
+
+    @property
+    def focused_section(self):
+        current = self.current
+        if not current.sections:
+            return None
+        focused = self._focused_sections.get(current.key)
+        return next(
+            (section for section in current.sections if section.tab.key == focused),
+            current.sections[0],
+        )
+
+    def focus_section(self, section):
+        self._focused_sections[self.current.key] = section.tab.key
+
+    def move_section(self, amount):
+        sections = self.current.sections
+        index = sections.index(self.focused_section)
+        self.focus_section(sections[(index + amount) % len(sections)])
 
     def open(self, tab, *, activate=True):
         if tab.area not in self.areas:
@@ -214,7 +274,9 @@ class Panel:
 
     def close(self, index, *, keep_visible=False):
         tab = self.tabs.pop(index)
-        keep_visible = keep_visible or (self._preview is tab and self._visible)
+        keep_visible = keep_visible or (
+            self._visible and (self._preview is tab or self.area in self.default_tabs)
+        )
         if self._preview is tab:
             self._preview = None
         if self._selected.get(tab.area) == tab.key:

@@ -332,6 +332,21 @@ header, or open a specific tab with `/panel files`, `/panel changes` or
 `/panel outputs`. With the panel focused, Tab and Shift+Tab cycle tabs.
 While typing a slash command, Tab completes the command.
 
+Open `/panel live` to follow the agent in three sections. **Execution**
+shows active tool calls. **Exploration** previews the most recent native file
+read in the current turn. Click the explored count to open its activity
+tree. **Changes** follows the most recently edited file. Selecting a file
+there pins its diff until you select **Follow latest**. Each section has its
+own scroll position. Click its header to collapse or expand it. With the
+panel focused, Up and Down move between sections, Left and Right collapse
+or expand the selected section, and Page Up and Page Down scroll it.
+
+Open `/panel workspace` to browse the local directory at the thread's
+working directory. For remote threads, this view shows paths reported by
+the agent. Select a local file to preview it in Workspace. Click **Find** or
+use Ctrl+F to filter the tree or search the file. Switching back to Live
+keeps the Workspace file and its scroll position available.
+
 Click a Markdown link to a local file, such as
 `[README](file:///home/user/project/README.md)`, to preview the file in the
 **Files** tab. Clicking a tool result opens **Outputs**. Relative links such
@@ -606,6 +621,48 @@ also supply a heading, status text and a zero-based target row. Set
 `jump=True` on the tab to scroll to that target when opened. An optional
 async `refresh` callback returns `True` when the display needs to redraw.
 The host calls it periodically while the tab is open.
+
+### Compose A Side Panel Area
+
+Pass a `default_view` factory to `register_panel_area` to show content as
+soon as the user opens an area. The factory receives the current thread
+context and creates a view for that session. A view can contain several
+`PanelSection` objects with independent collapse and scroll state.
+
+```python
+from msgflux.tui.panels import PanelArea, PanelContent, PanelSection, PanelTab
+
+
+def setup(mfx):
+    def overview(context):
+        def session(width, accent):
+            return PanelContent((context.thread.thread_id,))
+
+        def checks(width, accent):
+            return PanelContent(("Ready for review.",))
+
+        return PanelTab(
+            key="overview",
+            title="Overview",
+            render=lambda width, accent: PanelContent(()),
+            area="overview",
+            sections=(
+                PanelSection(tab=PanelTab("overview-session", "Session", session),
+                             preferred=4),
+                PanelSection(tab=PanelTab("overview-checks", "Checks", checks)),
+            ),
+        )
+
+    mfx.register_panel_area(
+        PanelArea("overview", "Overview", "View", ""),
+        default_view=overview,
+    )
+```
+
+`/panel overview` displays the current thread ID above a review section.
+`preferred=4` gives the Session section up to four rows, including its
+header, before distributing extra space to Checks. Use unique section keys
+so mouse and keyboard actions reach the intended view.
 
 ### Update The Status Bars
 

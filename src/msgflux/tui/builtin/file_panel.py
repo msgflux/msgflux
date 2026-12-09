@@ -4,7 +4,7 @@ import asyncio
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -170,7 +170,9 @@ def setup(mfx, *, light=False):
         if preview is None:
             preview = await asyncio.to_thread(FilePreview.read, path)
             preview.light = light
-            previews[path] = preview
+        else:
+            preview = replace(preview)
+        previews[path] = preview
         if line is not None:
             preview.target_line = line
         elif highlights:

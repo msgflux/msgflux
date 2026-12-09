@@ -46,6 +46,94 @@ def click_text(app, label):
     app.click(row.index(label), y)
 
 
+@pytest.mark.asyncio
+async def test_live_sections_follow_independently_of_the_workspace(app, tmp_path):
+    app.session = type(app.session)(
+        app.session.client,
+        ServiceThread("thread", "root", cwd=str(tmp_path)),
+        local=True,
+    )
+    app.reset_panel()
+    (tmp_path / "manual.txt").write_text("Inspect manually")
+    (tmp_path / "readme.txt").write_text("Inspect through the agent")
+    (tmp_path / "another.txt").write_text("Another file")
+    app.snapshot(SnapshotRecord("thread"))
+    panel = app.registry.commands["panel"].handler
+    panel("workspace", app.context)
+    tree = app.panel.current
+    assert await tree.refresh()
+    assert {"manual.txt", "readme.txt"} <= {
+        entry.label for entry in tree.render(48, "#ffc300").options
+    }
+    app.key("ctrl-f", "")
+    app.key("paste", "manual")
+    assert len(tree.render(48, "#ffc300").options) == 1
+    app.key("escape", "")
+    tree.select_option("file:manual.txt")
+    await app.submission
+    assert "Inspect manually" in "\n".join(paint(app))
+    manual_file = app.panel.current
+
+    def event(kind, **data):
+        app.event(EventRecord(kind, NOW, data, "run", ("agent:root",)))
+
+    event("run.start")
+    event(
+        "tool.end",
+        tool_name="apply_patch",
+        tool_call_id="create",
+        workspace_change={
+            "path": "/changed.txt",
+            "operation": "create",
+            "diff": "@@ -0,0 +1 @@\n" + "\n".join(f"+change {i}" for i in range(40)),
+        },
+    )
+    event(
+        "tool.end",
+        tool_name="read",
+        tool_call_id="read",
+        arguments={"path": "readme.txt"},
+        result="Latest read content",
+    )
+    assert app.panel.current is manual_file
+    panel("live", app.context)
+    event(
+        "tool.start",
+        tool_name="bash",
+        tool_call_id="shell",
+        arguments={"command": "echo ping"},
+    )
+    rows = "\n".join(paint(app, height=42))
+    assert "echo ping" in rows
+    assert "Latest read content" in rows
+    assert "change 0" in rows
+    execution, exploration, changes = app.panel.current.sections
+    app.key("down", "")
+    app.key("down", "")
+    app.key("pagedown", "")
+    assert app.panel.focused_section is changes
+    assert changes.tab.scroll > 0
+    assert execution.tab.scroll == exploration.tab.scroll == 0
+    app.key("left", "")
+    assert changes.collapsed
+    app.key("right", "")
+    assert not changes.collapsed
+    paint(app, height=42)
+    view = app.surface.panel_view_for(exploration.tab.key)
+    assert "toggle-tree" in view.options.values()
+    app.panel_mouse(0, view.rect.x + 4, view.rect.y)
+    assert exploration.collapsed
+    assert app.panel.focused_section is exploration
+    app.panel_mouse(0, view.rect.x + 4, view.rect.y)
+    assert not exploration.collapsed
+    app.key("down", "")
+    panel("workspace", app.context)
+    assert app.panel.current is manual_file
+    panel("live", app.context)
+    assert app.panel.focused_section is changes
+    assert changes.tab.scroll > 0
+
+
 @pytest.mark.parametrize("numbered", [False, True])
 @pytest.mark.parametrize("width", [18, 80])
 def test_diff_wrap_fast_path_preserves_the_full_renderer(monkeypatch, numbered, width):

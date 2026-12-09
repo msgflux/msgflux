@@ -305,6 +305,7 @@ class WorkspaceActivity:
         self.line_ranges = {}
         self.pending = {}
         self.latest = None
+        self.latest_read = None
         self.shell_outcomes: Counter[str] = Counter()
 
     def snapshot(self, runs):
@@ -330,6 +331,7 @@ class WorkspaceActivity:
         self.line_ranges.clear()
         self.pending.clear()
         self.latest = None
+        self.latest_read = None
         self.shell_outcomes.clear()
 
     def observe(self, event):
@@ -381,6 +383,13 @@ class WorkspaceActivity:
                 if actor not in actors and len(actors) < 8:
                     actors.append(actor)
             self.latest = path
+            if (
+                action == "Read"
+                and event.data.get("tool_name") == "read"
+                and isinstance(result := event.data.get("result"), str)
+                and result
+            ):
+                self.latest_read = path, tuple(result[:8192].splitlines()[:12])
 
     def _started(self, data):
         name = data.get("tool_name")
