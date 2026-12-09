@@ -15,6 +15,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+import msgflux
+from msgflux.logger import logger
 from msgflux.runtime.service import AgentService, SQLiteServiceStore
 from msgflux.runtime.service.git_worktrees import GitWorktrees
 from msgflux.runtime.service.local.agent_inspection import manifest_agent_configuration
@@ -353,6 +355,11 @@ async def serve_local_service(  # noqa: C901
                     config_path=config_path,
                     config_digest=config_digest,
                 ),
+            )
+            logger.info(
+                "Local AgentService ready: instance_id=%s msgflux_module=%s",
+                instance_id,
+                msgflux.__file__,
             )
             await server_task
         finally:

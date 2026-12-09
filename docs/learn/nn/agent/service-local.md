@@ -1631,13 +1631,16 @@ Python or `--runtime-dir` on the command line.
 | `daemon.json` | Versioned instance ID, factory or manifest path/digest, cwd, loopback URL, informational PID, and private connection token |
 | `daemon.lock` | Kernel lock held for the daemon's process lifetime |
 | `startup.lock` | Coordinates frontend discovery, spawn and readiness |
-| `daemon.log` | Startup/server diagnostics for on-demand launches |
+| `daemon.log` | Startup, server, and run failure diagnostics for on-demand launches |
 
 The selected directory is owned by the current user and secured to mode 0700.
 Metadata and lock/log files use mode 0600; metadata is published atomically and
 symlink metadata/lock paths are rejected. The token is local runtime authentication,
 not a provider credential. Do not share the metadata file. Metadata representations
 redact the token.
+
+The startup entry in `daemon.log` includes the path to the imported msgFlux
+package. Use it to verify which installed package or checkout is serving runs.
 
 The backend binds only to `127.0.0.1` on an available port. `GET /v1/health` requires
 the bearer token and returns the runtime instance ID and protocol version without

@@ -103,17 +103,18 @@ async def _until(predicate, timeout=8):
 
 
 async def _shutdown_record(runtime_dir):
-    record = read_record(runtime_dir)
-    if record is None:
+    if not runtime_dir.exists():
         return
-    client = AgentServiceClient(record.url, token=record.token, timeout=1)
-    try:
-        health = await client.health()
-        assert health.instance_id == record.instance_id
-        # This fixture started the server and verified its current identity.
-        os.kill(record.pid, signal.SIGTERM)
-    finally:
-        await client.aclose()
+    record = read_record(runtime_dir)
+    if record is not None:
+        client = AgentServiceClient(record.url, token=record.token, timeout=1)
+        try:
+            health = await client.health()
+            assert health.instance_id == record.instance_id
+            # This fixture started the server and verified its current identity.
+            os.kill(record.pid, signal.SIGTERM)
+        finally:
+            await client.aclose()
 
     def stopped():
         if read_record(runtime_dir) is not None:

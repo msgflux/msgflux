@@ -1,7 +1,8 @@
 """Controlled provider and SQLite failures through real service HTTP sockets."""
 
 import asyncio
-from contextlib import closing
+from contextlib import aclosing, closing
+import logging
 import sqlite3
 
 import httpx2
@@ -18,8 +19,9 @@ from msgflux.models.tool_call_agg import ToolCallAggregator
 from msgflux.models.response import ModelResponse
 from msgflux.nn import Agent
 from msgflux.runtime.service import AgentSession, ServiceRecoveryRequiredError
+from msgflux.runtime.service import api as service_api
 from msgflux.runtime.service.http import AgentServiceClient, AgentSessionClient
-from tests.models._stream_disconnect import partial_text, tool_call
+from tests.models._stream_disconnect import _chat_chunk, _sse, partial_text, tool_call
 from tests.test_agent_service_http_integration import (
     TOKEN,
     _agent,
@@ -43,7 +45,9 @@ class _DroppingStream(httpx2.AsyncByteStream):
             yield tool_call(self.api_mode, complete=False)
         self.entered.set()
         await self.release.wait()
-        raise httpx2.ReadError("synthetic upstream connection dropped")
+        raise httpx2.ReadError("") from ConnectionResetError(
+            "synthetic upstream connection dropped"
+        )
 
     async def aclose(self):
         self.closed = True
@@ -83,9 +87,12 @@ def _assert_partial_text(events, api_mode, incomplete_tool):
 )
 @pytest.mark.asyncio
 async def test_upstream_stream_drop_preserves_history_without_replaying_tool(
-    tmp_path, monkeypatch, api_mode, after_tool, incomplete_tool
+    tmp_path, monkeypatch, caplog, api_mode, after_tool, incomplete_tool
 ):
     monkeypatch.setenv("OPENAI_API_KEY", "synthetic-fault-test-key")
+    logger = logging.Logger(__name__)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(service_api, "logger", logger)
     body = _DroppingStream(api_mode, incomplete_tool)
     sibling_entered, sibling_release = asyncio.Event(), asyncio.Event()
     requests = []
@@ -167,7 +174,20 @@ async def test_upstream_stream_drop_preserves_history_without_replaying_tool(
                             await asyncio.gather(drain, return_exceptions=True)
                     settled = await asyncio.wait_for(broken.wait("drop"), 3)
                     assert settled.status == "failed"
-                    assert "synthetic upstream connection dropped" in settled.error
+                    assert settled.error == (
+                        "Model provider connection failed (openai/gpt-4.1-mini) "
+                        "while reading the response stream: connection reset by peer."
+                    )
+                    assert events[-1].data["error"] == settled.error
+                    assert f"thread_id=broken run_id={receipt.run_id}" in caplog.text
+                    assert "request_id=drop admission_revision=" in caplog.text
+                    assert "error_type=ReadError" in caplog.text
+                    assert (
+                        "ConnectionResetError: synthetic upstream connection dropped"
+                        in caplog.text
+                    )
+                    assert "Traceback (most recent call last)" in caplog.text
+                    assert "record then answer" not in caplog.text
                     assert events[-1].type == "run.error"
                     _assert_partial_text(events, api_mode, incomplete_tool)
                     snapshot = await broken.snapshot()
@@ -230,6 +250,78 @@ async def test_upstream_stream_drop_preserves_history_without_replaying_tool(
             sibling_release.set()
             await model.aclose()
     _check_integrity(journal_path, checkpoint_path, tmp_path / "healthy.sqlite3")
+
+
+@pytest.mark.asyncio
+async def test_resume_after_stream_reset_keeps_completed_tool_output(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "synthetic-fault-test-key")
+    api_mode = "chat_completions"
+    dropped = _DroppingStream(api_mode, incomplete_tool=True)
+    dropped.release.set()
+    requests = []
+    effects = []
+
+    def record_effect() -> str:
+        """Record a synthetic effect once."""
+        effects.append("executed")
+        return "EFFECT_RECORDED"
+
+    def handler(request):
+        requests.append(msgspec.json.decode(request.content))
+        if len(requests) == 1:
+            return httpx2.Response(200, content=tool_call(api_mode, complete=True))
+        if len(requests) == 2:
+            return httpx2.Response(200, stream=dropped)
+        assert len(requests) == 3
+        finished = _sse(_chat_chunk({"content": "recovered"}, "stop"))
+        return httpx2.Response(200, content=finished + b"data: [DONE]\n\n")
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as upstream:
+        model = OpenAIChatCompletion(
+            model_id="gpt-4.1-mini",
+            api_mode=api_mode,
+            chat_transport=HTTPChatTransport(async_client=upstream, max_retries=0),
+            retry=False,
+        )
+
+        def factory(thread):
+            checkpoints = SQLiteCheckpointStore(tmp_path / "checkpoints.sqlite3")
+            agent = Agent(
+                name=thread.agent_id,
+                model=model,
+                tools=[record_effect],
+                checkpoint_store=checkpoints,
+                config={"stream": True},
+            )
+            return AgentSession(agent, on_close=checkpoints.close)
+
+        try:
+            async with _server(factory) as (_service, url):
+                async with aclosing(AgentServiceClient(url, token=TOKEN)) as client:
+                    session = await AgentSessionClient.open(
+                        client, thread_id="recover", agent_id="main"
+                    )
+                    receipt = await session.prompt("record once", request_id="request")
+                    failed = await asyncio.wait_for(session.wait("request"), 5)
+                    assert failed.status == "failed"
+                    assert effects == ["executed"]
+
+                    resumed = await session.resume(receipt.run_id)
+                    assert resumed.run_id == receipt.run_id
+                    settled = await asyncio.wait_for(session.wait("request"), 5)
+                    assert settled.status == "completed"
+                    result = await session.result(receipt.run_id)
+                    assert result.output == "recovered"
+        finally:
+            await model.aclose()
+
+    assert dropped.closed
+    assert effects == ["executed"]
+    feedback = [item for item in requests[-1]["messages"] if item["role"] == "tool"]
+    assert [item["content"] for item in feedback] == ["EFFECT_RECORDED"]
+    assert "incomplete-effect-call" not in str(requests[-1]["messages"])
 
 
 def _tool_response():

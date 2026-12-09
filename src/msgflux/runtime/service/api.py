@@ -1235,6 +1235,15 @@ class AgentService:
                     raise
                 error_type = type(exc).__name__
                 status, error = "failed", exception_message(exc)
+                logger.exception(
+                    "AgentService run failed: thread_id=%s run_id=%s "
+                    "request_id=%s admission_revision=%s error_type=%s",
+                    receipt.thread_id,
+                    receipt.run_id,
+                    receipt.request_id,
+                    receipt.revision,
+                    error_type,
+                )
             except BaseException as exc:
                 execution_error = exc
                 error_type = type(exc).__name__

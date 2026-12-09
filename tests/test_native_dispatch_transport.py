@@ -138,7 +138,12 @@ async def test_agent_dispatch_completes_without_native_result_coercion(
         {"filesystem", "network", "process", "resource_limits"}
     )
     process.supports_workspace.return_value = True
-    process.execute.return_value = ProcessResult(0, b"simulated output")
+
+    async def stream(_request, *, on_output, **_kwargs):
+        await on_output("stdout", b"simulated output")
+        return ProcessResult(0)
+
+    process.execute_stream.side_effect = stream
     workspace = AgentWorkspace.from_environment(
         ExecutionEnvironment(filesystem, process),
         permissions=PermissionSet(
@@ -179,11 +184,11 @@ async def test_agent_dispatch_completes_without_native_result_coercion(
         assert len(tasks.list()) == (0 if mode == "foreground" else 1)
         assert all(task.status == "completed" for task in tasks.list())
         if kind == "shell":
-            assert process.execute.call_count == 1
+            assert process.execute_stream.call_count == 1
         else:
             with execution_context(scope=scope):
                 assert filesystem.read_bytes("/a") == b"new\n"
-            process.execute.assert_not_called()
+            process.execute_stream.assert_not_called()
         state = checkpoints.load_state("dispatch", "thread", "run")
         assert state["status"] == "completed"
         call_type = f"{kind}_call" if mode == "foreground" else "function_call"
@@ -251,7 +256,12 @@ async def test_agent_native_shell_receipt_resume_after_failure(
         {"filesystem", "network", "process", "resource_limits"}
     )
     process.supports_workspace.return_value = True
-    process.execute.return_value = ProcessResult(0, b"simulated output")
+
+    async def stream(_request, *, on_output, **_kwargs):
+        await on_output("stdout", b"simulated output")
+        return ProcessResult(0)
+
+    process.execute_stream.side_effect = stream
     workspace = AgentWorkspace.from_environment(
         ExecutionEnvironment(filesystem, process),
         permissions=PermissionSet(
@@ -285,7 +295,7 @@ async def test_agent_native_shell_receipt_resume_after_failure(
                 await agent.acall("Run the simulated task", scope=scope)
             else:
                 agent("Run the simulated task", scope=scope)
-        assert process.execute.call_count == 1
+        assert process.execute_stream.call_count == 1
         state = checkpoints.load_state("native_receipt", "thread", "run")
         receipt = decode_command_receipt(
             state["runtime"]["extensions"]["command_receipts"][0]
@@ -316,7 +326,7 @@ async def test_agent_native_shell_receipt_resume_after_failure(
                 else resumed("resume", scope=scope)
             )
             assert result == "resumed"
-            assert process.execute.call_count == 1
+            assert process.execute_stream.call_count == 1
             state = checkpoints.load_state("native_receipt", "thread", "run")
             assert state["status"] == "completed"
         finally:
