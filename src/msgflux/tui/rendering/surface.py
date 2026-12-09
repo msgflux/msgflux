@@ -754,7 +754,7 @@ class Surface:
             content = PanelContent(tuple(_plain_rows(exception_message(error), width)))
         top = self.draw_panel_options(region, view, content, top)
         heading = _plain_rows(content.heading, width) if content.heading else ()
-        heading_scrolls = len(heading) > region.height - top - 2
+        heading_scrolls = bool(heading) and len(heading) > region.height - top - 2
         if not heading_scrolls:
             for line in heading:
                 region.text(2, top, line, fg=self.panel_muted, bg=self.panel_bg)

@@ -108,6 +108,7 @@ class PanelSection(msgspec.Struct, kw_only=True):
     minimum: int = 3
     preferred: int | None = None
     collapsed: bool = False
+    preferred_height: Callable[[], int | None] | None = None
 
 
 def section_heights(sections, height, *, focused=0):
@@ -120,25 +121,38 @@ def section_heights(sections, height, *, focused=0):
         for index, section in enumerate(sections)
         if sizes[index] and not section.collapsed
     ]
-    minimums = expanded
-    if remaining < sum(max(0, sections[i].minimum - 1) for i in expanded):
-        minimums = sorted(expanded, key=lambda index: index != focused)
-    for index in minimums:
-        extra = min(remaining, max(0, sections[index].minimum - 1))
+    targets = {index: _section_targets(sections[index]) for index in expanded}
+    priority = expanded
+    if remaining < sum(minimum - 1 for minimum, _ in targets.values()):
+        priority = sorted(expanded, key=lambda index: index != focused)
+    for index in priority:
+        minimum, _ = targets[index]
+        extra = min(remaining, minimum - 1)
         sizes[index] += extra
         remaining -= extra
     for index in expanded:
-        preferred = sections[index].preferred
+        _, preferred = targets[index]
         if preferred is not None:
             extra = min(remaining, max(0, preferred - sizes[index]))
             sizes[index] += extra
             remaining -= extra
-    flexible = [index for index in expanded if sections[index].preferred is None]
+    flexible = [index for index in expanded if targets[index][1] is None]
     if flexible:
         share, remainder = divmod(remaining, len(flexible))
         for order, index in enumerate(flexible):
             sizes[index] += share + (order < remainder)
     return sizes
+
+
+def _section_targets(section):
+    minimum = max(1, section.minimum)
+    if section.preferred_height is None:
+        return minimum, section.preferred
+    preferred = section.preferred_height()
+    if preferred is None:
+        return minimum, section.preferred
+    preferred = max(2, preferred)
+    return min(minimum, preferred), preferred
 
 
 @dataclass(frozen=True)

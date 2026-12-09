@@ -354,6 +354,9 @@ panel focused, Up and Down move between sections, Left and Right collapse
 or expand the selected section, and Page Up and Page Down scroll it.
 On short terminals, the focused section gets preview space first. Click a
 section header or use Up and Down to bring its preview into view.
+Execution uses up to four rows for operations. Exploration and Changes share
+the rest of the preview space when both have content. When only one has a
+preview, it gets more room.
 Manually scrolling **Exploration** or **Changes** pauses that section on
 the current preview. Other sections continue to update. Select **Follow
 latest** to catch up with the agent.
@@ -706,6 +709,9 @@ def setup(mfx):
 `preferred=4` gives the Session section up to four rows, including its
 header, before distributing extra space to Checks. Use unique section keys
 so mouse and keyboard actions reach the intended view.
+`preferred_height` can supply a height that changes with the content.
+For example, `preferred_height=lambda: 2` requests a header and one content
+row. Return `None` to use the section's regular sizing rules.
 
 ### Update The Status Bars
 

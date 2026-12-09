@@ -26,6 +26,7 @@ _WORKSPACE = "workspace"
 _FOLLOW = "follow-latest"
 _TREE = "toggle-tree"
 _WORKSPACE_MODES = ("All files", "Changed", "Explored")
+_EXECUTION_ROWS = 5
 
 
 def setup(mfx, app):
@@ -218,12 +219,29 @@ class _WorkspaceFile:
 def _live(app):
     activity = app.directory.activity
     operations = {}
+    exploration = _Exploration(app)
+    review = app.live_diff.review
+
+    def running_cards():
+        return (
+            (key, card)
+            for key, card in app.transcript.running_tools.items()
+            if card.show_pending and card.tool_name not in {"bash", "bash_tool"}
+        )
+
+    def execution_height():
+        activity.expire_shell()
+        count = (
+            sum(1 for _ in running_cards())
+            + sum(bool(names) for names in activity.shell_running.values())
+            + len(activity.shell_finished)
+        )
+        return min(_EXECUTION_ROWS, max(2, count + 1))
 
     def execution(_width, _accent):
         entries = []
-        for key, card in app.transcript.running_tools.items():
-            if card.show_pending and card.tool_name not in {"bash", "bash_tool"}:
-                entries.append((key, f"◌ {one_line(card.name)}"))
+        for key, card in running_cards():
+            entries.append((key, f"◌ {one_line(card.name)}"))
         activity.expire_shell()
         entries.extend(
             (key, f"◌ {', '.join(names)}")
@@ -263,10 +281,20 @@ def _live(app):
                     select_option=inspect,
                     reset_scroll_on_option=False,
                 ),
-                preferred=5,
+                preferred_height=execution_height,
             ),
-            PanelSection(tab=_Exploration(app).tab, minimum=5),
-            PanelSection(tab=_changes(app), minimum=5),
+            PanelSection(
+                tab=exploration.tab,
+                minimum=5,
+                preferred_height=exploration.preferred_height,
+            ),
+            PanelSection(
+                tab=_changes(app),
+                minimum=5,
+                preferred_height=lambda: (
+                    None if review.has_changes or review.error else 4
+                ),
+            ),
         ),
     )
 
@@ -290,6 +318,19 @@ class _Exploration:
         self.history_open = False
         self.pinned = None
         self.preview_collapsed = False
+
+    def preferred_height(self):
+        activity = self.activity
+        current_selection = self.previous_run == activity.root_run and (
+            self.pinned or self.history_open
+        )
+        if (
+            activity.preview
+            or current_selection
+            or (self.expanded and (activity.paths or activity.pending))
+        ):
+            return None
+        return 3
 
     def pause(self):
         if self.directory.follow:

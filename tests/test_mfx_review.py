@@ -253,6 +253,73 @@ def test_short_live_panel_prioritizes_the_selected_section(app):
     assert app.surface.panel_view_for(exploration.tab.key) is not None
 
 
+def test_live_uses_more_space_for_sections_with_previews(app):
+    app.select_panel_area("live")
+    source = ("agent:root",)
+    app.event(EventRecord("run.start", NOW, {}, "run", source))
+    execution, exploration, changes = (
+        section.tab for section in app.panel.current.sections
+    )
+
+    def heights():
+        paint(app, height=30)
+        return tuple(
+            app.surface.panel_view_for(tab.key).rect.height
+            for tab in (execution, exploration, changes)
+        )
+
+    idle, empty_exploration, empty_changes = heights()
+    assert idle == 2
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "read",
+                "tool_call_id": "read",
+                "arguments": {"path": "guide.txt"},
+                "result": "Guide contents",
+            },
+            "run",
+            source,
+        )
+    )
+    _, only_exploration, still_empty = heights()
+    assert only_exploration > empty_exploration
+    assert still_empty == empty_changes
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "edit",
+                "tool_call_id": "edit",
+                "workspace_change": {
+                    "path": "/guide.txt",
+                    "operation": "create",
+                    "diff": "@@ -0,0 +1 @@\n+hi",
+                },
+            },
+            "run",
+            source,
+        )
+    )
+    _, exploration_height, changes_height = heights()
+    assert abs(exploration_height - changes_height) <= 1
+    for i in range(10):
+        app.event(
+            EventRecord(
+                "tool.start",
+                NOW,
+                {"tool_name": "test", "tool_call_id": str(i)},
+                "run",
+                source,
+            )
+        )
+    assert heights()[0] == 5
+    assert app.surface.panel_view_for(execution.key).scrollbar is not None
+
+
 def test_live_exploration_previews_bash_and_reports_unattributed_activity(
     app, tmp_path
 ):

@@ -82,6 +82,12 @@ class DiffReview:
             else tuple(self.transcript.changes.values())
         )
 
+    @property
+    def has_changes(self):
+        return bool(
+            self.workspace if self.workspace is not None else self.transcript.changes
+        )
+
     def render_file(self, path, width, accent):
         changes = tuple(change for change in self.changes() if change.path == path)
         if not changes:
