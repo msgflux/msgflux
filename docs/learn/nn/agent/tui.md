@@ -572,22 +572,30 @@ user clicks a Markdown link with that URI scheme. The file preview is
 registered by default for `file://` links using the same API.
 
 ```python
-from msgflux.tui.panels import PanelContent, PanelTab
+from msgflux.tui.panels import PanelArea, PanelContent, PanelTab
 
 
 def setup(mfx):
+    mfx.register_panel_area(
+        PanelArea("notes", "Notes", "Note", "Open a notes link to preview it here.")
+    )
+
     def open_notes(uri, context):
         def render(width, accent):
             return PanelContent(("Review the workspace", "Run the focused tests"))
 
-        return PanelTab(key=uri, title="Notes", render=render)
+        return PanelTab(key=uri, title="Notes", render=render, area="notes")
 
     mfx.register_panel("notes", open_notes)
 ```
 
-With this extension enabled, clicking `[Open notes](notes://current)` opens
-the Notes preview under **Files**. Set `area="outputs"` or
-`area="changes"` on a `PanelTab` to route previews to those tabs.
+With this extension enabled, `/panel notes` selects the new **Notes** area.
+Clicking `[Open notes](notes://current)` opens its preview there. The area
+appears after the built-in areas and participates in Tab and Shift+Tab
+navigation. A narrow header uses the supplied short label.
+
+A `PanelTab` uses **Files** by default. Set `area="outputs"` or
+`area="changes"` to route previews to another built-in area.
 Opening the same key replaces its content and keeps the scroll position.
 The host provides resizing, paging, mouse scrolling, text selection and
 copying for every preview.

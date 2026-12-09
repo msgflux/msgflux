@@ -786,14 +786,17 @@ async def test_configured_extension_opens_a_panel_with_shared_navigation(
     from msgflux.tui.rendering.surface import Surface
 
     (tmp_path / "notes_extension.py").write_text("""
-from msgflux.tui.panels import PanelContent, PanelTab
+from msgflux.tui.panels import PanelArea, PanelContent, PanelTab
 
 def setup(mfx):
+    mfx.register_panel_area(PanelArea("notes", "Notes", "注", "No notes opened."))
+
     async def open_note(uri, context):
         assert context.thread.thread_id == "thread"
         return PanelTab(
             uri, "Notes",
             lambda width, accent: PanelContent(tuple(f"Note {i}" for i in range(30))),
+            area="notes",
         )
     mfx.register_panel("note", open_note)
 """)
@@ -802,24 +805,55 @@ def setup(mfx):
     monkeypatch.syspath_prepend(str(tmp_path))
     thread = ServiceThread("thread", "main")
     surface = Surface(StringIO(), "#ffc300")
-    app = App(TerminalSession(None, thread), surface)
+    client = AsyncMock()
+    app = App(TerminalSession(client, thread), surface)
     await load_extensions(app.registry, load_config(config_path).extensions)
     app.transcript.add("assistant", "[Open notes](note://current)")
     clipboard = AsyncMock(return_value=True)
     monkeypatch.setattr("msgflux.tui.commands.copy_to_system", clipboard)
 
-    def paint():
+    def paint(width=90):
         surface.paint(
             app.transcript,
             app.draft.document,
-            thread,
+            app.session.thread,
             "Ready",
-            (90, 20),
+            (width, 20),
             panel=app.panel,
         )
 
     def mouse(button, x, y, suffix="M"):
         app.key("mouse", f"\x1b[<{button};{x + 1};{y + 1}{suffix}")
+
+    async def command(text):
+        app.key("paste", text)
+        app.key("enter", "")
+        await app.submission
+
+    assert tuple(app.panel.areas) == ("files", "changes", "outputs", "notes")
+    assert app.registry.commands["panel"].handler("unknown", app.context) == (
+        "Usage: /panel [files|changes|outputs|notes]"
+    )
+    await command("/panel notes")
+    assert app.panel.display_area == "notes"
+    assert app.panel.current.render(20, "").rows == ("No notes opened.",)
+    paint()
+    assert "Files Changes Outputs Notes" in surface.previous.row_text(0)
+    paint(60)
+    assert "Files Diff Out 注" in surface.previous.row_text(0)
+    notes = app.registry.panel_areas["notes"]
+    columns = [x for x, action in surface.panel_header.items() if action is notes]
+    assert len(columns) == 2
+    app.key("tab", "")
+    assert app.panel.display_area == "files"
+    app.key("backtab", "")
+    assert app.panel.display_area == "notes"
+    app.key("backtab", "")
+    assert app.panel.display_area == "outputs"
+    paint(60)
+    mouse(0, columns[-1], 0)
+    assert app.panel.display_area == "notes"
+    await command("/panel")
 
     paint()
     x, y = next((links[0][0], row) for row, links in surface.link_rows.items() if links)
@@ -827,6 +861,7 @@ def setup(mfx):
     mouse(0, x, y, "m")
     await app.submission
     paint()
+    assert app.panel.display_area == "notes"
     assert app.panel.current.title == "Notes"
     assert surface.panel_scrollbar is not None
     rect = surface.panel_content_rect
@@ -843,6 +878,11 @@ def setup(mfx):
     )
     paint()
     assert surface.panel_rect is None
+    client.open_thread.return_value = ServiceThread("next", "main")
+    await app.open_thread(thread_id="next")
+    await command("/panel notes")
+    assert app.panel.display_area == "notes"
+    assert app.panel.current.render(20, "").rows == ("No notes opened.",)
 
 
 def test_thread_picker_groups_by_cwd_and_keeps_recent_order_with_prompt_previews():

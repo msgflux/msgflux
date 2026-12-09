@@ -43,7 +43,7 @@ from msgflux.tui.builtin.tool_formatters import ShellCommand
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.dialogs.effort_picker import EffortPicker
 from msgflux.tui.dialogs.model_picker import AccountPicker, ModelPicker
-from msgflux.tui.panels import PANEL_AREAS, PanelContent, PanelScrollbar
+from msgflux.tui.panels import PanelContent, PanelScrollbar
 from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
 from msgflux.tui.rendering.palette import ACCENT, DIRECTORY, MUTED, semantic_color
 from msgflux.tui.rendering.shell import shell_command_ansi
@@ -588,17 +588,13 @@ class Surface:
         return top + 1
 
     def draw_panel_header(self, region, panel):
-        labels = (
-            ("Files", "Changes", "Outputs")
-            if region.width >= 30
-            else ("Files", "Diff", "Out")
-        )
         x = 2
-        for area, label in zip(PANEL_AREAS, labels):
-            if x + len(label) > region.width - 5:
+        for area in panel.areas.values():
+            label = one_line(area.label if region.width >= 30 else area.short_label)
+            if x + get_cwidth(label) > region.width - 5:
                 break
-            selected = panel.display_area == area
-            region.text(
+            selected = panel.display_area == area.key
+            end = region.text(
                 x,
                 0,
                 label,
@@ -606,9 +602,9 @@ class Surface:
                 bg=self.panel_bg,
                 attrs=BOLD if selected else 0,
             )
-            for column in range(x, x + len(label)):
+            for column in range(x, end):
                 self.panel_header[region.rect.x + column] = area
-            x += len(label) + 1
+            x = end + 1
         for column, label, action in (
             (region.width - 4, "↔", "resize"),
             (region.width - 2, "\u00d7", "close"),

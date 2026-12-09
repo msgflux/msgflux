@@ -48,7 +48,7 @@ from msgflux.tui.dialogs.choice_picker import ChoicePicker
 from msgflux.tui.dialogs.login import LoginDialog
 from msgflux.tui.dialogs.thread_picker import ThreadPicker
 from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
-from msgflux.tui.panels import Panel, PanelTab
+from msgflux.tui.panels import Panel, PanelArea, PanelTab
 from msgflux.tui.rendering.palette import prefer_light_panel
 from msgflux.tui.rendering.surface import Surface
 from msgflux.tui.subagents import SubagentCard
@@ -85,7 +85,8 @@ class App:
     ):
         self.session = session
         self.surface = surface
-        self.panel = Panel()
+        self.registry = ExtensionAPI()
+        self.panel = Panel(self.registry.panel_areas)
         self.directory = DirectoryView(
             session,
             self.open_directory_file,
@@ -98,7 +99,6 @@ class App:
         self.subagent_display = subagent_display
         self.auto_open_diff = auto_open_diff
         self.draft = Buffer(multiline=True)
-        self.registry = ExtensionAPI()
         setup_progress(self.registry)
         self.transcript = Transcript(
             self.registry.tool_formatters,
@@ -468,8 +468,8 @@ class App:
         elif action == "resize":
             self.surface.clear_selection()
             self.panel.toggle_width()
-        elif action is not None:
-            self.select_panel_area(action)
+        elif isinstance(action, PanelArea):
+            self.select_panel_area(action.key)
 
     def select_panel_area(self, area):
         self.close_panel_find()
@@ -492,7 +492,7 @@ class App:
 
     def reset_panel(self):
         width = self.panel.width_ratio
-        self.panel = Panel()
+        self.panel = Panel(self.registry.panel_areas)
         self.panel.width_ratio = width
         self.directory = DirectoryView(
             self.session,

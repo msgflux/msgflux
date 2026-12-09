@@ -17,7 +17,7 @@ from msgflux.tui.activity import (
     ToolPresenter,
     Usage,
 )
-from msgflux.tui.panels import PanelTab
+from msgflux.tui.panels import DEFAULT_PANEL_AREAS, PanelArea, PanelTab
 from msgflux.utils.imports import load_factory
 
 
@@ -65,6 +65,7 @@ class ExtensionAPI:
         self.status_fields: dict[str, StatusField] = {}
         self.observers: list[Callable[[Context], None]] = []
         self.panels: dict[str, PanelHandler] = {}
+        self.panel_areas: dict[str, PanelArea] = dict(DEFAULT_PANEL_AREAS)
         self.tool_formatters: dict[str, ToolFormatter] = {}
         self.tool_presenters: dict[str, ToolPresenter] = {}
 
@@ -107,6 +108,21 @@ class ExtensionAPI:
         if not fullmatch(r"[a-z][a-z0-9+.-]*", scheme):
             raise ValueError(f"Invalid mfx panel scheme {scheme!r}")
         self._register(self.panels, scheme, open_link)
+
+    def register_panel_area(self, area: PanelArea) -> None:
+        """Append an area that can be addressed by tabs and the panel command."""
+        if not isinstance(area, PanelArea):
+            raise TypeError("area must be a PanelArea")
+        if not isinstance(area.key, str) or not fullmatch(r"[a-z][a-z0-9-]*", area.key):
+            raise ValueError(f"Invalid mfx panel area {area.key!r}")
+        if not all(
+            isinstance(label, str) and label.strip()
+            for label in (area.label, area.short_label)
+        ):
+            raise ValueError("Panel area labels must be non-empty strings")
+        if not isinstance(area.empty_message, str):
+            raise TypeError("Panel area empty message must be a string")
+        self._register(self.panel_areas, area.key, area)
 
     def register_tool_formatter(
         self,

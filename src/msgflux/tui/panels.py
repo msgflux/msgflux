@@ -1,16 +1,39 @@
 """Panel content contracts and viewport state for mfx."""
 
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from types import MappingProxyType
+
+import msgspec
 
 _NORMAL_WIDTH = 0.4
 _EXPANDED_WIDTH = 0.75
-PANEL_AREAS = ("files", "changes", "outputs")
-_EMPTY_MESSAGES = {
-    "files": "Open a file link to preview it here.",
-    "changes": "No changes to show.",
-    "outputs": "Click a tool result to open it here.",
-}
+
+
+class PanelArea(msgspec.Struct, frozen=True):
+    """A named area of the side panel with a label for each header width."""
+
+    key: str
+    label: str
+    short_label: str
+    empty_message: str
+
+
+DEFAULT_PANEL_AREAS = MappingProxyType(
+    {
+        area.key: area
+        for area in (
+            PanelArea(
+                "files", "Files", "Files", "Open a file link to preview it here."
+            ),
+            PanelArea("changes", "Changes", "Diff", "No changes to show."),
+            PanelArea(
+                "outputs", "Outputs", "Out", "Click a tool result to open it here."
+            ),
+        )
+    }
+)
+PANEL_AREAS = tuple(DEFAULT_PANEL_AREAS)
 
 
 @dataclass(frozen=True)
@@ -86,9 +109,10 @@ class PanelScrollbar:
 
 
 class Panel:
-    def __init__(self):
+    def __init__(self, areas: Mapping[str, PanelArea] | None = None):
         self.tabs = []
-        self.area = "files"
+        self.areas = DEFAULT_PANEL_AREAS if areas is None else areas
+        self.area = next(iter(self.areas))
         self._selected = {}
         self._preview = None
         self._visible = False
@@ -133,15 +157,16 @@ class Panel:
         if (index := self.active) is not None:
             return self.tabs[index]
         area = self.area
+        empty_message = self.areas[area].empty_message
         return PanelTab(
             f"empty:{area}",
             area,
-            lambda *_: PanelContent((_EMPTY_MESSAGES[area],)),
+            lambda *_: PanelContent((empty_message,)),
             area=area,
         )
 
     def open(self, tab, *, activate=True):
-        if tab.area not in PANEL_AREAS:
+        if tab.area not in self.areas:
             raise ValueError(f"Unknown panel area: {tab.area}")
         for index, existing in enumerate(self.tabs):
             if existing.key == tab.key:
@@ -170,13 +195,16 @@ class Panel:
         self._selected[tab.area] = tab.key
 
     def select_area(self, area):
+        if area not in self.areas:
+            raise ValueError(f"Unknown panel area: {area}")
         self.area = area
         self._preview = None
         self._visible = True
 
     def cycle_area(self, amount):
-        index = PANEL_AREAS.index(self.display_area)
-        return PANEL_AREAS[(index + amount) % len(PANEL_AREAS)]
+        areas = tuple(self.areas)
+        index = areas.index(self.display_area)
+        return areas[(index + amount) % len(areas)]
 
     def hide(self):
         self._visible = False

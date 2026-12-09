@@ -11,7 +11,6 @@ from msgflux.tui.builtin.review import open_diff
 from msgflux.tui.builtin.status import show_status
 from msgflux.tui.builtin.update import request_update
 from msgflux.tui.dialogs.choice_picker import ChoicePicker
-from msgflux.tui.panels import PANEL_AREAS
 from msgflux.tui.terminal.clipboard import copy_to_system
 from msgflux.utils.errors import exception_message
 
@@ -82,8 +81,8 @@ def register_commands(registry, app):
 
 def _panel_command(app, argument, _context):
     area = argument.casefold()
-    if area and area not in PANEL_AREAS:
-        return "Usage: /panel [files|changes|outputs]"
+    if area and area not in app.panel.areas:
+        return f"Usage: /panel [{'|'.join(app.panel.areas)}]"
     if app.panel and not area:
         app.hide_panel()
     else:
