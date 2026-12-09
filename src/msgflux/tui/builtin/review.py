@@ -172,11 +172,16 @@ class LiveDiff:
             if tab.key != self.key:
                 return
         else:
-            if not (app.auto_open_diff and app.panel.allow_auto_open):
+            if not (
+                app.auto_open_diff
+                and app.panel.allow_auto_open
+                and app.panel.area == app.primary_panel_area
+            ):
                 self.pending_path = None
                 return
-            self.open(app.panel)
-            tab = app.panel.current
+            app.select_panel_area(app.primary_panel_area, focus=False)
+            self.pending_path = None
+            return
         if self.review.selected != self.pending_path:
             self.review.select(self.pending_path)
             tab.scroll = 0

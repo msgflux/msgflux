@@ -790,12 +790,16 @@ async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_
 
     edit("/first.py", "first")
     await app.live_diff.poll(app)
-    assert app.panel.current.render(60, "").selected_option == "first.py"
+    assert app.panel.area == "live"
+    changes = app.panel.current.sections[-1].tab
+    assert changes.render(60, "").selected_option == "first.py"
     assert not app.panel.focused
-    app.panel.current.select_option("first.py")
+    changes.select_option("first.py")
     edit("/second.py", "second")
     await app.live_diff.poll(app)
-    assert app.panel.current.render(60, "").selected_option == "second.py"
+    assert changes.render(60, "").selected_option == "first.py"
+    changes.select_option("follow-latest")
+    assert changes.render(60, "").selected_option == "second.py"
     toggle = app.registry.commands["panel"].handler
     toggle("", app.context)
     edit("/third.py", "third")
@@ -804,7 +808,17 @@ async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_
     app.event(EventRecord("run.start", NOW, {}, "new-run", ("agent:root",)))
     edit("/fourth.py", "fourth")
     await app.live_diff.poll(app)
-    assert app.panel.current.render(60, "").selected_option == "fourth.py"
+    assert changes.render(60, "").selected_option == "fourth.py"
+    toggle("", app.context)
+    app.select_panel_area("workspace")
+    toggle("", app.context)
+    app.event(EventRecord("run.start", NOW, {}, "workspace-run", ("agent:root",)))
+    edit("/workspace.py", "workspace")
+    await app.live_diff.poll(app)
+    assert not app.panel
+    toggle("", app.context)
+    assert app.panel.area == "workspace"
+    app.select_panel_area("live")
     toggle("", app.context)
 
     app.registry.commands["config"].handler("", app.context)
@@ -837,7 +851,11 @@ async def test_live_diff_baselines_git_before_detecting_shell_changes(app, monke
     assert not app.panel
     app.event(EventRecord("run.end", NOW, {}, "run", ("agent:root",)))
     await app.live_diff.poll(app)
-    assert app.panel.current.render(60, "").selected_option == "script.txt"
+    assert app.panel.area == "live"
+    assert (
+        app.panel.current.sections[-1].tab.render(60, "").selected_option
+        == "script.txt"
+    )
 
 
 @pytest.mark.asyncio
@@ -850,6 +868,9 @@ async def test_panel_groups_content_and_live_edits_respect_the_selected_area(
     path.write_text("Guide")
     app.snapshot(SnapshotRecord("thread"))
     panel = app.registry.commands["panel"]
+    panel.handler("", app.context)
+    assert app.panel.display_area == "live"
+    assert [area.key for area in app.panel.header_areas] == ["live", "workspace"]
     panel.handler("changes", app.context)
     assert app.panel.current.key == app.live_diff.key
     await app.open_panel(app.panel_opener(path.as_uri()), path.as_uri())
@@ -878,6 +899,8 @@ async def test_panel_groups_content_and_live_edits_respect_the_selected_area(
     assert app.panel.current.scroll == 20
 
     app.key("tab", "\t")
+    assert app.panel.area == "live"
+    panel.handler("changes", app.context)
     await app.live_diff.poll(app)
     assert app.panel.area == "changes"
     assert app.panel.current.render(60, "#ffc300").selected_option == "edited.txt"
@@ -894,8 +917,8 @@ async def test_panel_groups_content_and_live_edits_respect_the_selected_area(
         "tool-result"
     ]
     app.key("backtab", "")
-    assert app.panel.area == "changes"
-    app.key("backtab", "")
+    assert app.panel.area == "workspace"
+    panel.handler("files", app.context)
     assert app.panel.current.key == path.as_uri()
     assert app.panel.current.scroll == 20
 

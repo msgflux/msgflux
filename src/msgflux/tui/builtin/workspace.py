@@ -37,6 +37,7 @@ def setup(mfx, app):
         PanelArea(_WORKSPACE, "Workspace", "Work", "No workspace files."),
         default_view=lambda _context: _workspace(app),
     )
+    return _LIVE
 
 
 def _directory(app, *, follow):

@@ -88,13 +88,11 @@ class App:
         self.session = session
         self.surface = surface
         self.registry = ExtensionAPI()
-        self.panel = Panel(self.registry.panel_areas)
         self.directory = DirectoryView(
             session,
             self.open_directory_file,
             light=bool(getattr(surface, "panel_light", False)),
         )
-        self.panel.directory = self.directory.tab
         self.service_config = service_config
         self.service_cwd = service_cwd
         self.mfx_config = mfx_config
@@ -132,7 +130,11 @@ class App:
         setup_file_preview(self.registry, light=self.directory.light)
         setup_permissions(self.registry, self)
         setup_worktrees(self.registry, self)
-        setup_workspace(self.registry, self)
+        self.primary_panel_area = setup_workspace(self.registry, self)
+        self.panel = Panel(
+            self.registry.panel_areas, initial_area=self.primary_panel_area
+        )
+        self.panel.directory = self.directory.tab
         self.session_changed = asyncio.Event()
         self.current_snapshot = None
         self.latest_event = None
@@ -500,14 +502,14 @@ class App:
         elif isinstance(action, PanelArea):
             self.select_panel_area(action.key)
 
-    def select_panel_area(self, area):
+    def select_panel_area(self, area, *, focus=True):
         if not (
             self.panel.areas[area].contextual and self.panel.reopen_inspector(area)
         ):
             self.close_panel_find()
             self.panel.select_area(area)
             self.prepare_panel_area(area)
-        self.panel.focused = True
+        self.panel.focused = self.panel.focused or focus
         if self.surface is not None:
             self.surface.clear_selection()
         self.dirty = True
@@ -542,7 +544,9 @@ class App:
 
     def reset_panel(self):
         width = self.panel.width_ratio
-        self.panel = Panel(self.registry.panel_areas)
+        self.panel = Panel(
+            self.registry.panel_areas, initial_area=self.primary_panel_area
+        )
         self.panel.width_ratio = width
         self.directory = DirectoryView(
             self.session,

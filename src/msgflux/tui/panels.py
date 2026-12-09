@@ -27,9 +27,15 @@ DEFAULT_PANEL_AREAS = MappingProxyType(
         area.key: area
         for area in (
             PanelArea(
-                "files", "Files", "Files", "Open a file link to preview it here."
+                "files",
+                "Files",
+                "Files",
+                "Open a file link to preview it here.",
+                contextual=True,
             ),
-            PanelArea("changes", "Changes", "Diff", "No changes to show."),
+            PanelArea(
+                "changes", "Changes", "Diff", "No changes to show.", contextual=True
+            ),
             PanelArea(
                 "outputs",
                 "Outputs",
@@ -158,10 +164,12 @@ class PanelScrollbar:
 
 
 class Panel:
-    def __init__(self, areas: Mapping[str, PanelArea] | None = None):
+    def __init__(
+        self, areas: Mapping[str, PanelArea] | None = None, *, initial_area=None
+    ):
         self.tabs = []
         self.areas = DEFAULT_PANEL_AREAS if areas is None else areas
-        self.area = next(iter(self.areas))
+        self.area = initial_area if initial_area is not None else next(iter(self.areas))
         self._selected = {}
         self._preview = None
         self._inspector = None

@@ -290,10 +290,10 @@ Use `/diff session` to review edits recorded by workspace tools, including
 after `/resume` or after committing those edits. This is also the default
 when the service is remote or the current workspace has no Git worktree.
 
-MFX opens the side panel on **Changes** when it detects a new change during
-an agent run and the panel is hidden. Its live changes view selects the
-latest edited file, even after you select another file. While you browse
-files or inspect tool output, changes update in the background. Closing the panel with
+MFX can reopen **Live** when it detects a new change during an agent run
+and **Live** was the last area in use. The **Changes** section follows the latest edited
+file unless you pin one. While you browse files or inspect tool output,
+changes update in the background. Closing the panel with
 the header button or `/panel` pauses automatic opening until the next run.
 Changes already present when MFX attaches form the initial Git baseline.
 Recorded tool edits can also open **Changes** outside a Git worktree.
@@ -327,9 +327,10 @@ the thread stays accessible.
 
 Use `/panel` or Ctrl+P to show or hide the side panel. Click the **×**
 in the header to close it. Reopening it restores the selected tab and open items for
-the current session. Click an area in the header or open it by name, for
-example with `/panel files` or `/panel changes`. With the panel focused, Tab
-and Shift+Tab cycle the main areas.
+the current session. The panel starts on **Live**, and **Workspace** is
+available alongside it. Open the standalone file or diff views with
+`/panel files` or `/panel changes`. With the panel focused, Tab and Shift+Tab
+cycle the main areas.
 While typing a slash command, Tab completes the command.
 
 Open `/panel live` to follow the agent in three sections. **Execution**

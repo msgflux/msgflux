@@ -845,14 +845,14 @@ def setup(mfx):
     assert app.panel.display_area == "notes"
     assert app.panel.current.render(20, "").rows == ("No notes opened.",)
     paint(140)
-    assert "Files Changes Live Workspace Notes" in surface.previous.row_text(0)
+    assert "Live Workspace Notes" in surface.previous.row_text(0)
     paint(60)
-    assert "Diff Live Work 注" in surface.previous.row_text(0)
+    assert "Live Work 注" in surface.previous.row_text(0)
     notes = app.registry.panel_areas["notes"]
     columns = [x for x, action in surface.panel_header.items() if action is notes]
     assert len(columns) == 2
     app.key("tab", "")
-    assert app.panel.display_area == "files"
+    assert app.panel.display_area == "live"
     app.key("backtab", "")
     assert app.panel.display_area == "notes"
     app.key("backtab", "")
