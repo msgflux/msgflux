@@ -337,11 +337,13 @@ While typing a slash command, Tab completes the command.
 
 Open `/panel live` to follow the agent in three sections. **Execution**
 shows active tools and the names of programs run through Bash, such as
-`git, python, pytest`. Completed Bash entries stay visible for about two
-seconds. **Exploration** shows recognized reads, searches, and listings,
+`git, python, pytest`. The markers **◌**, **✓** and **×** indicate a running,
+successful or failed operation. Completed Bash entries stay visible for
+about two seconds. **Exploration** shows recognized reads, searches, and listings,
 including commands such as `sed -n '1,20p' README.md`, `rg -n 'pattern' src`
-and `rg --files src`. Source excerpts use syntax highlighting when the
-file can be identified. Bash commands that change files, such as `rm` or
+and `rg --files src`. Reading and search use blue and purple labels.
+Numbered matches and context lines have distinct gutters. Source excerpts
+use syntax highlighting when the file can be identified. Bash commands that change files, such as `rm` or
 `sed -i`, appear in **Execution**. **Exploration** also shows the latest
 change when its path can be identified. Click **Previews** to select or
 collapse an earlier result. Live keeps up to 12 previews until the next turn.

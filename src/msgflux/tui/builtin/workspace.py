@@ -7,6 +7,7 @@ from inspect import isawaitable
 from itertools import groupby, zip_longest
 from pathlib import Path
 
+from termflow.ansi import fg_color
 from termflow.ansi.utils import wrap_ansi
 
 from msgflux.tui.builtin.directory import DirectoryView
@@ -20,6 +21,14 @@ from msgflux.tui.panels import (
     PanelTab,
 )
 from msgflux.tui.rendering.markdown import one_line
+from msgflux.tui.rendering.palette import (
+    ERROR,
+    MUTED,
+    READ,
+    SEARCH,
+    SUCCESS,
+    semantic_color,
+)
 
 _LIVE = "live"
 _WORKSPACE = "workspace"
@@ -30,6 +39,12 @@ _WORKSPACE_MODE_LABELS = dict(
     zip(_WORKSPACE_MODES, ("All", "Chg", "Expl"), strict=True)
 )
 _EXECUTION_ROWS = 5
+_PREVIEW_COLORS = {"Read": READ, "Searched": SEARCH}
+_FINISHED_MARKERS = {"Done": ("✓", SUCCESS), "Failed": ("\u00d7", ERROR)}
+
+
+def _colored(text, color, *, light):
+    return f"{fg_color(semantic_color(color, light=light))}{one_line(text)}\x1b[39m"
 
 
 def setup(mfx, app):
@@ -255,20 +270,26 @@ def _live(app):
         )
         return min(_EXECUTION_ROWS, max(2, count + 1))
 
-    def execution(_width, _accent):
+    def execution(_width, accent):
+        light = app.directory.light
+        running = _colored("◌", accent, light=light)
         entries = []
         for key, card in running_cards():
-            entries.append((key, f"◌ {one_line(card.name)}"))
+            entries.append((key, f"{running} {one_line(card.name)}"))
         activity.expire_shell()
         entries.extend(
-            (key, f"◌ {', '.join(names)}")
+            (key, f"{running} {', '.join(names)}")
             for key, names in activity.shell_running.items()
             if names
         )
-        entries.extend(
-            (key, f"• {', '.join(names)}")
-            for _, key, names in reversed(activity.shell_finished)
-        )
+        for _, key, names in reversed(activity.shell_finished):
+            card = app.transcript.recent_tools.get(key)
+            marker, color = _FINISHED_MARKERS.get(
+                card.status if card else None, ("•", MUTED)
+            )
+            entries.append(
+                (key, f"{_colored(marker, color, light=light)} {', '.join(names)}")
+            )
         operations.clear()
         operations.update((str(i), key) for i, (key, _) in enumerate(entries))
         return PanelContent(
@@ -478,8 +499,11 @@ def _preview_options(previews, expanded):
 
 def _exploration_rows(activity, preview, collapsed, shell_status, width, light):
     if preview:
+        action = _colored(
+            preview.action, _PREVIEW_COLORS.get(preview.action, MUTED), light=light
+        )
         heading = wrap_ansi(
-            one_line(f"{preview.action} · {preview.path}"), width, break_words=True
+            f"{action} · {one_line(preview.path)}", width, break_words=True
         )
         lines = (
             ("Preview collapsed",)
@@ -520,12 +544,19 @@ def _preview_rows(preview, width, light):
                 light=light,
             )
             rendered = (
-                one_line(code.prefix) + styled
+                _preview_prefix(code.prefix, preview.action, light) + styled
                 for (_, code), styled in zip(lines, highlighted)
             )
         for line in rendered:
             rows.extend(wrap_ansi(line, width, break_words=True) or ("",))
     return tuple(rows)
+
+
+def _preview_prefix(prefix, action, light):
+    if not prefix:
+        return ""
+    color = SEARCH if action == "Searched" and prefix.endswith(":") else MUTED
+    return _colored(prefix, color, light=light)
 
 
 def _changes(app):

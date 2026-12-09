@@ -46,6 +46,12 @@ def click_text(app, label):
     app.click(row.index(label), y)
 
 
+def visible_rows(content):
+    from termflow.ansi.utils import visible
+
+    return [visible(row) for row in content.rows]
+
+
 @pytest.mark.asyncio
 async def test_live_sections_follow_independently_of_the_workspace(app, tmp_path):
     app.session = type(app.session)(
@@ -196,14 +202,14 @@ def test_exploration_scroll_pauses_only_that_section(app):
             source,
         )
     )
-    assert exploration.render(60, "#ffc300").rows[0] == "Read · first.txt"
+    assert visible_rows(exploration.render(60, "#ffc300"))[0] == "Read · first.txt"
     assert changes.render(60, "#ffc300").selected_option == "edited.txt"
     paint(app)
     view = app.surface.panel_view_for(exploration.key)
     y = next(y for y, action in view.options.items() if action == "follow-latest")
     app.panel_mouse(0, view.rect.x + 4, y)
     assert exploration.scroll == 0
-    assert exploration.render(60, "#ffc300").rows[0] == "Read · second.txt"
+    assert visible_rows(exploration.render(60, "#ffc300"))[0] == "Read · second.txt"
 
 
 def test_short_live_panel_prioritizes_the_selected_section(app):
@@ -377,7 +383,11 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
     assert "Searched · src/panels.py" in screen()
     exploration = app.panel.current.sections[1].tab
     search_rows = exploration.render(60, "#ffc300").rows
-    assert any(row.startswith("7:\x1b[") for row in search_rows)
+    from termflow.ansi import fg_color
+
+    from msgflux.tui.rendering.palette import SEARCH
+
+    assert any(f"{fg_color(SEARCH)}7:" in row for row in search_rows)
     bash("head -5 src/panels.py", "def render():\n    return 1")
     assert "Read · src/panels.py" in screen()
     assert any("\x1b[" in row for row in exploration.render(60, "#ffc300").rows[1:])
@@ -415,7 +425,7 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
         },
     }
     event("tool.start", data)
-    assert execution.render(60, "#ffc300").rows == ["◌ git, python, pytest"]
+    assert visible_rows(execution.render(60, "#ffc300")) == ["◌ git, python, pytest"]
     event(
         "tool.end",
         {
@@ -438,7 +448,7 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
         },
     )
     event("run.end", {})
-    assert execution.render(60, "#ffc300").rows == ["• git, python, pytest"]
+    assert visible_rows(execution.render(60, "#ffc300")) == ["✓ git, python, pytest"]
     now = 12
     assert await execution.refresh()
     assert execution.render(60, "#ffc300").rows == ("No tools running.",)
@@ -484,7 +494,9 @@ def test_live_identifies_workspace_mutations_and_explored_has_its_own_empty_stat
         },
     }
     app.event(EventRecord("tool.start", NOW, data, "run", ("agent:root",)))
-    assert execution.render(60, "#ffc300").rows == ["◌ rm, rmdir, sed, find, cat"]
+    assert visible_rows(execution.render(60, "#ffc300")) == [
+        "◌ rm, rmdir, sed, find, cat"
+    ]
     app.event(
         EventRecord(
             "tool.end",
@@ -502,8 +514,44 @@ def test_live_identifies_workspace_mutations_and_explored_has_its_own_empty_stat
             ("agent:root",),
         )
     )
-    assert execution.render(60, "#ffc300").rows == ["• rm, rmdir, sed, find, cat"]
+    assert visible_rows(execution.render(60, "#ffc300")) == [
+        "✓ rm, rmdir, sed, find, cat"
+    ]
     assert "Edit command · b.py" in exploration.render(80, "#ffc300").status
+
+
+@pytest.mark.parametrize("light", [False, True])
+def test_live_marks_a_failed_shell_operation_with_a_theme_color(app, light):
+    from termflow.ansi import fg_color
+
+    from msgflux.tui.rendering.palette import ERROR, semantic_color
+
+    app.directory.light = light
+    app.select_panel_area("live")
+    execution = app.panel.current.sections[0].tab
+    source = ("agent:root",)
+    app.event(EventRecord("run.start", NOW, {}, "run", source))
+    data = {
+        "tool_name": "bash",
+        "tool_call_id": "checks",
+        "arguments": {"command": "pytest"},
+    }
+    app.event(EventRecord("tool.start", NOW, data, "run", source))
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                **data,
+                "result": {"results": [{"status": "exited", "returncode": 1}]},
+            },
+            "run",
+            source,
+        )
+    )
+    content = execution.render(60, "#ffc300")
+    assert visible_rows(content) == ["\u00d7 pytest"]
+    assert content.rows[0].startswith(fg_color(semantic_color(ERROR, light=light)))
 
 
 @pytest.mark.asyncio
