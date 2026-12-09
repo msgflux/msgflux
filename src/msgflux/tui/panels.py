@@ -93,6 +93,7 @@ class PanelTab:
     rendering: bool = False
     sections: tuple[PanelSection, ...] = ()
     reset_scroll_on_option: bool = True
+    on_scroll: Callable[[], None] | None = None
 
     def choose(self, key):
         if self.reset_scroll_on_option:

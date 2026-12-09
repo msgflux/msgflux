@@ -252,7 +252,24 @@ class PanelViewport(msgspec.Struct):
     actions: dict[int, str] = msgspec.field(default_factory=dict)
     page: int = 0
     option_page: int = 0
+    scroll_max: int = 0
+    option_scroll_max: int = 0
     scrollbar: PanelScrollbar | None = None
+
+    def scroll_to(self, position, *, options=False):
+        if self.tab is None:
+            return
+        maximum = self.option_scroll_max if options else self.scroll_max
+        position = min(max(0, position), maximum)
+        previous = self.tab.option_scroll if options else self.tab.scroll
+        if position == previous:
+            return
+        if self.tab.on_scroll is not None:
+            self.tab.on_scroll()
+        if options:
+            self.tab.option_scroll = position
+        else:
+            self.tab.scroll = position
 
     def map_actions(self, actions, *, offset, scroll, top, height):
         for index, action in enumerate(actions, start=offset):
@@ -754,7 +771,8 @@ class Surface:
         if preview.jump and target is not None:
             preview.scroll = target
             preview.jump = False
-        preview.scroll = max(0, min(preview.scroll, len(rows) - height))
+        view.scroll_max = max(0, len(rows) - height)
+        preview.scroll = max(0, min(preview.scroll, view.scroll_max))
         visible = rows[preview.scroll : preview.scroll + height]
         view.content_rect = Rect(
             region.rect.x + 2, region.rect.y + top, width, len(visible)
@@ -845,7 +863,8 @@ class Surface:
                     )
                     break
             preview.reveal_option = False
-        preview.option_scroll = min(preview.option_scroll, len(content.options) - count)
+        view.option_scroll_max = len(content.options) - count
+        preview.option_scroll = min(preview.option_scroll, view.option_scroll_max)
         first = preview.option_scroll
         for y, option in enumerate(
             content.options[first : first + count], start=top + 1 + gap

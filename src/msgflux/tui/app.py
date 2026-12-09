@@ -53,7 +53,7 @@ from msgflux.tui.extensions import Context, ExtensionAPI, load_extensions
 from msgflux.tui.panels import Panel, PanelArea, PanelTab
 from msgflux.tui.rendering.palette import prefer_light_panel
 from msgflux.tui.rendering.surface import Surface
-from msgflux.tui.subagents import SubagentCard
+from msgflux.tui.subagents import SubagentCard, is_subagent
 from msgflux.tui.terminal.keys import PromptKeys
 from msgflux.tui.transcript import Transcript
 from msgflux.utils.errors import exception_message
@@ -83,7 +83,7 @@ class App:
         service_cwd=None,
         mfx_config=None,
         subagent_display="collapsed",
-        auto_open_diff=True,
+        auto_open_live=True,
     ):
         self.session = session
         self.surface = surface
@@ -97,7 +97,7 @@ class App:
         self.service_cwd = service_cwd
         self.mfx_config = mfx_config
         self.subagent_display = subagent_display
-        self.auto_open_diff = auto_open_diff
+        self.auto_open_live = auto_open_live
         self.draft = Buffer(multiline=True)
         setup_progress(self.registry)
         self.transcript = Transcript(
@@ -196,6 +196,8 @@ class App:
             self.interrupting_run = None
         self.ready = True
         self.notice = ""
+        if self.transcript.active_run_id:
+            self.maybe_open_live()
         show_approval_notice(self)
         self.publish_observation()
 
@@ -204,8 +206,9 @@ class App:
         active = self.transcript.active_run_id
         self.transcript.event(record)
         self.directory.observe(record)
-        if record.type in {"run.start", "run.resume"} and len(record.source_path) <= 1:
+        if self.started_root_run(record, active):
             self.panel.allow_auto_open = True
+            self.maybe_open_live()
         self.live_diff.observe(record)
         self.approvals.observe(record)
         if record.type == "tool.approval_resolved":
@@ -222,6 +225,16 @@ class App:
             self.drain_steers(record.run_id, record.data.get("notification_ids", ()))
         show_approval_notice(self)
         self.publish_observation()
+
+    @staticmethod
+    def started_root_run(record, previous_run):
+        return (
+            record.type in {"run.start", "run.resume"}
+            and record.run_id is not None
+            and record.run_id != previous_run
+            and len(record.source_path) <= 1
+            and not is_subagent(record.run_id, record.source_path, record.data)
+        )
 
     def prepend_history(self, initial, page):
         if self.current_snapshot is not initial:
@@ -401,7 +414,7 @@ class App:
                 self.panel.scroll_drag = None
                 return False
             if y != previous:
-                view.tab.scroll = view.scrollbar.scroll_at(y, offset)
+                view.scroll_to(view.scrollbar.scroll_at(y, offset))
             self.panel.scroll_drag = (key, offset, y) if pressed else None
             return True
         view = self.surface.panel_view_at(y)
@@ -419,7 +432,7 @@ class App:
                 self.panel.focus_section(view.section)
             self.panel.scroll_drag = (view.tab.key, offset, y)
             if not bar.thumb <= y < bar.thumb + bar.thumb_size:
-                view.tab.scroll = bar.scroll_at(y, offset)
+                view.scroll_to(bar.scroll_at(y, offset))
             return True
         return False
 
@@ -485,11 +498,11 @@ class App:
         amount = -1 if button == 64 else 1
         preview = view.tab or self.panel.current
         if option is not None:
-            preview.option_scroll = max(0, preview.option_scroll + amount)
+            view.scroll_to(preview.option_scroll + amount, options=True)
         elif index is not None:
             self.panel.move(amount)
         elif y > 0:
-            preview.scroll = max(0, preview.scroll + 3 * amount)
+            view.scroll_to(preview.scroll + 3 * amount)
 
     def panel_header_click(self, x):
         action = self.surface.panel_header.get(x)
@@ -534,6 +547,17 @@ class App:
         if self.surface is not None:
             self.surface.clear_selection()
         self.dirty = True
+
+    def maybe_open_live(self):
+        if (
+            self.auto_open_live
+            and self.ready
+            and not self.panel
+            and self.panel.allow_auto_open
+            and self.picker is None
+            and self.login_dialog is None
+        ):
+            self.select_panel_area(self.primary_panel_area, focus=False)
 
     def close_panel_inspector(self):
         if not self.panel.close_inspector():
@@ -638,6 +662,8 @@ class App:
     async def watch_panels(self):
         while not self.closed.is_set():
             await asyncio.sleep(0.5)
+            if self.transcript.active_run_id:
+                self.maybe_open_live()
             await asyncio.gather(
                 self.refresh_panel(lambda: self.live_diff.poll(self)),
                 self.refresh_directory(),
@@ -786,11 +812,11 @@ class App:
         direction = -1 if key == "pageup" else 1
         preview = view.tab or self.panel.current
         if view.option_page:
-            preview.option_scroll = max(
-                0, preview.option_scroll + view.option_page * direction
+            view.scroll_to(
+                preview.option_scroll + view.option_page * direction, options=True
             )
         else:
-            preview.scroll = max(0, preview.scroll + view.page * direction)
+            view.scroll_to(preview.scroll + view.page * direction)
         return True
 
     def composer_key(self, key, data):
@@ -1364,7 +1390,7 @@ async def run(options):
             service_cwd=cwd or Path.cwd(),
             mfx_config=options.mfx_config,
             subagent_display=preferences.subagents,
-            auto_open_diff=preferences.auto_open_diff,
+            auto_open_live=preferences.auto_open_live,
         )
         await load_extensions(app.registry, preferences.extensions)
         source = create_input()

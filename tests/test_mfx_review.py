@@ -135,6 +135,75 @@ async def test_live_sections_follow_independently_of_the_workspace(app, tmp_path
     panel("live", app.context)
     assert app.panel.focused_section is changes
     assert changes.tab.scroll > 0
+    event(
+        "tool.end",
+        tool_name="apply_patch",
+        tool_call_id="next-edit",
+        workspace_change={
+            "path": "/another.txt",
+            "operation": "update",
+            "diff": "@@ -1 +1 @@\n-before\n+after",
+        },
+    )
+    assert changes.tab.render(60, "#ffc300").selected_option == "changed.txt"
+    changes.tab.choose("follow-latest")
+    assert changes.tab.render(60, "#ffc300").selected_option == "another.txt"
+
+
+def test_exploration_scroll_pauses_only_that_section(app):
+    app.select_panel_area("live")
+    source = ("agent:root",)
+    app.event(EventRecord("run.start", NOW, {}, "run", source))
+
+    def read(path):
+        app.event(
+            EventRecord(
+                "tool.end",
+                NOW,
+                {
+                    "tool_name": "read",
+                    "tool_call_id": path,
+                    "arguments": {"path": path},
+                    "result": "\n".join(f"line {i}" for i in range(30)),
+                },
+                "run",
+                source,
+            )
+        )
+
+    read("first.txt")
+    paint(app)
+    _, exploration, changes = (section.tab for section in app.panel.current.sections)
+    view = app.surface.panel_view_for(exploration.key)
+    app.panel_mouse(65, view.content_rect.x, view.content_rect.y)
+    assert exploration.scroll > 0
+    assert exploration.render(60, "#ffc300").menu_title == "Paused"
+    read("second.txt")
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "edit",
+                "tool_call_id": "edit",
+                "workspace_change": {
+                    "path": "/edited.txt",
+                    "operation": "create",
+                    "diff": "@@ -0,0 +1 @@\n+hi",
+                },
+            },
+            "run",
+            source,
+        )
+    )
+    assert exploration.render(60, "#ffc300").rows[0] == "Read · first.txt"
+    assert changes.render(60, "#ffc300").selected_option == "edited.txt"
+    paint(app)
+    view = app.surface.panel_view_for(exploration.key)
+    y = next(y for y, action in view.options.items() if action == "follow-latest")
+    app.panel_mouse(0, view.rect.x + 4, y)
+    assert exploration.scroll == 0
+    assert exploration.render(60, "#ffc300").rows[0] == "Read · second.txt"
 
 
 def test_live_exploration_previews_bash_and_reports_unattributed_activity(
@@ -746,7 +815,7 @@ async def test_git_diff_shows_all_sources_and_refreshes_the_selected_file(
     assert any("more recent" in row for row in content.rows)
     assert not any("new staged" in row for row in content.rows)
 
-    app.auto_open_diff = False
+    app.auto_open_live = False
     (tmp_path / "zz_examples").mkdir()
     (tmp_path / "zz_examples/hello_world.py").write_text("print('Hello, world!')\n")
     app.event(EventRecord("run.end", NOW, {}, "run", ("agent:root",)))
@@ -762,10 +831,11 @@ async def test_git_diff_shows_all_sources_and_refreshes_the_selected_file(
 
 
 @pytest.mark.asyncio
-async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_path):
+async def test_live_opens_for_activity_and_settings_disable_it(app, tmp_path):
     from msgflux.tui.config import load_config
 
     app.mfx_config = tmp_path / "mfx.toml"
+    app.mfx_config.write_text("auto_open_diff = true\n")
     app.snapshot(SnapshotRecord("thread"))
 
     def edit(path, call):
@@ -788,9 +858,12 @@ async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_
             )
         )
 
+    app.event(EventRecord("run.start", NOW, {}, "run", ("agent:root",)))
+    assert app.panel.area == "live"
+    assert app.panel
+    assert not app.panel.focused
     edit("/first.py", "first")
     await app.live_diff.poll(app)
-    assert app.panel.area == "live"
     changes = app.panel.current.sections[-1].tab
     assert changes.render(60, "").selected_option == "first.py"
     assert not app.panel.focused
@@ -811,25 +884,36 @@ async def test_live_diff_opens_for_new_changes_and_settings_disable_it(app, tmp_
     assert changes.render(60, "").selected_option == "fourth.py"
     toggle("", app.context)
     app.select_panel_area("workspace")
-    toggle("", app.context)
     app.event(EventRecord("run.start", NOW, {}, "workspace-run", ("agent:root",)))
     edit("/workspace.py", "workspace")
     await app.live_diff.poll(app)
-    assert not app.panel
-    toggle("", app.context)
     assert app.panel.area == "workspace"
-    app.select_panel_area("live")
+    toggle("", app.context)
+    app.event(EventRecord("run.start", NOW, {}, "following-run", ("agent:root",)))
+    assert app.panel.area == "live"
+    assert app.panel
     toggle("", app.context)
 
     app.registry.commands["config"].handler("", app.context)
     label, value = app.picker.matches[-1]
-    assert "Auto-open diff" in label
+    assert "Auto-open Live" in label
     await app.picker.handler(value)
     app.close_picker()
-    assert not load_config(app.mfx_config).auto_open_diff
+    assert not load_config(app.mfx_config).auto_open_live
+    app.event(EventRecord("run.start", NOW, {}, "disabled-run", ("agent:root",)))
     edit("/fifth.py", "fifth")
     await app.live_diff.poll(app)
     assert not app.panel
+
+
+def test_live_auto_open_migrates_legacy_preference_and_defaults_on(tmp_path):
+    from msgflux.tui.config import load_config
+
+    config = tmp_path / "mfx.toml"
+    config.write_text("")
+    assert load_config(config).auto_open_live
+    config.write_text("auto_open_diff = false\n")
+    assert not load_config(config).auto_open_live
 
 
 @pytest.mark.asyncio

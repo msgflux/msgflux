@@ -523,21 +523,24 @@ async def test_escape_before_admission_response_targets_the_admitted_run():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("delivery", ["drain", "early drain", "snapshot"])
 async def test_steer_becomes_a_user_message_only_when_consumed(delivery):
-    from types import SimpleNamespace
+    from io import StringIO
 
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
+    from msgflux.tui.rendering.surface import Surface
 
     client = AsyncMock()
     app = App(
         TerminalSession(client, ServiceThread("thread", "main")),
-        SimpleNamespace(scroll=0),
+        Surface(StringIO(), "#ffc300"),
     )
     source = ("agent:main",)
     initial = {"role": "user", "content": "Original prompt"}
     active = ({"run_id": "run", "source_path": source},)
     app.snapshot(SnapshotRecord("thread", messages=(initial,), active_runs=active))
+    assert app.panel and app.panel.display_area == "live"
+    assert not app.panel.focused
     drain = EventRecord(
         "notification.drain", "", {"notification_ids": ["receipt"]}, "run", source
     )
@@ -590,17 +593,18 @@ async def test_steer_becomes_a_user_message_only_when_consumed(delivery):
 
 @pytest.mark.asyncio
 async def test_steer_transport_failure_is_not_retried_and_keeps_the_draft():
-    from types import SimpleNamespace
+    from io import StringIO
 
     pytest.importorskip("prompt_toolkit")
     pytest.importorskip("termflow")
     from msgflux.tui.app import App
+    from msgflux.tui.rendering.surface import Surface
 
     client = AsyncMock()
     client.steer.side_effect = httpx2.ReadError("connection closed")
     app = App(
         TerminalSession(client, ServiceThread("thread", "main")),
-        SimpleNamespace(scroll=0),
+        Surface(StringIO(), "#ffc300"),
     )
     app.snapshot(SnapshotRecord("thread", active_runs=({"run_id": "run"},)))
     app.draft.text = "Consider the other case"

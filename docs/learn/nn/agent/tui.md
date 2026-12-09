@@ -290,20 +290,22 @@ Use `/diff session` to review edits recorded by workspace tools, including
 after `/resume` or after committing those edits. This is also the default
 when the service is remote or the current workspace has no Git worktree.
 
-MFX can reopen **Live** when it detects a new change during an agent run
-and **Live** was the last area in use. The **Changes** section follows the latest edited
-file unless you pin one. While you browse files or inspect tool output,
-changes update in the background. Closing the panel with
-the header button or `/panel` pauses automatic opening until the next run.
+MFX opens **Live** automatically when a run starts or when you attach to an
+active run with the panel closed. The prompt keeps keyboard focus and an open
+panel keeps its current view. Closing the panel with the header button or
+`/panel` pauses automatic opening until the next run. The **Changes** section
+follows the latest edited file unless you pin one.
 Changes already present when MFX attaches form the initial Git baseline.
-Recorded tool edits can also open **Changes** outside a Git worktree.
+Recorded tool edits also appear in **Changes** outside a Git worktree.
 
-Choose **Auto-open diff** in `/config` to turn this behavior off, or set it
+**Auto-open Live** is enabled by default. Turn it off in `/config` or set it
 in `~/.msgflux/mfx.toml`:
 
 ```toml
-auto_open_diff = false
+auto_open_live = false
 ```
+
+An existing `auto_open_diff` value applies until you set `auto_open_live`.
 
 Click a turn header to collapse or expand it in terminals that send mouse
 events. The prompt and event count stay visible, and updates that arrive
@@ -350,6 +352,9 @@ there pins its diff until you select **Follow latest**. Each section has its
 own scroll position. Click its header to collapse or expand it. With the
 panel focused, Up and Down move between sections, Left and Right collapse
 or expand the selected section, and Page Up and Page Down scroll it.
+Manually scrolling **Exploration** or **Changes** pauses that section on
+the current preview. Other sections continue to update. Select **Follow
+latest** to catch up with the agent.
 
 Open `/panel workspace` and use **Switch view** to cycle between **All files**,
 **Changed** and **Explored**. All files browses the local working directory.
@@ -651,6 +656,8 @@ async `refresh` callback returns `True` when the display needs to redraw.
 The host calls it periodically while the tab is open.
 Set `reset_scroll_on_option=False` when the tab manages separate scroll
 positions for its own options.
+Set `on_scroll` to react when the user moves the viewport. For example,
+Live uses this callback to pin the preview while you scroll.
 `PanelContent.row_actions` maps rendered content rows to keys handled by
 `PanelTab.select_option`. Use `None` for a row without an action. For example,
 `PanelContent(("First result", "Details"), row_actions=("first", None))`

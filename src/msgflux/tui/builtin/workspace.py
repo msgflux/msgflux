@@ -265,63 +265,94 @@ def _live(app):
                 ),
                 preferred=5,
             ),
-            PanelSection(tab=_exploration(app), minimum=5),
+            PanelSection(tab=_Exploration(app).tab, minimum=5),
             PanelSection(tab=_changes(app), minimum=5),
         ),
     )
 
 
-def _exploration(app):
-    directory = _directory(app, follow=True)
-    activity = directory.activity
-    expanded = False
-    previous_path = None
-    previous_preview = None
-    previous_run = activity.root_run
-    history_open = False
-    pinned = None
-    preview_collapsed = False
+class _Exploration:
+    def __init__(self, app):
+        self.app = app
+        self.directory = _directory(app, follow=True)
+        self.activity = self.directory.activity
+        self.tab = self.directory.tab
+        self.tab.key = "live-exploration"
+        self.tab.title = "Exploration"
+        self.tab.render = self.render
+        self.tab.select_option = self.select
+        self.tab.on_scroll = self.pause
+        self.tab.find = None
+        self.expanded = False
+        self.previous_path = None
+        self.previous_preview = None
+        self.previous_run = self.activity.root_run
+        self.history_open = False
+        self.pinned = None
+        self.preview_collapsed = False
 
-    def select(key):
-        nonlocal expanded, history_open, pinned, preview_collapsed
+    def pause(self):
+        if self.directory.follow:
+            self.directory.follow = False
+            self.directory.selected_path = self.previous_path
+            self.pinned = self.previous_preview
+
+    def follow(self):
+        self.directory.follow = True
+        self.directory.selected_path = None
+        self.pinned = None
+        self.preview_collapsed = False
+        self.tab.scroll = self.tab.option_scroll = 0
+        self.tab.reveal_option = True
+
+    def select(self, key):
         if key == _TREE:
-            expanded = not expanded
-            return
-        if key == "previews":
-            history_open = not history_open
-            return
-        if key == "inspect":
+            self.expanded = not self.expanded
+        elif key == "previews":
+            self.history_open = not self.history_open
+        elif key == "inspect":
             _inspect_operation(
-                app, getattr(pinned or activity.preview, "operation", None)
+                self.app, getattr(self.previous_preview, "operation", None)
             )
-            return
-        if key.startswith("preview:"):
-            chosen = next(
-                (item for item in activity.previews if key == f"preview:{id(item)}"),
-                None,
-            )
-            visible = pinned or activity.preview
-            preview_collapsed = chosen is visible and not preview_collapsed
-            pinned = None if chosen is activity.preview else chosen
-            return
-        directory.select(key)
+        elif key == _FOLLOW:
+            self.follow()
+        elif key.startswith("preview:"):
+            self.select_preview(key)
+        else:
+            self.directory.select(key)
 
-    def render(width, accent):
-        nonlocal previous_path, previous_preview, previous_run, pinned
-        nonlocal history_open, preview_collapsed
-        if previous_run != activity.root_run:
-            previous_run = activity.root_run
-            history_open = preview_collapsed = False
-            pinned = None
-        if activity.latest != previous_path:
-            directory.reveal_activity(previous_path)
-            previous_path = activity.latest
-        pinned = pinned if pinned in activity.previews else None
-        preview = pinned or activity.preview
-        if preview is not previous_preview:
-            previous_preview = preview
-            tab.scroll = 0
-        content = directory.render(width, accent) if expanded else PanelContent(())
+    def select_preview(self, key):
+        chosen = next(
+            (item for item in self.activity.previews if key == f"preview:{id(item)}"),
+            None,
+        )
+        if chosen is None:
+            return
+        self.pause()
+        self.preview_collapsed = chosen is self.pinned and not self.preview_collapsed
+        self.pinned = chosen
+        self.directory.selected_path = chosen.path
+        self.tab.scroll = 0
+
+    def observe_activity(self):
+        activity = self.activity
+        if self.previous_run != activity.root_run:
+            self.previous_run = activity.root_run
+            self.history_open = False
+            self.follow()
+        if self.directory.follow and activity.latest != self.previous_path:
+            self.directory.reveal_activity(self.previous_path)
+            self.previous_path = activity.latest
+        preview = activity.preview if self.directory.follow else self.pinned
+        if preview is not self.previous_preview:
+            self.previous_preview = preview
+            self.tab.scroll = 0
+        return preview
+
+    def render(self, width, accent):
+        activity, directory = self.activity, self.directory
+        preview = self.observe_activity()
+        content = directory.render(width, accent) if self.expanded else PanelContent(())
         paths = set(activity.paths)
         paths.update(
             path for entries in activity.pending.values() for path, _ in entries
@@ -329,31 +360,32 @@ def _exploration(app):
         paths.discard(".")
         shell_status = directory.shell_status(exploration=True)
         rows = _exploration_rows(
-            activity, preview, preview_collapsed, shell_status, width, directory.light
+            activity,
+            preview,
+            self.preview_collapsed,
+            shell_status,
+            width,
+            directory.light,
         )
+        tree = PanelOption(
+            _TREE, f"{'▾' if self.expanded else '▸'} {len(paths)} explored"
+        )
+        menu = tree if directory.follow else PanelOption(_FOLLOW, "Follow latest")
+        options = () if directory.follow else (tree,)
         return replace(
             content,
             rows=rows,
             row_actions=_exploration_actions(preview),
             options=(
-                *_preview_options(activity.previews, history_open),
+                *options,
+                *_preview_options(activity.previews, self.history_open),
                 *content.options,
             ),
             status=_exploration_status(preview, activity.latest_mutation, shell_status),
-            menu_title="",
-            menu_action=PanelOption(
-                _TREE, f"{'▾' if expanded else '▸'} {len(paths)} explored"
-            ),
+            menu_title="" if directory.follow else "Paused",
+            menu_action=menu,
             fill_options=False,
         )
-
-    tab = directory.tab
-    tab.key = "live-exploration"
-    tab.title = "Exploration"
-    tab.render = render
-    tab.select_option = select
-    tab.find = None
-    return tab
 
 
 def _inspect_operation(app, key):
@@ -467,6 +499,13 @@ def _changes(app):
             )
         return content
 
-    tab = PanelTab("live-changes", "Changes", render, select_option=select)
+    def pause():
+        nonlocal selected
+        if selected is None:
+            selected = previous_path
+
+    tab = PanelTab(
+        "live-changes", "Changes", render, select_option=select, on_scroll=pause
+    )
     live.section = tab
     return tab

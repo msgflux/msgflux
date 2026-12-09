@@ -130,7 +130,7 @@ class LiveDiff:
                 )
             )
         )
-        detect = app.ready and (app.auto_open_diff or visible)
+        detect = app.ready and (app.auto_open_live or visible)
         force = detect and self.check_git
         watch = detect and (
             force
@@ -172,14 +172,7 @@ class LiveDiff:
             if tab.key != self.key:
                 return
         else:
-            if not (
-                app.auto_open_diff
-                and app.panel.allow_auto_open
-                and app.panel.area == app.primary_panel_area
-            ):
-                self.pending_path = None
-                return
-            app.select_panel_area(app.primary_panel_area, focus=False)
+            app.maybe_open_live()
             self.pending_path = None
             return
         if self.review.selected != self.pending_path:

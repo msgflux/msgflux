@@ -18,7 +18,7 @@ SubagentDisplay = Literal["hidden", "collapsed", "expanded"]
 class MfxConfig(msgspec.Struct, forbid_unknown_fields=True):
     accent: str = "#ffc300"
     subagents: SubagentDisplay = "collapsed"
-    auto_open_diff: bool = True
+    auto_open_live: bool = True
     extensions: dict[str, ExtensionConfig] = msgspec.field(default_factory=dict)
 
 
@@ -30,7 +30,7 @@ def load_config(path: Path | None) -> MfxConfig:
     source = config_path(path)
     try:
         with source.open("rb") as file:
-            config = msgspec.convert(tomllib.load(file), type=MfxConfig)
+            config = _convert_config(tomllib.load(file))
     except FileNotFoundError:
         if path is not None:
             raise
@@ -44,8 +44,14 @@ def save_subagent_display(path: Path | None, mode: SubagentDisplay) -> None:
     _save_preference(path, "subagents", value=mode)
 
 
-def save_auto_open_diff(path: Path | None, *, enabled: bool) -> None:
-    _save_preference(path, "auto_open_diff", value=enabled)
+def save_auto_open_live(path: Path | None, *, enabled: bool) -> None:
+    _save_preference(path, "auto_open_live", value=enabled)
+
+
+def _convert_config(values: dict) -> MfxConfig:
+    if "auto_open_diff" in values:
+        values.setdefault("auto_open_live", values.pop("auto_open_diff"))
+    return msgspec.convert(values, type=MfxConfig, strict=True)
 
 
 def _save_preference(path: Path | None, key: str, *, value: str | bool) -> None:
@@ -58,7 +64,7 @@ def _save_preference(path: Path | None, key: str, *, value: str | bool) -> None:
         except FileNotFoundError:
             document = tomlkit.document()
         document[key] = value
-        msgspec.convert(document.unwrap(), type=MfxConfig, strict=True)
+        _convert_config(document.unwrap())
         with NamedTemporaryFile(
             "w", encoding="utf-8", dir=target.parent, delete=False
         ) as file:
