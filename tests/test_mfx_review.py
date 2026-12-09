@@ -206,6 +206,53 @@ def test_exploration_scroll_pauses_only_that_section(app):
     assert exploration.render(60, "#ffc300").rows[0] == "Read · second.txt"
 
 
+def test_short_live_panel_prioritizes_the_selected_section(app):
+    app.select_panel_area("live")
+    source = ("agent:root",)
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "edit",
+                "tool_call_id": "edit",
+                "workspace_change": {
+                    "path": "/compact.txt",
+                    "operation": "create",
+                    "diff": "@@ -0,0 +1,20 @@\n"
+                    + "\n".join(f"+line {i}" for i in range(20)),
+                },
+            },
+            "run",
+            source,
+        )
+    )
+    execution, exploration, changes = app.panel.current.sections
+    paint(app, height=7)
+    view = app.surface.panel_view_for(changes.tab.key)
+    assert view.rect.height == 1
+    app.panel_mouse(0, view.rect.x + 4, view.rect.y)
+    assert app.panel.focused_section is changes
+    assert not changes.collapsed
+    paint(app, height=7)
+    before = app.surface.panel_view_for(changes.tab.key)
+    assert before.page > 0
+    assert app.surface.panel_view_for(execution.tab.key).rect.height == 1
+    app.key("pagedown", "")
+    assert changes.tab.scroll > 0
+    paint(app, height=7)
+    assert (
+        "follow-latest" in app.surface.panel_view_for(changes.tab.key).options.values()
+    )
+    paint(app, height=24)
+    assert app.surface.panel_view_for(changes.tab.key).rect.height > before.rect.height
+    paint(app, height=3)
+    assert app.surface.panel_view_for(changes.tab.key) is not None
+    app.key("up", "")
+    paint(app, height=3)
+    assert app.surface.panel_view_for(exploration.tab.key) is not None
+
+
 def test_live_exploration_previews_bash_and_reports_unattributed_activity(
     app, tmp_path
 ):

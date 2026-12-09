@@ -662,16 +662,19 @@ class Surface:
 
     def draw_panel_sections(self, region, panel, sections, top):
         height = max(0, region.height - top)
-        for section, rows in zip(sections, section_heights(sections, height)):
+        focused_section = panel.focused_section
+        focused_index = sections.index(focused_section)
+        sizes = section_heights(sections, height, focused=focused_index)
+        for section, rows in zip(sections, sizes):
             if not rows:
-                break
+                continue
             block = region.sub(Rect(0, top, region.width, rows))
             view = PanelViewport(section.tab, section, block.rect)
             self.panel_sections.append(view)
-            focused = section is panel.focused_section
+            focused = section is focused_section
             if focused:
                 self.panel_view = view
-            indicator = "▸" if section.collapsed else "▾"
+            indicator = "▸" if rows == 1 else "▾"
             block.text(
                 2,
                 0,
@@ -841,7 +844,10 @@ class Surface:
 
     def draw_panel_options(self, region, view, content, top):
         preview = view.tab
-        if not (content.options or content.menu_action) or region.height - top < 5:
+        remaining = region.height - top
+        if remaining < 5:
+            return self.draw_compact_panel_options(region, view, content, top)
+        if not (content.options or content.menu_action):
             return top
         width = max(1, region.width - 4)
         self.panel_menu_heading(region, view, content, top, width)
@@ -875,6 +881,16 @@ class Surface:
             return divider_y
         region.text(2, divider_y, "─" * width, fg=self.panel_accent, bg=self.panel_bg)
         return divider_y + 1
+
+    def draw_compact_panel_options(self, region, view, content, top):
+        if (
+            view.section is None
+            or content.menu_action is None
+            or region.height - top < 3
+        ):
+            return top
+        self.panel_menu_heading(region, view, content, top, max(1, region.width - 4))
+        return top + 1
 
     def draw_panel_option(self, region, view, content, option, y, width):
         selected = option.key == content.selected_option

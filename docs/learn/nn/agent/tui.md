@@ -352,6 +352,8 @@ there pins its diff until you select **Follow latest**. Each section has its
 own scroll position. Click its header to collapse or expand it. With the
 panel focused, Up and Down move between sections, Left and Right collapse
 or expand the selected section, and Page Up and Page Down scroll it.
+On short terminals, the focused section gets preview space first. Click a
+section header or use Up and Down to bring its preview into view.
 Manually scrolling **Exploration** or **Changes** pauses that section on
 the current preview. Other sections continue to update. Select **Follow
 latest** to catch up with the agent.

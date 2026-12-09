@@ -486,7 +486,7 @@ class App:
             self.panel.focus_section(section)
         if y == view.rect.y:
             self.surface.clear_selection()
-            section.collapsed = not section.collapsed
+            section.collapsed = not section.collapsed and view.rect.height > 1
         elif (action := option or view.actions.get(y)) and view.tab.select_option:
             self.surface.clear_selection()
             view.tab.choose(action)

@@ -110,14 +110,20 @@ class PanelSection(msgspec.Struct, kw_only=True):
     collapsed: bool = False
 
 
-def section_heights(sections, height):
-    """Allocate headers first, then minimums, preferred and flexible space."""
-    sizes = [int(index < height) for index in range(len(sections))]
-    remaining = max(0, height - len(sections))
+def section_heights(sections, height, *, focused=0):
+    """Keep headers visible and give the focused preview priority in tight layouts."""
+    start = max(0, min(focused, len(sections) - height))
+    sizes = [int(start <= index < start + height) for index in range(len(sections))]
+    remaining = height - sum(sizes)
     expanded = [
-        index for index, section in enumerate(sections) if not section.collapsed
+        index
+        for index, section in enumerate(sections)
+        if sizes[index] and not section.collapsed
     ]
-    for index in expanded:
+    minimums = expanded
+    if remaining < sum(max(0, sections[i].minimum - 1) for i in expanded):
+        minimums = sorted(expanded, key=lambda index: index != focused)
+    for index in minimums:
         extra = min(remaining, max(0, sections[index].minimum - 1))
         sizes[index] += extra
         remaining -= extra
