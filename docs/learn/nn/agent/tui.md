@@ -379,7 +379,8 @@ Live preserves the Workspace view and its scroll position.
 Click a Markdown link to a local file, such as
 `[README](file:///home/user/project/README.md)`, to preview the file in the
 **Files** tab. Click a tool result to inspect its arguments, status and
-available output. You can also open this inspector by clicking an operation in
+available output. Long results appear progressively as you inspect them.
+You can also open this inspector by clicking an operation in
 **Execution**, a preview heading in **Exploration**, or an operation in a
 file's **Activity** view. The inspector updates when the selected tool
 finishes. Press Esc or click **Back** to restore the previous view and its

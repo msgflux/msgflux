@@ -1,7 +1,6 @@
 """Render a verified unified diff with change colors and code highlighting."""
 
-from collections import OrderedDict
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import PurePosixPath
 from re import match
 from time import monotonic
@@ -12,6 +11,7 @@ from termflow.syntax import Highlighter
 
 from msgflux.tui.rendering.markdown import safe
 from msgflux.tui.rendering.palette import DIFF_ADD, DIFF_REMOVE
+from msgflux.tui.rendering.progressive import ProgressiveRows
 
 _RESET = "\x1b[0m"
 _FOREGROUND_RESET = "\x1b[39m"
@@ -19,7 +19,6 @@ _STYLES = {
     "+": (DIFF_ADD, "#183721"),
     "-": (DIFF_REMOVE, "#401e26"),
 }
-_RENDER_SLICE_SECONDS = 0.006
 
 
 @lru_cache(maxsize=48)
@@ -28,30 +27,11 @@ def approval_diff_rows(diff, width, *, numbered=False):
     return tuple(_diff_rows(diff, width, numbered=numbered))
 
 
-class ProgressiveDiff:
+class ProgressiveDiff(ProgressiveRows):
     """Render and retain a diff in small batches as the panel is painted."""
 
     def __init__(self, diff):
-        self.diff = diff
-        self.frames = OrderedDict()
-
-    def rows(self, width):
-        if width not in self.frames:
-            if len(self.frames) == 2:
-                self.frames.popitem(last=False)
-            self.frames[width] = ([], _diff_rows(self.diff, width, numbered=False))
-        self.frames.move_to_end(width)
-        rows, pending = self.frames[width]
-        if pending is None:
-            return rows, False
-
-        deadline = monotonic() + _RENDER_SLICE_SECONDS
-        for row in pending:
-            rows.append(row)
-            if monotonic() >= deadline:
-                return rows, True
-        self.frames[width] = rows, None
-        return rows, False
+        super().__init__(partial(_diff_rows, diff, numbered=False), clock=monotonic)
 
 
 @lru_cache(maxsize=16)

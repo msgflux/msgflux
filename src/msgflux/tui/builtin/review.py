@@ -2,10 +2,11 @@
 
 import asyncio
 from dataclasses import replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from subprocess import SubprocessError
 from time import monotonic
 
+from prompt_toolkit.utils import get_cwidth
 from termflow.ansi import fg_color
 from termflow.ansi.utils import wrap_ansi
 
@@ -15,6 +16,7 @@ from msgflux.tui.panels import PanelContent, PanelOption, PanelTab
 from msgflux.tui.rendering.approval_diff import approval_diff_rows
 from msgflux.tui.rendering.markdown import one_line, safe
 from msgflux.tui.rendering.palette import DIFF_ADD, DIFF_REMOVE
+from msgflux.tui.rendering.progressive import ProgressiveRows
 
 _REFRESH_SECONDS = 3
 _ALL_FILES = ""
@@ -302,49 +304,43 @@ def open_tool_card(app, card, *, key=None):
 
 
 def _output_inspector(app, original, key):
+    previous = None
+    preview = None
+
     def render(width, _accent):
+        nonlocal previous, preview
         transcript = app.transcript
         card = (
             transcript.running_tools.get(key)
             or transcript.recent_tools.get(key)
             or original
         )
+        content = card.inspection_arguments, card.output, card.output_error
+        if previous is None or any(
+            new is not old for new, old in zip(content, previous)
+        ):
+            previous = content
+            sections = _inspector_sections(original.tool_name, *content)
+            preview = ProgressiveRows(partial(_inspector_rows, sections))
+        rows, tab.rendering = preview.rows(max(1, width))
         return PanelContent(
-            rows(width, card.inspection_arguments, card.output, card.output_error),
+            rows,
             heading=f"{card.name} · {card.status}",
-            status="Esc back",
+            status="Rendering output… · Esc back" if tab.rendering else "Esc back",
             menu_action=PanelOption("back", "\u2039 Back"),
         )
 
-    previous = None
-    wrapped = {}
-
-    def rows(width, arguments, output, error):
-        nonlocal previous
-        if previous is None or any(
-            current is not old
-            for current, old in zip((arguments, output, error), previous)
-        ):
-            previous = arguments, output, error
-            wrapped.clear()
-        if width not in wrapped:
-            if len(wrapped) == 2:
-                del wrapped[next(iter(wrapped))]
-            wrapped[width] = _inspector_rows(
-                original.tool_name, width, arguments, output, error
-            )
-        return wrapped[width]
-
-    return PanelTab(
+    tab = PanelTab(
         f"tool-inspector:{id(original)}",
         original.name,
         render,
         select_option=lambda _key: app.close_panel_inspector(),
         area="outputs",
     )
+    return tab
 
 
-def _inspector_rows(tool_name, width, arguments, output, error):
+def _inspector_sections(tool_name, arguments, output, error):
     sections = []
     if arguments is not None:
         sections.extend(("Arguments", full_result_text(None, arguments), ""))
@@ -352,9 +348,31 @@ def _inspector_rows(tool_name, width, arguments, output, error):
         sections.extend((f"Error: {error}", ""))
     if output is not None:
         sections.extend(("Output", full_result_text(tool_name, output)))
-    return tuple(
-        row
-        for section in sections
-        for line in safe(section).expandtabs().split("\n")
-        for row in (wrap_ansi(line, width, break_words=True) or ("",))
-    )
+    return sections
+
+
+def _inspector_rows(sections, width):
+    for section in sections:
+        start = 0
+        while (end := section.find("\n", start)) != -1:
+            yield from _plain_output_line(section[start:end], width)
+            start = end + 1
+        yield from _plain_output_line(section[start:], width)
+
+
+def _plain_output_line(line, width):
+    line = safe(line).expandtabs()
+    if not line:
+        yield ""
+    elif line.isascii():
+        for start in range(0, len(line), width):
+            yield line[start : start + width]
+    else:
+        start = cells = 0
+        for index, char in enumerate(line):
+            size = get_cwidth(char)
+            if cells and cells + size > width:
+                yield line[start:index]
+                start, cells = index, 0
+            cells += size
+        yield line[start:]

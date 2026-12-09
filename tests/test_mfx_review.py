@@ -851,7 +851,9 @@ def test_click_bash_result_shows_stdout_and_stderr_beyond_preview(app):
     click_text(app, "● Bash")
     original = app.panel.current
     content = app.panel.current.render(60, "")
-    assert content.rows[-3:] == ("last stdout line", "stderr", "last stderr line")
+    while original.rendering:
+        content = original.render(60, "")
+    assert list(content.rows[-3:]) == ["last stdout line", "stderr", "last stderr line"]
     app.key("escape", "")
     assert not app.panel
     app.registry.commands["panel"].handler("outputs", app.context)
@@ -859,6 +861,61 @@ def test_click_bash_result_shows_stdout_and_stderr_beyond_preview(app):
     assert app.panel.inspecting
     app.key("escape", "")
     assert not app.panel
+
+
+@pytest.mark.asyncio
+async def test_output_inspector_renders_across_idle_frames_and_keeps_warm_width(
+    app, monkeypatch
+):
+    from msgflux.tui.builtin.review import open_tool_card
+    from msgflux.tui.rendering import progressive
+
+    ticks = count()
+    monkeypatch.setattr(progressive, "monotonic", lambda: next(ticks) / 1000)
+    monkeypatch.setattr(app.surface, "dimensions", lambda: (100, 24))
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "bash",
+                "display_name": "Bash",
+                "result": ShellResult(
+                    results=(
+                        ShellCommandResult(
+                            status="exited",
+                            returncode=0,
+                            stdout="x" * 3000 + "\n\x1b[31m日本語 END",
+                        ),
+                    )
+                ),
+            },
+            "run",
+            ("agent:root", "tool:bash"),
+        )
+    )
+    open_tool_card(app, next(iter(app.transcript.recent_tools.values())))
+    tab = app.panel.current
+    frame = paint(app)
+    width = app.surface.panel_rect.width - 3
+    assert tab.rendering
+    assert any("Rendering output" in row for row in frame)
+    painter = asyncio.create_task(app.paint())
+    try:
+        async with asyncio.timeout(3):
+            while tab.rendering:
+                await asyncio.sleep(0.01)
+        warm = tuple(tab.render(width, "").rows)
+        assert warm[-1] == "�[31m日本語 END"
+        assert warm[:3] == ("Output", "Command 1", "stdout")
+        assert sum(map(len, warm[3:-1])) == 3000
+        tab.render(width + 5, "")
+        assert tab.rendering
+        assert tuple(tab.render(width, "").rows) == warm
+        assert not tab.rendering
+    finally:
+        app.closed.set()
+        await painter
 
 
 def test_inspector_follows_the_selected_operation_and_restores_live(app):
