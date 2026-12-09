@@ -364,7 +364,13 @@ Live preserves the Workspace view and its scroll position.
 
 Click a Markdown link to a local file, such as
 `[README](file:///home/user/project/README.md)`, to preview the file in the
-**Files** tab. Clicking a tool result opens **Outputs**. Relative links such
+**Files** tab. Click a tool result to inspect its arguments, status and
+available output. You can also open this inspector by clicking an operation in
+**Execution**, a preview heading in **Exploration**, or an operation in a
+file's **Activity** view. The inspector updates when the selected tool
+finishes. Press Esc or click **Back** to restore the previous view and its
+scroll position. Workspace edit cards in the transcript continue to open the
+diff directly. Relative links such
 as `[README](docs/README.md)` resolve from
 the current thread's working directory. A failed open displays a brief notice
 with the path. Click a filename to switch files and its **×** to close it.
@@ -638,6 +644,10 @@ async `refresh` callback returns `True` when the display needs to redraw.
 The host calls it periodically while the tab is open.
 Set `reset_scroll_on_option=False` when the tab manages separate scroll
 positions for its own options.
+`PanelContent.row_actions` maps rendered content rows to keys handled by
+`PanelTab.select_option`. Use `None` for a row without an action. For example,
+`PanelContent(("First result", "Details"), row_actions=("first", None))`
+makes the first row selectable and leaves the second available as plain text.
 
 ### Compose A Side Panel Area
 

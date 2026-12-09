@@ -114,6 +114,7 @@ class ToolCard:
     output_error: Any = None
     has_output: bool = False
     change: WorkspaceChange | None = None
+    inspection_arguments: object = None
     role = "tool"
 
     @property
@@ -143,6 +144,7 @@ class ToolCard:
         return card
 
     def set_arguments(self, arguments):
+        self.inspection_arguments = arguments
         if self.presenter is not None:
             self.raw_arguments = arguments
         arguments = decode_arguments(arguments)

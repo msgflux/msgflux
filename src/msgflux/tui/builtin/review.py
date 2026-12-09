@@ -286,32 +286,70 @@ async def open_diff(app, argument, _context):
     return None
 
 
-def open_tool_card(app, card):
-    if card.change is not None:
+def open_tool_card(app, card, *, key=None):
+    if card.change is not None and key is None:
+        app.close_panel_find()
         app.panel.open(_diff_tab(app, card.change.path, target=card.change))
-    elif card.has_output:
-        output = (
-            full_result_text(card.tool_name, card.output)
-            if card.output is not None
-            else ""
-        )
-        if card.output_error is not None:
-            output = f"Error: {card.output_error}" + (f"\n\n{output}" if output else "")
-        lines = safe(output).expandtabs().split("\n")
-
-        @lru_cache(maxsize=2)
-        def render(width, _accent):
-            rows = tuple(
-                row
-                for line in lines
-                for row in (wrap_ansi(line, width, break_words=True) or ("",))
-            )
-            return PanelContent(rows, heading=card.title, status="Tool output")
-
-        app.panel.open(
-            PanelTab(f"tool-output:{id(card)}", card.name, render, area="outputs")
-        )
+        app.panel.focused = True
     else:
-        return
-    app.panel.focused = True
+        app.panel.inspect(_output_inspector(app, card, key))
+    app.surface.clear_selection()
     app.dirty = True
+
+
+def _output_inspector(app, original, key):
+    def render(width, _accent):
+        transcript = app.transcript
+        card = (
+            transcript.running_tools.get(key)
+            or transcript.recent_tools.get(key)
+            or original
+        )
+        return PanelContent(
+            rows(width, card.inspection_arguments, card.output, card.output_error),
+            heading=f"{card.name} · {card.status}",
+            status="Esc back",
+            menu_action=PanelOption("back", "\u2039 Back"),
+        )
+
+    previous = None
+    wrapped = {}
+
+    def rows(width, arguments, output, error):
+        nonlocal previous
+        if previous is None or any(
+            current is not old
+            for current, old in zip((arguments, output, error), previous)
+        ):
+            previous = arguments, output, error
+            wrapped.clear()
+        if width not in wrapped:
+            if len(wrapped) == 2:
+                del wrapped[next(iter(wrapped))]
+            wrapped[width] = _inspector_rows(
+                original.tool_name, width, arguments, output, error
+            )
+        return wrapped[width]
+
+    return PanelTab(
+        f"tool-inspector:{id(original)}",
+        original.name,
+        render,
+        select_option=lambda _key: app.close_panel_inspector(),
+    )
+
+
+def _inspector_rows(tool_name, width, arguments, output, error):
+    sections = []
+    if arguments is not None:
+        sections.extend(("Arguments", full_result_text(None, arguments), ""))
+    if error is not None:
+        sections.extend((f"Error: {error}", ""))
+    if output is not None:
+        sections.extend(("Output", full_result_text(tool_name, output)))
+    return tuple(
+        row
+        for section in sections
+        for line in safe(section).expandtabs().split("\n")
+        for row in (wrap_ansi(line, width, break_words=True) or ("",))
+    )

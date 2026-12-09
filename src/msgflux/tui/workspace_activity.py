@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from itertools import chain, islice
 from pathlib import Path
 from posixpath import normpath
@@ -96,6 +96,7 @@ class ExplorationPreview(msgspec.Struct, frozen=True):
     path: str
     lines: tuple[str, ...]
     code: tuple[ExplorationCodeLine | None, ...] = ()
+    operation: tuple | None = None
 
 
 class ExplorationCodeLine(msgspec.Struct, frozen=True):
@@ -500,6 +501,7 @@ class WorkspaceActivity:
         self.latest_mutation = None
         self.preview = None
         self.previews = []
+        self.file_operations = deque(maxlen=120)
         self.shell_outcomes: Counter[str] = Counter()
         self.exploration_outcomes: Counter[str] = Counter()
         self.shell_running = {}
@@ -540,6 +542,7 @@ class WorkspaceActivity:
         self.latest_mutation = None
         self.preview = None
         self.previews.clear()
+        self.file_operations.clear()
         self.shell_outcomes.clear()
         self.exploration_outcomes.clear()
         self.shell_running.clear()
@@ -575,7 +578,7 @@ class WorkspaceActivity:
                 self.latest = entries[-1][0]
             return
         self.pending.pop(key, None)
-        self.record_completed(event)
+        self.record_completed(event, key)
 
     def observe_run(self, event):
         if is_subagent(event.run_id, event.source_path, event.data):
@@ -605,7 +608,7 @@ class WorkspaceActivity:
             names = self.shell_names(event.data.get("arguments"))
         if names:
             self.expire_shell()
-            self.shell_finished.append((monotonic() + _EXECUTION_LINGER, names))
+            self.shell_finished.append((monotonic() + _EXECUTION_LINGER, key, names))
             del self.shell_finished[:-_LIMIT]
 
     def expire_shell(self):
@@ -613,7 +616,7 @@ class WorkspaceActivity:
         first = next(
             (
                 index
-                for index, (deadline, _) in enumerate(self.shell_finished)
+                for index, (deadline, _, _) in enumerate(self.shell_finished)
                 if deadline > now
             ),
             len(self.shell_finished),
@@ -621,10 +624,13 @@ class WorkspaceActivity:
         del self.shell_finished[:first]
         return bool(first)
 
-    def record_completed(self, event):
+    def record_completed(self, event, key=None):
         sources = agent_path(event.source_path)
         actor = sources[-1] if event.run_id != self.root_run and sources else None
-        for path, action in dict.fromkeys(self._entries(event.data)):
+        entries = dict.fromkeys(self._entries(event.data, key))
+        if entries and key is not None:
+            self.file_operations.append((key, entries))
+        for path, action in entries:
             if path not in self.paths and len(self.paths) >= _LIMIT:
                 oldest = next(iter(self.paths))
                 self.paths.pop(oldest)
@@ -641,8 +647,15 @@ class WorkspaceActivity:
             if action in _MUTATION_ACTIONS:
                 self.latest_mutation = (action, path)
 
+    def operations_for(self, path):
+        for key, entries in reversed(self.file_operations):
+            for candidate, action in entries:
+                if candidate == path:
+                    yield key, action
+                    break
+
     def remember_exploration(
-        self, entries, output, *, source=None, cwd=None, prefix="."
+        self, entries, output, *, source=None, cwd=None, prefix=".", operation=None
     ):
         target = next(
             ((path, action) for path, action in entries if action in _EXPLORATION),
@@ -660,7 +673,7 @@ class WorkspaceActivity:
             code = tuple(_preview_search_lines(lines, entries, cwd, prefix))
         if len(sample) > _PREVIEW_LIMIT or len(output) > 8192:
             lines = (*lines, "…")
-        self.preview = ExplorationPreview(action, path, lines, code)
+        self.preview = ExplorationPreview(action, path, lines, code, operation)
         self.previews.append(self.preview)
         del self.previews[:-_PREVIEW_LIMIT]
 
@@ -710,7 +723,7 @@ class WorkspaceActivity:
             if pair not in ranges and len(ranges) < 128:
                 ranges.append(pair)
 
-    def _entries(self, data):
+    def _entries(self, data, operation=None):
         if isinstance(change := data.get("workspace_change"), dict):
             if (path := _path(change.get("path"), self.cwd)) is not None:
                 if action := _EDITS.get(change.get("operation")):
@@ -722,17 +735,19 @@ class WorkspaceActivity:
         arguments = arguments if isinstance(arguments, dict) else {}
         result = data.get("result")
         if name in {"bash", "bash_tool"}:
-            yield from self._shell(arguments.get("command"), result)
+            yield from self._shell(arguments.get("command"), result, operation)
         elif name in {"read", "grep", "glob", "ls"}:
             entries = tuple(self._native(name, arguments, result))
             if isinstance(result, str):
                 preview = result
             else:
                 preview = "\n".join(path for path, _ in dict.fromkeys(entries[1:12]))
-            self.remember_exploration(entries, preview, source=name, cwd=self.cwd)
+            self.remember_exploration(
+                entries, preview, source=name, cwd=self.cwd, operation=operation
+            )
             yield from entries
 
-    def _shell(self, command, result):
+    def _shell(self, command, result, operation=None):
         commands = _shell_commands(command)
         if not commands:
             return
@@ -762,6 +777,7 @@ class WorkspaceActivity:
                     source="read" if reader else None,
                     cwd=cwd,
                     prefix=prefix,
+                    operation=operation,
                 )
                 self.record_shell_lines(source, output.stdout, entries, cwd, prefix)
                 yield from projected

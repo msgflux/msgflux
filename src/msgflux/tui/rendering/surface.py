@@ -249,9 +249,15 @@ class PanelViewport(msgspec.Struct):
     rect: Rect | None = None
     content_rect: Rect | None = None
     options: dict[int, str] = msgspec.field(default_factory=dict)
+    actions: dict[int, str] = msgspec.field(default_factory=dict)
     page: int = 0
     option_page: int = 0
     scrollbar: PanelScrollbar | None = None
+
+    def map_actions(self, actions, *, offset, scroll, top, height):
+        for index, action in enumerate(actions, start=offset):
+            if action and scroll <= index < scroll + height:
+                self.actions[top + index - scroll] = action
 
 
 class Surface:
@@ -617,7 +623,11 @@ class Surface:
             )
             region.text(region.width - 2, y, "\u00d7", fg=self.panel_accent, bg=bg)
         directory = ""
-        if panel.display_area == "files" and panel.directory is not None:
+        if (
+            not panel.inspecting
+            and panel.display_area == "files"
+            and panel.directory is not None
+        ):
             directory = "Back" if panel.directory_visible else "Directory"
         top += count + (bool(count) and region.height >= 12)
         if (
@@ -734,7 +744,9 @@ class Surface:
         view.page = height
         rows, target = content.rows, content.target_row
         highlighted = content.highlight_rows
+        action_offset = 0
         if heading_scrolls:
+            action_offset = len(heading) + 1
             rows = (*heading, "", *rows)
             highlighted = {index + len(heading) + 1 for index in highlighted}
             if target is not None:
@@ -754,6 +766,13 @@ class Surface:
             if marked:
                 region.sub(Rect(2, top + index, width, 1)).fill(bg=bg)
             region.ansi(2, top + index, line, bg=bg)
+        view.map_actions(
+            content.row_actions,
+            offset=action_offset,
+            scroll=preview.scroll,
+            top=region.rect.y + top,
+            height=len(visible),
+        )
         view.scrollbar = self.draw_panel_scrollbar(
             region, top, height, len(rows), preview.scroll
         )

@@ -11,6 +11,7 @@ from termflow.ansi.utils import wrap_ansi
 
 from msgflux.tui.builtin.directory import DirectoryView
 from msgflux.tui.builtin.file_panel import highlight_source_lines, source_language
+from msgflux.tui.builtin.review import open_tool_card
 from msgflux.tui.panels import (
     PanelArea,
     PanelContent,
@@ -129,6 +130,7 @@ class _WorkspaceFile:
         self.mode = "Diff" if diff else ("Content" if self.local else "Activity")
         self.preview = None
         self.offsets = dict.fromkeys(("Content", "Diff", "Activity"), 0)
+        self.operations = {}
         self.tab = PanelTab(
             f"workspace-file:{path}",
             Path(path).name,
@@ -143,6 +145,8 @@ class _WorkspaceFile:
         if key == "directory":
             self.app.close_panel_find()
             self.app.panel.show_default()
+        elif key in self.operations:
+            _inspect_operation(self.app, self.operations[key])
         elif key != self.mode:
             self.app.close_panel_find()
             self.offsets[self.mode] = self.tab.scroll
@@ -174,7 +178,16 @@ class _WorkspaceFile:
             return self.preview.render(width, accent)
         actions = self.activity.paths.get(self.path, {})
         counts = tuple(f"{action} · {count}" for action, count in actions.items())
-        return PanelContent(counts or ("No activity this turn.",), heading=self.path)
+        operations = tuple(self.activity.operations_for(self.path))
+        self.operations = {
+            f"operation:{index}": key for index, (key, _) in enumerate(operations)
+        }
+        rows = (*counts, *(f"\u203a {action}" for _, action in operations))
+        return PanelContent(
+            rows or ("No activity this turn.",),
+            heading=self.path,
+            row_actions=(None,) * len(counts) + tuple(self.operations),
+        )
 
     async def refresh(self):
         if self.mode == "Diff":
@@ -203,23 +216,33 @@ class _WorkspaceFile:
 
 def _live(app):
     activity = app.directory.activity
+    operations = {}
 
     def execution(_width, _accent):
-        cards = app.transcript.running_tools.values()
-        rows = []
-        for card in cards:
+        entries = []
+        for key, card in app.transcript.running_tools.items():
             if card.show_pending and card.tool_name not in {"bash", "bash_tool"}:
-                rows.append(f"◌ {one_line(card.name)}")
+                entries.append((key, f"◌ {one_line(card.name)}"))
         activity.expire_shell()
-        rows.extend(
-            f"◌ {', '.join(names)}"
-            for names in activity.shell_running.values()
+        entries.extend(
+            (key, f"◌ {', '.join(names)}")
+            for key, names in activity.shell_running.items()
             if names
         )
-        rows.extend(
-            f"• {', '.join(names)}" for _, names in reversed(activity.shell_finished)
+        entries.extend(
+            (key, f"• {', '.join(names)}")
+            for _, key, names in reversed(activity.shell_finished)
         )
-        return PanelContent(rows or ("No tools running.",))
+        operations.clear()
+        operations.update((str(i), key) for i, (key, _) in enumerate(entries))
+        return PanelContent(
+            [label for _, label in entries] or ("No tools running.",),
+            row_actions=tuple(operations),
+        )
+
+    def inspect(key):
+        if operation := operations.get(key):
+            _inspect_operation(app, operation)
 
     async def refresh_execution():
         return activity.expire_shell()
@@ -232,7 +255,12 @@ def _live(app):
         sections=(
             PanelSection(
                 tab=PanelTab(
-                    "live-execution", "Execution", execution, refresh_execution
+                    "live-execution",
+                    "Execution",
+                    execution,
+                    refresh_execution,
+                    select_option=inspect,
+                    reset_scroll_on_option=False,
                 ),
                 preferred=5,
             ),
@@ -261,6 +289,11 @@ def _exploration(app):
         if key == "previews":
             history_open = not history_open
             return
+        if key == "inspect":
+            _inspect_operation(
+                app, getattr(pinned or activity.preview, "operation", None)
+            )
+            return
         if key.startswith("preview:"):
             chosen = next(
                 (item for item in activity.previews if key == f"preview:{id(item)}"),
@@ -282,8 +315,7 @@ def _exploration(app):
         if activity.latest != previous_path:
             directory.reveal_activity(previous_path)
             previous_path = activity.latest
-        if pinned is not None and all(pinned is not item for item in activity.previews):
-            pinned = None
+        pinned = pinned if pinned in activity.previews else None
         preview = pinned or activity.preview
         if preview is not previous_preview:
             previous_preview = preview
@@ -298,20 +330,15 @@ def _exploration(app):
         rows = _exploration_rows(
             activity, preview, preview_collapsed, shell_status, width, directory.light
         )
-        mutation = activity.latest_mutation
-        status = (
-            (f"{mutation[0]} · {mutation[1]}", *shell_status)
-            if mutation
-            else shell_status
-        )
         return replace(
             content,
             rows=rows,
+            row_actions=_exploration_actions(preview),
             options=(
                 *_preview_options(activity.previews, history_open),
                 *content.options,
             ),
-            status=" · ".join(status) if preview else "",
+            status=_exploration_status(preview, activity.latest_mutation, shell_status),
             menu_title="",
             menu_action=PanelOption(
                 _TREE, f"{'▾' if expanded else '▸'} {len(paths)} explored"
@@ -326,6 +353,24 @@ def _exploration(app):
     tab.select_option = select
     tab.find = None
     return tab
+
+
+def _inspect_operation(app, key):
+    if card := app.transcript.running_tools.get(key) or app.transcript.recent_tools.get(
+        key
+    ):
+        open_tool_card(app, card, key=key)
+
+
+def _exploration_actions(preview):
+    return ("inspect",) if preview and preview.operation else ()
+
+
+def _exploration_status(preview, mutation, shell_status):
+    if not preview:
+        return ""
+    extra = (f"{mutation[0]} · {mutation[1]}",) if mutation else ()
+    return " · ".join((*extra, *shell_status))
 
 
 def _preview_options(previews, expanded):

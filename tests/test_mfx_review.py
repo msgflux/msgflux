@@ -382,7 +382,12 @@ async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
     inspector.select_option("Content")
     assert "Current file contents" in "\n".join(paint(app))
     inspector.select_option("Activity")
-    assert "Read · 1" in "\n".join(paint(app))
+    assert "Read · 1" in "\n".join(paint(app, height=42))
+    view = app.surface.panel_view
+    app.panel_mouse(0, view.content_rect.x, max(view.actions))
+    assert "Read content" in app.panel.current.render(60, "").rows
+    app.key("escape", "")
+    assert app.panel.current is inspector
     inspector.select_option("directory")
     assert app.panel.current is tree
     tree.select_option("mode:")
@@ -603,6 +608,61 @@ def test_click_bash_result_shows_stdout_and_stderr_beyond_preview(app):
     click_text(app, "● Bash")
     content = app.panel.current.render(60, "")
     assert content.rows[-3:] == ("last stdout line", "stderr", "last stderr line")
+
+
+def test_inspector_follows_the_selected_operation_and_restores_live(app):
+    app.select_panel_area("live")
+    live = app.panel.current
+    execution, exploration, changes = live.sections
+    app.panel.focus_section(changes)
+    source = ("agent:root",)
+    app.event(EventRecord("run.start", NOW, {}, "run", source))
+    first = {
+        "tool_name": "bash",
+        "tool_call_id": "first",
+        "arguments": {"command": "pytest -q"},
+    }
+    other = {**first, "tool_call_id": "other", "arguments": {"command": "pytest -v"}}
+    app.event(EventRecord("tool.start", NOW, first, "run", source))
+    app.event(EventRecord("tool.start", NOW, other, "run", source))
+    paint(app, height=42)
+    viewport = app.surface.panel_view_for(execution.tab.key)
+    app.panel_mouse(0, viewport.rect.x + 5, min(viewport.actions))
+    assert app.panel.inspecting
+    assert "pytest -q" in "\n".join(app.panel.current.render(60, "").rows)
+    app.event(
+        EventRecord(
+            "tool.end", NOW, {**other, "result": "Unrelated output"}, "run", source
+        )
+    )
+    assert "Unrelated output" not in app.panel.current.render(60, "").rows
+    app.event(
+        EventRecord(
+            "tool.end", NOW, {**first, "result": "Selected output"}, "run", source
+        )
+    )
+    assert "Selected output" in app.panel.current.render(60, "").rows
+    app.key("escape", "")
+    assert app.panel.current is live
+    assert app.panel.focused_section is changes
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "read",
+                "tool_call_id": "read",
+                "arguments": {"path": "guide.txt"},
+                "result": "Guide excerpt",
+            },
+            "run",
+            source,
+        )
+    )
+    paint(app, height=42)
+    viewport = app.surface.panel_view_for(exploration.tab.key)
+    app.panel_mouse(0, viewport.rect.x + 5, min(viewport.actions))
+    assert "Guide excerpt" in app.panel.current.render(60, "").rows
 
 
 @pytest.mark.asyncio

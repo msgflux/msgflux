@@ -93,6 +93,7 @@ class Transcript:
         self.active_run_id = None
         self.inbox_receipts = set()
         self.running_tools = {}
+        self.recent_tools = {}
         self.usage = None
         self.context_usage = None
         self.reported_usage = Usage(None, None, None)
@@ -614,6 +615,10 @@ class Transcript:
                 change_id=data.get("tool_call_id"),
                 source=(record.run_id, record.source_path) if record.run_id else None,
             )
+            self.recent_tools.pop(key, None)
+            self.recent_tools[key] = card
+            if len(self.recent_tools) > 300:
+                del self.recent_tools[next(iter(self.recent_tools))]
         else:
             self.running_tools[key] = card
             self.show_pending_tool(card, entries)

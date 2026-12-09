@@ -60,6 +60,7 @@ class PanelContent:
     menu_action: PanelOption | None = None
     fill_options: bool = False
     highlight_rows: frozenset[int] = frozenset()
+    row_actions: tuple[str | None, ...] = ()
 
 
 @dataclass
@@ -158,6 +159,8 @@ class Panel:
         self.area = next(iter(self.areas))
         self._selected = {}
         self._preview = None
+        self._inspector = None
+        self._inspector_focus = False
         self._visible = False
         self.allow_auto_open = True
         self.width_ratio = _NORMAL_WIDTH
@@ -171,7 +174,24 @@ class Panel:
         self._focused_sections: dict[str, str] = {}
 
     def __bool__(self):
-        return self._visible or self._preview is not None
+        return self._visible or self._preview is not None or self._inspector is not None
+
+    @property
+    def inspecting(self):
+        return self._preview is None and self._inspector is not None
+
+    def inspect(self, tab):
+        if self._inspector is None:
+            self._inspector_focus = self.focused
+        self._inspector = tab
+        self.focused = True
+
+    def close_inspector(self):
+        if not self.inspecting:
+            return False
+        self._inspector = None
+        self.focused = self._inspector_focus
+        return True
 
     @property
     def display_area(self):
@@ -179,6 +199,8 @@ class Panel:
 
     @property
     def items(self):
+        if self.inspecting:
+            return []
         return [
             index
             for index, tab in enumerate(self.tabs)
@@ -196,6 +218,8 @@ class Panel:
 
     @property
     def current(self):
+        if self.inspecting:
+            return self._inspector
         if self.display_area == "files" and self.directory is not None:
             if self.directory_visible or self.active is None:
                 return self.directory
@@ -265,6 +289,7 @@ class Panel:
             raise ValueError(f"Unknown panel area: {area}")
         self.area = area
         self._preview = None
+        self._inspector = None
         self._visible = True
 
     def show_default(self):
@@ -278,6 +303,7 @@ class Panel:
     def hide(self):
         self._visible = False
         self._preview = None
+        self._inspector = None
         self.focused = self.resizing = False
         self.scroll_drag = None
 
@@ -293,7 +319,7 @@ class Panel:
             self._selected.pop(tab.area, None)
             if same_area:
                 self._selected[tab.area] = same_area[0].key
-        if not self.tabs and not keep_visible:
+        if not self.tabs and not keep_visible and self._inspector is None:
             self.hide()
 
     def close_key(self, key):

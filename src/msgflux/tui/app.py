@@ -457,21 +457,24 @@ class App:
                 self.panel.close(index, keep_visible=keep_visible)
             else:
                 self.panel.select(index)
-        elif option is not None and self.panel.current.select_option:
+        elif (
+            action := option or view.actions.get(y)
+        ) and self.panel.current.select_option:
             self.surface.clear_selection()
-            self.panel.current.choose(option)
+            self.panel.current.choose(action)
         else:
             self.surface.begin_selection(x, y)
 
     def panel_section_mouse(self, view, option, x, y):
         section = view.section
-        self.panel.focus_section(section)
+        if y not in view.actions:
+            self.panel.focus_section(section)
         if y == view.rect.y:
             self.surface.clear_selection()
             section.collapsed = not section.collapsed
-        elif option is not None and view.tab.select_option:
+        elif (action := option or view.actions.get(y)) and view.tab.select_option:
             self.surface.clear_selection()
-            view.tab.choose(option)
+            view.tab.choose(action)
         else:
             self.surface.begin_selection(x, y)
 
@@ -489,7 +492,8 @@ class App:
     def panel_header_click(self, x):
         action = self.surface.panel_header.get(x)
         if action == "close":
-            self.hide_panel()
+            if not self.close_panel_inspector():
+                self.hide_panel()
         elif action == "resize":
             self.surface.clear_selection()
             self.panel.toggle_width()
@@ -522,6 +526,13 @@ class App:
         if self.surface is not None:
             self.surface.clear_selection()
         self.dirty = True
+
+    def close_panel_inspector(self):
+        if not self.panel.close_inspector():
+            return False
+        self.surface.clear_selection()
+        self.dirty = True
+        return True
 
     def reset_panel(self):
         width = self.panel.width_ratio
@@ -579,7 +590,6 @@ class App:
             if isinstance(target, SubagentCard):
                 self.transcript.toggle_subagent(target.run_id)
             elif isinstance(target, ToolCard):
-                self.close_panel_find()
                 open_tool_card(self, target)
                 return
             elif not self.transcript.fold(target):
@@ -668,7 +678,8 @@ class App:
             if not self.panel_page_key(key):
                 self.picker_key(key, data)
         elif not (
-            self.panel_find_key(key, data)
+            (key == "escape" and self.close_panel_inspector())
+            or self.panel_find_key(key, data)
             or self.panel_navigation_key(key)
             or self.menu_key(key)
         ):
@@ -688,8 +699,10 @@ class App:
                 self.panel.current.jump = False
 
     def panel_find_key(self, key, data):
-        if not self.panel or (
-            self.panel.current.find is None and self.panel.display_area != "files"
+        if (
+            not self.panel
+            or self.panel.inspecting
+            or (self.panel.current.find is None and self.panel.display_area != "files")
         ):
             return False
         if key == "ctrl-f" and self.panel.current.find is not None:
