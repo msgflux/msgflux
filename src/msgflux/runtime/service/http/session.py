@@ -154,6 +154,8 @@ class AgentSessionClient:
         self, *, limit: int | None = None
     ) -> AbstractAsyncContextManager[RemoteThreadWatcher]:
         """Return a caller-owned observer with a fresh snapshot on connect."""
+        if limit is None:
+            return self._client.watch(self.thread_id)
         return self._client.watch(self.thread_id, limit=limit)
 
     async def snapshot(
