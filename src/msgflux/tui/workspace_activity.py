@@ -1,11 +1,14 @@
 """Project workspace tool events onto the files of the current turn."""
 
+from __future__ import annotations
+
 from collections import Counter
 from itertools import chain, islice
 from pathlib import Path
 from posixpath import normpath
 from re import fullmatch, match, sub
 from shlex import shlex
+from time import monotonic
 
 import msgspec
 
@@ -33,8 +36,18 @@ _SEARCH_COUNT_OPTIONS = {
     "--max-count",
 }
 _VALUE_OPTIONS = {
-    "grep": {"-e", "--regexp"},
-    "rg": {"-e", "--regexp", "-g", "--glob"},
+    "grep": {"-e", "--regexp", "--include", "--exclude", "--exclude-dir"},
+    "rg": {
+        "-e",
+        "--regexp",
+        "-g",
+        "--glob",
+        "--iglob",
+        "-t",
+        "--type",
+        "-T",
+        "--type-not",
+    },
     "head": {"-n", "--lines"},
     "tail": {"-n", "--lines"},
     "stat": {"-c", "--format", "--printf"},
@@ -57,8 +70,37 @@ _SEARCH_OPTIONS = {
     "--with-filename": "H",
     "--no-filename": "h",
 }
+_RG_SEARCH_OPTIONS = {
+    "--hidden",
+    "--no-ignore",
+    "--no-heading",
+    "--heading",
+    "--smart-case",
+    "--case-sensitive",
+    "--no-line-number",
+    "--follow",
+}
 _NO_MATCH = {"grep", "rg"}
 _EDITS = {"create": "Created", "update": "Edited", "delete": "Deleted"}
+_EXPLORATION = {"Read", "Searched", "Listed", "Found", "Metadata"}
+_EXPLORATION_COMMANDS = frozenset(
+    {"cd", "rg", "grep", "find", "test", "[", "[[", *_COMMAND_FLAGS} - {"rm", "rmdir"}
+)
+_MUTATION_ACTIONS = {*_EDITS.values(), "Edit command", "Delete command"}
+_PREVIEW_LIMIT = 12
+_EXECUTION_LINGER = 2
+
+
+class ExplorationPreview(msgspec.Struct, frozen=True):
+    action: str
+    path: str
+    lines: tuple[str, ...]
+    code: tuple[ExplorationCodeLine | None, ...] = ()
+
+
+class ExplorationCodeLine(msgspec.Struct, frozen=True):
+    path: str
+    prefix: str = ""
 
 
 def _path(value, cwd, *, host_absolute_only=False):
@@ -89,23 +131,26 @@ def _shell_operands(words, command, *, search):
     flags = _SEARCH_FLAGS if command in _NO_MATCH else _COMMAND_FLAGS[command]
     values = _VALUE_OPTIONS.get(command, ())
     named_options = dict(_SEARCH_OPTIONS) if search else {}
-    if search and command == "rg":
+    if command == "rg":
+        flags |= frozenset("SsuL")
         named_options["--json"] = "json"
         named_options["--stats"] = "stats"
+        named_options.update(dict.fromkeys(_RG_SEARCH_OPTIONS, ""))
     iterator = iter(words)
     for word in iterator:
         if word == "--":
             operands.extend(iterator)
             break
-        if word in values:
-            value = next(iterator, None)
+        option, separator, attached = word.partition("=")
+        if option in values:
+            value = attached if separator else next(iterator, None)
             if value is None:
                 return None
-            pattern |= word in {"-e", "--regexp"}
+            pattern |= option in {"-e", "--regexp"}
         elif word in named_options:
             options.add(named_options[word])
         elif word.startswith("-") and word != "-":
-            parsed = _shell_flags(word, flags, iterator, search=search)
+            parsed = _shell_flags(word, flags, iterator, command=command, search=search)
             if parsed is None:
                 return None
             options.update(parsed)
@@ -116,7 +161,9 @@ def _shell_operands(words, command, *, search):
     return operands, options
 
 
-def _shell_flags(word, flags, iterator, *, search):
+def _shell_flags(word, flags, iterator, *, command, search):
+    if command in {"head", "tail"} and fullmatch(r"-[0-9]+", word):
+        return ""
     short_flags = word[1:]
     if search and (count := _search_count_option(word)):
         short_flags, value = count
@@ -145,7 +192,7 @@ def _shell_entries(source, returncode, cwd, *, stdout=""):
         or not isinstance(returncode, int)
     ):
         return ()
-    if any(char in source for char in ("\n", "\r", "`", "$(", "${", "\\", "#")):
+    if not _literal_shell_source(source):
         return ()
     if match(r"\s*find(?:\s|$)", source):
         source = sub(r"\s+2>\s*/dev/null\s*$", "", source)
@@ -158,6 +205,8 @@ def _shell_entries(source, returncode, cwd, *, stdout=""):
         return ()
     # shlex keeps quoted arguments together. Reject compound shell syntax and
     # leave expansion-dependent paths unattributed.
+    if stdout and returncode == 0:
+        words = _limited_pipeline(words)
     if not words or any(word and all(c in "();<>|&" for c in word) for word in words):
         return ()
     command = words[0]
@@ -170,10 +219,66 @@ def _shell_entries(source, returncode, cwd, *, stdout=""):
     return _shell_targets(command, words[1:], cwd, stdout if returncode == 0 else "")
 
 
+def _literal_shell_source(source):
+    if any(char in source for char in ("\n", "\r", "`", "$(", "${")):
+        return False
+    unquoted = sub(r"'[^']*'|\"(?:\\.|[^\"\\])*\"", "", source)
+    return "\\" not in unquoted and "#" not in unquoted
+
+
+def _limited_pipeline(words):
+    if "|" not in words:
+        return words
+    index = words.index("|")
+    tail = words[index + 1 :]
+    if (
+        len(tail) == 3
+        and tail[:2] == ["sed", "-n"]
+        and _sed_script(tail[2:], editing=False)
+        and words[0] in {"rg", "grep", "find", "ls", "cat", "sed", "head", "tail"}
+    ):
+        return words[:index]
+    if not tail or tail[0] not in {"head", "tail"}:
+        return words
+    args = tail[1:]
+    if not (
+        not args
+        or (len(args) == 1 and fullmatch(r"-[0-9]+", args[0]))
+        or (len(args) == 2 and args[0] == "-n" and args[1].isdecimal())
+    ):
+        return words
+    if words[0] in {"rg", "grep", "find", "ls", "cat", "sed", "head", "tail"}:
+        return words[:index]
+    return words
+
+
+def _shell_context(source, cwd):
+    if not cwd or not isinstance(source, str):
+        return source, cwd, "."
+    prefix = match(
+        r"""\s*cd\s+(?:--\s+)?('([^']+)'|"([^"]+)"|([^\s;&|]+))\s*&&\s*""",
+        source,
+    )
+    if not prefix:
+        return source, cwd, "."
+    target = next(value for value in prefix.groups()[1:] if value is not None)
+    if any(char in target for char in "$`~*?[\\"):
+        return source, cwd, "."
+    root = Path(cwd)
+    destination = Path(normpath(str(root / target)))
+    if not destination.is_relative_to(root):
+        return source, cwd, "."
+    return source[prefix.end() :], str(destination), str(destination.relative_to(root))
+
+
+def _project_shell_entries(entries, prefix):
+    return tuple((normpath(f"{prefix}/{path}"), action) for path, action in entries)
+
+
 def _shell_targets(command, arguments, cwd, stdout):
     listing = command == "ls" or (command == "rg" and arguments[:1] == ["--files"])
     search = command in _NO_MATCH and not listing
-    editing = command == "sed" and arguments[:1] == ["-i"]
+    editing = command == "sed" and bool(arguments) and _sed_in_place(arguments[0])
     parsed = _shell_operands(
         arguments[1:] if (command == "rg" and listing) or editing else arguments,
         command,
@@ -193,6 +298,12 @@ def _shell_targets(command, arguments, cwd, stdout):
         action = "Delete command"
     values = operands or (["."] if command in {"rg", "ls"} else [])
     paths = _literal_paths(values, cwd)
+    if listing and command == "rg":
+        listed = _paths_in_scope(stdout.splitlines(), paths, cwd)
+        return (
+            *((path, action) for path in paths),
+            *((path, "Found") for path in listed if path not in paths),
+        )
     matches = _search_matches(command, stdout, options, paths, cwd) if search else ()
     return (
         *((path, action) for path in paths),
@@ -295,6 +406,87 @@ def _sed_script(operands, *, editing):
     return operands and fullmatch(pattern, operands.pop(0))
 
 
+def _shell_commands(command):
+    try:
+        decoded = decode_shell_command(command)
+    except ValueError:
+        return ()
+    if isinstance(decoded, str):
+        return (decoded,)
+    if isinstance(decoded, list):
+        return tuple(item for item in decoded if isinstance(item, str))
+    return ()
+
+
+def _execution_names(source):
+    # A here-document body is data. Only identify programs on its opening line.
+    if "<<" in source.partition("\n")[0]:
+        source = source.partition("\n")[0]
+    lexer = shlex(source[:8192], posix=True, punctuation_chars=";&|<>\n")
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    try:
+        words = list(lexer)
+    except ValueError:
+        return ()
+    names = []
+    command = []
+    for part in words:
+        if part and all(char in ";&|\n" for char in part):
+            if name := _execution_name(command):
+                names.append(name)
+            command.clear()
+        elif command or not fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*=.*", part):
+            command.append(part)
+    if name := _execution_name(command):
+        names.append(name)
+    return tuple(names)
+
+
+def _execution_name(command):
+    if not command:
+        return None
+    name = Path(command[0]).name
+    if not fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*", name):
+        return None
+    if name not in _EXPLORATION_COMMANDS:
+        return name
+    args = command[1 : command.index("--")] if "--" in command else command[1:]
+    if name == "sed" and any(_sed_in_place(arg) for arg in args):
+        return name
+    if name == "find" and set(args) & {"-delete", "-exec", "-execdir", "-ok", "-okdir"}:
+        return name
+    if any(arg.startswith(">") for arg in args):
+        return name
+    return None
+
+
+def _sed_in_place(option):
+    return (
+        option == "--in-place"
+        or option.startswith("--in-place=")
+        or bool(fullmatch(r"-[nErzu]*i.*", option))
+    )
+
+
+def _preview_search_lines(lines, entries, cwd, prefix):
+    paths = {path for path, action in entries if action == "Searched"}
+    only_path = next(iter(paths)) if len(paths) == 1 else None
+    for line in lines:
+        if found := match(r"^(.+?)([:\-])([1-9]\d*)\2", line):
+            path = _path(found[1], cwd, host_absolute_only=True)
+            if (
+                path is not None
+                and (projected := normpath(f"{prefix}/{path}")) in paths
+            ):
+                yield ExplorationCodeLine(projected, found[0])
+                continue
+        if only_path and (number := match(r"^[1-9]\d*[:\-]", line)):
+            yield ExplorationCodeLine(only_path, number[0])
+        else:
+            yield None
+
+
 class WorkspaceActivity:
     def __init__(self, cwd):
         self.cwd = cwd
@@ -305,10 +497,15 @@ class WorkspaceActivity:
         self.line_ranges = {}
         self.pending = {}
         self.latest = None
-        self.latest_read = None
+        self.latest_mutation = None
+        self.preview = None
+        self.previews = []
         self.shell_outcomes: Counter[str] = Counter()
+        self.exploration_outcomes: Counter[str] = Counter()
+        self.shell_running = {}
+        self.shell_finished = []
 
-    def snapshot(self, runs):
+    def snapshot(self, runs, running_tools=()):
         for run in runs:
             run_id = run.get("run_id")
             if run_id and not is_subagent(run_id, run.get("source_path", ()), run):
@@ -320,6 +517,15 @@ class WorkspaceActivity:
             and run.get("run_id")
             and run.get("root_run_id") == self.root_run
         )
+        self.shell_running.clear()
+        for tool in running_tools:
+            if tool.get("tool_name") in {"bash", "bash_tool"}:
+                key = (
+                    tool.get("run_id"),
+                    tuple(tool.get("source_path", ())),
+                    tool.get("tool_call_id") or tool.get("tool_name"),
+                )
+                self.shell_running[key] = self.shell_names(tool.get("arguments"))
 
     def start(self, run_id):
         if run_id == self.root_run:
@@ -331,24 +537,27 @@ class WorkspaceActivity:
         self.line_ranges.clear()
         self.pending.clear()
         self.latest = None
-        self.latest_read = None
+        self.latest_mutation = None
+        self.preview = None
+        self.previews.clear()
         self.shell_outcomes.clear()
+        self.exploration_outcomes.clear()
+        self.shell_running.clear()
 
     def observe(self, event):
         if event.type in {"run.start", "run.resume"} and event.run_id:
-            if is_subagent(event.run_id, event.source_path, event.data):
-                if (
-                    event.data.get("root_run_id") or event.data.get("parent_run_id")
-                ) in self.runs:
-                    self.runs.add(event.run_id)
-            elif event.type == "run.start" or self.root_run is None:
-                self.start(event.run_id)
+            self.observe_run(event)
         if event.run_id not in self.runs:
             return
         if event.type in {"run.end", "run.error", "run.paused", "run.interrupted"}:
             self.pending = {
                 key: value
                 for key, value in self.pending.items()
+                if key[0] != event.run_id
+            }
+            self.shell_running = {
+                key: names
+                for key, names in self.shell_running.items()
                 if key[0] != event.run_id
             }
         if event.type not in {"tool.start", "tool.end"}:
@@ -358,6 +567,8 @@ class WorkspaceActivity:
             event.source_path,
             event.data.get("tool_call_id") or event.data.get("tool_name"),
         )
+        if event.data.get("tool_name") in {"bash", "bash_tool"}:
+            self.observe_shell(event, key)
         if event.type == "tool.start":
             if entries := self._started(event.data):
                 self.pending[key] = entries
@@ -365,6 +576,50 @@ class WorkspaceActivity:
             return
         self.pending.pop(key, None)
         self.record_completed(event)
+
+    def observe_run(self, event):
+        if is_subagent(event.run_id, event.source_path, event.data):
+            if (
+                event.data.get("root_run_id") or event.data.get("parent_run_id")
+            ) in self.runs:
+                self.runs.add(event.run_id)
+        elif event.type == "run.start" or self.root_run is None:
+            self.start(event.run_id)
+
+    @staticmethod
+    def shell_names(arguments):
+        args = decode_arguments(arguments, max_length=None)
+        commands = (
+            _shell_commands(args.get("command")) if isinstance(args, dict) else ()
+        )
+        return tuple(
+            dict.fromkeys(name for cmd in commands for name in _execution_names(cmd))
+        )
+
+    def observe_shell(self, event, key):
+        if event.type == "tool.start":
+            self.shell_running[key] = self.shell_names(event.data.get("arguments"))
+            return
+        names = self.shell_running.pop(key, None)
+        if names is None:
+            names = self.shell_names(event.data.get("arguments"))
+        if names:
+            self.expire_shell()
+            self.shell_finished.append((monotonic() + _EXECUTION_LINGER, names))
+            del self.shell_finished[:-_LIMIT]
+
+    def expire_shell(self):
+        now = monotonic()
+        first = next(
+            (
+                index
+                for index, (deadline, _) in enumerate(self.shell_finished)
+                if deadline > now
+            ),
+            len(self.shell_finished),
+        )
+        del self.shell_finished[:first]
+        return bool(first)
 
     def record_completed(self, event):
         sources = agent_path(event.source_path)
@@ -383,13 +638,31 @@ class WorkspaceActivity:
                 if actor not in actors and len(actors) < 8:
                     actors.append(actor)
             self.latest = path
-            if (
-                action == "Read"
-                and event.data.get("tool_name") == "read"
-                and isinstance(result := event.data.get("result"), str)
-                and result
-            ):
-                self.latest_read = path, tuple(result[:8192].splitlines()[:12])
+            if action in _MUTATION_ACTIONS:
+                self.latest_mutation = (action, path)
+
+    def remember_exploration(
+        self, entries, output, *, source=None, cwd=None, prefix="."
+    ):
+        target = next(
+            ((path, action) for path, action in entries if action in _EXPLORATION),
+            None,
+        )
+        if target is None:
+            return
+        path, action = target
+        sample = output[:8192].splitlines()
+        lines = tuple(sample[:_PREVIEW_LIMIT])
+        code = ()
+        if source == "read" and action == "Read" and len(entries) == 1:
+            code = (ExplorationCodeLine(path),) * len(lines)
+        elif action == "Searched":
+            code = tuple(_preview_search_lines(lines, entries, cwd, prefix))
+        if len(sample) > _PREVIEW_LIMIT or len(output) > 8192:
+            lines = (*lines, "…")
+        self.preview = ExplorationPreview(action, path, lines, code)
+        self.previews.append(self.preview)
+        del self.previews[:-_PREVIEW_LIMIT]
 
     def _started(self, data):
         name = data.get("tool_name")
@@ -425,7 +698,7 @@ class WorkspaceActivity:
             entries = tuple(
                 entry
                 for command in islice(commands, 16)
-                for entry in _shell_entries(command, 0, self.cwd)
+                for entry in self._shell_paths(command, 0)
             )
             return entries or ((".", "Shell"),)
         return ()
@@ -445,54 +718,85 @@ class WorkspaceActivity:
         if data.get("error") is not None:
             return
         name = data.get("tool_name")
-        arguments = decode_arguments(data.get("arguments"))
+        arguments = decode_arguments(data.get("arguments"), max_length=None)
         arguments = arguments if isinstance(arguments, dict) else {}
         result = data.get("result")
         if name in {"bash", "bash_tool"}:
             yield from self._shell(arguments.get("command"), result)
         elif name in {"read", "grep", "glob", "ls"}:
-            yield from self._native(name, arguments, result)
+            entries = tuple(self._native(name, arguments, result))
+            if isinstance(result, str):
+                preview = result
+            else:
+                preview = "\n".join(path for path, _ in dict.fromkeys(entries[1:12]))
+            self.remember_exploration(entries, preview, source=name, cwd=self.cwd)
+            yield from entries
 
     def _shell(self, command, result):
-        try:
-            command = decode_shell_command(command)
-        except ValueError:
+        commands = _shell_commands(command)
+        if not commands:
             return
-        commands = command if isinstance(command, list) else [command]
         shell = parse_shell_result(result)
         if shell is None:
+            self.count_shell_outcome("unattributed", ", ".join(commands))
             return
-        for source, output in zip(commands, shell.results):
+        for command_text, output in zip(commands, shell.results):
             if output.status != "exited":
-                self.shell_outcomes[output.status] += 1
+                self.count_shell_outcome(output.status, command_text)
                 continue
+            source, cwd, prefix = _shell_context(command_text, self.cwd)
             entries = _shell_entries(
-                source, output.returncode, self.cwd, stdout=output.stdout
+                source, output.returncode, cwd, stdout=output.stdout
             )
             if entries:
-                self.record_shell_lines(source, output.stdout, entries)
-                yield from entries
+                stdout = output.stdout
+                if output.returncode == 1 and entries[0][1] == "Searched":
+                    stdout = "No matches"
+                elif entries[0][1] == "Listed" and "\0" in stdout:
+                    stdout = stdout[:8192].replace("\0", "\n")
+                projected = _project_shell_entries(entries, prefix)
+                reader = match(r"\s*(?:cat|head|tail|sed)\s", source)
+                self.remember_exploration(
+                    projected,
+                    stdout,
+                    source="read" if reader else None,
+                    cwd=cwd,
+                    prefix=prefix,
+                )
+                self.record_shell_lines(source, output.stdout, entries, cwd, prefix)
+                yield from projected
             else:
-                self.shell_outcomes[
-                    "nonzero" if output.returncode else "unattributed"
-                ] += 1
+                self.count_shell_outcome(
+                    "nonzero" if output.returncode else "unattributed", command_text
+                )
 
-    def record_shell_lines(self, source, stdout, entries):
+    def count_shell_outcome(self, status, source):
+        self.shell_outcomes[status] += 1
+        if not _execution_names(source):
+            self.exploration_outcomes[status] += 1
+
+    def _shell_paths(self, source, returncode):
+        source, cwd, prefix = _shell_context(source, self.cwd)
+        return _project_shell_entries(_shell_entries(source, returncode, cwd), prefix)
+
+    def record_shell_lines(self, source, stdout, entries, cwd, prefix):
         if span := match(r"""\s*sed\s+-n\s+['"](\d+)(?:,(\d+))?p['"]\s""", source):
             start = int(span[1])
             for path, action in entries:
                 if action == "Read":
-                    self.record_lines(path, start, int(span[2] or span[1]))
+                    self.record_lines(
+                        normpath(f"{prefix}/{path}"), start, int(span[2] or span[1])
+                    )
         if match(r"\s*(?:rg|grep)\s", source) and match(
             r".*\s(?:-[A-Za-z]*n[A-Za-z]*|--line-number)(?:\s|$)", source
         ):
             paths = {path for path, action in entries if action == "Searched"}
             for line in stdout.splitlines():
                 if part := match(r"(.+?):([1-9]\d*):", line):
-                    path = _path(part[1], self.cwd, host_absolute_only=True)
+                    path = _path(part[1], cwd, host_absolute_only=True)
                     if path in paths:
                         number = int(part[2])
-                        self.record_lines(path, number, number)
+                        self.record_lines(normpath(f"{prefix}/{path}"), number, number)
 
     def _native(self, name, arguments, result):
         action = {

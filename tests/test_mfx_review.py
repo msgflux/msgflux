@@ -104,7 +104,10 @@ async def test_live_sections_follow_independently_of_the_workspace(app, tmp_path
         arguments={"command": "echo ping"},
     )
     rows = "\n".join(paint(app, height=42))
-    assert "echo ping" in rows
+    assert "◌ echo" in rows
+    assert "echo ping" not in "\n".join(
+        row[app.surface.panel_rect.x :] for row in rows.splitlines()
+    )
     assert "Latest read content" in rows
     assert "change 0" in rows
     execution, exploration, changes = app.panel.current.sections
@@ -132,6 +135,261 @@ async def test_live_sections_follow_independently_of_the_workspace(app, tmp_path
     panel("live", app.context)
     assert app.panel.focused_section is changes
     assert changes.tab.scroll > 0
+
+
+def test_live_exploration_previews_bash_and_reports_unattributed_activity(
+    app, tmp_path
+):
+    app.session.thread = ServiceThread("thread", "root", cwd=str(tmp_path))
+    app.reset_panel()
+    app.registry.commands["panel"].handler("live", app.context)
+
+    def event(kind, **data):
+        app.event(EventRecord(kind, NOW, data, "run", ("agent:root",)))
+
+    def bash(command, stdout, returncode=0):
+        event(
+            "tool.end",
+            tool_name="bash",
+            arguments={"command": command},
+            result={
+                "results": [
+                    {"status": "exited", "stdout": stdout, "returncode": returncode}
+                ]
+            },
+        )
+
+    def screen():
+        return "\n".join(paint(app, height=42))
+
+    event("run.start")
+    bash("cat *.md", "Unknown attribution")
+    assert "Shell \u00d71" in screen()
+    assert "No workspace activity" not in screen()
+
+    bash("sed -n '1,3p' README.md", "Project overview")
+    assert "Read · README.md" in screen()
+    assert "Project overview" in screen()
+
+    bash(
+        f"cd '{tmp_path}' && rg -n 'PanelTab' src | head -15",
+        "src/panels.py:7:class PanelTab",
+    )
+    assert "Searched · src" in screen()
+    assert "panels.py:7:class PanelTab" in screen()
+
+    bash("rg -n 'missing' src", "", returncode=1)
+    assert "No matches" in screen()
+
+    bash("rg --files src", "src/panels.py\nsrc/app.py\n")
+    assert "Listed · src" in screen()
+    assert "src/app.py" in screen()
+    assert "4 explored" in screen()
+    bash("cd src && sed -n '1,4p' panels.py", "class PanelTab:")
+    assert "Read · src/panels.py" in screen()
+    bash(
+        r"""grep -n "class\b\|def" -A 12 src/panels.py | sed -n '1,50p'""",
+        "7:class PanelTab",
+    )
+    assert "Searched · src/panels.py" in screen()
+    exploration = app.panel.current.sections[1].tab
+    search_rows = exploration.render(60, "#ffc300").rows
+    assert any(row.startswith("7:\x1b[") for row in search_rows)
+    bash("head -5 src/panels.py", "def render():\n    return 1")
+    assert "Read · src/panels.py" in screen()
+    assert any("\x1b[" in row for row in exploration.render(60, "#ffc300").rows[1:])
+    bash("cd .. && sed -n '1,4p' panels.py", "outside the workspace")
+    assert (
+        "outside the workspace"
+        not in app.panel.current.sections[1].tab.render(60, "#ffc300").rows
+    )
+
+
+@pytest.mark.asyncio
+async def test_live_execution_lingers_and_exploration_survives_run_end(
+    app, monkeypatch
+):
+    from msgflux.tui import workspace_activity
+
+    now = 10
+    monkeypatch.setattr(workspace_activity, "monotonic", lambda: now)
+    app.select_panel_area("live")
+    execution, exploration, _ = (section.tab for section in app.panel.current.sections)
+
+    def event(kind, data, run="run"):
+        app.event(EventRecord(kind, NOW, data, run, ("agent:root",)))
+
+    event("run.start", {})
+    data = {
+        "tool_name": "bash",
+        "tool_call_id": "steps",
+        "arguments": {
+            "command": [
+                "cd . && git diff; python test.py",
+                "pytest -q",
+                "cat README.md",
+            ]
+        },
+    }
+    event("tool.start", data)
+    assert execution.render(60, "#ffc300").rows == ["◌ git, python, pytest"]
+    event(
+        "tool.end",
+        {
+            **data,
+            "result": {
+                "results": [
+                    *({"status": "exited", "returncode": 0} for _ in range(2)),
+                    {"status": "exited", "returncode": 0, "stdout": "README contents"},
+                ]
+            },
+        },
+    )
+    event(
+        "tool.end",
+        {
+            "tool_name": "read",
+            "tool_call_id": "read",
+            "arguments": {"path": "guide.md"},
+            "result": "Guide contents",
+        },
+    )
+    event("run.end", {})
+    assert execution.render(60, "#ffc300").rows == ["• git, python, pytest"]
+    now = 12
+    assert await execution.refresh()
+    assert execution.render(60, "#ffc300").rows == ("No tools running.",)
+
+    def render():
+        return exploration.render(60, "#ffc300")
+
+    assert "Guide contents" in "\n".join(paint(app, height=42))
+    exploration.select_option("previews")
+    readme = next(
+        option.key for option in render().options if "README.md" in option.label
+    )
+    exploration.select_option(readme)
+    assert "README contents" in "\n".join(paint(app, height=42))
+    exploration.select_option(readme)
+    assert "Preview collapsed" in render().rows
+    event("run.start", {}, "next-run")
+    assert render().rows == ("No workspace activity this turn.",)
+    assert not render().options
+
+
+def test_live_identifies_workspace_mutations_and_explored_has_its_own_empty_state(app):
+    app.select_panel_area("workspace")
+    assert app.panel.current.render(60, "#ffc300").rows == (
+        "No files explored this turn.",
+    )
+    app.select_panel_area("live")
+    execution, exploration, _ = (section.tab for section in app.panel.current.sections)
+    app.event(EventRecord("run.start", NOW, {}, "run", ("agent:root",)))
+    data = {
+        "tool_name": "bash",
+        "tool_call_id": "mutations",
+        "arguments": {
+            "command": [
+                "rm -rf build",
+                "rmdir old",
+                "sed -i 's/a/b/g' a.py",
+                "sed --in-place 's/a/b/g' b.py",
+                "find . -delete",
+                "cat > log.txt",
+                "sed -n '1,5p' a.py",
+            ]
+        },
+    }
+    app.event(EventRecord("tool.start", NOW, data, "run", ("agent:root",)))
+    assert execution.render(60, "#ffc300").rows == ["◌ rm, rmdir, sed, find, cat"]
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                **data,
+                "result": {
+                    "results": [
+                        {"status": "exited", "returncode": 0}
+                        for _ in data["arguments"]["command"]
+                    ]
+                },
+            },
+            "run",
+            ("agent:root",),
+        )
+    )
+    assert execution.render(60, "#ffc300").rows == ["• rm, rmdir, sed, find, cat"]
+    assert "Edit command · b.py" in exploration.render(80, "#ffc300").status
+
+
+@pytest.mark.asyncio
+async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
+    app.session = type(app.session)(
+        app.session.client,
+        ServiceThread("thread", "root", cwd=str(tmp_path)),
+        local=True,
+    )
+    app.reset_panel()
+    (tmp_path / "guide.txt").write_text("Current file contents")
+    (tmp_path / "unrelated.txt").write_text("Unrelated file")
+    app.event(EventRecord("run.start", NOW, {}, "run", ("agent:root",)))
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "read",
+                "arguments": {"path": "guide.txt"},
+                "result": "Read content",
+            },
+            "run",
+            ("agent:root",),
+        )
+    )
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {
+                "tool_name": "edit",
+                "workspace_change": {
+                    "path": "/guide.txt",
+                    "operation": "update",
+                    "diff": "@@ -1 +1 @@\n-before edit\n+after edit",
+                },
+            },
+            "run",
+            ("agent:root",),
+        )
+    )
+    app.select_panel_area("workspace")
+    tree = app.panel.current
+    assert await tree.refresh()
+    assert {option.key for option in tree.render(60, "#ffc300").options} == {
+        "file:guide.txt",
+        "file:unrelated.txt",
+    }
+    tree.select_option("mode:")
+    assert tree.render(60, "#ffc300").menu_title == "Changed"
+    assert [option.key for option in tree.render(60, "#ffc300").options] == [
+        "file:guide.txt"
+    ]
+    tree.select_option("file:guide.txt")
+    await app.submission
+    inspector = app.panel.current
+    assert "after edit" in "\n".join(paint(app))
+    inspector.select_option("Content")
+    assert "Current file contents" in "\n".join(paint(app))
+    inspector.select_option("Activity")
+    assert "Read · 1" in "\n".join(paint(app))
+    inspector.select_option("directory")
+    assert app.panel.current is tree
+    tree.select_option("mode:")
+    assert tree.render(60, "#ffc300").menu_title == "Explored"
+    assert [option.key for option in tree.render(60, "#ffc300").options] == [
+        "file:guide.txt"
+    ]
 
 
 @pytest.mark.parametrize("numbered", [False, True])

@@ -1,6 +1,7 @@
 """Side-panel views for Git changes, applied edits, and tool output."""
 
 import asyncio
+from dataclasses import replace
 from functools import lru_cache
 from subprocess import SubprocessError
 from time import monotonic
@@ -65,16 +66,29 @@ class DiffReview:
         self.selected = key
 
     def render(self, width, accent, *, selected=None):
-        is_git = self.workspace is not None
-        changes = self.workspace if is_git else tuple(self.transcript.changes.values())
         return _review_content(
-            changes,
-            is_git,
+            self.changes(),
+            self.workspace is not None,
             self.selected if selected is None else selected,
             self.error,
             width,
             accent,
         )
+
+    def changes(self):
+        return (
+            self.workspace
+            if self.workspace is not None
+            else tuple(self.transcript.changes.values())
+        )
+
+    def render_file(self, path, width, accent):
+        changes = tuple(change for change in self.changes() if change.path == path)
+        if not changes:
+            return PanelContent(("No diff for this file.",), heading=path)
+        is_git = self.workspace is not None
+        content = _review_content(changes, is_git, path, self.error, width, accent)
+        return replace(content, options=(), menu_title="", selected_option=None)
 
 
 class LiveDiff:

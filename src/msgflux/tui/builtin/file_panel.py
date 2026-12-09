@@ -108,7 +108,7 @@ class FilePreview:
         self.match_index += 1
 
     def render(self, width, accent):
-        language = (self.path.suffix.removeprefix(".") or self.path.name).lower()
+        language = source_language(self.path)
         rows, starts = _file_rows(
             self.lines,
             language,
@@ -198,12 +198,20 @@ def setup(mfx, *, light=False):
 def _file_rows(lines, language, width, accent, *, source_view, light=False):
     if language in {"md", "markdown", "mdown"} and not source_view:
         return markdown_rows("\n".join(lines), width, accent), ()
-    clean = [safe(line).expandtabs() for line in lines]
-    # The highlighter drops its final empty row. Keep real trailing blank lines.
-    highlighter = Highlighter(style="default" if light else "monokai")
-    highlighted = highlighter.highlight_lines([*clean, ""], language)[: len(clean)]
     rows, starts = [], []
-    for line in highlighted:
+    for line in highlight_source_lines(lines, language, light=light):
         starts.append(len(rows))
         rows.extend(wrap_ansi(line, width, break_words=True) or ("",))
     return tuple(rows), tuple(starts)
+
+
+def source_language(path):
+    path = Path(path)
+    return (path.suffix.removeprefix(".") or path.name).lower()
+
+
+def highlight_source_lines(lines, language, *, light=False):
+    clean = [safe(line).expandtabs() for line in lines]
+    # The highlighter drops its final empty row. Keep real trailing blank lines.
+    highlighter = Highlighter(style="default" if light else "monokai")
+    return highlighter.highlight_lines([*clean, ""], language)[: len(clean)]

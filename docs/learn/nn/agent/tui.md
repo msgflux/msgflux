@@ -333,19 +333,34 @@ header, or open a specific tab with `/panel files`, `/panel changes` or
 While typing a slash command, Tab completes the command.
 
 Open `/panel live` to follow the agent in three sections. **Execution**
-shows active tool calls. **Exploration** previews the most recent native file
-read in the current turn. Click the explored count to open its activity
-tree. **Changes** follows the most recently edited file. Selecting a file
+shows active tools and the names of programs run through Bash, such as
+`git, python, pytest`. Completed Bash entries stay visible for about two
+seconds. **Exploration** shows recognized reads, searches, and listings,
+including commands such as `sed -n '1,20p' README.md`, `rg -n 'pattern' src`
+and `rg --files src`. Source excerpts use syntax highlighting when the
+file can be identified. Bash commands that change files, such as `rm` or
+`sed -i`, appear in **Execution**. **Exploration** also shows the latest
+change when its path can be identified. Click **Previews** to select or
+collapse an earlier result. Live keeps up to 12 previews until the next turn.
+Shell operations whose paths could not be identified are counted separately.
+Click the explored count to open the activity tree.
+**Changes** follows the most recently edited file. Selecting a file
 there pins its diff until you select **Follow latest**. Each section has its
 own scroll position. Click its header to collapse or expand it. With the
 panel focused, Up and Down move between sections, Left and Right collapse
 or expand the selected section, and Page Up and Page Down scroll it.
 
-Open `/panel workspace` to browse the local directory at the thread's
-working directory. For remote threads, this view shows paths reported by
-the agent. Select a local file to preview it in Workspace. Click **Find** or
-use Ctrl+F to filter the tree or search the file. Switching back to Live
-keeps the Workspace file and its scroll position available.
+Open `/panel workspace` and use **Switch view** to cycle between **All files**,
+**Changed** and **Explored**. All files browses the local working directory.
+Changed shows Git changes or, when Git is unavailable, edits recorded by
+the session. Explored shows paths the agent accessed in the current turn.
+Remote threads offer Changed and Explored.
+
+Select a file to inspect its **Content**, **Diff** or **Activity**, depending
+on what is available. Activity shows counts of operations on that path in
+the current turn. **Directory** returns to the tree and keeps the file open.
+Use **Find** or Ctrl+F to filter the tree or search a file. Moving back to
+Live preserves the Workspace view and its scroll position.
 
 Click a Markdown link to a local file, such as
 `[README](file:///home/user/project/README.md)`, to preview the file in the
@@ -621,6 +636,8 @@ also supply a heading, status text and a zero-based target row. Set
 `jump=True` on the tab to scroll to that target when opened. An optional
 async `refresh` callback returns `True` when the display needs to redraw.
 The host calls it periodically while the tab is open.
+Set `reset_scroll_on_option=False` when the tab manages separate scroll
+positions for its own options.
 
 ### Compose A Side Panel Area
 

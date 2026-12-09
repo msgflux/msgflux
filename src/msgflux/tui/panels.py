@@ -80,6 +80,12 @@ class PanelTab:
     next_match: Callable[[], None] | None = None
     rendering: bool = False
     sections: tuple[PanelSection, ...] = ()
+    reset_scroll_on_option: bool = True
+
+    def choose(self, key):
+        if self.reset_scroll_on_option:
+            self.scroll = 0
+        self.select_option(key)
 
 
 class PanelSection(msgspec.Struct, kw_only=True):
@@ -260,6 +266,9 @@ class Panel:
         self.area = area
         self._preview = None
         self._visible = True
+
+    def show_default(self):
+        self._selected.pop(self.area, None)
 
     def cycle_area(self, amount):
         areas = tuple(self.areas)

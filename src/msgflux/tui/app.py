@@ -185,7 +185,7 @@ class App:
         self.current_snapshot = record
         self.latest_event = None
         self.transcript.snapshot(record)
-        self.directory.activity.snapshot(record.active_runs)
+        self.directory.activity.snapshot(record.active_runs, record.running_tools)
         self.approvals.restore(record.approvals)
         reconcile_approval_diff(self)
         for notification_id in self.transcript.inbox_receipts:
@@ -459,8 +459,7 @@ class App:
                 self.panel.select(index)
         elif option is not None and self.panel.current.select_option:
             self.surface.clear_selection()
-            self.panel.current.select_option(option)
-            self.panel.current.scroll = 0
+            self.panel.current.choose(option)
         else:
             self.surface.begin_selection(x, y)
 
@@ -472,8 +471,7 @@ class App:
             section.collapsed = not section.collapsed
         elif option is not None and view.tab.select_option:
             self.surface.clear_selection()
-            view.tab.select_option(option)
-            view.tab.scroll = 0
+            view.tab.choose(option)
         else:
             self.surface.begin_selection(x, y)
 

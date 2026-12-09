@@ -164,7 +164,13 @@ class DirectoryView:
         self.directories, self.errors = directories, errors
         return changed
 
-    def render(self, _width, accent):
+    def render(
+        self,
+        _width,
+        accent,
+        *,
+        empty_activity_message="Open a file link to preview it here.",
+    ):
         self.accent = semantic_color(DIRECTORY, light=True) if self.light else accent
         options = tuple(
             self.workspace_rows() if self.show_all else self.activity_rows()
@@ -186,16 +192,12 @@ class DirectoryView:
             ),
             None,
         )
-        shell_status = tuple(
-            f">_ {label} \u00d7{count}"
-            for outcome, label in _SHELL_LABELS.items()
-            if (count := self.activity.shell_outcomes[outcome])
-        )
+        shell_status = self.shell_status()
         messages = (
             ()
             if options
             else (
-                "Open a file link to preview it here."
+                empty_activity_message
                 if not self.show_all
                 else (
                     "Directory unavailable."
@@ -216,6 +218,18 @@ class DirectoryView:
             menu_title=menu,
             menu_action=PanelOption("mode:", mode) if self.root is not None else None,
             fill_options=True,
+        )
+
+    def shell_status(self, *, exploration=False):
+        outcomes = (
+            self.activity.exploration_outcomes
+            if exploration
+            else self.activity.shell_outcomes
+        )
+        return tuple(
+            f">_ {label} \u00d7{count}"
+            for outcome, label in _SHELL_LABELS.items()
+            if (count := outcomes[outcome])
         )
 
     def _detail(self, path):
@@ -255,15 +269,20 @@ class DirectoryView:
         paths = dict.fromkeys(self.activity.paths)
         for entries in self.activity.pending.values():
             paths.update(dict.fromkeys(path for path, _ in entries))
+        yield from self.path_rows(paths)
+
+    def path_rows(self, paths):
         children = defaultdict(set)
+        has_root = False
         for path in paths:
             if path == ".":
+                has_root = True
                 continue
             node = PurePosixPath(path)
             while str(node) != ".":
                 children[str(node.parent)].add(node.name)
                 node = node.parent
-        if "." in paths:
+        if has_root:
             yield PanelOption("root:.", ".", self._detail("."), workspace_path=True)
         yield from self._activity_children(children, ".", 0)
 

@@ -1,11 +1,16 @@
 """Live activity and manual workspace navigation for the side panel."""
 
+import asyncio
 from dataclasses import replace
-from functools import partial
+from functools import lru_cache, partial
+from inspect import isawaitable
+from itertools import groupby, zip_longest
+from pathlib import Path
 
 from termflow.ansi.utils import wrap_ansi
 
 from msgflux.tui.builtin.directory import DirectoryView
+from msgflux.tui.builtin.file_panel import highlight_source_lines, source_language
 from msgflux.tui.panels import (
     PanelArea,
     PanelContent,
@@ -19,6 +24,7 @@ _LIVE = "live"
 _WORKSPACE = "workspace"
 _FOLLOW = "follow-latest"
 _TREE = "toggle-tree"
+_WORKSPACE_MODES = ("All files", "Changed", "Explored")
 
 
 def setup(mfx, app):
@@ -44,25 +50,179 @@ def _directory(app, *, follow):
 
 def _workspace(app):
     directory = _directory(app, follow=False)
-    directory.show_all = directory.root is not None
-    directory.tab.key = "workspace-tree"
-    directory.tab.title = "Directory"
-    directory.tab.area = _WORKSPACE
-    return directory.tab
+    review = app.live_diff.review
+    modes = _WORKSPACE_MODES if directory.root is not None else _WORKSPACE_MODES[1:]
+    mode = modes[0] if directory.root is not None else "Explored"
+    collapsed = {name: set() for name in modes}
+    offsets = dict.fromkeys(modes, 0)
+    pane = directory.tab
+    directory.show_all = mode == "All files"
+    directory.collapsed = collapsed[mode]
+
+    def select(key):
+        nonlocal mode
+        action, _, path = key.partition(":")
+        if action == "mode":
+            offsets[mode] = pane.option_scroll
+            mode = modes[(modes.index(mode) + 1) % len(modes)]
+            directory.show_all = mode == "All files"
+            directory.collapsed = collapsed[mode]
+            pane.option_scroll = offsets[mode]
+        elif action == "file":
+            directory.selected_path = path
+            _inspect_workspace_file(app, directory, path, diff=mode == "Changed")
+        else:
+            directory.select(key)
+
+    def render(width, accent):
+        content = directory.render(
+            width, accent, empty_activity_message="No files explored this turn."
+        )
+        if mode == "Changed":
+            options = tuple(
+                option
+                for option in directory.path_rows(
+                    change.path for change in review.changes()
+                )
+                if directory.query in option.key.partition(":")[2].casefold()
+            )
+            content = replace(
+                content,
+                rows=() if options else ("No changed files to show.",),
+                options=options,
+                selected_option=f"file:{directory.selected_path}",
+            )
+        return replace(
+            content, menu_title=mode, menu_action=PanelOption("mode:", "Switch view")
+        )
+
+    async def refresh():
+        if mode == "Changed":
+            return await review.refresh()
+        return await directory.refresh()
+
+    pane.key = "workspace-tree"
+    pane.title = "Directory"
+    pane.area = _WORKSPACE
+    pane.render = render
+    pane.refresh = refresh
+    pane.select_option = select
+    return pane
+
+
+def _inspect_workspace_file(app, directory, path, *, diff):
+    if app.submission is None:
+        inspector = _WorkspaceFile(app, directory, path, diff=diff)
+        app.submission = asyncio.create_task(
+            app.run_action(app.open_panel, inspector.open, inspector.uri)
+        )
+
+
+class _WorkspaceFile:
+    def __init__(self, app, directory, path, *, diff):
+        self.app = app
+        self.review = app.live_diff.review
+        self.activity = directory.activity
+        self.path = path
+        self.uri = (directory.root / path).as_uri() if directory.root else path
+        self.local = directory.root is not None
+        self.mode = "Diff" if diff else ("Content" if self.local else "Activity")
+        self.preview = None
+        self.offsets = dict.fromkeys(("Content", "Diff", "Activity"), 0)
+        self.tab = PanelTab(
+            f"workspace-file:{path}",
+            Path(path).name,
+            self.render,
+            self.refresh,
+            select_option=self.select,
+            area=_WORKSPACE,
+            reset_scroll_on_option=False,
+        )
+
+    def select(self, key):
+        if key == "directory":
+            self.app.close_panel_find()
+            self.app.panel.show_default()
+        elif key != self.mode:
+            self.app.close_panel_find()
+            self.offsets[self.mode] = self.tab.scroll
+            self.mode = key
+            self.set_find()
+            self.tab.scroll = self.offsets[key]
+
+    def set_find(self):
+        preview = self.preview if self.mode == "Content" else None
+        self.tab.find = preview.find if preview else None
+        self.tab.next_match = preview.next_match if preview else None
+
+    def render(self, width, accent):
+        content = self.render_view(width, accent)
+        modes = (
+            ("Content", "Diff", "Activity") if self.preview else ("Diff", "Activity")
+        )
+        return replace(
+            content,
+            options=tuple(PanelOption(name, name) for name in modes),
+            selected_option=self.mode,
+            menu_action=PanelOption("directory", "Directory"),
+        )
+
+    def render_view(self, width, accent):
+        if self.mode == "Diff":
+            return self.review.render_file(self.path, width, accent)
+        if self.mode == "Content" and self.preview:
+            return self.preview.render(width, accent)
+        actions = self.activity.paths.get(self.path, {})
+        counts = tuple(f"{action} · {count}" for action, count in actions.items())
+        return PanelContent(counts or ("No activity this turn.",), heading=self.path)
+
+    async def refresh(self):
+        if self.mode == "Diff":
+            return await self.review.refresh()
+        if self.mode == "Content" and self.preview and self.preview.refresh:
+            return await self.preview.refresh()
+        return False
+
+    async def open(self, uri, context):
+        if self.local and (opener := self.app.panel_opener(uri)):
+            try:
+                result = opener(
+                    uri,
+                    context,
+                    highlights=tuple(self.activity.line_ranges.get(self.path, ())),
+                )
+                self.preview = await result if isawaitable(result) else result
+            except (OSError, ValueError):
+                if self.mode == "Content":
+                    self.mode = "Activity"
+        self.set_find()
+        if self.mode == "Content" and self.preview:
+            self.tab.jump = self.preview.jump
+        return self.tab
 
 
 def _live(app):
-    def execution(width, _accent):
+    activity = app.directory.activity
+
+    def execution(_width, _accent):
         cards = app.transcript.running_tools.values()
-        rows = tuple(
-            row
-            for card in cards
-            if card.show_pending
-            for row in wrap_ansi(
-                f"◌ {one_line(card.title[:1024])}", width, break_words=True
-            )
+        rows = []
+        for card in cards:
+            if card.show_pending and card.tool_name not in {"bash", "bash_tool"}:
+                rows.append(f"◌ {one_line(card.name)}")
+        activity.expire_shell()
+        rows.extend(
+            f"◌ {', '.join(names)}"
+            for names in activity.shell_running.values()
+            if names
+        )
+        rows.extend(
+            f"• {', '.join(names)}" for _, names in reversed(activity.shell_finished)
         )
         return PanelContent(rows or ("No tools running.",))
+
+    async def refresh_execution():
+        return activity.expire_shell()
 
     return PanelTab(
         _LIVE,
@@ -71,7 +231,10 @@ def _live(app):
         area=_LIVE,
         sections=(
             PanelSection(
-                tab=PanelTab("live-execution", "Execution", execution), preferred=5
+                tab=PanelTab(
+                    "live-execution", "Execution", execution, refresh_execution
+                ),
+                preferred=5,
             ),
             PanelSection(tab=_exploration(app), minimum=5),
             PanelSection(tab=_changes(app), minimum=5),
@@ -84,44 +247,74 @@ def _exploration(app):
     activity = directory.activity
     expanded = False
     previous_path = None
-    previous_read = None
+    previous_preview = None
+    previous_run = activity.root_run
+    history_open = False
+    pinned = None
+    preview_collapsed = False
 
     def select(key):
-        nonlocal expanded
+        nonlocal expanded, history_open, pinned, preview_collapsed
         if key == _TREE:
             expanded = not expanded
+            return
+        if key == "previews":
+            history_open = not history_open
+            return
+        if key.startswith("preview:"):
+            chosen = next(
+                (item for item in activity.previews if key == f"preview:{id(item)}"),
+                None,
+            )
+            visible = pinned or activity.preview
+            preview_collapsed = chosen is visible and not preview_collapsed
+            pinned = None if chosen is activity.preview else chosen
             return
         directory.select(key)
 
     def render(width, accent):
-        nonlocal previous_path, previous_read
+        nonlocal previous_path, previous_preview, previous_run, pinned
+        nonlocal history_open, preview_collapsed
+        if previous_run != activity.root_run:
+            previous_run = activity.root_run
+            history_open = preview_collapsed = False
+            pinned = None
         if activity.latest != previous_path:
             directory.reveal_activity(previous_path)
             previous_path = activity.latest
-        if activity.latest_read is not previous_read:
-            previous_read = activity.latest_read
+        if pinned is not None and all(pinned is not item for item in activity.previews):
+            pinned = None
+        preview = pinned or activity.preview
+        if preview is not previous_preview:
+            previous_preview = preview
             tab.scroll = 0
         content = directory.render(width, accent) if expanded else PanelContent(())
-        count = sum(path != "." for path in activity.paths)
-        if activity.latest_read:
-            path, lines = activity.latest_read
-            rows = tuple(
-                row
-                for line in (f"Read · {path}", *lines)
-                for row in wrap_ansi(one_line(line), width, break_words=True)
-            )
-        else:
-            rows = (
-                (f"Latest · {one_line(activity.latest)}",)
-                if activity.latest is not None
-                else ("No workspace activity this turn.",)
-            )
+        paths = set(activity.paths)
+        paths.update(
+            path for entries in activity.pending.values() for path, _ in entries
+        )
+        paths.discard(".")
+        shell_status = directory.shell_status(exploration=True)
+        rows = _exploration_rows(
+            activity, preview, preview_collapsed, shell_status, width, directory.light
+        )
+        mutation = activity.latest_mutation
+        status = (
+            (f"{mutation[0]} · {mutation[1]}", *shell_status)
+            if mutation
+            else shell_status
+        )
         return replace(
             content,
             rows=rows,
+            options=(
+                *_preview_options(activity.previews, history_open),
+                *content.options,
+            ),
+            status=" · ".join(status) if preview else "",
             menu_title="",
             menu_action=PanelOption(
-                _TREE, f"{'▾' if expanded else '▸'} {count} explored"
+                _TREE, f"{'▾' if expanded else '▸'} {len(paths)} explored"
             ),
             fill_options=False,
         )
@@ -133,6 +326,70 @@ def _exploration(app):
     tab.select_option = select
     tab.find = None
     return tab
+
+
+def _preview_options(previews, expanded):
+    if not previews:
+        return
+    arrow = "▾" if expanded else "▸"
+    yield PanelOption("previews", f"{arrow} Previews · {len(previews)}")
+    if expanded:
+        for preview in reversed(previews):
+            yield PanelOption(
+                f"preview:{id(preview)}", f"{preview.action} · {preview.path}"
+            )
+
+
+def _exploration_rows(activity, preview, collapsed, shell_status, width, light):
+    if preview:
+        heading = wrap_ansi(
+            one_line(f"{preview.action} · {preview.path}"), width, break_words=True
+        )
+        lines = (
+            ("Preview collapsed",)
+            if collapsed
+            else _preview_rows(preview, width, light)
+        )
+        return (*heading, *lines)
+    if activity.latest_mutation:
+        action, path = activity.latest_mutation
+        lines = (f"{action} · {path}", *shell_status)
+    elif activity.latest not in {None, "."}:
+        lines = (f"Latest · {activity.latest}", *shell_status)
+    elif activity.pending:
+        lines = ("Workspace activity in progress…", *shell_status)
+    else:
+        lines = shell_status or ("No workspace activity this turn.",)
+    return tuple(
+        row
+        for line in lines
+        for row in wrap_ansi(one_line(line), width, break_words=True)
+    )
+
+
+@lru_cache(maxsize=32)
+def _preview_rows(preview, width, light):
+    rows = []
+    pairs = zip_longest(preview.lines, preview.code)
+    for path, group in groupby(
+        pairs, key=lambda pair: pair[1].path if pair[1] else None
+    ):
+        lines = tuple(group)
+        if path is None:
+            rendered = (one_line(line) for line, _ in lines)
+        else:
+            highlighted = highlight_source_lines(
+                [line[len(code.prefix) :] for line, code in lines],
+                source_language(path),
+                light=light,
+            )
+            rendered = (
+                one_line(code.prefix) + styled
+                for (_, code), styled in zip(lines, highlighted)
+            )
+        for line in rendered:
+            rows.extend(wrap_ansi(line, width, break_words=True) or ("",))
+    return tuple(rows)
 
 
 def _changes(app):
