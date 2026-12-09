@@ -82,6 +82,63 @@ def test_streaming_rows_match_plain_word_wrapping(width):
         assert _streaming_rows(part, width) == (*_plain_rows(part, width), "")
 
 
+def test_older_pages_preserve_live_turns_and_keep_changes_in_order():
+    from msgflux.runtime.service.records import EventRecord, SnapshotRecord
+    from msgflux.tui.transcript import Transcript
+
+    def saved(label):
+        return (
+            {"role": "user", "content": f"Prompt {label}"},
+            {
+                "role": "tool",
+                "tool_call_id": "reused",
+                "workspace_change": {
+                    "path": f"{label}.py",
+                    "operation": "update",
+                    "diff": f"+{label}",
+                },
+            },
+            {"role": "assistant", "content": f"Answer {label}"},
+        )
+
+    transcript = Transcript()
+    transcript.snapshot(
+        SnapshotRecord("thread", messages=saved("recent"), at_item_id="cursor")
+    )
+    live = transcript.add("user", "Live prompt")
+    transcript.bind_run("run", live.turn)
+    source = ("agent:root",)
+    transcript.event(EventRecord("message.delta", "", {"delta": "Live"}, "run", source))
+    transcript.prepend_history(saved("older"))
+    transcript.prepend_history(saved("oldest"))
+    assert transcript.run_turns["run"] == live.turn
+    assert [
+        entry.text for entry in transcript.visible_messages() if entry.role == "user"
+    ] == ["Prompt oldest", "Prompt older", "Prompt recent", "Live prompt"]
+    assert [
+        entry.text for entry in transcript.visible_messages() if entry.role == "fold"
+    ] == [
+        "▾ Turn 1 · 2 events",
+        "▾ Turn 2 · 2 events",
+        "▾ Turn 3 · 2 events",
+        "▾ Turn 4 · 1 event",
+    ]
+    assert [change.path for change in transcript.changes.values()] == [
+        "oldest.py",
+        "older.py",
+        "recent.py",
+    ]
+    transcript.event(
+        EventRecord("message.end", "", {"content": "Live answer"}, "run", source)
+    )
+    assert transcript.latest_answer() == "Live answer"
+
+    transcript.clear(preserve_changes=True)
+    transcript.prepend_history(saved("archived"))
+    assert not transcript.messages
+    assert len(transcript.changes) == 4
+
+
 @pytest.mark.asyncio
 async def test_resume_backfills_history_without_moving_the_scroll_anchor(monkeypatch):
     pytest.importorskip("prompt_toolkit")

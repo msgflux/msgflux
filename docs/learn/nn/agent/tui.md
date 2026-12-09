@@ -75,9 +75,9 @@ Enter on a directory to see its threads and press Enter again to reopen the
 selected thread. Esc goes back to the directory list and closes the picker
 from there.
 
-When the thread opens, MFX draws the most recent part of the transcript first.
-Older entries fill in above it without moving the visible rows. You can scroll
-or send a prompt while the transcript fills in.
+When the thread opens, MFX fetches the latest turns and draws the most recent
+part of the transcript first. Older pages fill in above it without moving the
+visible rows. You can scroll or send a prompt while the transcript fills in.
 
 Directories and their threads are ordered by the most recent admitted run.
 Threads without runs appear after those with runs. Each row shows an excerpt

@@ -83,6 +83,9 @@ class Transcript:
         self.tool_presenters = {} if tool_presenters is None else tool_presenters
         self.streaming = {}
         self.history_revision = None
+        self.earlier_turns = 0
+        self.history_visible = True
+        self._history_matches = None
         self.snapshot_message_ids = set()
         self.reasoning = {}
         self.commentary = {}
@@ -188,7 +191,9 @@ class Transcript:
                     count = len(events)
                     label = "event" if count == 1 else "events"
                     yield Message(
-                        "fold", f"{marker} Turn {turn} · {count} {label}", turn
+                        "fold",
+                        f"{marker} Turn {turn + self.earlier_turns} · {count} {label}",
+                        turn,
                     )
                     if not collapsed:
                         yield from events
@@ -208,6 +213,7 @@ class Transcript:
 
     def clear(self, *, preserve_changes=False):
         self.messages.clear()
+        self.history_visible = False
         if not preserve_changes:
             self.changes.clear()
         self.subagents.clear()
@@ -232,6 +238,19 @@ class Transcript:
         self.active_run_id = None
         self.turn_number = 0
         self.run_turns.clear()
+        self.earlier_turns = 0
+        self.history_visible = True
+        previous_pages = self._history_matches is not None
+        paged = isinstance(record.at_item_id, str)
+        if previous_pages or paged:
+            # A new observation supplies its own saved pages. Keep live-only
+            # changes, including child-run changes absent from root history.
+            self.changes = {
+                key: value
+                for key, value in self.changes.items()
+                if not isinstance(key, tuple) or len(key) == 3
+            }
+        self._history_matches = self.live_change_matches() if paged else None
         active_sources = {
             (run.get("run_id"), tuple(run.get("source_path", ())))
             for run in record.active_runs
@@ -241,7 +260,7 @@ class Transcript:
             for source, start in self._run_starts.items()
             if source in active_sources
         }
-        calls = self.restore_history(record.messages)
+        calls = self.restore_history(record.messages, self._history_matches)
         self.folded.intersection_update(range(1, self.turn_number + 1))
         current = self.turn_number or None
         for run in record.active_runs:
@@ -276,6 +295,44 @@ class Transcript:
             card.status = "Recorded"
         self.run_status = "Running" if record.active_runs else ""
         self.history_revision = object()
+
+    def prepend_history(self, messages):
+        if not messages:
+            return
+        older = Transcript(self.tool_formatters, tool_presenters=self.tool_presenters)
+        calls = older.restore_history(messages, self._history_matches)
+        for card in calls.values():
+            card.status = "Recorded"
+        shift = -self.earlier_turns - older.turn_number
+        self.earlier_turns += older.turn_number
+        self.changes = {
+            **{
+                (key[0] + shift, key[1])
+                if isinstance(key, tuple) and len(key) == 2 and key[0] is not None
+                else key: change
+                for key, change in older.changes.items()
+            },
+            **self.changes,
+        }
+        self.inbox_receipts.update(older.inbox_receipts)
+        self.snapshot_message_ids.update(older.snapshot_message_ids)
+        remaining = self.messages.maxlen - len(self.messages)
+        if self.history_visible and remaining > 0:
+            entries = list(older.messages)[-remaining:]
+            turns = {entry.turn for entry in entries}
+            prompts = {
+                turn: entry
+                for turn, entry in older.turn_prompts.items()
+                if turn in turns
+            }
+            for entry in set(entries).union(prompts.values()):
+                if entry.turn is not None:
+                    entry.turn += shift
+            self.turn_prompts.update(
+                {turn + shift: entry for turn, entry in prompts.items()}
+            )
+            self.messages.extendleft(reversed(entries))
+            self.history_revision = object()
 
     def task_activity(self, data, *, run_id=None, ended=False):
         task_id = data.get("task_id")
@@ -376,13 +433,18 @@ class Transcript:
                     if text := message_text(run.get(field)):
                         self.add_reasoning((*key, field), text)
 
-    def restore_history(self, messages):
+    def live_change_matches(self):
         # Snapshots may lack run IDs. Match each saved change to at most one
         # entry already seen live by its call ID and diff.
         live_changes = defaultdict(deque)
         for key, change in self.changes.items():
             if isinstance(key, tuple) and len(key) == 3:
                 live_changes[key[-1], change].append(key)
+        return live_changes
+
+    def restore_history(self, messages, live_changes=None):
+        if live_changes is None:
+            live_changes = self.live_change_matches()
         calls = {}
         for message in messages or ():
             self.history_message(message, calls, live_changes)

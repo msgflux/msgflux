@@ -148,7 +148,7 @@ async def copy_text(app, text, confirmation):
 def _fold_command(app):
     def fold(argument, _context):
         try:
-            number = int(argument) if argument else None
+            number = int(argument) - app.transcript.earlier_turns if argument else None
         except ValueError:
             return "Usage: /fold [TURN_NUMBER]"
         if not app.transcript.fold(number):

@@ -218,6 +218,15 @@ class App:
         show_approval_notice(self)
         self.publish_observation()
 
+    def prepend_history(self, initial, page):
+        if self.current_snapshot is not initial:
+            return
+        if isinstance(page, Exception):
+            self.flash(f"Older history unavailable: {exception_message(page)}")
+            return
+        self.transcript.prepend_history(page.messages)
+        self.dirty = True
+
     def drain_steers(self, run_id, notification_ids):
         consumed = set(notification_ids)
         for notification_id in tuple(self.pending_steers):
@@ -1078,6 +1087,7 @@ class App:
                     current(self.snapshot),
                     current(self.event),
                     current(self.disconnected),
+                    history=current(self.prepend_history),
                 )
             )
             changed = asyncio.create_task(self.session_changed.wait())

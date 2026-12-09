@@ -10,6 +10,8 @@ from msgflux.runtime.service.http import (
 )
 
 _TRANSPORT_ERRORS = (httpx2.TransportError, OSError)
+_RECENT_TURNS = 12
+_HISTORY_PAGE_TURNS = 24
 
 
 class AdmissionUnconfirmedError(RuntimeError):
@@ -29,15 +31,29 @@ class TerminalSession:
         self.account_name = account_name or thread.account_name
         self.local = local
 
-    async def observe(self, snapshot, event, disconnected):
+    async def observe(self, snapshot, event, disconnected, *, history=None):
         delay = 0.25
         while True:
             try:
-                async with self.client.watch(self.thread.thread_id) as watcher:
-                    snapshot(watcher.snapshot)
+                options = {"limit": _RECENT_TURNS} if history is not None else {}
+                async with self.client.watch(
+                    self.thread.thread_id, **options
+                ) as watcher:
+                    initial = watcher.snapshot
+                    snapshot(initial)
                     delay = 0.25
-                    async for record in watcher:
-                        event(record)
+                    backfill = (
+                        asyncio.create_task(self._backfill_history(initial, history))
+                        if history is not None and isinstance(initial.at_item_id, str)
+                        else None
+                    )
+                    try:
+                        async for record in watcher:
+                            event(record)
+                    finally:
+                        if backfill is not None:
+                            backfill.cancel()
+                            await asyncio.gather(backfill, return_exceptions=True)
             except _TRANSPORT_ERRORS:
                 pass
             except AgentServiceHTTPError as error:
@@ -46,6 +62,24 @@ class TerminalSession:
             disconnected()
             await asyncio.sleep(delay)
             delay = min(delay * 2, 5)
+
+    async def _backfill_history(self, initial, receive):
+        cursor = initial.at_item_id
+        try:
+            while isinstance(cursor, str):
+                page = await self.client.snapshot(
+                    self.thread.thread_id, limit=_HISTORY_PAGE_TURNS, at_item_id=cursor
+                )
+                if page.at_item_id == cursor:
+                    raise AgentServiceProtocolError("History cursor did not advance")
+                receive(initial, page)
+                cursor = page.at_item_id
+        except (
+            *_TRANSPORT_ERRORS,
+            AgentServiceHTTPError,
+            AgentServiceProtocolError,
+        ) as error:
+            receive(initial, error)
 
     async def submit(self, text, request_id):
         thread_id = self.thread.thread_id
