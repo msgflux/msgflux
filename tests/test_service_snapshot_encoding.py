@@ -41,6 +41,7 @@ def test_snapshot_encoding_preserves_empty_unicode_and_large_histories(history):
 
     encoded = encode_snapshot(snapshot)
     assert encoded == encode_json(snapshot_record(snapshot))
+    assert "at_item_id" not in msgspec.json.decode(encoded)
     restored = msgspec.json.decode(encoded, type=SnapshotRecord)
     assert restored.thread_id == "thread" and restored.version == 1
     assert (restored.messages is None) == (messages is None)

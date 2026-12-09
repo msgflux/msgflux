@@ -852,6 +852,33 @@ size counted by `max_event_size`, paginate history, or change the typed JSON
 records. A large initial snapshot therefore still needs an appropriate event
 limit even when its compressed representation is small.
 
+### Page Through Thread History
+
+`GET /v1/threads/{thread_id}/snapshot` reads the current projection without
+attaching an observer. Both `/snapshot` and `/watch` return the full snapshot
+by default. Pass `limit` to select a positive number of recent user turns.
+`/watch` starts at the newest turn and emits the snapshot before any live
+events. Only `/snapshot` accepts `at_item_id`.
+
+```python
+async with client.watch(thread_id, limit=12) as observer:
+    first = observer.snapshot
+    if isinstance(first.at_item_id, str):
+        earlier = await client.snapshot(
+            thread_id, limit=24, at_item_id=first.at_item_id
+        )
+```
+
+The example receives the latest 12 turns and uses the first page's
+`at_item_id` to fetch up to 24 older turns. Use each page's returned cursor to
+keep whole turns together. An absent cursor marks the oldest page. The service
+returns only items strictly older than the cursor. An arbitrary item ID partway
+through a turn can return the earlier portion of that turn. Both appending
+later turns and rewriting a checkpoint with the same item IDs preserve the
+boundary. If the item is no longer retained, the service returns
+`invalid_request`. Reopen the watch to get a current page.
+Paged history shows saved conversation items across model-context compaction.
+
 ## Inspect The Loaded HTTP Policy
 
 `GET /v1/service/inspection` returns an authenticated snapshot of the running

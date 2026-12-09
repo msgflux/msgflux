@@ -206,6 +206,8 @@ async def test_prompt_generates_request_id_and_watch_delegates():
     )
     assert session.watch() is watcher_context
     client.watch.assert_called_once_with("thread")
+    assert session.watch(limit=5) is watcher_context
+    client.watch.assert_called_with("thread", limit=5)
 
 
 @pytest.mark.asyncio

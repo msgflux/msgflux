@@ -202,38 +202,9 @@ class ThreadWatcher:
         return self
 
     async def _load_durable_snapshot(self, snapshot: ThreadSnapshot) -> ThreadSnapshot:
-        load_messages, load_approvals = self._load_messages, self._load_approvals
-
-        def read():
-            nonlocal load_messages, load_approvals
-            try:
-                return replace(
-                    snapshot,
-                    messages=load_messages() if load_messages is not None else None,
-                    approvals=load_approvals() if load_approvals is not None else (),
-                )
-            except BaseException as error:
-                # Preserve the stack without retaining snapshot readers in
-                # completed frames while the executor still owns the error.
-                clear_frames(error.__traceback__)
-                raise
-            finally:
-                load_messages = load_approvals = None
-
-        worker = asyncio.create_task(asyncio.to_thread(read))
-        try:
-            return await asyncio.shield(worker)
-        except asyncio.CancelledError:
-            await self.aclose()
-            # The service holds its session lease until the reader exits.
-            while not worker.done():
-                try:
-                    await asyncio.wait((worker,))
-                except asyncio.CancelledError:
-                    continue
-            if not worker.cancelled():
-                worker.exception()
-            raise
+        return await _read_durable_snapshot(
+            snapshot, self._load_messages, self._load_approvals, cancel=self.aclose
+        )
 
     async def __aexit__(self, _exc_type, _exc, _traceback) -> None:
         await self.aclose()
@@ -271,6 +242,40 @@ class ThreadWatcher:
         if not self._buffer.put(event):
             self._closed = True
             self._hub._unsubscribe(self)
+
+
+async def _read_durable_snapshot(
+    snapshot, load_messages, load_approvals, *, cancel=None
+):
+    def read():
+        nonlocal load_messages, load_approvals
+        try:
+            return replace(
+                snapshot,
+                messages=load_messages() if load_messages is not None else None,
+                approvals=load_approvals() if load_approvals is not None else (),
+            )
+        except BaseException as error:
+            clear_frames(error.__traceback__)
+            raise
+        finally:
+            load_messages = load_approvals = None
+
+    worker = asyncio.create_task(asyncio.to_thread(read))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        if cancel is not None:
+            await cancel()
+        # The service holds its session lease until the reader exits.
+        while not worker.done():
+            try:
+                await asyncio.wait((worker,))
+            except asyncio.CancelledError:
+                continue
+        if not worker.cancelled():
+            worker.exception()
+        raise
 
 
 class EventHub:
@@ -312,6 +317,16 @@ class EventHub:
                 watcher._enqueue(event)
             if not state.active and not watchers:
                 self._threads.pop(thread_id, None)
+
+    async def snapshot(
+        self, thread_id, *, namespace=None, load_messages=None, load_approvals=None
+    ):
+        """Read the live and durable projections without subscribing to events."""
+        with self._lock:
+            live = self._snapshot(
+                thread_id, namespace=namespace, state=self._threads.get(thread_id)
+            )
+        return await _read_durable_snapshot(live, load_messages, load_approvals)
 
     def _subscribe(self, watcher: ThreadWatcher) -> ThreadSnapshot:
         with self._lock:

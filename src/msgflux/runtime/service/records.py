@@ -241,6 +241,7 @@ class SnapshotRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     background_tasks: tuple[dict[str, Any], ...] = ()
     approvals: tuple[dict[str, Any], ...] = ()
     version: Literal[1] = 1
+    at_item_id: str | msgspec.UnsetType = msgspec.UNSET
 
 
 class EventRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

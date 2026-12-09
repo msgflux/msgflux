@@ -150,13 +150,21 @@ class AgentSessionClient:
                 return current
             await asyncio.sleep(poll_interval)
 
-    def watch(self) -> AbstractAsyncContextManager[RemoteThreadWatcher]:
+    def watch(
+        self, *, limit: int | None = None
+    ) -> AbstractAsyncContextManager[RemoteThreadWatcher]:
         """Return a caller-owned observer with a fresh snapshot on connect."""
-        return self._client.watch(self.thread_id)
+        if limit is None:
+            return self._client.watch(self.thread_id)
+        return self._client.watch(self.thread_id, limit=limit)
 
-    async def snapshot(self) -> SnapshotRecord:
+    async def snapshot(
+        self, *, limit: int | None = None, at_item_id: str | None = None
+    ) -> SnapshotRecord:
         """Fetch the current portable thread projection."""
-        return await self._client.snapshot(self.thread_id)
+        return await self._client.snapshot(
+            self.thread_id, limit=limit, at_item_id=at_item_id
+        )
 
     async def cancel(self, run_id: str) -> bool:
         """Request cooperative interruption of the explicitly selected run."""

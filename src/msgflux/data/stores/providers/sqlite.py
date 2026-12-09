@@ -80,6 +80,12 @@ from msgflux.data.stores.base import (
     CheckpointConflictError,
     CheckpointStore,
 )
+from msgflux.data.stores.history import (
+    HistoryPage,
+    history_before,
+    recent_history,
+    validate_history_window,
+)
 from msgflux.data.stores.incremental import (
     CheckpointBase,
     CheckpointTail,
@@ -130,6 +136,11 @@ VALUES (?, ?, ?, ?, ?, ?)
 
 _SELECT_STATE = """\
 SELECT state FROM checkpoints WHERE namespace=? AND thread_id=? AND run_id=?
+"""
+
+_SELECT_LATEST_STATE = """\
+SELECT state FROM checkpoints WHERE namespace=? AND thread_id=?
+ORDER BY updated_at DESC LIMIT 1
 """
 
 _SELECT_MESSAGE_ITEM = """\
@@ -1148,6 +1159,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         namespace: str,
         thread_id: str,
         item_entries: Iterable[Any],
+        *,
+        batch_size: int = _ITEM_BATCH_SIZE,
     ) -> Iterator[Dict[str, Any]]:
         """Yield restored items while validating payloads in bounded batches.
 
@@ -1159,7 +1172,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         """
         entry_iterator = iter(item_entries)
         while True:
-            batch = list(islice(entry_iterator, _ITEM_BATCH_SIZE))
+            batch = list(islice(entry_iterator, batch_size))
             if not batch:
                 return
             refs = self._batch_item_refs(namespace, thread_id, batch)
@@ -1822,6 +1835,69 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             if started:
                 self._rollback_preserving_error(error)
             raise
+
+    @_locked
+    def load_history_page(
+        self,
+        namespace: str,
+        thread_id: str,
+        *,
+        limit: int,
+        at_item_id: str | None = None,
+    ) -> HistoryPage:
+        validate_history_window(limit, at_item_id)
+        started = not self._conn.in_transaction
+        try:
+            if started:
+                self._conn.execute("BEGIN")
+            page = self._load_history_page(namespace, thread_id, limit, at_item_id)
+            if started:
+                self._conn.commit()
+            return page
+        except BaseException as error:
+            if started:
+                self._rollback_preserving_error(error)
+            raise
+
+    def _load_history_page(self, namespace, thread_id, limit, at_item_id):
+        row = self._conn.execute(
+            _SELECT_LATEST_STATE, (namespace, thread_id)
+        ).fetchone()
+        if row is None:
+            return recent_history(history_before(iter(()), at_item_id), limit)
+        state = self._deserialize(row[0])
+        self._validate_checkpoint_envelope(state.get("_checkpoint"))
+        messages = state.get("_messages")
+        if not isinstance(messages, Mapping):
+            return super().load_history_page(
+                namespace, thread_id, limit=limit, at_item_id=at_item_id
+            )
+        refs = self._reverse_history_entries(namespace, thread_id, messages)
+        items = self._iter_message_items(
+            namespace, thread_id, history_before(refs, at_item_id), batch_size=24
+        )
+        return recent_history(items, limit)
+
+    def _reverse_history_entries(self, namespace, thread_id, messages):
+        inline, manifest = resolve_manifest_layout(messages)
+        if inline is not None:
+            yield from reversed(inline)
+            return
+        for _, entries in iter_manifest_pages(
+            manifest, lambda ref: self._read_manifest_segment(namespace, thread_id, ref)
+        ):
+            yield from reversed(entries)
+
+    @_locked
+    def load_latest_runtime(self, namespace: str, thread_id: str) -> Mapping[str, Any]:
+        row = self._conn.execute(
+            _SELECT_LATEST_STATE, (namespace, thread_id)
+        ).fetchone()
+        if row is None:
+            return {}
+        state = self._deserialize(row[0])
+        self._validate_checkpoint_envelope(state.get("_checkpoint"))
+        return state.get("runtime", {})
 
     @_locked
     def list_runs(
