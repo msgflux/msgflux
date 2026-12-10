@@ -129,7 +129,7 @@ async def test_live_sections_follow_independently_of_the_workspace(app, tmp_path
     assert not changes.collapsed
     paint(app, height=42)
     view = app.surface.panel_view_for(exploration.tab.key)
-    assert "toggle-tree" in view.options.values()
+    assert not view.options
     app.panel_mouse(0, view.rect.x + 4, view.rect.y)
     assert exploration.collapsed
     assert app.panel.focused_section is exploration
@@ -156,10 +156,16 @@ async def test_live_sections_follow_independently_of_the_workspace(app, tmp_path
     assert changes.tab.render(60, "#ffc300").selected_option == "another.txt"
 
 
-def test_exploration_scroll_pauses_only_that_section(app):
+@pytest.mark.asyncio
+async def test_exploration_queues_two_events_and_delays_eviction(app, monkeypatch):
+    from msgflux.tui.builtin import workspace
+
+    now = 10
+    monkeypatch.setattr(workspace, "monotonic", lambda: now)
     app.select_panel_area("live")
     source = ("agent:root",)
     app.event(EventRecord("run.start", NOW, {}, "run", source))
+    exploration = app.panel.current.sections[1].tab
 
     def read(path):
         app.event(
@@ -170,46 +176,35 @@ def test_exploration_scroll_pauses_only_that_section(app):
                     "tool_name": "read",
                     "tool_call_id": path,
                     "arguments": {"path": path},
-                    "result": "\n".join(f"line {i}" for i in range(30)),
+                    "result": "Read contents",
                 },
                 "run",
                 source,
             )
         )
 
+    def headings():
+        return [
+            row
+            for row in visible_rows(exploration.render(60, "#ffc300"))
+            if row.startswith("Read ·")
+        ]
+
     read("first.txt")
-    paint(app, height=15)
-    _, exploration, changes = (section.tab for section in app.panel.current.sections)
-    view = app.surface.panel_view_for(exploration.key)
-    app.panel_mouse(65, view.content_rect.x, view.content_rect.y)
-    assert exploration.scroll > 0
-    assert exploration.render(60, "#ffc300").menu_title == "Paused"
+    assert headings() == ["Read · first.txt"]
     read("second.txt")
-    app.event(
-        EventRecord(
-            "tool.end",
-            NOW,
-            {
-                "tool_name": "edit",
-                "tool_call_id": "edit",
-                "workspace_change": {
-                    "path": "/edited.txt",
-                    "operation": "create",
-                    "diff": "@@ -0,0 +1 @@\n+hi",
-                },
-            },
-            "run",
-            source,
-        )
-    )
-    assert visible_rows(exploration.render(60, "#ffc300"))[0] == "Read · first.txt"
-    assert changes.render(60, "#ffc300").selected_option == "edited.txt"
-    paint(app)
-    view = app.surface.panel_view_for(exploration.key)
-    y = next(y for y, action in view.options.items() if action == "follow-latest")
-    app.panel_mouse(0, view.rect.x + 4, y)
-    assert exploration.scroll == 0
-    assert visible_rows(exploration.render(60, "#ffc300"))[0] == "Read · second.txt"
+    assert headings() == ["Read · second.txt", "Read · first.txt"]
+    read("third.txt")
+    now = 10.5
+    assert not await exploration.refresh()
+    assert headings() == ["Read · second.txt", "Read · first.txt"]
+    now = 11
+    assert await exploration.refresh()
+    assert headings() == ["Read · third.txt", "Read · second.txt"]
+    assert not exploration.render(60, "#ffc300").options
+
+    app.event(EventRecord("run.start", NOW, {}, "next-run", source))
+    assert not headings()
 
 
 def test_short_live_panel_prioritizes_the_selected_section(app):
@@ -327,8 +322,12 @@ def test_live_uses_more_space_for_sections_with_previews(app):
 
 
 def test_live_exploration_previews_bash_and_reports_unattributed_activity(
-    app, tmp_path
+    app, tmp_path, monkeypatch
 ):
+    from msgflux.tui.builtin import workspace
+
+    clock = count(10, 2)
+    monkeypatch.setattr(workspace, "monotonic", lambda: next(clock))
     app.session.thread = ServiceThread("thread", "root", cwd=str(tmp_path))
     app.reset_panel()
     app.registry.commands["panel"].handler("live", app.context)
@@ -369,7 +368,7 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
     )
     exploration = app.panel.current.sections[1].tab
     content = exploration.render(60, "#ffc300")
-    assert visible_rows(content) == [
+    assert visible_rows(content)[:10] == [
         "Searched · src",
         "src/panels.py  L7-8",
         "class PanelTab",
@@ -389,15 +388,20 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
     bash("rg --files src", "src/panels.py\nsrc/app.py\n")
     assert "Listed · src" in screen()
     assert "src/app.py" in screen()
-    assert "4 explored" in screen()
+    assert "explored" not in screen()
     bash("cd src && sed -n '1,4p' panels.py", "class PanelTab:")
     assert "Read · src/panels.py" in screen()
     bash(
         r"""grep -n "class\b\|def" -A 12 src/panels.py | sed -n '1,50p'""",
         "7:class PanelTab",
     )
-    assert "Searched · src/panels.py" in screen()
-    search_rows = exploration.render(60, "#ffc300").rows
+    content = exploration.render(60, "#ffc300")
+    assert visible_rows(content)[:3] == [
+        "Searched",
+        "src/panels.py  L7",
+        "class PanelTab",
+    ]
+    search_rows = content.rows
     from termflow.ansi import fg_color
 
     from msgflux.tui.rendering.palette import SEARCH
@@ -417,7 +421,7 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
             ]
         },
     )
-    assert visible_rows(exploration.render(60, "#ffc300"))[1:] == [
+    assert visible_rows(exploration.render(60, "#ffc300"))[1:4] == [
         "src/app.py  L23-24",
         "def render():",
         "    return 1",
@@ -491,14 +495,7 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
         return exploration.render(60, "#ffc300")
 
     assert "Guide contents" in "\n".join(paint(app, height=42))
-    exploration.select_option("previews")
-    readme = next(
-        option.key for option in render().options if "README.md" in option.label
-    )
-    exploration.select_option(readme)
     assert "README contents" in "\n".join(paint(app, height=42))
-    exploration.select_option(readme)
-    assert "Preview collapsed" in render().rows
     event("run.start", {}, "next-run")
     assert render().rows == ("No workspace activity this turn.",)
     assert not render().options
@@ -527,8 +524,8 @@ async def test_live_read_preview_links_to_full_workspace_file(app, tmp_path):
     )
     exploration = app.panel.current.sections[1].tab
     rows = visible_rows(exploration.render(60, "#ffc300"))
+    assert rows[0] == "Read · notes.txt  ↗ Open file"
     assert rows[1:] == [
-        "↗ Open in Workspace",
         "line 1",
         "line 2",
         "line 3",
@@ -537,8 +534,8 @@ async def test_live_read_preview_links_to_full_workspace_file(app, tmp_path):
         "…",
     ]
     frame = paint(app, height=42)
-    y, row = next((y, row) for y, row in enumerate(frame) if "Open in Workspace" in row)
-    app.panel_mouse(0, row.index("Open in Workspace"), y)
+    y, row = next((y, row) for y, row in enumerate(frame) if "Open file" in row)
+    app.panel_mouse(0, row.index("Open file"), y)
     await app.submission
     assert app.panel.display_area == "workspace"
     assert "line 11" in "\n".join(paint(app, height=42))
@@ -572,7 +569,20 @@ def test_live_changes_keyboard_navigation_stays_inside_file_list(app):
     assert changes.tab.render(60, "").selected_option == "third.py"
     app.request_interrupt = Mock()
     app.key("enter", "")
+    assert changes.tab.render(60, "").selected_option == "follow-latest"
+    app.key("down", "")
+    content = changes.tab.render(60, "")
+    assert content.selected_option == next(
+        option.key for option in content.options if option.label == "All files"
+    )
+    assert all(
+        path in visible_rows(content) for path in ("first.py", "second.py", "third.py")
+    )
     app.key("up", "")
+    assert changes.tab.render(60, "").selected_option == "follow-latest"
+    app.key("down", "")
+    app.key("down", "")
+    app.key("down", "")
     content = changes.tab.render(60, "")
     assert content.selected_option == "second.py"
     assert "Esc back" in content.status

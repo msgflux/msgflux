@@ -342,17 +342,16 @@ successful or failed operation. Completed Bash entries stay visible for
 about five seconds. **Exploration** shows recognized reads, searches, and listings,
 including commands such as `sed -n '1,20p' README.md`, `rg -n 'pattern' src`
 and `rg --files src`. Reading and search use blue and purple labels.
-Reads show up to five lines. Click **Open in Workspace** to read the file
-when MFX has local access to it. Numbered search excerpts are grouped by file
+Reads show up to five lines. Click **Open file** next to the path to read it in
+**Workspace** when MFX has local access to it. Numbered search excerpts are grouped by file
 and contiguous line range. Source excerpts use syntax highlighting when the
 file can be identified. Bash commands that change files, such as `rm` or
-`sed -i`, appear in **Execution**. **Exploration** also shows the latest
-change when its path can be identified. Click **Previews** to select or
-collapse an earlier result. Live keeps up to 12 previews until the next turn.
-Shell operations whose paths could not be identified are counted separately.
-Click the explored count to open the activity tree.
+`sed -i`, appear in **Execution**. **Exploration** displays the two most recent
+results and waits about a second before replacing an older result. Each new
+turn clears the list. Use **Workspace → Explored** for the activity tree.
 **Changes** follows the most recently edited file. Press Enter in **Changes**
-to browse the file list with Up and Down. Press Esc to return to section
+to browse **Follow latest**, **All files** and individual files with Up and
+Down. Press Esc to return to section
 navigation. Selecting a file pins its diff until you select **Follow latest**.
 Each section has its
 own scroll position. Click its header to collapse or expand it. With the
@@ -363,9 +362,8 @@ section header or use Up and Down to bring its preview into view.
 Execution uses up to four rows for operations. Exploration and Changes share
 the rest of the preview space when both have content. When only one has a
 preview, it gets more room.
-Manually scrolling **Exploration** or **Changes** pauses that section on
-the current preview. Other sections continue to update. Select **Follow
-latest** to catch up with the agent.
+Manually scrolling **Changes** pauses it on the selected diff. The other
+sections continue to update. Select **Follow latest** to catch up with the agent.
 
 Open `/panel workspace` and select **All files**, **Changed** or **Explored**
 in the directory header. With the panel focused, Left and Right cycle those
@@ -385,7 +383,7 @@ Click a Markdown link to a local file, such as
 **Files** tab. Click a tool result to inspect its arguments, status and
 available output. Long results appear progressively as you inspect them.
 You can also open this inspector by clicking an operation in
-**Execution**, a preview heading in **Exploration**, or an operation in a
+**Execution**, the heading of a search result in **Exploration**, or an operation in a
 file's **Activity** view. The inspector updates when the selected tool
 finishes. Press Esc or click **Back** to restore the previous view and its
 scroll position. Use `/panel outputs` to reopen the last inspected output.

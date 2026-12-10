@@ -517,8 +517,7 @@ class WorkspaceActivity:
         self.pending = {}
         self.latest = None
         self.latest_mutation = None
-        self.preview = None
-        self.previews = []
+        self.previews = deque(maxlen=2)
         self.file_operations = deque(maxlen=120)
         self.shell_outcomes: Counter[str] = Counter()
         self.exploration_outcomes: Counter[str] = Counter()
@@ -558,7 +557,6 @@ class WorkspaceActivity:
         self.pending.clear()
         self.latest = None
         self.latest_mutation = None
-        self.preview = None
         self.previews.clear()
         self.file_operations.clear()
         self.shell_outcomes.clear()
@@ -693,9 +691,7 @@ class WorkspaceActivity:
             code = tuple(_preview_search_lines(lines, entries, cwd, prefix))
         if len(sample) > line_limit or len(output) > char_limit:
             lines = (*lines, "…")
-        self.preview = ExplorationPreview(action, path, lines, code, operation)
-        self.previews.append(self.preview)
-        del self.previews[:-_PREVIEW_LIMIT]
+        self.previews.append(ExplorationPreview(action, path, lines, code, operation))
 
     def _started(self, data):
         name = data.get("tool_name")

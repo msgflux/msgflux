@@ -6,9 +6,11 @@ from functools import lru_cache, partial
 from inspect import isawaitable
 from itertools import groupby, zip_longest
 from pathlib import Path
+from time import monotonic
 
 from termflow.ansi import fg_color
-from termflow.ansi.utils import wrap_ansi
+from termflow.ansi.utils import visible_length, wrap_ansi
+from termflow.tui.layout import truncate
 
 from msgflux.tui.builtin.directory import DirectoryView
 from msgflux.tui.builtin.file_panel import highlight_source_lines, source_language
@@ -33,12 +35,12 @@ from msgflux.tui.rendering.palette import (
 _LIVE = "live"
 _WORKSPACE = "workspace"
 _FOLLOW = "follow-latest"
-_TREE = "toggle-tree"
 _WORKSPACE_MODES = ("All files", "Changed", "Explored")
 _WORKSPACE_MODE_LABELS = dict(
     zip(_WORKSPACE_MODES, ("All", "Chg", "Expl"), strict=True)
 )
 _EXECUTION_ROWS = 5
+_EXPLORATION_LINGER = 1.0
 _PREVIEW_COLORS = {"Read": READ, "Searched": SEARCH}
 _FINISHED_MARKERS = {"Done": ("✓", SUCCESS), "Failed": ("\u00d7", ERROR)}
 
@@ -59,18 +61,18 @@ def setup(mfx, app):
     return _LIVE
 
 
-def _directory(app, *, follow):
+def _directory(app):
     return DirectoryView(
         app.session,
         partial(app.open_directory_file, area=_WORKSPACE),
         light=app.directory.light,
         activity=app.directory.activity,
-        follow=follow,
+        follow=False,
     )
 
 
 def _workspace(app):
-    directory = _directory(app, follow=False)
+    directory = _directory(app)
     review = app.live_diff.review
     modes = _WORKSPACE_MODES if directory.root is not None else _WORKSPACE_MODES[1:]
     mode = modes[0] if directory.root is not None else "Explored"
@@ -340,144 +342,94 @@ def _live(app):
 class _Exploration:
     def __init__(self, app):
         self.app = app
-        self.directory = _directory(app, follow=True)
+        self.directory = app.directory
         self.activity = self.directory.activity
-        self.tab = self.directory.tab
-        self.tab.key = "live-exploration"
-        self.tab.title = "Exploration"
-        self.tab.render = self.render
-        self.tab.select_option = self.select
-        self.tab.on_scroll = self.pause
-        self.tab.find = None
-        self.expanded = False
-        self.previous_path = None
-        self.previous_preview = None
-        self.previous_run = self.activity.root_run
-        self.history_open = False
-        self.pinned = None
-        self.preview_collapsed = False
+        self.tab = PanelTab(
+            "live-exploration",
+            "Exploration",
+            self.render,
+            self.refresh,
+            select_option=self.select,
+        )
+        self.run = self.activity.root_run
+        self.visible = ()
+        self.rendered = ()
+        self.replace_after = 0.0
 
     def preferred_height(self):
-        activity = self.activity
-        current_selection = self.previous_run == activity.root_run and (
-            self.pinned or self.history_open
-        )
-        if (
-            activity.preview
-            or current_selection
-            or (self.expanded and (activity.paths or activity.pending))
+        return None if self.activity.previews else 3
+
+    def update(self):
+        changed_run = self.run != self.activity.root_run
+        if changed_run:
+            self.run = self.activity.root_run
+            self.visible = ()
+            self.tab.scroll = 0
+        previews = tuple(reversed(self.activity.previews))
+        if len(previews) == len(self.visible) and all(
+            current is previous for current, previous in zip(previews, self.visible)
         ):
-            return None
-        return 3
+            return changed_run
+        now = monotonic()
+        if (
+            self.visible
+            and now < self.replace_after
+            and all(self.visible[-1] is not preview for preview in previews)
+        ):
+            return False
+        self.visible = previews
+        self.replace_after = now + _EXPLORATION_LINGER
+        self.tab.scroll = 0
+        return True
 
-    def pause(self):
-        if self.directory.follow:
-            self.directory.follow = False
-            self.directory.selected_path = self.previous_path
-            self.pinned = self.previous_preview
-
-    def follow(self):
-        self.directory.follow = True
-        self.directory.selected_path = None
-        self.pinned = None
-        self.preview_collapsed = False
-        self.tab.scroll = self.tab.option_scroll = 0
-        self.tab.reveal_option = True
+    async def refresh(self):
+        return self.update()
 
     def select(self, key):
-        if key == _TREE:
-            self.expanded = not self.expanded
-        elif key == "previews":
-            self.history_open = not self.history_open
-        elif key == "inspect":
-            _inspect_operation(
-                self.app, getattr(self.previous_preview, "operation", None)
-            )
-        elif key == "open-read":
-            if self.can_open_read(self.previous_preview):
-                _inspect_workspace_file(
-                    self.app, self.directory, self.previous_preview.path, diff=False
-                )
-        elif key == _FOLLOW:
-            self.follow()
-        elif key.startswith("preview:"):
-            self.select_preview(key)
+        action, _, index = key.partition(":")
+        preview = self.rendered[int(index)]
+        if action == "open":
+            _inspect_workspace_file(self.app, self.directory, preview.path, diff=False)
         else:
-            self.directory.select(key)
-
-    def select_preview(self, key):
-        chosen = next(
-            (item for item in self.activity.previews if key == f"preview:{id(item)}"),
-            None,
-        )
-        if chosen is None:
-            return
-        self.pause()
-        self.preview_collapsed = chosen is self.pinned and not self.preview_collapsed
-        self.pinned = chosen
-        self.directory.selected_path = chosen.path
-        self.tab.scroll = 0
-
-    def observe_activity(self):
-        activity = self.activity
-        if self.previous_run != activity.root_run:
-            self.previous_run = activity.root_run
-            self.history_open = False
-            self.follow()
-        if self.directory.follow and activity.latest != self.previous_path:
-            self.directory.reveal_activity(self.previous_path)
-            self.previous_path = activity.latest
-        preview = activity.preview if self.directory.follow else self.pinned
-        if preview is not self.previous_preview:
-            self.previous_preview = preview
-            self.tab.scroll = 0
-        return preview
-
-    def can_open_read(self, preview):
-        return (
-            self.directory.root is not None
-            and preview is not None
-            and preview.action == "Read"
-            and preview.path != "."
-        )
+            _inspect_operation(self.app, preview.operation)
 
     def render(self, width, accent):
+        self.update()
         activity, directory = self.activity, self.directory
-        preview = self.observe_activity()
-        content = directory.render(width, accent) if self.expanded else PanelContent(())
-        paths = set(activity.paths)
-        paths.update(
-            path for entries in activity.pending.values() for path, _ in entries
-        )
-        paths.discard(".")
-        shell_status = directory.shell_status(exploration=True)
-        rows, actions = _exploration_rows(
-            activity,
-            preview,
-            self.preview_collapsed,
-            shell_status,
-            width,
-            directory.light,
-            open_read=self.can_open_read(preview),
-        )
-        tree = PanelOption(
-            _TREE, f"{'▾' if self.expanded else '▸'} {len(paths)} explored"
-        )
-        menu = tree if directory.follow else PanelOption(_FOLLOW, "Follow latest")
-        options = () if directory.follow else (tree,)
-        return replace(
-            content,
-            rows=rows,
-            row_actions=actions,
-            options=(
-                *options,
-                *_preview_options(activity.previews, self.history_open),
-                *content.options,
-            ),
-            status=_exploration_status(preview, activity.latest_mutation),
-            menu_title="" if directory.follow else "Paused",
-            menu_action=menu,
-            fill_options=False,
+        self.rendered = self.visible
+        if not self.rendered:
+            shell = directory.shell_status(exploration=True)
+            return PanelContent(_exploration_placeholder(activity, shell, width))
+        rows, actions = [], []
+        for index, preview in enumerate(self.rendered):
+            if rows:
+                rows.append("")
+                actions.append(None)
+            open_read = (
+                directory.root is not None
+                and preview.action == "Read"
+                and preview.path != "."
+            )
+            heading = _exploration_heading(
+                preview, width, directory.light, accent, open_read
+            )
+            rows.extend(heading)
+            key = (
+                f"open:{index}"
+                if open_read
+                else f"inspect:{index}"
+                if preview.operation
+                else None
+            )
+            actions.extend([key] * len(heading))
+            body = _preview_rows(preview, width, directory.light)
+            rows.extend(body)
+            actions.extend([None] * len(body))
+        mutation = activity.latest_mutation
+        return PanelContent(
+            tuple(rows),
+            row_actions=tuple(actions),
+            status=f"{mutation[0]} · {mutation[1]}" if mutation else "",
         )
 
 
@@ -488,43 +440,24 @@ def _inspect_operation(app, key):
         open_tool_card(app, card, key=key)
 
 
-def _exploration_status(preview, mutation):
-    return f"{mutation[0]} · {mutation[1]}" if preview and mutation else ""
+def _exploration_heading(preview, width, light, accent, open_read):
+    action = _colored(
+        preview.action, _PREVIEW_COLORS.get(preview.action, MUTED), light=light
+    )
+    path_in_block = any(
+        code is not None and code.number is not None and code.path == preview.path
+        for code in preview.code
+    )
+    heading = action if path_in_block else f"{action} · {one_line(preview.path)}"
+    if open_read:
+        label = "↗ Open file" if width >= 21 else "↗"
+        available = width - visible_length(label) - 2
+        prefix = f"{truncate(heading, available)}  " if available > 0 else ""
+        return (f"{prefix}{_colored(label, accent, light=light)}",)
+    return wrap_ansi(heading, width, break_words=True)
 
 
-def _preview_options(previews, expanded):
-    if not previews:
-        return
-    arrow = "▾" if expanded else "▸"
-    yield PanelOption("previews", f"{arrow} Previews · {len(previews)}")
-    if expanded:
-        for preview in reversed(previews):
-            yield PanelOption(
-                f"preview:{id(preview)}", f"{preview.action} · {preview.path}"
-            )
-
-
-def _exploration_rows(
-    activity, preview, collapsed, shell_status, width, light, *, open_read
-):
-    if preview:
-        action = _colored(
-            preview.action, _PREVIEW_COLORS.get(preview.action, MUTED), light=light
-        )
-        heading = wrap_ansi(
-            f"{action} · {one_line(preview.path)}", width, break_words=True
-        )
-        actions = ("inspect" if preview.operation else None,) * len(heading)
-        link = ()
-        if open_read:
-            link = tuple(wrap_ansi("↗ Open in Workspace", width, break_words=True))
-            actions += ("open-read",) * len(link)
-        lines = (
-            ("Preview collapsed",)
-            if collapsed
-            else _preview_rows(preview, width, light)
-        )
-        return (*heading, *link, *lines), actions
+def _exploration_placeholder(activity, shell_status, width):
     if activity.latest_mutation:
         action, path = activity.latest_mutation
         lines = (f"{action} · {path}", *shell_status)
@@ -534,12 +467,11 @@ def _exploration_rows(
         lines = ("Workspace activity in progress…", *shell_status)
     else:
         lines = shell_status or ("No workspace activity this turn.",)
-    rows = tuple(
+    return tuple(
         row
         for line in lines
         for row in wrap_ansi(one_line(line), width, break_words=True)
     )
-    return rows, ()
 
 
 @lru_cache(maxsize=32)
@@ -624,7 +556,9 @@ def _changes(app):
             selected = previous_path
 
     navigation = DiffNavigation(
-        live.review, lambda: previous_path if selected is None else selected
+        live.review,
+        lambda: _FOLLOW if selected is None else selected,
+        follow_key=_FOLLOW,
     )
     tab = navigation.bind(
         PanelTab(

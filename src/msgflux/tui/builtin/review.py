@@ -19,7 +19,7 @@ from msgflux.tui.rendering.palette import DIFF_ADD, DIFF_REMOVE
 from msgflux.tui.rendering.progressive import ProgressiveRows
 
 _REFRESH_SECONDS = 3
-_ALL_FILES = ""
+_ALL_FILES = "\0all-files"
 
 
 def _stats(changes):
@@ -190,9 +190,10 @@ class LiveDiff:
 
 
 class DiffNavigation:
-    def __init__(self, review, selection):
+    def __init__(self, review, selection, *, follow_key=None):
         self.review = review
         self.selection = selection
+        self.follow_key = follow_key
         self.active = False
 
     def bind(self, tab):
@@ -209,18 +210,36 @@ class DiffNavigation:
         paths = tuple(dict.fromkeys(change.path for change in self.review.changes()))
         if not paths:
             return False
+        paths = (_ALL_FILES, *paths)
+        if self.follow_key is not None:
+            paths = (self.follow_key, *paths)
         current = self.selection()
         index = paths.index(current) if current in paths else 0
         if key != "enter" and current in paths:
             index = max(0, min(len(paths) - 1, index + (-1 if key == "up" else 1)))
         self.active = True
-        if paths[index] != current or key == "enter":
+        if paths[index] != current:
             self.tab.choose(paths[index])
-            self.tab.reveal_option = True
+        self.tab.reveal_option = True
         return True
 
     def hint(self, content):
-        if self.active and not content.status:
+        if not self.active:
+            return content
+        if self.follow_key is not None and content.options:
+            follow = PanelOption(self.follow_key, "Follow latest")
+            selected = (
+                self.follow_key
+                if self.selection() == self.follow_key
+                else content.selected_option
+            )
+            content = replace(
+                content,
+                options=(follow, *content.options),
+                selected_option=selected,
+                menu_action=None,
+            )
+        if not content.status:
             return replace(content, status="↑↓ Files · Esc back")
         return content
 
@@ -261,7 +280,7 @@ def _review_content(changes, selected, error, width, accent):
         ),
     )
     selected = selected if selected in groups else _ALL_FILES
-    paths = (selected,) if selected else groups
+    paths = groups if selected == _ALL_FILES else (selected,)
     rows = []
     for path in paths:
         label = f"{fg_color(accent)}\x1b[1m{one_line(path)}\x1b[0m"
