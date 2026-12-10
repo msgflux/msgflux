@@ -27,7 +27,7 @@ _COMMAND_FLAGS = {
     "rm": "fivIrRd",
     "rmdir": "pv",
 }
-_SEARCH_FLAGS = frozenset("inHFwlLvcqxsrR")
+_SEARCH_FLAGS = frozenset("inHEFPGawIlLvcqxorRs")
 _SEARCH_COUNT_OPTIONS = {
     "--after-context",
     "--before-context",
@@ -68,6 +68,14 @@ _SEARCH_OPTIONS = {
     "--count": "c",
     "--with-filename": "H",
     "--no-filename": "h",
+    "--extended-regexp": "",
+    "--fixed-strings": "",
+    "--perl-regexp": "",
+    "--ignore-case": "",
+    "--recursive": "r",
+    "--dereference-recursive": "R",
+    "--color=never": "",
+    "--colour=never": "",
 }
 _RG_SEARCH_OPTIONS = {
     "--hidden",
@@ -215,8 +223,7 @@ def _shell_entries(source, returncode, cwd, *, stdout=""):
         return ()
     if not _literal_shell_source(source):
         return ()
-    if match(r"\s*find(?:\s|$)", source):
-        source = sub(r"\s+2>\s*/dev/null\s*$", "", source)
+    source = sub(r"\s+2>\s*/dev/null\s*$", "", source)
     try:
         lexer = shlex(source, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -224,6 +231,8 @@ def _shell_entries(source, returncode, cwd, *, stdout=""):
         words = list(lexer)
     except ValueError:
         return ()
+    if words[:2] == ["git", "grep"]:
+        words = ["grep", "-r", *words[2:]]
     # shlex keeps quoted arguments together. Reject compound shell syntax and
     # leave expansion-dependent paths unattributed.
     if stdout and returncode == 0:
@@ -317,7 +326,8 @@ def _shell_targets(command, arguments, cwd, stdout):
         action = "Metadata"
     elif command in {"rm", "rmdir"}:
         action = "Delete command"
-    values = operands or (["."] if command in {"rg", "ls"} else [])
+    implicit_root = command in {"rg", "ls"} or (search and options & {"r", "R"})
+    values = operands or (["."] if implicit_root else [])
     paths = _literal_paths(values, cwd)
     if listing and command == "rg":
         listed = _paths_in_scope(stdout.splitlines(), paths, cwd)
@@ -580,7 +590,9 @@ class WorkspaceActivity:
                     tuple(tool.get("source_path", ())),
                     tool.get("tool_call_id") or tool.get("tool_name"),
                 )
-                self.shell_running[key] = self.shell_names(tool.get("arguments"))
+                self.shell_running[key] = self.shell_names(tool.get("arguments")) or (
+                    "bash",
+                )
 
     def start(self, run_id):
         if run_id == self.root_run:
@@ -646,7 +658,7 @@ class WorkspaceActivity:
             self.start(event.run_id)
 
     @staticmethod
-    def shell_names(arguments, *, include_exploration=False):
+    def shell_names(arguments):
         args = decode_arguments(arguments, max_length=None)
         commands = (
             _shell_commands(args.get("command")) if isinstance(args, dict) else ()
@@ -655,24 +667,19 @@ class WorkspaceActivity:
             dict.fromkeys(
                 name
                 for cmd in commands
-                for name in _execution_names(
-                    cmd, include_exploration=include_exploration
-                )
+                for name in _execution_names(cmd, include_exploration=True)
             )
         )
 
     def observe_shell(self, event, key, card):
         if event.type == "tool.start":
-            self.shell_running[key] = self.shell_names(event.data.get("arguments"))
+            self.shell_running[key] = self.shell_names(event.data.get("arguments")) or (
+                "bash",
+            )
             return
         names = self.shell_running.pop(key, None)
-        if names is None:
-            names = self.shell_names(event.data.get("arguments"))
         if card is not None and card.status != "Running":
-            if not names:
-                names = self.shell_names(
-                    card.inspection_arguments, include_exploration=True
-                )
+            names = self.shell_names(card.inspection_arguments) or names
             self.remember_execution(key, card, names or (card.name,))
 
     def remember_execution(self, key, card, labels):

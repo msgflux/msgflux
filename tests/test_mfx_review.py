@@ -392,7 +392,7 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
     bash("cd src && sed -n '1,4p' panels.py", "class PanelTab:")
     assert "Read · src/panels.py" in screen()
     bash(
-        r"""grep -n "class\b\|def" -A 12 src/panels.py | sed -n '1,50p'""",
+        """grep -nE --color=never "class|def" -A 12 src/panels.py | sed -n '1,50p' 2>/dev/null""",
         "7:class PanelTab",
     )
     content = exploration.render(60, "#ffc300")
@@ -454,7 +454,7 @@ def test_live_execution_keeps_inspectable_history_across_turns(app):
     }
     event("tool.start", data)
     assert visible_rows(execution.render(60, "#ffc300")) == [
-        "◌ git diff, python, pytest"
+        "◌ cd, git diff, python, pytest, cat"
     ]
     event(
         "tool.end",
@@ -479,7 +479,7 @@ def test_live_execution_keeps_inspectable_history_across_turns(app):
     )
     assert visible_rows(execution.render(60, "#ffc300")) == [
         "✓ read",
-        "✓ git diff, python, pytest",
+        "✓ cd, git diff, python, pytest, cat",
     ]
 
     for tool_id, command, returncode in (
@@ -507,7 +507,7 @@ def test_live_execution_keeps_inspectable_history_across_turns(app):
         )
     event("run.end", {})
     assert visible_rows(execution.render(60, "#ffc300")) == [
-        "▸ Previous · 1",
+        "  ▸ History · 1",
         "✓ git log",
         "\u00d7 git checkout",
         "✓ git status",
@@ -522,7 +522,7 @@ def test_live_execution_keeps_inspectable_history_across_turns(app):
     viewport = app.surface.panel_view_for(execution.key)
     app.panel_mouse(0, viewport.rect.x + 4, min(viewport.actions))
     expanded = execution.render(60, "#ffc300")
-    assert visible_rows(expanded)[-1] == "✓ git diff, python, pytest"
+    assert visible_rows(expanded)[-1] == "✓ cd, git diff, python, pytest, cat"
     narrow = execution.render(10, "#ffc300")
     assert visible_rows(narrow)[-1].endswith("…")
     assert narrow.row_actions[-2] == narrow.row_actions[-1]
@@ -535,7 +535,7 @@ def test_live_execution_keeps_inspectable_history_across_turns(app):
     app.key("escape", "")
 
     event("run.start", {}, "next-run")
-    assert visible_rows(execution.render(60, "#ffc300"))[0] == "▾ Previous · 1"
+    assert visible_rows(execution.render(60, "#ffc300"))[0] == "  ▾ History · 1"
     assert render().rows == ("No workspace activity this turn.",)
     assert not render().options
 
@@ -564,6 +564,8 @@ async def test_live_read_preview_links_to_full_workspace_file(app, tmp_path):
     exploration = app.panel.current.sections[1].tab
     rows = visible_rows(exploration.render(60, "#ffc300"))
     assert rows[0] == "Read · notes.txt  ↗ Open file"
+    compact = visible_rows(exploration.render(22, "#ffc300"))
+    assert compact[:2] == ["Read · notes.txt", "↗ Open file"]
     assert rows[1:] == [
         "line 1",
         "line 2",
@@ -578,6 +580,15 @@ async def test_live_read_preview_links_to_full_workspace_file(app, tmp_path):
     await app.submission
     assert app.panel.display_area == "workspace"
     assert "line 11" in "\n".join(paint(app, height=42))
+
+
+def test_shortened_path_keeps_the_filename():
+    pytest.importorskip("termflow")
+    from msgflux.tui.rendering.markdown import shorten_path
+
+    path = "/users/vilson/docs/agi/runtime/providers/model.py"
+    assert shorten_path(path, 33) == "/users/vilson/docs/agi/…/model.py"
+    assert shorten_path(path, 10).endswith("model.py")
 
 
 def test_live_changes_keyboard_navigation_stays_inside_file_list(app):

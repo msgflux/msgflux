@@ -336,16 +336,19 @@ cycle the main areas.
 While typing a slash command, Tab completes the command.
 
 Open `/panel live` to follow the agent in three sections. **Execution**
-shows active tools and compact Bash labels such as `git diff, python, pytest`.
+shows tool calls, including reads and searches, with compact Bash labels
+such as `git diff, cat, pytest`.
 The markers **◌**, **✓** and **×** indicate a running, successful or failed
-operation. Execution shows the four most recent completions. Click **Previous**
+operation. Execution shows the four most recent completions. Click **History**
 to expand older calls from this session. Long labels use up to two lines.
 Click either line to inspect the full command or tool arguments and the
 available output. **Exploration** shows recognized reads, searches, and listings,
 including commands such as `sed -n '1,20p' README.md`, `rg -n 'pattern' src`
 and `rg --files src`. Reading and search use blue and purple labels.
-Reads show up to five lines. Click **Open file** next to the path to read it in
-**Workspace** when MFX has local access to it. Numbered search excerpts are grouped by file
+Reads show up to five lines. Click **Open file** by the path to read it in
+**Workspace** when MFX has local access to it. On narrow panels the action can
+move to the next row. Long paths in read headers and Changes retain the filename.
+Numbered search excerpts are grouped by file
 and contiguous line range. Source excerpts use syntax highlighting when the
 file can be identified. Bash commands that change files, such as `rm` or
 `sed -i`, appear in **Execution**. **Exploration** displays the two most recent

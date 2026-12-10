@@ -5,8 +5,9 @@ from dataclasses import replace
 from functools import lru_cache
 from io import StringIO
 
+from prompt_toolkit.utils import get_cwidth
 from termflow.ansi import visible_length
-from termflow.ansi.utils import wrap_ansi
+from termflow.ansi.utils import truncate_ansi, wrap_ansi
 from termflow.parser import (
     CodeBlockEndEvent,
     CodeBlockStartEvent,
@@ -30,6 +31,29 @@ def safe(text):
 
 def one_line(text):
     return safe(text).replace("\n", " ").expandtabs()
+
+
+def shorten_path(path, width):
+    if get_cwidth(path) <= width:
+        return path
+    if width <= 1:
+        return "…"[: max(width, 0)]
+    parent, slash, name = path.rpartition("/")
+    budget = width - get_cwidth(name) - 3
+    if slash and budget > 0:
+        prefix = truncate_ansi(parent, budget, suffix="")
+        if prefix != parent and not parent[len(prefix) :].startswith("/"):
+            prefix = prefix.rpartition("/")[0]
+        lead = f"{prefix}/" if prefix or path.startswith("/") else ""
+        return f"{lead}…/{name}"
+    tail = []
+    remaining = width - 1
+    for char in reversed(path):
+        remaining -= get_cwidth(char)
+        if remaining < 0:
+            break
+        tail.append(char)
+    return "…" + "".join(reversed(tail))
 
 
 class _MarkdownRenderer(Renderer):

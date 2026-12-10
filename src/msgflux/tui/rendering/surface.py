@@ -51,7 +51,13 @@ from msgflux.tui.panels import (
     PanelTab,
     section_heights,
 )
-from msgflux.tui.rendering.markdown import markdown_rows, one_line, panel_links, safe
+from msgflux.tui.rendering.markdown import (
+    markdown_rows,
+    one_line,
+    panel_links,
+    safe,
+    shorten_path,
+)
 from msgflux.tui.rendering.palette import ACCENT, DIRECTORY, MUTED, semantic_color
 from msgflux.tui.rendering.shell import shell_command_ansi
 from msgflux.tui.subagents import SubagentCard
@@ -916,10 +922,12 @@ class Surface:
             detail, detail_width = "", 0
         if selected:
             region.text(2, y, "\u203a", fg=self.panel_accent, bg=bg, attrs=BOLD)
+        label_width = width - 2 - (detail_width + 2 if detail else 0)
+        fit_label = shorten_path if option.workspace_path else truncate
         region.text(
             4,
             y,
-            truncate(label, width - 2 - (detail_width + 2 if detail else 0)),
+            fit_label(label, label_width),
             fg=color,
             bg=bg,
             attrs=BOLD if selected else 0,

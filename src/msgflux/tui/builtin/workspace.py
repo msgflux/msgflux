@@ -22,7 +22,7 @@ from msgflux.tui.panels import (
     PanelSection,
     PanelTab,
 )
-from msgflux.tui.rendering.markdown import one_line
+from msgflux.tui.rendering.markdown import one_line, shorten_path
 from msgflux.tui.rendering.palette import (
     ERROR,
     MUTED,
@@ -41,7 +41,7 @@ _WORKSPACE_MODE_LABELS = dict(
 )
 _EXECUTION_ROWS = 5
 _RECENT_EXECUTIONS = 4
-_PREVIOUS_EXECUTIONS = "previous"
+_EXECUTION_HISTORY = "history"
 _EXPLORATION_LINGER = 1.0
 _PREVIEW_COLORS = {"Read": READ, "Searched": SEARCH}
 _FINISHED_MARKERS = {"Done": ("✓", SUCCESS), "Failed": ("\u00d7", ERROR)}
@@ -257,7 +257,7 @@ class _Execution:
         self.app = app
         self.activity = app.directory.activity
         self.operations = {}
-        self.previous_open = False
+        self.history_open = False
         self.tab = PanelTab(
             "live-execution",
             "Execution",
@@ -270,7 +270,7 @@ class _Execution:
         return (
             (key, card)
             for key, card in self.app.transcript.running_tools.items()
-            if card.show_pending and card.tool_name not in {"bash", "bash_tool"}
+            if card.tool_name not in {"bash", "bash_tool"}
         )
 
     def preferred_height(self):
@@ -280,7 +280,7 @@ class _Execution:
             + min(_RECENT_EXECUTIONS, len(self.activity.execution_finished))
         )
         previous = len(self.activity.execution_finished) > _RECENT_EXECUTIONS
-        if self.previous_open and previous:
+        if self.history_open and previous:
             return 9
         return min(_EXECUTION_ROWS, max(2, count + 1)) + int(previous)
 
@@ -300,7 +300,7 @@ class _Execution:
             if names
         )
         completed = reversed(self.activity.execution_finished.items())
-        if not self.previous_open:
+        if not self.history_open:
             completed = islice(completed, _RECENT_EXECUTIONS)
         for key, (card, names) in completed:
             marker, color = _FINISHED_MARKERS.get(card.status, ("•", MUTED))
@@ -312,9 +312,14 @@ class _Execution:
         rows, actions = [], []
         previous = len(self.activity.execution_finished) - _RECENT_EXECUTIONS
         if previous > 0:
-            arrow = "▾" if self.previous_open else "▸"
-            rows.append(truncate(f"{arrow} Previous · {previous}", width))
-            actions.append(_PREVIOUS_EXECUTIONS)
+            arrow = "▾" if self.history_open else "▸"
+            rows.append(
+                truncate(
+                    _colored(f"  {arrow} History · {previous}", MUTED, light=light),
+                    width,
+                )
+            )
+            actions.append(_EXECUTION_HISTORY)
         for index, (key, card, label) in enumerate(entries):
             action = str(index) if card is not None else None
             if action is not None:
@@ -330,8 +335,8 @@ class _Execution:
         )
 
     def inspect(self, key):
-        if key == _PREVIOUS_EXECUTIONS:
-            self.previous_open = not self.previous_open
+        if key == _EXECUTION_HISTORY:
+            self.history_open = not self.history_open
             self.tab.scroll = 0
             return
         if operation := self.operations.get(key):
@@ -480,10 +485,18 @@ def _exploration_heading(preview, width, light, accent, open_read):
     )
     heading = action if path_in_block else f"{action} · {one_line(preview.path)}"
     if open_read:
-        label = "↗ Open file" if width >= 21 else "↗"
-        available = width - visible_length(label) - 2
-        prefix = f"{truncate(heading, available)}  " if available > 0 else ""
-        return (f"{prefix}{_colored(label, accent, light=light)}",)
+        label = _colored("↗ Open file", accent, light=light)
+        inline = f"{heading}  {label}"
+        if visible_length(inline) <= width:
+            return (inline,)
+        prefix = f"{action} · "
+        if width > visible_length(prefix):
+            heading = prefix + shorten_path(
+                one_line(preview.path), width - visible_length(prefix)
+            )
+        else:
+            heading = truncate(heading, width)
+        return (heading, truncate(label, width))
     return wrap_ansi(heading, width, break_words=True)
 
 

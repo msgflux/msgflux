@@ -275,7 +275,7 @@ def _review_content(changes, selected, error, width, accent):
     options = (
         PanelOption(_ALL_FILES, "All files"),
         *(
-            PanelOption(path, path, _stats(versions))
+            PanelOption(path, path, _stats(versions), workspace_path=True)
             for path, versions in groups.items()
         ),
     )
