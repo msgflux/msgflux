@@ -339,18 +339,22 @@ Open `/panel live` to follow the agent in three sections. **Execution**
 shows active tools and the names of programs run through Bash, such as
 `git, python, pytest`. The markers **◌**, **✓** and **×** indicate a running,
 successful or failed operation. Completed Bash entries stay visible for
-about two seconds. **Exploration** shows recognized reads, searches, and listings,
+about five seconds. **Exploration** shows recognized reads, searches, and listings,
 including commands such as `sed -n '1,20p' README.md`, `rg -n 'pattern' src`
 and `rg --files src`. Reading and search use blue and purple labels.
-Numbered matches and context lines have distinct gutters. Source excerpts
-use syntax highlighting when the file can be identified. Bash commands that change files, such as `rm` or
+Reads show up to five lines. Click **Open in Workspace** to read the file
+when MFX has local access to it. Numbered search excerpts are grouped by file
+and contiguous line range. Source excerpts use syntax highlighting when the
+file can be identified. Bash commands that change files, such as `rm` or
 `sed -i`, appear in **Execution**. **Exploration** also shows the latest
 change when its path can be identified. Click **Previews** to select or
 collapse an earlier result. Live keeps up to 12 previews until the next turn.
 Shell operations whose paths could not be identified are counted separately.
 Click the explored count to open the activity tree.
-**Changes** follows the most recently edited file. Selecting a file
-there pins its diff until you select **Follow latest**. Each section has its
+**Changes** follows the most recently edited file. Press Enter in **Changes**
+to browse the file list with Up and Down. Press Esc to return to section
+navigation. Selecting a file pins its diff until you select **Follow latest**.
+Each section has its
 own scroll position. Click its header to collapse or expand it. With the
 panel focused, Up and Down move between sections, Left and Right collapse
 or expand the selected section, and Page Up and Page Down scroll it.

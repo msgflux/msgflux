@@ -12,7 +12,7 @@ from termflow.ansi.utils import wrap_ansi
 
 from msgflux.tui.builtin.directory import DirectoryView
 from msgflux.tui.builtin.file_panel import highlight_source_lines, source_language
-from msgflux.tui.builtin.review import open_tool_card
+from msgflux.tui.builtin.review import DiffNavigation, open_tool_card
 from msgflux.tui.panels import (
     PanelArea,
     PanelContent,
@@ -393,6 +393,11 @@ class _Exploration:
             _inspect_operation(
                 self.app, getattr(self.previous_preview, "operation", None)
             )
+        elif key == "open-read":
+            if self.can_open_read(self.previous_preview):
+                _inspect_workspace_file(
+                    self.app, self.directory, self.previous_preview.path, diff=False
+                )
         elif key == _FOLLOW:
             self.follow()
         elif key.startswith("preview:"):
@@ -428,6 +433,14 @@ class _Exploration:
             self.tab.scroll = 0
         return preview
 
+    def can_open_read(self, preview):
+        return (
+            self.directory.root is not None
+            and preview is not None
+            and preview.action == "Read"
+            and preview.path != "."
+        )
+
     def render(self, width, accent):
         activity, directory = self.activity, self.directory
         preview = self.observe_activity()
@@ -438,13 +451,14 @@ class _Exploration:
         )
         paths.discard(".")
         shell_status = directory.shell_status(exploration=True)
-        rows = _exploration_rows(
+        rows, actions = _exploration_rows(
             activity,
             preview,
             self.preview_collapsed,
             shell_status,
             width,
             directory.light,
+            open_read=self.can_open_read(preview),
         )
         tree = PanelOption(
             _TREE, f"{'▾' if self.expanded else '▸'} {len(paths)} explored"
@@ -454,13 +468,13 @@ class _Exploration:
         return replace(
             content,
             rows=rows,
-            row_actions=_exploration_actions(preview),
+            row_actions=actions,
             options=(
                 *options,
                 *_preview_options(activity.previews, self.history_open),
                 *content.options,
             ),
-            status=_exploration_status(preview, activity.latest_mutation, shell_status),
+            status=_exploration_status(preview, activity.latest_mutation),
             menu_title="" if directory.follow else "Paused",
             menu_action=menu,
             fill_options=False,
@@ -474,15 +488,8 @@ def _inspect_operation(app, key):
         open_tool_card(app, card, key=key)
 
 
-def _exploration_actions(preview):
-    return ("inspect",) if preview and preview.operation else ()
-
-
-def _exploration_status(preview, mutation, shell_status):
-    if not preview:
-        return ""
-    extra = (f"{mutation[0]} · {mutation[1]}",) if mutation else ()
-    return " · ".join((*extra, *shell_status))
+def _exploration_status(preview, mutation):
+    return f"{mutation[0]} · {mutation[1]}" if preview and mutation else ""
 
 
 def _preview_options(previews, expanded):
@@ -497,7 +504,9 @@ def _preview_options(previews, expanded):
             )
 
 
-def _exploration_rows(activity, preview, collapsed, shell_status, width, light):
+def _exploration_rows(
+    activity, preview, collapsed, shell_status, width, light, *, open_read
+):
     if preview:
         action = _colored(
             preview.action, _PREVIEW_COLORS.get(preview.action, MUTED), light=light
@@ -505,12 +514,17 @@ def _exploration_rows(activity, preview, collapsed, shell_status, width, light):
         heading = wrap_ansi(
             f"{action} · {one_line(preview.path)}", width, break_words=True
         )
+        actions = ("inspect" if preview.operation else None,) * len(heading)
+        link = ()
+        if open_read:
+            link = tuple(wrap_ansi("↗ Open in Workspace", width, break_words=True))
+            actions += ("open-read",) * len(link)
         lines = (
             ("Preview collapsed",)
             if collapsed
             else _preview_rows(preview, width, light)
         )
-        return (*heading, *lines)
+        return (*heading, *link, *lines), actions
     if activity.latest_mutation:
         action, path = activity.latest_mutation
         lines = (f"{action} · {path}", *shell_status)
@@ -520,43 +534,59 @@ def _exploration_rows(activity, preview, collapsed, shell_status, width, light):
         lines = ("Workspace activity in progress…", *shell_status)
     else:
         lines = shell_status or ("No workspace activity this turn.",)
-    return tuple(
+    rows = tuple(
         row
         for line in lines
         for row in wrap_ansi(one_line(line), width, break_words=True)
     )
+    return rows, ()
 
 
 @lru_cache(maxsize=32)
 def _preview_rows(preview, width, light):
     rows = []
-    pairs = zip_longest(preview.lines, preview.code)
-    for path, group in groupby(
-        pairs, key=lambda pair: pair[1].path if pair[1] else None
-    ):
-        lines = tuple(group)
-        if path is None:
+    for lines in _preview_blocks(zip_longest(preview.lines, preview.code)):
+        first = lines[0][1]
+        if first is None:
             rendered = (one_line(line) for line, _ in lines)
         else:
-            highlighted = highlight_source_lines(
+            if first.number is not None:
+                if rows and rows[-1]:
+                    rows.append("")
+                last = lines[-1][1].number
+                location = f"L{first.number}"
+                if first.number != last:
+                    location += f"-{last}"
+                heading = _colored(f"{first.path}  {location}", SEARCH, light=light)
+                rows.extend(wrap_ansi(heading, width, break_words=True))
+            rendered = highlight_source_lines(
                 [line[len(code.prefix) :] for line, code in lines],
-                source_language(path),
+                source_language(first.path),
                 light=light,
-            )
-            rendered = (
-                _preview_prefix(code.prefix, preview.action, light) + styled
-                for (_, code), styled in zip(lines, highlighted)
             )
         for line in rendered:
             rows.extend(wrap_ansi(line, width, break_words=True) or ("",))
+    if preview.action == "Read" and len(rows) > 6:
+        rows[5:] = ["…"]
     return tuple(rows)
 
 
-def _preview_prefix(prefix, action, light):
-    if not prefix:
-        return ""
-    color = SEARCH if action == "Searched" and prefix.endswith(":") else MUTED
-    return _colored(prefix, color, light=light)
+def _preview_blocks(pairs):
+    for path, group in groupby(
+        pairs, key=lambda pair: pair[1].path if pair[1] else None
+    ):
+        if path is None:
+            yield tuple(group)
+            continue
+        block = []
+        previous = None
+        for line, code in group:
+            if block and previous is not None and code.number != previous + 1:
+                yield tuple(block)
+                block = []
+            block.append((line, code))
+            previous = code.number
+        yield tuple(block)
 
 
 def _changes(app):
@@ -586,15 +616,20 @@ def _changes(app):
             content = replace(
                 content, menu_action=PanelOption(_FOLLOW, "Follow latest")
             )
-        return content
+        return navigation.hint(content)
 
     def pause():
         nonlocal selected
         if selected is None:
             selected = previous_path
 
-    tab = PanelTab(
-        "live-changes", "Changes", render, select_option=select, on_scroll=pause
+    navigation = DiffNavigation(
+        live.review, lambda: previous_path if selected is None else selected
+    )
+    tab = navigation.bind(
+        PanelTab(
+            "live-changes", "Changes", render, select_option=select, on_scroll=pause
+        )
     )
     live.section = tab
     return tab

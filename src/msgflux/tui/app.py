@@ -779,11 +779,16 @@ class App:
             if not self.matches:
                 self.panel.focused = True
                 return True
-        if (
-            self.panel
-            and self.panel.focused
-            and (section := self.panel.focused_section)
-        ):
+        if not self.panel or not self.panel.focused:
+            return False
+        section = self.panel.focused_section
+        tab = section.tab if section else self.panel.current
+        if tab.handle_key is not None and tab.handle_key(key):
+            if section and key == "enter":
+                section.collapsed = False
+            self.surface.clear_selection()
+            return True
+        if section:
             if key in {"up", "down"}:
                 self.panel.move_section(-1 if key == "up" else 1)
                 return True

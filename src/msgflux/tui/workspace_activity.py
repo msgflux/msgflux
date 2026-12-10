@@ -88,7 +88,9 @@ _EXPLORATION_COMMANDS = frozenset(
 )
 _MUTATION_ACTIONS = {*_EDITS.values(), "Edit command", "Delete command"}
 _PREVIEW_LIMIT = 12
-_EXECUTION_LINGER = 2
+_READ_PREVIEW_LINES = 5
+_READ_PREVIEW_CHARS = 1024
+_EXECUTION_LINGER = 5
 
 
 class ExplorationPreview(msgspec.Struct, frozen=True):
@@ -102,6 +104,7 @@ class ExplorationPreview(msgspec.Struct, frozen=True):
 class ExplorationCodeLine(msgspec.Struct, frozen=True):
     path: str
     prefix: str = ""
+    number: int | None = None
 
 
 def _path(value, cwd, *, host_absolute_only=False):
@@ -474,18 +477,33 @@ def _preview_search_lines(lines, entries, cwd, prefix):
     paths = {path for path, action in entries if action == "Searched"}
     only_path = next(iter(paths)) if len(paths) == 1 else None
     for line in lines:
-        if found := match(r"^(.+?)([:\-])([1-9]\d*)\2", line):
+        if found := match(r"^(.+?)([:\-])([1-9]\d{0,9})\2", line):
             path = _path(found[1], cwd, host_absolute_only=True)
             if (
                 path is not None
                 and (projected := normpath(f"{prefix}/{path}")) in paths
             ):
-                yield ExplorationCodeLine(projected, found[0])
+                yield ExplorationCodeLine(projected, found[0], int(found[3]))
                 continue
-        if only_path and (number := match(r"^[1-9]\d*[:\-]", line)):
-            yield ExplorationCodeLine(only_path, number[0])
+        if only_path and (number := match(r"^([1-9]\d{0,9})[:\-]", line)):
+            yield ExplorationCodeLine(only_path, number[0], int(number[1]))
         else:
             yield None
+
+
+def _native_grep_preview(result, cwd):
+    matches = result.get("matches")
+    if not isinstance(matches, (tuple, list)):
+        return ""
+    lines = []
+    for item in islice(matches, _PREVIEW_LIMIT + 1):
+        if not isinstance(item, dict):
+            continue
+        path = _path(item.get("path"), cwd)
+        number, content = item.get("line"), item.get("text")
+        if path is not None and type(number) is int and isinstance(content, str):
+            lines.append(f"{path}:{number}:{content[:8192]}")
+    return "\n".join(lines) or "No matches"
 
 
 class WorkspaceActivity:
@@ -664,14 +682,16 @@ class WorkspaceActivity:
         if target is None:
             return
         path, action = target
-        sample = output[:8192].splitlines()
-        lines = tuple(sample[:_PREVIEW_LIMIT])
+        line_limit = _READ_PREVIEW_LINES if action == "Read" else _PREVIEW_LIMIT
+        char_limit = _READ_PREVIEW_CHARS if action == "Read" else 8192
+        sample = output[:char_limit].splitlines()
+        lines = tuple(sample[:line_limit])
         code = ()
         if source == "read" and action == "Read" and len(entries) == 1:
             code = (ExplorationCodeLine(path),) * len(lines)
         elif action == "Searched":
             code = tuple(_preview_search_lines(lines, entries, cwd, prefix))
-        if len(sample) > _PREVIEW_LIMIT or len(output) > 8192:
+        if len(sample) > line_limit or len(output) > char_limit:
             lines = (*lines, "…")
         self.preview = ExplorationPreview(action, path, lines, code, operation)
         self.previews.append(self.preview)
@@ -740,6 +760,8 @@ class WorkspaceActivity:
             entries = tuple(self._native(name, arguments, result))
             if isinstance(result, str):
                 preview = result
+            elif name == "grep" and isinstance(result, dict):
+                preview = _native_grep_preview(result, self.cwd)
             else:
                 preview = "\n".join(path for path, _ in dict.fromkeys(entries[1:12]))
             self.remember_exploration(

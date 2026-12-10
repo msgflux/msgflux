@@ -178,7 +178,7 @@ def test_exploration_scroll_pauses_only_that_section(app):
         )
 
     read("first.txt")
-    paint(app)
+    paint(app, height=15)
     _, exploration, changes = (section.tab for section in app.panel.current.sections)
     view = app.surface.panel_view_for(exploration.key)
     app.panel_mouse(65, view.content_rect.x, view.content_rect.y)
@@ -362,10 +362,26 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
 
     bash(
         f"cd '{tmp_path}' && rg -n 'PanelTab' src | head -15",
-        "src/panels.py:7:class PanelTab",
+        "src/panels.py:7:class PanelTab\n"
+        "src/panels.py-8-    pass\n"
+        "src/panels.py:30:class Other\n"
+        "src/app.py:10:class App",
     )
-    assert "Searched · src" in screen()
-    assert "panels.py:7:class PanelTab" in screen()
+    exploration = app.panel.current.sections[1].tab
+    content = exploration.render(60, "#ffc300")
+    assert visible_rows(content) == [
+        "Searched · src",
+        "src/panels.py  L7-8",
+        "class PanelTab",
+        "    pass",
+        "",
+        "src/panels.py  L30",
+        "class Other",
+        "",
+        "src/app.py  L10",
+        "class App",
+    ]
+    assert not content.status
 
     bash("rg -n 'missing' src", "", returncode=1)
     assert "No matches" in screen()
@@ -381,16 +397,31 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
         "7:class PanelTab",
     )
     assert "Searched · src/panels.py" in screen()
-    exploration = app.panel.current.sections[1].tab
     search_rows = exploration.render(60, "#ffc300").rows
     from termflow.ansi import fg_color
 
     from msgflux.tui.rendering.palette import SEARCH
 
-    assert any(f"{fg_color(SEARCH)}7:" in row for row in search_rows)
+    assert any(f"{fg_color(SEARCH)}src/panels.py  L7" in row for row in search_rows)
     bash("head -5 src/panels.py", "def render():\n    return 1")
     assert "Read · src/panels.py" in screen()
     assert any("\x1b[" in row for row in exploration.render(60, "#ffc300").rows[1:])
+    event(
+        "tool.end",
+        tool_name="grep",
+        arguments={"path": "src"},
+        result={
+            "matches": [
+                {"path": "src/app.py", "line": 23, "text": "def render():"},
+                {"path": "src/app.py", "line": 24, "text": "    return 1"},
+            ]
+        },
+    )
+    assert visible_rows(exploration.render(60, "#ffc300"))[1:] == [
+        "src/app.py  L23-24",
+        "def render():",
+        "    return 1",
+    ]
     bash("cd .. && sed -n '1,4p' panels.py", "outside the workspace")
     assert (
         "outside the workspace"
@@ -450,6 +481,9 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
     event("run.end", {})
     assert visible_rows(execution.render(60, "#ffc300")) == ["✓ git, python, pytest"]
     now = 12
+    assert not await execution.refresh()
+    assert visible_rows(execution.render(60, "#ffc300")) == ["✓ git, python, pytest"]
+    now = 15
     assert await execution.refresh()
     assert execution.render(60, "#ffc300").rows == ("No tools running.",)
 
@@ -468,6 +502,86 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
     event("run.start", {}, "next-run")
     assert render().rows == ("No workspace activity this turn.",)
     assert not render().options
+
+
+@pytest.mark.asyncio
+async def test_live_read_preview_links_to_full_workspace_file(app, tmp_path):
+    app.session = type(app.session)(
+        app.session.client,
+        ServiceThread("thread", "root", cwd=str(tmp_path)),
+        local=True,
+    )
+    app.reset_panel()
+    source = "\n".join(f"line {i}" for i in range(1, 12))
+    (tmp_path / "notes.txt").write_text(source)
+    app.select_panel_area("live")
+    app.event(EventRecord("run.start", NOW, {}, "run", ("agent:root",)))
+    app.event(
+        EventRecord(
+            "tool.end",
+            NOW,
+            {"tool_name": "read", "arguments": {"path": "notes.txt"}, "result": source},
+            "run",
+            ("agent:root",),
+        )
+    )
+    exploration = app.panel.current.sections[1].tab
+    rows = visible_rows(exploration.render(60, "#ffc300"))
+    assert rows[1:] == [
+        "↗ Open in Workspace",
+        "line 1",
+        "line 2",
+        "line 3",
+        "line 4",
+        "line 5",
+        "…",
+    ]
+    frame = paint(app, height=42)
+    y, row = next((y, row) for y, row in enumerate(frame) if "Open in Workspace" in row)
+    app.panel_mouse(0, row.index("Open in Workspace"), y)
+    await app.submission
+    assert app.panel.display_area == "workspace"
+    assert "line 11" in "\n".join(paint(app, height=42))
+
+
+def test_live_changes_keyboard_navigation_stays_inside_file_list(app):
+    app.select_panel_area("live")
+    live = app.panel.current
+    changes = live.sections[-1]
+    app.panel.focus_section(changes)
+    source = ("agent:root",)
+    app.event(EventRecord("run.start", NOW, {}, "run", source))
+    for path in ("first.py", "second.py", "third.py"):
+        app.event(
+            EventRecord(
+                "tool.end",
+                NOW,
+                {
+                    "tool_name": "write",
+                    "tool_call_id": path,
+                    "workspace_change": {
+                        "path": path,
+                        "operation": "create",
+                        "diff": f"@@ -0,0 +1 @@\n+{path}",
+                    },
+                },
+                "run",
+                source,
+            )
+        )
+    assert changes.tab.render(60, "").selected_option == "third.py"
+    app.request_interrupt = Mock()
+    app.key("enter", "")
+    app.key("up", "")
+    content = changes.tab.render(60, "")
+    assert content.selected_option == "second.py"
+    assert "Esc back" in content.status
+    assert app.panel.focused_section is changes
+    app.key("escape", "")
+    app.request_interrupt.assert_not_called()
+    assert changes.tab.render(60, "").selected_option == "second.py"
+    app.key("up", "")
+    assert app.panel.focused_section is live.sections[1]
 
 
 def test_live_identifies_workspace_mutations_and_explored_has_its_own_empty_state(app):

@@ -98,6 +98,7 @@ class PanelTab:
     reset_scroll_on_option: bool = True
     on_scroll: Callable[[], None] | None = None
     move_menu_selection: Callable[[int], None] | None = None
+    handle_key: Callable[[str], bool] | None = None
 
     def choose(self, key):
         if self.reset_scroll_on_option:

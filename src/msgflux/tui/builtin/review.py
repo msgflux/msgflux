@@ -70,7 +70,6 @@ class DiffReview:
     def render(self, width, accent, *, selected=None):
         return _review_content(
             self.changes(),
-            self.workspace is not None,
             self.selected if selected is None else selected,
             self.error,
             width,
@@ -94,8 +93,7 @@ class DiffReview:
         changes = tuple(change for change in self.changes() if change.path == path)
         if not changes:
             return PanelContent(("No diff for this file.",), heading=path)
-        is_git = self.workspace is not None
-        content = _review_content(changes, is_git, path, self.error, width, accent)
+        content = _review_content(changes, path, self.error, width, accent)
         return replace(content, options=(), menu_title="", selected_option=None)
 
 
@@ -191,34 +189,70 @@ class LiveDiff:
         app.dirty = True
 
 
+class DiffNavigation:
+    def __init__(self, review, selection):
+        self.review = review
+        self.selection = selection
+        self.active = False
+
+    def bind(self, tab):
+        self.tab = tab
+        tab.handle_key = self.handle_key
+        return tab
+
+    def handle_key(self, key):
+        if key == "escape" and self.active:
+            self.active = False
+            return True
+        if key != "enter" and (not self.active or key not in {"up", "down"}):
+            return False
+        paths = tuple(dict.fromkeys(change.path for change in self.review.changes()))
+        if not paths:
+            return False
+        current = self.selection()
+        index = paths.index(current) if current in paths else 0
+        if key != "enter" and current in paths:
+            index = max(0, min(len(paths) - 1, index + (-1 if key == "up" else 1)))
+        self.active = True
+        if paths[index] != current or key == "enter":
+            self.tab.choose(paths[index])
+            self.tab.reveal_option = True
+        return True
+
+    def hint(self, content):
+        if self.active and not content.status:
+            return replace(content, status="↑↓ Files · Esc back")
+        return content
+
+
 def _review_tab(key, review):
-    return PanelTab(
-        key,
-        "Changes",
-        review.render,
-        review.refresh,
-        select_option=review.select,
-        area="changes",
+    navigation = DiffNavigation(review, lambda: review.selected)
+
+    def render(width, accent):
+        return navigation.hint(review.render(width, accent))
+
+    return navigation.bind(
+        PanelTab(
+            key,
+            "Changes",
+            render,
+            review.refresh,
+            select_option=review.select,
+            area="changes",
+        )
     )
 
 
 @lru_cache(maxsize=2)
-def _review_content(changes, is_git, selected, error, width, accent):
-    source = "Git worktree" if is_git else "Session"
+def _review_content(changes, selected, error, width, accent):
     groups = {}
     for change in changes:
         groups.setdefault(change.path, []).append(change)
     count = len(groups)
-    title = f"{count} {'file' if count == 1 else 'files'} · {source}  {_stats(changes)}"
-    status = (
-        "Git refresh unavailable"
-        if error
-        else ("Git worktree" if is_git else "Session changes")
-    )
+    title = f"{count} {'file' if count == 1 else 'files'}  {_stats(changes)}"
+    status = "Git refresh unavailable" if error else ""
     if not groups:
-        return PanelContent(
-            ("No file changes",), heading=f"{source} · {count} files", status=status
-        )
+        return PanelContent(("No file changes",), status=status)
     options = (
         PanelOption(_ALL_FILES, "All files"),
         *(
