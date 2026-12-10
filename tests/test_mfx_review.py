@@ -433,14 +433,7 @@ def test_live_exploration_previews_bash_and_reports_unattributed_activity(
     )
 
 
-@pytest.mark.asyncio
-async def test_live_execution_lingers_and_exploration_survives_run_end(
-    app, monkeypatch
-):
-    from msgflux.tui import workspace_activity
-
-    now = 10
-    monkeypatch.setattr(workspace_activity, "monotonic", lambda: now)
+def test_live_execution_keeps_inspectable_history_across_turns(app):
     app.select_panel_area("live")
     execution, exploration, _ = (section.tab for section in app.panel.current.sections)
 
@@ -453,14 +446,16 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
         "tool_call_id": "steps",
         "arguments": {
             "command": [
-                "cd . && git diff; python test.py",
+                "cd . && git -C src -c color.ui=never --no-pager diff; python test.py",
                 "pytest -q",
                 "cat README.md",
             ]
         },
     }
     event("tool.start", data)
-    assert visible_rows(execution.render(60, "#ffc300")) == ["◌ git, python, pytest"]
+    assert visible_rows(execution.render(60, "#ffc300")) == [
+        "◌ git diff, python, pytest"
+    ]
     event(
         "tool.end",
         {
@@ -482,21 +477,65 @@ async def test_live_execution_lingers_and_exploration_survives_run_end(
             "result": "Guide contents",
         },
     )
+    assert visible_rows(execution.render(60, "#ffc300")) == [
+        "✓ read",
+        "✓ git diff, python, pytest",
+    ]
+
+    for tool_id, command, returncode in (
+        ("status", "git status --short", 0),
+        ("checkout", "git checkout main", 1),
+        ("checkout", "git checkout main", 1),
+        ("log", "git log --oneline", 0),
+    ):
+        event(
+            "tool.end",
+            {
+                "tool_name": "bash",
+                "tool_call_id": tool_id,
+                "arguments": {"command": command},
+                "result": {
+                    "results": [
+                        {
+                            "status": "exited",
+                            "returncode": returncode,
+                            "stdout": tool_id,
+                        }
+                    ]
+                },
+            },
+        )
     event("run.end", {})
-    assert visible_rows(execution.render(60, "#ffc300")) == ["✓ git, python, pytest"]
-    now = 12
-    assert not await execution.refresh()
-    assert visible_rows(execution.render(60, "#ffc300")) == ["✓ git, python, pytest"]
-    now = 15
-    assert await execution.refresh()
-    assert execution.render(60, "#ffc300").rows == ("No tools running.",)
+    assert visible_rows(execution.render(60, "#ffc300")) == [
+        "▸ Previous · 1",
+        "✓ git log",
+        "\u00d7 git checkout",
+        "✓ git status",
+        "✓ read",
+    ]
 
     def render():
         return exploration.render(60, "#ffc300")
 
     assert "Guide contents" in "\n".join(paint(app, height=42))
     assert "README contents" in "\n".join(paint(app, height=42))
+    viewport = app.surface.panel_view_for(execution.key)
+    app.panel_mouse(0, viewport.rect.x + 4, min(viewport.actions))
+    expanded = execution.render(60, "#ffc300")
+    assert visible_rows(expanded)[-1] == "✓ git diff, python, pytest"
+    narrow = execution.render(10, "#ffc300")
+    assert visible_rows(narrow)[-1].endswith("…")
+    assert narrow.row_actions[-2] == narrow.row_actions[-1]
+    app.transcript.recent_tools.clear()
+    execution.choose(expanded.row_actions[-1])
+    assert app.panel.inspecting
+    rows = visible_rows(app.panel.current.render(60, "#ffc300"))
+    assert "git -C src" in "\n".join(rows)
+    assert "README contents" in rows
+    app.key("escape", "")
+
     event("run.start", {}, "next-run")
+    assert visible_rows(execution.render(60, "#ffc300"))[0] == "▾ Previous · 1"
     assert render().rows == ("No workspace activity this turn.",)
     assert not render().options
 

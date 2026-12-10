@@ -204,8 +204,8 @@ class App:
     def event(self, record):
         self.latest_event = record
         active = self.transcript.active_run_id
-        self.transcript.event(record)
-        self.directory.observe(record)
+        card = self.transcript.event(record)
+        self.directory.observe(record, card=card)
         if self.started_root_run(record, active):
             self.panel.allow_auto_open = True
             self.maybe_open_live()

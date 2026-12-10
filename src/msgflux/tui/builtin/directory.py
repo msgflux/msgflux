@@ -93,9 +93,9 @@ class DirectoryView:
         self.query = query.casefold()
         self.tab.option_scroll = 0
 
-    def observe(self, event):
+    def observe(self, event, *, card=None):
         previous = self.activity.latest
-        self.activity.observe(event)
+        self.activity.observe(event, card=card)
         self.reveal_activity(previous)
 
     def reveal_activity(self, previous):

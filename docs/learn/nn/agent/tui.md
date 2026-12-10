@@ -336,10 +336,12 @@ cycle the main areas.
 While typing a slash command, Tab completes the command.
 
 Open `/panel live` to follow the agent in three sections. **Execution**
-shows active tools and the names of programs run through Bash, such as
-`git, python, pytest`. The markers **◌**, **✓** and **×** indicate a running,
-successful or failed operation. Completed Bash entries stay visible for
-about five seconds. **Exploration** shows recognized reads, searches, and listings,
+shows active tools and compact Bash labels such as `git diff, python, pytest`.
+The markers **◌**, **✓** and **×** indicate a running, successful or failed
+operation. Execution shows the four most recent completions. Click **Previous**
+to expand older calls from this session. Long labels use up to two lines.
+Click either line to inspect the full command or tool arguments and the
+available output. **Exploration** shows recognized reads, searches, and listings,
 including commands such as `sed -n '1,20p' README.md`, `rg -n 'pattern' src`
 and `rg --files src`. Reading and search use blue and purple labels.
 Reads show up to five lines. Click **Open file** next to the path to read it in

@@ -4,12 +4,12 @@ import asyncio
 from dataclasses import replace
 from functools import lru_cache, partial
 from inspect import isawaitable
-from itertools import groupby, zip_longest
+from itertools import groupby, islice, zip_longest
 from pathlib import Path
 from time import monotonic
 
 from termflow.ansi import fg_color
-from termflow.ansi.utils import visible_length, wrap_ansi
+from termflow.ansi.utils import truncate_ansi, visible_length, wrap_ansi
 from termflow.tui.layout import truncate
 
 from msgflux.tui.builtin.directory import DirectoryView
@@ -40,6 +40,8 @@ _WORKSPACE_MODE_LABELS = dict(
     zip(_WORKSPACE_MODES, ("All", "Chg", "Expl"), strict=True)
 )
 _EXECUTION_ROWS = 5
+_RECENT_EXECUTIONS = 4
+_PREVIOUS_EXECUTIONS = "previous"
 _EXPLORATION_LINGER = 1.0
 _PREVIEW_COLORS = {"Read": READ, "Searched": SEARCH}
 _FINISHED_MARKERS = {"Done": ("✓", SUCCESS), "Failed": ("\u00d7", ERROR)}
@@ -250,62 +252,97 @@ class _WorkspaceFile:
         return self.tab
 
 
-def _live(app):
-    activity = app.directory.activity
-    operations = {}
-    exploration = _Exploration(app)
-    review = app.live_diff.review
+class _Execution:
+    def __init__(self, app):
+        self.app = app
+        self.activity = app.directory.activity
+        self.operations = {}
+        self.previous_open = False
+        self.tab = PanelTab(
+            "live-execution",
+            "Execution",
+            self.render,
+            select_option=self.inspect,
+            reset_scroll_on_option=False,
+        )
 
-    def running_cards():
+    def running_cards(self):
         return (
             (key, card)
-            for key, card in app.transcript.running_tools.items()
+            for key, card in self.app.transcript.running_tools.items()
             if card.show_pending and card.tool_name not in {"bash", "bash_tool"}
         )
 
-    def execution_height():
-        activity.expire_shell()
+    def preferred_height(self):
         count = (
-            sum(1 for _ in running_cards())
-            + sum(bool(names) for names in activity.shell_running.values())
-            + len(activity.shell_finished)
+            sum(1 for _ in self.running_cards())
+            + sum(bool(names) for names in self.activity.shell_running.values())
+            + min(_RECENT_EXECUTIONS, len(self.activity.execution_finished))
         )
-        return min(_EXECUTION_ROWS, max(2, count + 1))
+        previous = len(self.activity.execution_finished) > _RECENT_EXECUTIONS
+        if self.previous_open and previous:
+            return 9
+        return min(_EXECUTION_ROWS, max(2, count + 1)) + int(previous)
 
-    def execution(_width, accent):
-        light = app.directory.light
+    def render(self, width, accent):
+        light = self.app.directory.light
         running = _colored("◌", accent, light=light)
         entries = []
-        for key, card in running_cards():
-            entries.append((key, f"{running} {one_line(card.name)}"))
-        activity.expire_shell()
+        for key, card in self.running_cards():
+            entries.append((key, card, f"{running} {one_line(card.name)}"))
         entries.extend(
-            (key, f"{running} {', '.join(names)}")
-            for key, names in activity.shell_running.items()
+            (
+                key,
+                self.app.transcript.running_tools.get(key),
+                f"{running} {', '.join(names)}",
+            )
+            for key, names in self.activity.shell_running.items()
             if names
         )
-        for _, key, names in reversed(activity.shell_finished):
-            card = app.transcript.recent_tools.get(key)
-            marker, color = _FINISHED_MARKERS.get(
-                card.status if card else None, ("•", MUTED)
-            )
+        completed = reversed(self.activity.execution_finished.items())
+        if not self.previous_open:
+            completed = islice(completed, _RECENT_EXECUTIONS)
+        for key, (card, names) in completed:
+            marker, color = _FINISHED_MARKERS.get(card.status, ("•", MUTED))
+            label = one_line(", ".join(names))
             entries.append(
-                (key, f"{_colored(marker, color, light=light)} {', '.join(names)}")
+                (key, card, f"{_colored(marker, color, light=light)} {label}")
             )
-        operations.clear()
-        operations.update((str(i), key) for i, (key, _) in enumerate(entries))
+        self.operations.clear()
+        rows, actions = [], []
+        previous = len(self.activity.execution_finished) - _RECENT_EXECUTIONS
+        if previous > 0:
+            arrow = "▾" if self.previous_open else "▸"
+            rows.append(truncate(f"{arrow} Previous · {previous}", width))
+            actions.append(_PREVIOUS_EXECUTIONS)
+        for index, (key, card, label) in enumerate(entries):
+            action = str(index) if card is not None else None
+            if action is not None:
+                self.operations[action] = (key, card)
+            lines = wrap_ansi(label, width, break_words=True)
+            if len(lines) > 2:
+                lines = (lines[0], truncate_ansi(lines[1], width - 1, suffix="") + "…")
+            rows.extend(lines)
+            actions.extend([action] * len(lines))
         return PanelContent(
-            [label for _, label in entries] or ("No tools running.",),
-            row_actions=tuple(operations),
+            rows or ("No tools running.",),
+            row_actions=tuple(actions),
         )
 
-    def inspect(key):
-        if operation := operations.get(key):
-            _inspect_operation(app, operation)
+    def inspect(self, key):
+        if key == _PREVIOUS_EXECUTIONS:
+            self.previous_open = not self.previous_open
+            self.tab.scroll = 0
+            return
+        if operation := self.operations.get(key):
+            tool_key, card = operation
+            open_tool_card(self.app, card, key=tool_key)
 
-    async def refresh_execution():
-        return activity.expire_shell()
 
+def _live(app):
+    execution = _Execution(app)
+    exploration = _Exploration(app)
+    review = app.live_diff.review
     return PanelTab(
         _LIVE,
         "Live",
@@ -313,15 +350,8 @@ def _live(app):
         area=_LIVE,
         sections=(
             PanelSection(
-                tab=PanelTab(
-                    "live-execution",
-                    "Execution",
-                    execution,
-                    refresh_execution,
-                    select_option=inspect,
-                    reset_scroll_on_option=False,
-                ),
-                preferred_height=execution_height,
+                tab=execution.tab,
+                preferred_height=execution.preferred_height,
             ),
             PanelSection(
                 tab=exploration.tab,

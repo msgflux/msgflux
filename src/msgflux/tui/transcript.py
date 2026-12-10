@@ -558,10 +558,12 @@ class Transcript:
         presentation = card.presentation(data)
         if isinstance(presentation, ToolMessage):
             if presentation.text is None:
+                card.finish(data)
                 if card in entries:
                     entries.remove(card)
                 return
             if isinstance(presentation.text, str):
+                card.finish(data)
                 message = Message("commentary", presentation.text, card.turn)
                 if card in entries:
                     entries[entries.index(card)] = message
@@ -622,6 +624,7 @@ class Transcript:
         else:
             self.running_tools[key] = card
             self.show_pending_tool(card, entries)
+        return card
 
     def event(self, record):
         if record.type in {"task.start", "task.update", "task.end"}:
@@ -632,7 +635,7 @@ class Transcript:
         self.bind_event_run(record)
         child = self.observe_subagent(record)
         if record.type in {"tool.start", "tool.end"}:
-            self.tool_event(record)
+            return self.tool_event(record)
         elif record.type == "model.response":
             self.model_usage_event(record, child=child is not None)
         elif record.type == "tool.blocked":

@@ -8,7 +8,6 @@ from pathlib import Path
 from posixpath import normpath
 from re import fullmatch, match, sub
 from shlex import shlex
-from time import monotonic
 
 import msgspec
 
@@ -90,7 +89,25 @@ _MUTATION_ACTIONS = {*_EDITS.values(), "Edit command", "Delete command"}
 _PREVIEW_LIMIT = 12
 _READ_PREVIEW_LINES = 5
 _READ_PREVIEW_CHARS = 1024
-_EXECUTION_LINGER = 5
+_SUBCOMMANDS = {"cargo", "docker", "gh", "git", "go", "npm", "pip", "uv"}
+_GIT_GLOBAL_VALUES = {
+    "-C",
+    "-c",
+    "--config-env",
+    "--git-dir",
+    "--namespace",
+    "--work-tree",
+}
+_GIT_GLOBAL_FLAGS = {
+    "-p",
+    "-P",
+    "--no-pager",
+    "--paginate",
+    "--no-optional-locks",
+    "--bare",
+    "--no-replace-objects",
+    "--literal-pathspecs",
+}
 
 
 class ExplorationPreview(msgspec.Struct, frozen=True):
@@ -422,7 +439,7 @@ def _shell_commands(command):
     return ()
 
 
-def _execution_names(source):
+def _execution_names(source, *, include_exploration=False):
     # A here-document body is data. Only identify programs on its opening line.
     if "<<" in source.partition("\n")[0]:
         source = source.partition("\n")[0]
@@ -437,24 +454,26 @@ def _execution_names(source):
     command = []
     for part in words:
         if part and all(char in ";&|\n" for char in part):
-            if name := _execution_name(command):
+            if name := _execution_name(
+                command, include_exploration=include_exploration
+            ):
                 names.append(name)
             command.clear()
         elif command or not fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*=.*", part):
             command.append(part)
-    if name := _execution_name(command):
+    if name := _execution_name(command, include_exploration=include_exploration):
         names.append(name)
     return tuple(names)
 
 
-def _execution_name(command):
+def _execution_name(command, *, include_exploration):
     if not command:
         return None
     name = Path(command[0]).name
     if not fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.+-]*", name):
         return None
-    if name not in _EXPLORATION_COMMANDS:
-        return name
+    if include_exploration or name not in _EXPLORATION_COMMANDS:
+        return _with_subcommand(name, command[1:])
     args = command[1 : command.index("--")] if "--" in command else command[1:]
     if name == "sed" and any(_sed_in_place(arg) for arg in args):
         return name
@@ -463,6 +482,23 @@ def _execution_name(command):
     if any(arg.startswith(">") for arg in args):
         return name
     return None
+
+
+def _with_subcommand(name, arguments):
+    if name not in _SUBCOMMANDS:
+        return name
+    words = iter(arguments)
+    for word in words:
+        if name == "git":
+            if word in _GIT_GLOBAL_VALUES:
+                next(words, None)
+                continue
+            if word in _GIT_GLOBAL_FLAGS or (
+                "=" in word and word.partition("=")[0] in _GIT_GLOBAL_VALUES
+            ):
+                continue
+        return f"{name} {word}" if fullmatch(r"[a-z][a-z0-9-]{0,31}", word) else name
+    return name
 
 
 def _sed_in_place(option):
@@ -522,7 +558,7 @@ class WorkspaceActivity:
         self.shell_outcomes: Counter[str] = Counter()
         self.exploration_outcomes: Counter[str] = Counter()
         self.shell_running = {}
-        self.shell_finished = []
+        self.execution_finished = {}
 
     def snapshot(self, runs, running_tools=()):
         for run in runs:
@@ -563,7 +599,7 @@ class WorkspaceActivity:
         self.exploration_outcomes.clear()
         self.shell_running.clear()
 
-    def observe(self, event):
+    def observe(self, event, *, card=None):
         if event.type in {"run.start", "run.resume"} and event.run_id:
             self.observe_run(event)
         if event.run_id not in self.runs:
@@ -584,10 +620,14 @@ class WorkspaceActivity:
         key = (
             event.run_id,
             event.source_path,
-            event.data.get("tool_call_id") or event.data.get("tool_name"),
+            event.data.get("tool_call_id")
+            or event.data.get("tool_name")
+            or event.data.get("name"),
         )
         if event.data.get("tool_name") in {"bash", "bash_tool"}:
-            self.observe_shell(event, key)
+            self.observe_shell(event, key, card)
+        elif event.type == "tool.end" and card is not None and card.status != "Running":
+            self.remember_execution(key, card, (card.name,))
         if event.type == "tool.start":
             if entries := self._started(event.data):
                 self.pending[key] = entries
@@ -606,39 +646,38 @@ class WorkspaceActivity:
             self.start(event.run_id)
 
     @staticmethod
-    def shell_names(arguments):
+    def shell_names(arguments, *, include_exploration=False):
         args = decode_arguments(arguments, max_length=None)
         commands = (
             _shell_commands(args.get("command")) if isinstance(args, dict) else ()
         )
         return tuple(
-            dict.fromkeys(name for cmd in commands for name in _execution_names(cmd))
+            dict.fromkeys(
+                name
+                for cmd in commands
+                for name in _execution_names(
+                    cmd, include_exploration=include_exploration
+                )
+            )
         )
 
-    def observe_shell(self, event, key):
+    def observe_shell(self, event, key, card):
         if event.type == "tool.start":
             self.shell_running[key] = self.shell_names(event.data.get("arguments"))
             return
         names = self.shell_running.pop(key, None)
         if names is None:
             names = self.shell_names(event.data.get("arguments"))
-        if names:
-            self.expire_shell()
-            self.shell_finished.append((monotonic() + _EXECUTION_LINGER, key, names))
-            del self.shell_finished[:-_LIMIT]
+        if card is not None and card.status != "Running":
+            if not names:
+                names = self.shell_names(
+                    card.inspection_arguments, include_exploration=True
+                )
+            self.remember_execution(key, card, names or (card.name,))
 
-    def expire_shell(self):
-        now = monotonic()
-        first = next(
-            (
-                index
-                for index, (deadline, _, _) in enumerate(self.shell_finished)
-                if deadline > now
-            ),
-            len(self.shell_finished),
-        )
-        del self.shell_finished[:first]
-        return bool(first)
+    def remember_execution(self, key, card, labels):
+        self.execution_finished.pop(key, None)
+        self.execution_finished[key] = (card, labels)
 
     def record_completed(self, event, key=None):
         sources = agent_path(event.source_path)
