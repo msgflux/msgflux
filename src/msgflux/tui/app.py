@@ -63,6 +63,8 @@ from msgflux.utils.errors import exception_message
 from msgflux.utils.validation import is_valid_account_name
 
 _ANIMATION = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+_MAX_FPS = 60
+_IDLE_HZ = 30
 
 _EDIT_KEYS = {
     "left": Buffer.cursor_left,
@@ -1397,12 +1399,12 @@ class App:
                         (drained - received) * 1000,
                         (drained - emitted) * 1000,
                     )
-                # Bound continuous streaming to 60 fps, including drawing time.
-                remaining = now + 1 / 60 - loop.time()
+                # Include drawing time in the frame budget.
+                remaining = now + 1 / _MAX_FPS - loop.time()
                 if remaining > 0:
                     await asyncio.sleep(remaining)
             try:
-                async with asyncio.timeout_at(now + 1 / 30):
+                async with asyncio.timeout_at(now + 1 / _IDLE_HZ):
                     await self._redraw.wait()
             except TimeoutError:
                 pass
