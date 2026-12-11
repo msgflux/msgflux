@@ -226,6 +226,11 @@ class ThreadWatcher:
             raise StopAsyncIteration
         return item
 
+    def _take_ready(self, limit: int) -> list[ExecutionEvent]:
+        if self._buffer is None:
+            raise RuntimeError("Enter the watcher context before iterating it.")
+        return self._buffer.take_ready(limit)
+
     async def aclose(self) -> None:
         if self._closed:
             return
