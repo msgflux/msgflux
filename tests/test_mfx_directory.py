@@ -264,6 +264,7 @@ async def test_files_palette_live_activity_highlights_and_find(tmp_path, light):
 
     from msgflux.tui.app import App
     from msgflux.tui.backend import TerminalSession
+    from msgflux.tui.rendering.palette import READ
     from msgflux.tui.rendering.surface import Surface
 
     path = tmp_path / "util.py"
@@ -306,18 +307,18 @@ async def test_files_palette_live_activity_highlights_and_find(tmp_path, light):
     app.panel_mouse(0, surface.panel_rect.x + 3, row)
     await app.submission
     view = app.panel.current
-    assert view.render(46, "#ffc300").highlight_rows == {1, 2}
+    assert view.render(46, "#ffc300").activity_spans == ((range(1, 3), READ),)
     paint()
     left, _, y = surface.panel_find_button
     app.panel_mouse(0, left, y)
     app.key("paste", "needle")
     content = view.render(46, "#ffc300")
-    assert content.highlight_rows == {1, 2, 3}
+    assert content.highlight_rows == {1, 3}
     assert content.target_row == 1
     app.key("enter", "")
     assert view.render(46, "#ffc300").target_row == 3
     app.key("escape", "")
     assert app.panel and app.panel.find_query is None
-    assert view.render(46, "#ffc300").highlight_rows == {1, 2}
+    assert view.render(46, "#ffc300").activity_spans == ((range(1, 3), READ),)
     app.key("escape", "")
     assert not app.panel

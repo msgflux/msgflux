@@ -814,6 +814,102 @@ async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
     assert tree.render(60, "#ffc300").selected_choice == "mode:All files"
 
 
+@pytest.mark.asyncio
+async def test_workspace_explored_attributes_calls_and_marks_source(app, tmp_path):
+    from msgflux.tui.rendering.palette import READ, SEARCH, activity_background
+
+    app.session = type(app.session)(
+        app.session.client,
+        ServiceThread("thread", "root", cwd=str(tmp_path)),
+        local=True,
+    )
+    app.reset_panel()
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "guide.txt").write_text(
+        "\n".join(f"content {i}" for i in range(1, 81))
+    )
+    app.select_panel_area("workspace")
+    tree = app.panel.current
+    tree.choose("mode:Explored")
+    source = ("agent:root",)
+    app.event(EventRecord("run.start", NOW, {}, "run", source))
+
+    def command(call_id, command, stdout):
+        data = {"tool_name": "bash", "tool_call_id": call_id}
+        app.event(
+            EventRecord(
+                "tool.start",
+                NOW,
+                {**data, "arguments": {"command": command}},
+                "run",
+                source,
+            )
+        )
+        data["result"] = ShellResult(
+            results=(ShellCommandResult(status="exited", returncode=0, stdout=stdout),)
+        )
+        app.event(EventRecord("tool.end", NOW, data, "run", source))
+
+    command("unattributed", "echo hello", "hello")
+    assert tree.render(60, "#ffc300").rows == ("No files explored this turn.",)
+    command("read", "sed -n '2,3p' src/guide.txt", "content 2\ncontent 3")
+    command("search", "grep -n 'content 40' src/guide.txt", "40:content 40")
+    content = tree.render(60, "#ffc300")
+    assert [option.key for option in content.options] == [
+        "dir:src",
+        "file:src/guide.txt",
+    ]
+    assert not content.status
+
+    tree.choose("file:src/guide.txt")
+    await app.submission
+    file_tab = app.panel.current
+    content = file_tab.render(60, "#ffc300")
+    assert content.activity_spans == ((range(39, 40), SEARCH), (range(1, 3), READ))
+    screen = paint(app, height=35)
+    surface = app.surface
+    frame = surface.previous
+    x = surface.panel_view.content_rect.x
+    read_row = next(
+        y for y, row in enumerate(screen) if row[x:].startswith("content 2 ")
+    )
+    assert frame.bg[read_row * frame.width + x] == activity_background(READ)
+
+    bar = surface.panel_view.scrollbar
+    track = [y * frame.width + bar.x for y in range(bar.top, bar.top + bar.height)]
+    for color in (READ, SEARCH):
+        marker = int(color[1:], 16)
+        assert any(frame.bg[i] == marker or frame.fg[i] == marker for i in track)
+    file_tab.scroll = 35
+    screen = paint(app, height=35)
+    search_row = next(
+        y for y, row in enumerate(screen) if row[x:].startswith("content 40 ")
+    )
+    frame = surface.previous
+    assert frame.bg[search_row * frame.width + x] == activity_background(SEARCH)
+
+    file_tab.choose("directory")
+    (tmp_path / "short.txt").write_text("first\nsecond\nthird\nlast\n")
+    command("head", "head -n 2 short.txt", "first\nsecond")
+    command("tail", "tail -n 1 short.txt", "last")
+    command("plain-search", "grep third short.txt", "third")
+    tree.choose("file:short.txt")
+    await app.submission
+    file_tab = app.panel.current
+    assert file_tab.render(60, "#ffc300").activity_spans == (
+        (range(2, 3), SEARCH),
+        (range(0, 2), READ),
+        (range(3, 4), READ),
+    )
+    screen = paint(app, height=35)
+    assert surface.panel_view.scrollbar is None
+    line = next(y for y, row in enumerate(screen) if row[x:].startswith("third "))
+    frame = surface.previous
+    right_edge = surface.panel_rect.x + surface.panel_rect.width - 1
+    for column in (x - 1, right_edge):
+        assert frame.fg[line * frame.width + column] == int(SEARCH[1:], 16)
+
+
 @pytest.mark.parametrize("numbered", [False, True])
 @pytest.mark.parametrize("width", [18, 80])
 def test_diff_wrap_fast_path_preserves_the_full_renderer(monkeypatch, numbered, width):

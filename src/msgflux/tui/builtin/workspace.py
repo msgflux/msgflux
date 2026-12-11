@@ -108,7 +108,10 @@ def _workspace(app):
 
     def render(width, accent):
         content = directory.render(
-            width, accent, empty_activity_message="No files explored this turn."
+            width,
+            accent,
+            empty_activity_message="No files explored this turn.",
+            show_shell_status=mode != "Explored",
         )
         if mode == "Changed":
             options = tuple(

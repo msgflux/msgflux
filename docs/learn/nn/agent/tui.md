@@ -439,8 +439,11 @@ switch views, and **Back** to return to an open preview.
 Click **Find** or press Ctrl+F in **Files** to filter the loaded tree or
 search the open file. Enter jumps to the next text match in a file.
 Esc closes Find, or closes the panel when Files has focus.
-Opening a file from the activity tree highlights known source ranges from
-workspace reads, simple `sed -n` calls and searches that report line numbers.
+Opening a file from the activity tree marks read ranges in blue and search
+matches in purple, both beside the source and along the right edge of the
+panel. MFX can mark workspace reads, simple `cat`, `head`, `tail` and
+`sed -n` calls, and searches that report line numbers or return text that
+matches a unique line in the file.
 
 For example, a prompt that runs `cat README.md`, `sed -n '1,20p' README.md`
 and `rg -n 'setup' src` shows two reads next to `README.md` and **Searched**
@@ -678,6 +681,9 @@ Live uses this callback to pin the preview while you scroll.
 `PanelTab.select_option`. Use `None` for a row without an action. For example,
 `PanelContent(("First result", "Details"), row_actions=("first", None))`
 makes the first row selectable and leaves the second available as plain text.
+`PanelContent(("Read excerpt", "Match"), activity_spans=((range(0, 1), "#8ABFE5"),))`
+marks the first rendered row as a read and adds a blue marker to the scrollbar
+when the content scrolls.
 `PanelContent.menu_choices` puts options side by side in the menu heading
 and highlights the key in `selected_choice`. For example, set
 `menu_choices=(PanelOption("all", "All files", short_label="All"),)` and

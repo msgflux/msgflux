@@ -28,6 +28,12 @@ def semantic_color(color, *, light=False):
     return _LIGHT_COLORS.get(color, color) if light else color
 
 
+def activity_background(color, *, light=False):
+    if color == SEARCH:
+        return 0xECE2F8 if light else 0x342840
+    return 0xDDEEF9 if light else 0x20323E
+
+
 def prefer_light_panel():
     """Prefer an explicit terminal background, then the desktop preference."""
     background = os.environ.get("COLORFGBG", "").rsplit(";", 1)[-1]

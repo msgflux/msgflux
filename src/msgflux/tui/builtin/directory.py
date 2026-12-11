@@ -170,6 +170,7 @@ class DirectoryView:
         accent,
         *,
         empty_activity_message="Open a file link to preview it here.",
+        show_shell_status=True,
     ):
         self.accent = semantic_color(DIRECTORY, light=True) if self.light else accent
         options = tuple(
@@ -192,7 +193,7 @@ class DirectoryView:
             ),
             None,
         )
-        shell_status = self.shell_status()
+        shell_status = self.shell_status() if show_shell_status else ()
         messages = (
             ()
             if options

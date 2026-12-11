@@ -132,6 +132,10 @@ class ExplorationCodeLine(msgspec.Struct, frozen=True):
     number: int | None = None
 
 
+class SearchExcerpt(msgspec.Struct, frozen=True):
+    text: str
+
+
 def _path(value, cwd, *, host_absolute_only=False):
     if not isinstance(value, str) or not value or "\0" in value:
         return None
@@ -381,6 +385,8 @@ def _search_matches(command, stdout, options, roots, cwd):
         return ()
     if "json" in options:
         candidates = (_rg_json_path(line) for line in stdout.splitlines())
+    elif "heading" in options:
+        candidates = (path for path, _ in _search_headings(stdout))
     elif "l" in options:
         candidates = iter(stdout.splitlines())
     elif "c" in options:
@@ -419,17 +425,30 @@ def _paths_in_scope(candidates, roots, cwd):
     return tuple(paths)
 
 
-def _rg_json_path(line):
+def _rg_json_match(line):
     try:
         record = msgspec.json.decode(line)
     except msgspec.DecodeError:
-        return None
+        return None, None
     if isinstance(record, dict) and record.get("type") == "match":
         data = record.get("data")
-        path = data.get("path") if isinstance(data, dict) else None
-        if isinstance(path, dict):
-            return path.get("text")
-    return None
+        if isinstance(data, dict) and isinstance(path := data.get("path"), dict):
+            return path.get("text"), data.get("line_number")
+    return None, None
+
+
+def _rg_json_path(line):
+    return _rg_json_match(line)[0]
+
+
+def _search_headings(stdout):
+    path = None
+    for line in stdout.splitlines():
+        if part := match(r"^([1-9]\d{0,9}):", line):
+            if path:
+                yield path, int(part[1])
+        elif not match(r"^[1-9]\d{0,9}-", line):
+            path = line
 
 
 def _sed_script(operands, *, editing):
@@ -552,6 +571,63 @@ def _native_grep_preview(result, cwd):
     return "\n".join(lines) or "No matches"
 
 
+def _shell_read_span(source, stdout):
+    count = len(stdout.splitlines())
+    if not count or "|" in source:
+        return None
+    if span := match(r"""\s*sed\s+-n\s+['"]?(\d+)(?:,(\d+))?p['"]?\s""", source):
+        first = int(span[1])
+        return first, min(int(span[2] or span[1]), first + count - 1)
+    if match(r"\s*(?:cat|head)\s", source):
+        return 1, count
+    if match(r"\s*tail\s", source):
+        start = match(r"\s*tail\s+(?:-n\s+|--lines[=\s]+)\+([1-9]\d{0,9})\s", source)
+        if start:
+            first = int(start[1])
+            return first, first + count - 1
+        return -count, -1
+    return None
+
+
+def _shell_search_positions(source, stdout, entries, cwd, prefix):
+    paths = {path for path, action in entries if action == "Searched"}
+    if match(r".*\s--json(?:\s|$)", source):
+        positions = (_rg_json_match(line) for line in stdout.splitlines())
+    elif match(r".*\s--heading(?:\s|$)", source):
+        positions = _search_headings(stdout)
+    elif match(r".*\s(?:-[A-Za-z]*n[A-Za-z]*|--line-number)(?:\s|$)", source):
+        for line in _preview_search_lines(stdout.splitlines(), entries, cwd, prefix):
+            if line is not None and line.prefix.endswith(":"):
+                yield line.path, line.number
+        return
+    else:
+        yield from _search_excerpts(source, stdout, paths, cwd, prefix)
+        return
+    for path, number in positions:
+        relative = _path(path, cwd, host_absolute_only=True)
+        if (
+            relative is not None
+            and (projected := normpath(f"{prefix}/{relative}")) in paths
+        ):
+            yield projected, number
+
+
+def _search_excerpts(source, stdout, paths, cwd, prefix):
+    if match(
+        r".*\s(?:-[A-Za-z]*[clLoqABC][A-Za-z0-9]*|--count|--files-with[^\s]*|--only-matching|--quiet|--(?:after-|before-)?context(?:=\d+)?)(?:\s|$)",
+        source,
+    ):
+        return
+    for line in stdout.splitlines():
+        candidate, separator, text = line.partition(":")
+        relative = _path(candidate, cwd, host_absolute_only=True) if separator else None
+        projected = normpath(f"{prefix}/{relative}") if relative is not None else None
+        if projected in paths and text.strip():
+            yield projected, SearchExcerpt(text[:4096])
+        elif len(paths) == 1 and line.strip():
+            yield next(iter(paths)), SearchExcerpt(line[:4096])
+
+
 class WorkspaceActivity:
     def __init__(self, cwd):
         self.cwd = cwd
@@ -646,7 +722,7 @@ class WorkspaceActivity:
                 self.latest = entries[-1][0]
             return
         self.pending.pop(key, None)
-        self.record_completed(event, key)
+        self.record_completed(event, key, card=card)
 
     def observe_run(self, event):
         if is_subagent(event.run_id, event.source_path, event.data):
@@ -686,10 +762,19 @@ class WorkspaceActivity:
         self.execution_finished.pop(key, None)
         self.execution_finished[key] = (card, labels)
 
-    def record_completed(self, event, key=None):
+    def record_completed(self, event, key=None, *, card=None):
         sources = agent_path(event.source_path)
         actor = sources[-1] if event.run_id != self.root_run and sources else None
-        entries = dict.fromkeys(self._entries(event.data, key))
+        data = event.data
+        if card is not None and (
+            data.get("arguments") is None or data.get("tool_name") is None
+        ):
+            data = {
+                **data,
+                "arguments": card.inspection_arguments,
+                "tool_name": card.tool_name,
+            }
+        entries = dict.fromkeys(self._entries(data, key))
         if entries and key is not None:
             self.file_operations.append((key, entries))
         for path, action in entries:
@@ -778,12 +863,18 @@ class WorkspaceActivity:
             return entries or ((".", "Shell"),)
         return ()
 
-    def record_lines(self, path, start, end):
-        if type(start) is int and type(end) is int and 1 <= start <= end:
-            ranges = self.line_ranges.setdefault(path, [])
-            pair = (start, end)
-            if pair not in ranges and len(ranges) < 128:
-                ranges.append(pair)
+    def record_lines(self, path, start, end, *, action="Read"):
+        if (
+            type(start) is int
+            and type(end) is int
+            and (1 <= start <= end or start <= end < 0)
+        ):
+            self.record_line_activity(path, (start, end, action))
+
+    def record_line_activity(self, path, span):
+        ranges = self.line_ranges.setdefault(path, [])
+        if span not in ranges and len(ranges) < 128:
+            ranges.append(span)
 
     def _entries(self, data, operation=None):
         if isinstance(change := data.get("workspace_change"), dict):
@@ -843,7 +934,10 @@ class WorkspaceActivity:
                     prefix=prefix,
                     operation=operation,
                 )
-                self.record_shell_lines(source, output.stdout, entries, cwd, prefix)
+                if output.returncode == 0:
+                    self.record_shell_lines(
+                        source, output.stdout, projected, cwd, prefix
+                    )
                 yield from projected
             else:
                 self.count_shell_outcome(
@@ -860,23 +954,17 @@ class WorkspaceActivity:
         return _project_shell_entries(_shell_entries(source, returncode, cwd), prefix)
 
     def record_shell_lines(self, source, stdout, entries, cwd, prefix):
-        if span := match(r"""\s*sed\s+-n\s+['"](\d+)(?:,(\d+))?p['"]\s""", source):
-            start = int(span[1])
-            for path, action in entries:
-                if action == "Read":
-                    self.record_lines(
-                        normpath(f"{prefix}/{path}"), start, int(span[2] or span[1])
-                    )
-        if match(r"\s*(?:rg|grep)\s", source) and match(
-            r".*\s(?:-[A-Za-z]*n[A-Za-z]*|--line-number)(?:\s|$)", source
-        ):
-            paths = {path for path, action in entries if action == "Searched"}
-            for line in stdout.splitlines():
-                if part := match(r"(.+?):([1-9]\d*):", line):
-                    path = _path(part[1], cwd, host_absolute_only=True)
-                    if path in paths:
-                        number = int(part[2])
-                        self.record_lines(normpath(f"{prefix}/{path}"), number, number)
+        reads = tuple(path for path, action in entries if action == "Read")
+        if len(reads) == 1 and (span := _shell_read_span(source, stdout)):
+            self.record_lines(reads[0], *span)
+        if any(action == "Searched" for _, action in entries):
+            for path, position in _shell_search_positions(
+                source, stdout, entries, cwd, prefix
+            ):
+                if isinstance(position, SearchExcerpt):
+                    self.record_line_activity(path, position)
+                else:
+                    self.record_lines(path, position, position, action="Searched")
 
     def _native(self, name, arguments, result):
         action = {
@@ -888,9 +976,13 @@ class WorkspaceActivity:
         value = result.get("path") if isinstance(result, dict) else None
         if (path := _path(value or arguments.get("path", "."), self.cwd)) is not None:
             yield path, action
-            if name == "read" and type(limit := arguments.get("limit")) is int:
+            if name == "read":
+                limit = arguments.get("limit")
                 start = arguments.get("offset") or 1
-                if type(start) is int and limit > 0:
+                if isinstance(result, str):
+                    count = len(result.splitlines())
+                    limit = min(limit, count) if type(limit) is int else count
+                if type(start) is int and type(limit) is int and limit > 0:
                     self.record_lines(path, start, start + limit - 1)
         if name in {"grep", "glob"} and isinstance(result, dict):
             matches = result.get("matches")
@@ -900,4 +992,4 @@ class WorkspaceActivity:
                         if (path := _path(match.get("path"), self.cwd)) is not None:
                             yield path, "Searched"
                             line = match.get("line")
-                            self.record_lines(path, line, line)
+                            self.record_lines(path, line, line, action="Searched")

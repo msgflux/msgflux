@@ -15,6 +15,8 @@ from termflow.syntax import Highlighter
 
 from msgflux.tui.panels import PanelContent, PanelTab
 from msgflux.tui.rendering.markdown import markdown_rows, safe
+from msgflux.tui.rendering.palette import READ, SEARCH
+from msgflux.tui.workspace_activity import SearchExcerpt
 
 _MAX_BYTES = 512 * 1024
 
@@ -48,7 +50,9 @@ class FilePreview:
     version: tuple = ()
     target_line: int | None = None
     unavailable: bool = False
-    activity_ranges: tuple[tuple[int, int], ...] = ()
+    activity_ranges: tuple[
+        tuple[int, int] | tuple[int, int, str] | SearchExcerpt, ...
+    ] = ()
     query: str = ""
     match_index: int = 0
     light: bool = False
@@ -129,8 +133,12 @@ class FilePreview:
                 target = starts[line - 1]
             status.append(f"Line {line}" if line else "Empty file")
         highlighted = set()
-        for first, last in self.activity_ranges:
-            highlighted.update(_source_rows(starts, len(rows), first, last))
+        activity = []
+        for first, last, color in _activity_lines(self.lines, self.activity_ranges):
+            span = _source_rows(starts, len(rows), first, last)
+            if span:
+                activity.append((span, color))
+        activity.sort(key=lambda item: item[1] != SEARCH)
         if self.query:
             matches = [
                 index
@@ -151,6 +159,7 @@ class FilePreview:
             " · ".join(status),
             target,
             highlight_rows=frozenset(highlighted),
+            activity_spans=tuple(activity),
         )
 
 
@@ -159,6 +168,28 @@ def _source_rows(starts, row_count, first, last):
         return range(0)
     stop = starts[last] if last < len(starts) else row_count
     return range(starts[first - 1], stop)
+
+
+@lru_cache(maxsize=8)
+def _activity_lines(lines, highlights):
+    wanted = {span.text for span in highlights if isinstance(span, SearchExcerpt)}
+    positions = {}
+    if wanted:
+        for number, line in enumerate(lines, 1):
+            if line in wanted:
+                positions[line] = None if line in positions else number
+    ranges = []
+    for span in highlights:
+        if isinstance(span, SearchExcerpt):
+            if number := positions.get(span.text):
+                ranges.append((number, number, SEARCH))
+            continue
+        first, last, *kind = span
+        if first < 0:
+            first, last = max(1, len(lines) + first + 1), len(lines) + last + 1
+        if 1 <= first <= last:
+            ranges.append((first, last, SEARCH if kind == ["Searched"] else READ))
+    return tuple(ranges)
 
 
 def setup(mfx, *, light=False):
@@ -175,8 +206,8 @@ def setup(mfx, *, light=False):
         previews[path] = preview
         if line is not None:
             preview.target_line = line
-        elif highlights:
-            preview.target_line = highlights[0][0]
+        elif ranges := _activity_lines(preview.lines, highlights):
+            preview.target_line = ranges[0][0]
         elif preview.activity_ranges:
             preview.target_line = None
         preview.activity_ranges = highlights

@@ -58,7 +58,12 @@ from msgflux.tui.rendering.markdown import (
     safe,
     shorten_path,
 )
-from msgflux.tui.rendering.palette import ACCENT, MUTED, semantic_color
+from msgflux.tui.rendering.palette import (
+    ACCENT,
+    MUTED,
+    activity_background,
+    semantic_color,
+)
 from msgflux.tui.rendering.shell import shell_command_ansi
 from msgflux.tui.subagents import SubagentCard
 from msgflux.tui.terminal.terminal_output import TerminalOutput
@@ -788,11 +793,22 @@ class Surface:
         )
         for index, line in enumerate(visible):
             row = preview.scroll + index
-            marked = row == target or row in highlighted
-            bg = self.panel_highlight if marked else self.panel_bg
-            if marked:
-                region.sub(Rect(2, top + index, width, 1)).fill(bg=bg)
-            region.ansi(2, top + index, line, bg=bg)
+            color = next(
+                (
+                    color
+                    for span, color in content.activity_spans
+                    if row - action_offset in span
+                ),
+                None,
+            )
+            self.draw_panel_row(
+                region,
+                top + index,
+                width,
+                line,
+                color,
+                highlight=row in highlighted or (row == target and color is None),
+            )
         view.map_actions(
             content.row_actions,
             offset=action_offset,
@@ -801,11 +817,30 @@ class Surface:
             height=len(visible),
         )
         view.scrollbar = self.draw_panel_scrollbar(
-            region, top, height, len(rows), preview.scroll
+            region,
+            top,
+            height,
+            len(rows),
+            preview.scroll,
+            markers=content.activity_spans,
+            offset=action_offset,
         )
         self.draw_panel_footer(
             region, preview, content.status, directory, width, visible=footer
         )
+
+    def draw_panel_row(self, region, y, width, line, color, *, highlight):
+        bg = self.panel_bg
+        if highlight:
+            bg = self.panel_highlight
+        elif color:
+            bg = activity_background(color, light=self.panel_light)
+        if color:
+            marker = int(semantic_color(color, light=self.panel_light)[1:], 16)
+            region.text(1, y, "▏", fg=marker, bg=self.panel_bg)
+        if bg != self.panel_bg:
+            region.sub(Rect(2, y, width, 1)).fill(bg=bg)
+        region.ansi(2, y, line, bg=bg)
 
     def draw_panel_footer(self, region, preview, status, directory, width, *, visible):
         if not visible:
@@ -978,21 +1013,35 @@ class Surface:
             available -= end - x
             x = end + 1
 
-    def draw_panel_scrollbar(self, region, top, height, total, scroll):
+    def draw_panel_scrollbar(
+        self, region, top, height, total, scroll, *, markers=(), offset=0
+    ):
         x = region.width - 1
         bar = PanelScrollbar.for_view(
             region.rect.x + x, region.rect.y + top, height, total, scroll
         )
-        if bar is not None:
+        if bar is not None or (markers and height and total):
+            height = min(height, total)
+            track = {}
+            for span, color in reversed(markers):
+                marker = int(semantic_color(color, light=self.panel_light)[1:], 16)
+                first = (span.start + offset) * height // total
+                last = (span.stop - 1 + offset) * height // total
+                for index in range(first, last + 1):
+                    track[top + index] = marker
             for y in range(top, top + height):
-                thumb = bar.thumb <= region.rect.y + y < bar.thumb + bar.thumb_size
-                region.text(
-                    x,
-                    y,
-                    "█" if thumb else "│",
-                    fg=self.panel_accent if thumb else 0x909090,
-                    bg=self.panel_bg,
+                thumb = (
+                    bar is not None
+                    and bar.thumb <= region.rect.y + y < bar.thumb + bar.thumb_size
                 )
+                marker = track.get(y)
+                glyph, fg, bg = "│", 0x909090, self.panel_bg
+                if thumb:
+                    glyph, fg = "█", self.panel_accent
+                if marker is not None:
+                    glyph, fg, bg = ("▊", fg, marker) if thumb else ("•", marker, bg)
+                if bar is not None or marker is not None:
+                    region.text(x, y, glyph, fg=fg, bg=bg)
         return bar
 
     def picker_at(self, x, y):

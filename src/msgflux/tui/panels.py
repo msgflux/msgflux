@@ -75,6 +75,7 @@ class PanelContent:
     row_actions: tuple[str | None, ...] = ()
     menu_choices: tuple[PanelOption, ...] = ()
     selected_choice: str | None = None
+    activity_spans: tuple[tuple[range, str], ...] = ()
 
 
 @dataclass
