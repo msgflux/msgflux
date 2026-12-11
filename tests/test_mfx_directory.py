@@ -308,9 +308,11 @@ async def test_files_palette_live_activity_highlights_and_find(tmp_path, light):
     await app.submission
     view = app.panel.current
     assert view.render(46, "#ffc300").activity_spans == ((range(1, 3), READ),)
-    paint()
+    frame = paint()
     left, _, y = surface.panel_find_button
-    app.panel_mouse(0, left, y)
+    assert frame.row_text(y)[left:].startswith("Find (Ctrl+F)")
+    assert frame.fg[y * frame.width + left + 5] == surface.panel_muted
+    app.panel_mouse(0, left + 5, y)
     app.key("paste", "needle")
     content = view.render(46, "#ffc300")
     assert content.highlight_rows == {1, 3}

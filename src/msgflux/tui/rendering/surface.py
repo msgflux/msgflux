@@ -888,13 +888,16 @@ class Surface:
                 start, footer, directory, fg=self.panel_accent, bg=self.panel_bg
             )
         if preview.find is not None and start >= 10:
-            start -= 6
+            shortcut = " (Ctrl+F)"
+            hint = shortcut if start >= 10 + len(shortcut) else ""
+            start -= 6 + len(hint)
             self.panel_find_button = (
                 region.rect.x + start,
-                region.rect.x + start + 4,
+                region.rect.x + start + 4 + len(hint),
                 region.rect.y + footer,
             )
             region.text(start, footer, "Find", fg=self.panel_accent, bg=self.panel_bg)
+            region.text(start + 4, footer, hint, fg=self.panel_muted, bg=self.panel_bg)
         status_width = min(width, max(0, start - 3))
         region.text(
             2,
