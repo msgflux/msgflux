@@ -64,6 +64,7 @@ from msgflux.runtime.service.records import (
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
 PathValue = FromPath[str]
+_SSE_BATCH = 32
 
 
 def _response(
@@ -436,7 +437,7 @@ def create_service_app(  # noqa: C901
                 try:
                     async for event in watcher:
                         # Send immediately, amortizing ASGI writes only on backlog.
-                        batch = [event, *watcher._take_ready(31)]
+                        batch = [event, *watcher._take_ready(_SSE_BATCH - 1)]
                         yield b"".join(
                             ServerSentEventMessage(
                                 event="event",
