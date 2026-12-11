@@ -58,7 +58,7 @@ from msgflux.tui.rendering.markdown import (
     safe,
     shorten_path,
 )
-from msgflux.tui.rendering.palette import ACCENT, DIRECTORY, MUTED, semantic_color
+from msgflux.tui.rendering.palette import ACCENT, MUTED, semantic_color
 from msgflux.tui.rendering.shell import shell_command_ansi
 from msgflux.tui.subagents import SubagentCard
 from msgflux.tui.terminal.terminal_output import TerminalOutput
@@ -303,7 +303,6 @@ class Surface:
             else self.accent_color
         )
         self.panel_muted = int(semantic_color(MUTED, light=panel_light)[1:], 16)
-        self.panel_directory = int(semantic_color(DIRECTORY, light=panel_light)[1:], 16)
         self.panel_highlight = 0xFFF0B8 if panel_light else 0x393021
         self.user_panel = 0x3E3E3E
         self.paper = 0xEEEEEE
@@ -910,7 +909,6 @@ class Surface:
         region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
         view.options[region.rect.y + y] = option.key
         label = one_line(option.label)
-        color = self.panel_directory if option.workspace_path else self.panel_fg
         detail_space = max(0, width - min(visible_length(label), width // 2) - 2)
         detail = (
             truncate(option.detail, detail_space)
@@ -928,7 +926,7 @@ class Surface:
             4,
             y,
             fit_label(label, label_width),
-            fg=color,
+            fg=self.panel_fg,
             bg=bg,
             attrs=BOLD if selected else 0,
         )

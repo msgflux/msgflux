@@ -296,7 +296,7 @@ async def test_files_palette_live_activity_highlights_and_find(tmp_path, light):
     text = frame.row_text(row)
     assert "≡" in text and "reviewer" in text
     x = text.index("util.py")
-    assert frame.fg[row * frame.width + x] == surface.panel_directory
+    assert frame.fg[row * frame.width + x] == (DEFAULT if light else 0xEEEEEE)
     assert frame.attrs[row * frame.width + x] & BOLD
     bg = DEFAULT if light else 0x181619
     assert frame.bg[row * frame.width + x] == bg
