@@ -14,7 +14,8 @@ from litestar.config.cors import CORSConfig
 from litestar.exceptions import HTTPException, ValidationException
 from litestar.middleware import DefineMiddleware
 from litestar.params import FromPath, FromQuery
-from litestar.response.sse import ServerSentEvent, ServerSentEventMessage
+from litestar.response import Stream
+from litestar.response.sse import ServerSentEventMessage
 
 from msgflux.data.stores.history import validate_history_window
 from msgflux.exceptions import EventBufferOverflowError
@@ -63,6 +64,7 @@ from msgflux.runtime.service.records import (
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
 PathValue = FromPath[str]
+_SSE_BATCH = 32
 
 
 def _response(
@@ -420,7 +422,7 @@ def create_service_app(  # noqa: C901
         except Exception as exc:
             return _exception_response(exc)
 
-        async def records() -> AsyncIterator[ServerSentEventMessage]:
+        async def records() -> AsyncIterator[bytes]:
             async with service.watch(
                 thread_id, event_buffer_limit=event_buffer_limit, limit=limit
             ) as watcher:
@@ -430,14 +432,20 @@ def create_service_app(  # noqa: C901
                     data=encode_snapshot(watcher.snapshot).decode(),
                 )
                 watcher.release_snapshot()
-                yield initial
+                yield initial.encode()
                 del initial
                 try:
                     async for event in watcher:
-                        yield ServerSentEventMessage(
-                            event="event",
-                            data=encode_json(event_record(event)).decode(),
+                        # Send immediately, amortizing ASGI writes only on backlog.
+                        batch = [event, *watcher._take_ready(_SSE_BATCH - 1)]
+                        yield b"".join(
+                            ServerSentEventMessage(
+                                event="event",
+                                data=encode_json(event_record(item)).decode(),
+                            ).encode()
+                            for item in batch
                         )
+                        del batch
                 except EventBufferOverflowError:
                     yield ServerSentEventMessage(
                         event="error",
@@ -448,7 +456,7 @@ def create_service_app(  # noqa: C901
                                 "reconnect for a fresh snapshot",
                             )
                         ).decode(),
-                    )
+                    ).encode()
 
         # ASGIStreamingResponse does not explicitly close its async iterator if
         # a send is cancelled after yielding a chunk. Close it after the
@@ -460,7 +468,16 @@ def create_service_app(  # noqa: C901
             # BackgroundTask otherwise calls it without awaiting its result.
             await stream.aclose()
 
-        return ServerSentEvent(stream, background=BackgroundTask(close_stream))
+        return Stream(
+            stream,
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+            background=BackgroundTask(close_stream),
+        )
 
     route_handlers = [
         health,

@@ -307,3 +307,10 @@ be hidden inside `CheckpointStore`.
 | `src/msgflux/runtime/event_hub.py` | Live projections, atomic watch subscription, and fan-out |
 | `src/msgflux/runtime/background.py` | Background execution context and task publication |
 | `src/msgflux/tasks/handle.py` | Task progress and terminal transition events |
+
+## Delivery latency
+
+The HTTP watch endpoint sends the snapshot separately. Each subsequent write
+contains up to 32 complete SSE frames in publication order. The server takes
+only events already queued when it reads the first event. It never waits to
+fill a batch. Buffer limits still count individual events.

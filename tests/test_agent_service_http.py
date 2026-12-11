@@ -1,6 +1,7 @@
 """Focused contracts for the optional AgentService HTTP adapter."""
 
 import pytest
+import pytest_asyncio
 import httpx2
 
 pytest.importorskip("litestar")
@@ -22,8 +23,8 @@ from msgflux.runtime.service.http.app import create_service_app
 from msgflux.runtime.service.http import AgentServiceClient, ShutdownResponse
 
 
-@pytest.mark.asyncio
-async def test_sse_response_cleanup_releases_watcher_suspended_after_snapshot():
+@pytest_asyncio.fixture
+async def watch_response():
     model = Mock(model_type="chat_completion")
     agent = Agent(name="snapshot-disconnect", model=model)
     service = AgentService(store=SQLiteServiceStore())
@@ -34,18 +35,56 @@ async def test_sse_response_cleanup_releases_watcher_suspended_after_snapshot():
     handler = route.route_handler_map["GET"][0]
     response = await handler.fn(dotdict(headers={}), thread.thread_id)
     try:
-        snapshot = await anext(response.iterator)
-        assert b"event: snapshot" in snapshot
-        assert await service.release_session(thread.thread_id) is True
-
-        # A disconnect while the snapshot chunk is being sent must close the
-        # suspended records generator through the actual response cleanup task.
-        await response.background()
-        assert await service.release_session(thread.thread_id) is False
+        yield service, thread, response
     finally:
         await response.background()
         await service.aclose()
         service.store.close()
+
+
+@pytest.mark.asyncio
+async def test_sse_response_cleanup_releases_watcher_suspended_after_snapshot(
+    watch_response,
+):
+    service, thread, response = watch_response
+    snapshot = await anext(response.iterator)
+    assert b"event: snapshot" in snapshot
+    assert await service.release_session(thread.thread_id) is True
+
+    # A disconnect while the snapshot chunk is being sent must close the
+    # suspended records generator through the actual response cleanup task.
+    await response.background()
+    assert await service.release_session(thread.thread_id) is False
+
+
+@pytest.mark.asyncio
+async def test_watch_batches_only_ready_frames_in_order(watch_response):
+    import asyncio
+    import json
+
+    from msgflux.runtime.event_hub import get_event_hub
+    from msgflux.runtime.events import ExecutionEvent
+
+    _, thread, response = watch_response
+    try:
+        assert b"event: snapshot" in await anext(response.iterator)
+        for i in range(33):
+            get_event_hub().publish(
+                thread.thread_id,
+                ExecutionEvent("message.delta", "now", {"delta": str(i)}, "run"),
+            )
+        async with asyncio.timeout(2):
+            chunks = [await anext(response.iterator) for _ in range(2)]
+        assert [chunk.count(b"event: event") for chunk in chunks] == [32, 1]
+        assert [
+            json.loads(line[6:])["data"]["delta"]
+            for line in b"".join(chunks).splitlines()
+            if line.startswith(b"data: ")
+        ] == list(map(str, range(33)))
+    finally:
+        get_event_hub().publish(
+            thread.thread_id, ExecutionEvent("run.end", "now", run_id="run")
+        )
 
 
 def _service(factory=None):

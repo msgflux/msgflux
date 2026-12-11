@@ -67,6 +67,11 @@ class _EventBuffer:
             self._closed = True
             self._notify_locked()
 
+    def take_ready(self, limit: int) -> list[Any]:
+        """Remove only queued items. Leave overflow and closure to get()."""
+        with self._lock:
+            return [self._items.popleft() for _ in range(min(limit, len(self._items)))]
+
     async def get(self) -> Any:
         while True:
             with self._lock:
