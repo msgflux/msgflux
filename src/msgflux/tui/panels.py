@@ -20,6 +20,7 @@ class PanelArea(msgspec.Struct, frozen=True):
     short_label: str
     empty_message: str
     contextual: bool = False
+    directory_header: bool = False
 
 
 DEFAULT_PANEL_AREAS = MappingProxyType(
@@ -212,6 +213,7 @@ class Panel:
         self.directory_visible = False
         self.find_query: str | None = None
         self.default_tabs: dict[str, PanelTab] = {}
+        self._collapsed_directories: set[str] = set()
         self._focused_sections: dict[str, str] = {}
 
     def __bool__(self):
@@ -281,6 +283,8 @@ class Panel:
         if self.display_area == "files" and self.directory is not None:
             if self.directory_visible or self.active is None:
                 return self.directory
+        if (directory := self.area_directory) is not None and self.directory_open:
+            return directory
         if (index := self.active) is not None:
             return self.tabs[index]
         area = self.area
@@ -293,6 +297,29 @@ class Panel:
             lambda *_: PanelContent((empty_message,)),
             area=area,
         )
+
+    @property
+    def area_directory(self):
+        area = self.display_area
+        if (
+            self._preview is None
+            and not self.inspecting
+            and self.areas[area].directory_header
+        ):
+            return self.default_tabs.get(area)
+        return None
+
+    @property
+    def directory_open(self):
+        return self.active is None or self.area not in self._collapsed_directories
+
+    def toggle_area_directory(self):
+        if self.active is None:
+            return
+        if self.directory_open:
+            self._collapsed_directories.add(self.area)
+        else:
+            self._collapsed_directories.discard(self.area)
 
     @property
     def focused_section(self):
@@ -340,6 +367,8 @@ class Panel:
         self.select_area(tab.area)
         if tab.area == "files":
             self.directory_visible = False
+        if self.areas[tab.area].directory_header:
+            self._collapsed_directories.add(tab.area)
         self._selected[tab.area] = tab.key
 
     def select_area(self, area):
@@ -352,6 +381,7 @@ class Panel:
 
     def show_default(self):
         self._selected.pop(self.area, None)
+        self._collapsed_directories.discard(self.area)
 
     def cycle_area(self, amount):
         areas = tuple(self.areas)

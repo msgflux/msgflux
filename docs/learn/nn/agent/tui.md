@@ -377,9 +377,12 @@ Changed shows Git changes or, when Git is unavailable, edits recorded by
 the session. Explored shows paths the agent accessed in the current turn.
 Remote threads offer Changed and Explored.
 
-Select a file to inspect its **Content**, **Diff** or **Activity**, depending
-on what is available. Activity shows counts of operations on that path in
-the current turn. **Directory** returns to the tree and keeps the file open.
+Opening a file collapses the **Directory** tree. Open files stay listed at
+the bottom. Click **Directory** or the arrow beside the file's **×** to
+switch between the tree and the open file. Click **×** to close that file.
+Select **Content**, **Diff** or **Activity** in the file's horizontal menu.
+Left and Right also cycle the menu when the panel has focus. Activity shows
+counts of operations on that path in the current turn.
 Use **Find** or Ctrl+F to filter the tree or search a file. Moving back to
 Live preserves the Workspace view and its scroll position.
 
@@ -663,6 +666,8 @@ Set `contextual=True` on a `PanelArea` to include it in the header only while
 selected. For example, an area registered as
 `PanelArea("details", "Details", "Info", "", contextual=True)` remains
 available through `/panel details` and links, and Tab skips it when cycling.
+Set `directory_header=True` to use the area's default view as a collapsible
+directory and list open previews at the bottom, as **Workspace** does.
 Opening the same key replaces its content and keeps the scroll position.
 The host provides resizing, paging, mouse scrolling, text selection and
 copying for every preview.

@@ -326,6 +326,7 @@ class Surface:
         self.panel_tabs = {}
         self.panel_header = {}
         self.directory_button = None
+        self.area_directory_row = None
         self.panel_find_button = None
         self.panel_find_cursor = None
         self.link_rows = {}
@@ -607,6 +608,7 @@ class Surface:
         self.panel_tabs.clear()
         self.panel_header.clear()
         self.directory_button = None
+        self.area_directory_row = None
         self.panel_find_button = None
         self.panel_find_cursor = None
         self.panel_rect = None
@@ -632,24 +634,30 @@ class Surface:
         items = panel.items
         active = panel.active
         count = min(len(items), max(1, (region.height - 2) // 3))
-        position = items.index(active) if active in items else 0
-        first = min(position, len(items) - count)
-        for y, index in enumerate(items[first : first + count], start=top):
-            tab = panel.tabs[index]
-            self.panel_tabs[y] = index
-            bg = self.panel_bg
-            region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
-            selected = index == active
-            label = ("\u203a " if selected else "  ") + one_line(tab.title)
-            region.text(
-                2,
-                y,
-                truncate(label, region.width - 5),
-                fg=self.panel_accent if selected else self.panel_fg,
-                bg=bg,
-                attrs=BOLD if selected else 0,
+        workspace = panel.area_directory
+        if workspace is None:
+            self.draw_panel_tabs(region, panel, items, active, count, top)
+            top += count + (bool(count) and region.height >= 12)
+        else:
+            bottom = region.height - count
+            self.draw_panel_tabs(
+                region, panel, items, active, count, bottom, below=True
             )
-            region.text(region.width - 2, y, "\u00d7", fg=self.panel_accent, bg=bg)
+            region = region.sub(Rect(0, 0, region.width, bottom))
+            if top < region.height:
+                self.area_directory_row = region.rect.y + top
+                indicator = "▾" if panel.directory_open else "▸"
+                region.text(
+                    2,
+                    top,
+                    truncate(
+                        f"{indicator} {one_line(workspace.title)}", region.width - 3
+                    ),
+                    fg=self.panel_fg,
+                    attrs=BOLD,
+                    bg=self.panel_bg,
+                )
+                top += 1
         directory = ""
         if (
             not panel.inspecting
@@ -657,7 +665,6 @@ class Surface:
             and panel.directory is not None
         ):
             directory = "Back" if panel.directory_visible else "Directory"
-        top += count + (bool(count) and region.height >= 12)
         if (
             panel.find_query is not None
             and panel.current.find is not None
@@ -670,6 +677,29 @@ class Surface:
         else:
             self.panel_view.tab = current
             self.draw_panel_content(region, self.panel_view, top, directory=directory)
+
+    def draw_panel_tabs(self, region, panel, items, active, count, top, *, below=False):
+        position = items.index(active) if active in items else 0
+        first = min(position, len(items) - count)
+        for y, index in enumerate(items[first : first + count], start=top):
+            tab = panel.tabs[index]
+            self.panel_tabs[y] = index
+            bg = self.panel_bg
+            region.sub(Rect(1, y, region.width - 2, 1)).fill(bg=bg)
+            selected = index == active and (not below or not panel.directory_open)
+            label = ("\u203a " if selected else "  ") + one_line(tab.title)
+            region.text(
+                2,
+                y,
+                truncate(label, region.width - (7 if below else 5)),
+                fg=self.panel_accent if selected else self.panel_fg,
+                bg=bg,
+                attrs=BOLD if selected else 0,
+            )
+            region.text(region.width - 2, y, "\u00d7", fg=self.panel_accent, bg=bg)
+            if below:
+                symbol = "▾" if selected else "▸"
+                region.text(region.width - 4, y, symbol, fg=self.panel_muted, bg=bg)
 
     def draw_panel_sections(self, region, panel, sections, top):
         height = max(0, region.height - top)

@@ -39,6 +39,7 @@ _WORKSPACE_MODES = ("All files", "Changed", "Explored")
 _WORKSPACE_MODE_LABELS = dict(
     zip(_WORKSPACE_MODES, ("All", "Chg", "Expl"), strict=True)
 )
+_FILE_MODE_LABELS = {"Content": "File", "Diff": "Diff", "Activity": "Act"}
 _EXECUTION_ROWS = 5
 _RECENT_EXECUTIONS = 4
 _EXECUTION_HISTORY = "history"
@@ -57,7 +58,13 @@ def setup(mfx, app):
         default_view=lambda _context: _live(app),
     )
     mfx.register_panel_area(
-        PanelArea(_WORKSPACE, "Workspace", "Work", "No workspace files."),
+        PanelArea(
+            _WORKSPACE,
+            "Workspace",
+            "Work",
+            "No workspace files.",
+            directory_header=True,
+        ),
         default_view=lambda _context: _workspace(app),
     )
     return _LIVE
@@ -170,7 +177,7 @@ class _WorkspaceFile:
         self.local = directory.root is not None
         self.mode = "Diff" if diff else ("Content" if self.local else "Activity")
         self.preview = None
-        self.offsets = dict.fromkeys(("Content", "Diff", "Activity"), 0)
+        self.offsets = dict.fromkeys(_FILE_MODE_LABELS, 0)
         self.operations = {}
         self.tab = PanelTab(
             f"workspace-file:{path}",
@@ -180,20 +187,27 @@ class _WorkspaceFile:
             select_option=self.select,
             area=_WORKSPACE,
             reset_scroll_on_option=False,
+            move_menu_selection=self.move_mode,
         )
 
     def select(self, key):
-        if key == "directory":
-            self.app.close_panel_find()
-            self.app.panel.show_default()
-        elif key in self.operations:
+        if key in self.operations:
             _inspect_operation(self.app, self.operations[key])
-        elif key != self.mode:
+        elif key in self.modes and key != self.mode:
             self.app.close_panel_find()
             self.offsets[self.mode] = self.tab.scroll
             self.mode = key
             self.set_find()
             self.tab.scroll = self.offsets[key]
+
+    @property
+    def modes(self):
+        modes = tuple(_FILE_MODE_LABELS)
+        return modes if self.preview else modes[1:]
+
+    def move_mode(self, amount):
+        modes = self.modes
+        self.select(modes[(modes.index(self.mode) + amount) % len(modes)])
 
     def set_find(self):
         preview = self.preview if self.mode == "Content" else None
@@ -202,14 +216,13 @@ class _WorkspaceFile:
 
     def render(self, width, accent):
         content = self.render_view(width, accent)
-        modes = (
-            ("Content", "Diff", "Activity") if self.preview else ("Diff", "Activity")
-        )
         return replace(
             content,
-            options=tuple(PanelOption(name, name) for name in modes),
-            selected_option=self.mode,
-            menu_action=PanelOption("directory", "Directory"),
+            menu_choices=tuple(
+                PanelOption(name, name, short_label=_FILE_MODE_LABELS[name])
+                for name in self.modes
+            ),
+            selected_choice=self.mode,
         )
 
     def render_view(self, width, accent):

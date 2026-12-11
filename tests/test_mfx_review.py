@@ -788,8 +788,19 @@ async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
     tree.select_option("file:guide.txt")
     await app.submission
     inspector = app.panel.current
-    assert "after edit" in "\n".join(paint(app))
-    inspector.select_option("Content")
+    frame = paint(app)
+    assert "after edit" in "\n".join(frame)
+    surface = app.surface
+    assert "▸ Directory" in frame[surface.area_directory_row]
+    assert "Content Diff Activity" in "\n".join(frame)
+    assert "guide.txt" in frame[-1]
+    assert surface.directory_button is None
+    content = next(
+        point
+        for point, key in surface.panel_view.menu_choices.items()
+        if key == "Content"
+    )
+    app.panel_mouse(0, *content)
     assert "Current file contents" in "\n".join(paint(app))
     inspector.select_option("Activity")
     assert "Read · 1" in "\n".join(paint(app, height=42))
@@ -798,7 +809,16 @@ async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
     assert "Read content" in app.panel.current.render(60, "").rows
     app.key("escape", "")
     assert app.panel.current is inspector
-    inspector.select_option("directory")
+    paint(app)
+    right = surface.panel_rect.x + surface.panel_rect.width
+    app.panel_mouse(0, right - 4, max(surface.panel_tabs))
+    assert app.panel.current is tree
+    frame = paint(app)
+    assert "▾ Directory" in frame[surface.area_directory_row]
+    app.panel_mouse(0, right - 4, max(surface.panel_tabs))
+    assert app.panel.current is inspector
+    paint(app)
+    app.panel_mouse(0, surface.panel_rect.x + 2, surface.area_directory_row)
     assert app.panel.current is tree
     app.key("right", "")
     assert tree.render(60, "#ffc300").selected_choice == "mode:Explored"
@@ -812,6 +832,15 @@ async def test_workspace_switches_tree_sources_and_file_views(app, tmp_path):
     )
     app.panel_mouse(0, x, y)
     assert tree.render(60, "#ffc300").selected_choice == "mode:All files"
+    tree.choose("file:unrelated.txt")
+    await app.submission
+    frame = paint(app)
+    assert "guide.txt" in frame[-2]
+    assert "unrelated.txt" in frame[-1]
+    app.panel_mouse(0, right - 2, max(surface.panel_tabs))
+    assert app.panel.current is inspector
+    app.key("left", "")
+    assert inspector.render(60, "#ffc300").selected_choice == "Diff"
 
 
 @pytest.mark.asyncio
@@ -888,7 +917,7 @@ async def test_workspace_explored_attributes_calls_and_marks_source(app, tmp_pat
     frame = surface.previous
     assert frame.bg[search_row * frame.width + x] == activity_background(SEARCH)
 
-    file_tab.choose("directory")
+    app.panel_mouse(0, surface.panel_rect.x + 2, surface.area_directory_row)
     (tmp_path / "short.txt").write_text("first\nsecond\nthird\nlast\n")
     command("head", "head -n 2 short.txt", "first\nsecond")
     command("tail", "tail -n 1 short.txt", "last")

@@ -447,6 +447,10 @@ class App:
             self.panel.resizing = True
         elif y == 0:
             self.panel_header_click(x)
+        elif y == self.surface.area_directory_row:
+            self.close_panel_find()
+            self.panel.toggle_area_directory()
+            self.surface.clear_selection()
         elif view.section is not None:
             self.panel_section_mouse(view, option, x, y)
         elif self.surface.panel_find_at(x, y):
@@ -461,17 +465,7 @@ class App:
             self.directory.tab.option_scroll = 0
             self.surface.clear_selection()
         elif index is not None and index < len(self.panel.tabs):
-            self.close_panel_find()
-            self.surface.clear_selection()
-            rect = self.surface.panel_rect
-            if x == rect.x + rect.width - 2:
-                activity = self.directory.activity
-                keep_visible = self.panel.display_area == "files" and bool(
-                    activity.paths or activity.shell_outcomes
-                )
-                self.panel.close(index, keep_visible=keep_visible)
-            else:
-                self.panel.select(index)
+            self.panel_tab_mouse(index, x)
         elif (
             action := option or view.actions.get(y)
         ) and self.panel.current.select_option:
@@ -479,6 +473,25 @@ class App:
             self.panel.current.choose(action)
         else:
             self.surface.begin_selection(x, y)
+
+    def panel_tab_mouse(self, index, x):
+        self.close_panel_find()
+        self.surface.clear_selection()
+        right = self.surface.panel_rect.x + self.surface.panel_rect.width
+        if x == right - 2:
+            activity = self.directory.activity
+            keep_visible = self.panel.display_area == "files" and bool(
+                activity.paths or activity.shell_outcomes
+            )
+            self.panel.close(index, keep_visible=keep_visible)
+        elif (
+            x == right - 4
+            and self.panel.area_directory is not None
+            and index == self.panel.active
+        ):
+            self.panel.toggle_area_directory()
+        else:
+            self.panel.select(index)
 
     def panel_section_mouse(self, view, option, x, y):
         section = view.section
@@ -651,6 +664,8 @@ class App:
             if self.session is session:
                 self.close_panel_find()
                 self.panel.open(tab)
+                if self.panel.areas[tab.area].directory_header:
+                    self.prepare_panel_area(tab.area)
                 self.panel.focused = True
         except OSError as error:
             message = error.strerror or exception_message(error)
