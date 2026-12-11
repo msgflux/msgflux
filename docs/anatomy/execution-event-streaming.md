@@ -296,6 +296,30 @@ with several workers must route a thread to one process or bridge events through
 an external broker. Such a broker can reuse `ExecutionEvent`, but it should not
 be hidden inside `CheckpointStore`.
 
+## MFX rendering latency
+
+MFX wakes its painter on invalidation and limits continuous redraws to 60 fps.
+Idle checks for terminal size and animation continue at roughly 30 Hz.
+Extensions receive every event even when several deltas share a frame.
+
+To sample latency during local development, configure a file handler before
+starting MFX in the same process.
+
+```python
+import logging
+
+logger = logging.getLogger("msgflux.tui.latency")
+logger.addHandler(logging.FileHandler("mfx-latency.log"))
+logger.setLevel(logging.DEBUG)
+logger.propagate = False
+```
+
+Each line samples the first timestamped event in a frame. `delivery_ms` spans
+event creation through the TUI callback, `tui_ms` covers callback entry through
+terminal output drain, and `total_ms` covers both. These wall-clock measurements
+require synchronized clocks. They exclude model time before emission and the
+terminal emulator's own display delay.
+
 ## Main Implementation Files
 
 | File | Responsibility |

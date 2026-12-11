@@ -1,13 +1,16 @@
 """Run the terminal UI while the service owns execution and conversation state."""
 
 import asyncio
+import logging
 import sys
 from dataclasses import replace
+from datetime import datetime
 from functools import partial
 from inspect import isawaitable
 from math import inf
 from pathlib import Path
 from re import fullmatch
+from time import time
 from uuid import uuid4
 
 from prompt_toolkit.buffer import Buffer
@@ -73,6 +76,9 @@ _EDIT_KEYS = {
 }
 
 
+_latency = logging.getLogger("msgflux.tui.latency")
+
+
 class App:
     def __init__(
         self,
@@ -124,6 +130,8 @@ class App:
         self.pending_steers = {}
         self.steer_drains = None
         self.closed = asyncio.Event()
+        self._redraw = asyncio.Event()
+        self._frame_sample = None
         self.update_requested = False
         self.dirty = True
         register_commands(self.registry, self)
@@ -143,6 +151,17 @@ class App:
         self.dismissed = False
         self.status_values = {}
         self.next_status_refresh = inf
+
+    @property
+    def dirty(self):
+        return self._redraw.is_set()
+
+    @dirty.setter
+    def dirty(self, value):
+        if value:
+            self._redraw.set()
+        else:
+            self._redraw.clear()
 
     def notify(self, text):
         self.notice = text
@@ -202,9 +221,19 @@ class App:
         self.publish_observation()
 
     def event(self, record):
+        if self._frame_sample is None and _latency.isEnabledFor(logging.DEBUG):
+            try:
+                emitted = datetime.fromisoformat(record.timestamp).timestamp()
+            except (ValueError, OverflowError, OSError):
+                pass
+            else:
+                self._frame_sample = (record.type, emitted, time())
         self.latest_event = record
         active = self.transcript.active_run_id
         card = self.transcript.event(record)
+        if record.type.endswith(".delta"):
+            self.publish_observation()
+            return
         self.directory.observe(record, card=card)
         if self.started_root_run(record, active):
             self.panel.allow_auto_open = True
@@ -258,13 +287,15 @@ class App:
                 self.steer_drains.setdefault(notification_id, boundary)
 
     def publish_observation(self):
+        self.dirty = True
+        if not self.registry.observers:
+            return
         context = self.context
         for callback in self.registry.observers:
             try:
                 callback(context)
             except Exception as error:
                 self.notify(exception_message(error))
-        self.dirty = True
 
     def disconnected(self):
         self.ready = False
@@ -1354,9 +1385,25 @@ class App:
                 )
                 previous_animation = animation
                 self.dirty = False
+                sample, self._frame_sample = self._frame_sample, None
                 await self.surface.drain()
+                if sample is not None:
+                    kind, emitted, received = sample
+                    drained = time()
+                    _latency.debug(
+                        "%s delivery_ms=%.2f tui_ms=%.2f total_ms=%.2f",
+                        kind,
+                        (received - emitted) * 1000,
+                        (drained - received) * 1000,
+                        (drained - emitted) * 1000,
+                    )
+                # Bound continuous streaming to 60 fps, including drawing time.
+                remaining = now + 1 / 60 - loop.time()
+                if remaining > 0:
+                    await asyncio.sleep(remaining)
             try:
-                await asyncio.wait_for(self.closed.wait(), timeout=1 / 30)
+                async with asyncio.timeout_at(now + 1 / 30):
+                    await self._redraw.wait()
             except TimeoutError:
                 pass
 

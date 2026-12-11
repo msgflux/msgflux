@@ -2058,3 +2058,45 @@ def test_run_status_is_embedded_in_the_prompt_separator(status):
     assert f"━ {status} ━" in frame.row_text(9)
     assert "draft" in frame.row_text(10)
     assert "extension" in frame.row_text(11)
+
+
+@pytest.mark.asyncio
+async def test_delta_redraw_coalesces_without_skipping_observers(caplog):
+    from io import StringIO
+
+    pytest.importorskip("prompt_toolkit")
+    pytest.importorskip("termflow")
+    from msgflux.tui.app import App
+    from msgflux.tui.rendering.surface import Surface
+    from msgflux.utils.time import utc_now_isoformat
+
+    app = App(
+        TerminalSession(None, ServiceThread("thread", "main")),
+        Surface(StringIO(), "#ffc300"),
+    )
+    app.dirty = False
+    seen = []
+    app.registry.register_observer(lambda ctx: seen.append(ctx.event))
+    records = [
+        EventRecord(
+            "message.delta",
+            utc_now_isoformat(),
+            {"delta": part},
+            "run",
+            ("agent:main",),
+        )
+        for part in ("one", "two")
+    ]
+    with caplog.at_level("DEBUG", logger="msgflux.tui.latency"):
+        for record in records:
+            app.event(record)
+        assert app.dirty and seen == records
+
+        async def finish():
+            app.closed.set()
+
+        app.surface.drain = finish
+        await app.paint()
+    assert not app.dirty
+    assert caplog.text.count("message.delta delivery_ms=") == 1
+    assert "total_ms=" in caplog.text
