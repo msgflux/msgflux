@@ -158,6 +158,50 @@ def test_turns_and_examples_are_derived_from_the_timeline():
     }
 
 
+def test_active_turn_only_copies_the_latest_turn_and_tracks_timeline_edits():
+    chat = ChatMessages()
+    chat.begin_turn(turn_id="old")
+    chat.end_turn()
+    chat.begin_turn(turn_id="previous")
+    chat.end_turn()
+    copied = []
+
+    class CopyProbe:
+        def __deepcopy__(self, memo):
+            copied.append(True)
+            return self
+
+    chat[0]["metadata"] = {"old": CopyProbe()}
+    assert chat.begin_turn(metadata={"steps": [1]}) == "turn_3"
+    active = chat.get_active_turn()
+    assert active["index"] == 2
+    assert active["start_item_index"] == 4
+    active["events"][0]["metadata"]["steps"].append(2)
+    assert chat[4]["metadata"]["steps"] == [1]
+    completed = chat.end_turn()
+    assert not copied
+    assert completed == chat.turns[-1]
+    assert chat.get_active_turn() is None
+    chat[-1]["event"] = "resume"
+    assert chat.get_active_turn() == chat.turns[-1]
+
+
+def test_latest_turn_matches_full_history_for_legacy_and_overlapping_events():
+    chat = ChatMessages()
+    chat.begin_turn(turn_id="a")
+    chat.end_turn(event="pause")
+    chat.begin_turn(turn_id="b")
+    chat.append({"type": "turn", "event": "complete", "turn_id": "a"})
+    chat.append({"type": "turn", "event": "start", "turn_id": None})
+    assert chat.get_active_turn() == chat.turns[-1]
+    del chat[2]["index"]
+    assert chat.get_active_turn() == chat.turns[-1]
+    assert chat.get_active_turn()["index"] == 1
+    chat.begin_turn(turn_id="b")
+    assert chat.get_active_turn() == chat.turns[-1]
+    assert chat.get_active_turn()["index"] == 2
+
+
 def test_failed_turn_can_resume_without_parallel_turn_state():
     chat = ChatMessages(thread_id="thread_1", namespace="agent:test")
     chat.begin_turn(turn_id="turn_1")

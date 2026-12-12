@@ -65,6 +65,8 @@ async def test_cancelled_attach_disposes_observer_while_lease_release_continues(
         await original_unpin(key, generation)
         release_done.set()
 
+    # Force the contended path so the shielded release can be suspended.
+    service._cache._try_unpin = lambda *_: False
     service._cache._unpin = delayed_unpin
     context = service.watch(thread.thread_id)
     attach = asyncio.create_task(context.__aenter__())

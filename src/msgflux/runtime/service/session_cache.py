@@ -68,6 +68,10 @@ class SessionLease:
         if self._closed:
             return
         if self._release_task is None:
+            cache = self._cache
+            if cache is not None and cache._try_unpin(self._key, self._generation):
+                self._detach()
+                return
             self._release_task = asyncio.create_task(self._release())
         await asyncio.shield(self._release_task)
 
@@ -77,10 +81,13 @@ class SessionLease:
             if cache is not None:
                 await cache._unpin(self._key, self._generation)
         finally:
-            self._closed = True
-            self._cache = None
-            self._session = None
-            self._release_task = None
+            self._detach()
+
+    def _detach(self) -> None:
+        self._closed = True
+        self._cache = None
+        self._session = None
+        self._release_task = None
 
     async def __aenter__(self) -> SessionLease:
         return self
@@ -758,20 +765,32 @@ class _SessionCache:
             error.__cause__ = entry.close_error
         return error
 
+    def _try_unpin(self, key: str, generation: int) -> bool:
+        # The cache belongs to one event loop. No task can interleave between
+        # this check and the synchronous update. Contended closes still use
+        # the shielded task so cancellation cannot leak a pin.
+        if self._lock.locked():
+            return False
+        self._unpin_entry(key, generation)
+        return True
+
     async def _unpin(self, key: str, generation: int) -> None:
         async with self._lock:
-            entry = self._entries.get(key)
-            if entry is None or entry.generation != generation:
-                return
-            if entry.pins <= 0:
-                return
-            entry.pins -= 1
-            if entry.pins == 0:
-                now = self._clock()
-                entry.idle_since = None
-                entry.last_used = now
-                entry.next_probe_at = now
-                self._cleaner_wakeup.set()
+            self._unpin_entry(key, generation)
+
+    def _unpin_entry(self, key: str, generation: int) -> None:
+        entry = self._entries.get(key)
+        if entry is None or entry.generation != generation:
+            return
+        if entry.pins <= 0:
+            return
+        entry.pins -= 1
+        if entry.pins == 0:
+            now = self._clock()
+            entry.idle_since = None
+            entry.last_used = now
+            entry.next_probe_at = now
+            self._cleaner_wakeup.set()
 
     @staticmethod
     def _thread_key(thread: Any) -> str:

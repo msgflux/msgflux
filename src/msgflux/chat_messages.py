@@ -82,7 +82,7 @@ class ChatMessages:
         return (
             "ChatMessages("
             f"size={len(self._items)}, "
-            f"turns={len(self.turns)}, "
+            f"turns={self._turn_count()}, "
             f"thread_id={self.thread_id!r}, "
             f"namespace={self.namespace!r}, "
             f"preview={preview})"
@@ -236,7 +236,7 @@ class ChatMessages:
 
         self.configure_thread(thread_id=thread_id, namespace=namespace)
 
-        turn_index = len(self.turns)
+        turn_index = self._turn_count()
         turn_identifier = (
             turn_id
             if isinstance(turn_id, str) and turn_id
@@ -281,7 +281,7 @@ class ChatMessages:
         if metadata:
             turn_event["metadata"] = self._safe_copy(dict(metadata))
         self.append(turn_event)
-        return deepcopy(self.turns[-1])
+        return self._latest_turn()
 
     def resume_turn(
         self,
@@ -316,10 +316,37 @@ class ChatMessages:
     def turns(self) -> List[dict[str, Any]]:
         return self._derive_turns()
 
+    @staticmethod
+    def _is_turn_start(item: Mapping[str, Any]) -> bool:
+        return (
+            item.get("type") == "turn"
+            and item.get("event") == "start"
+            and isinstance(item.get("turn_id"), str)
+        )
+
+    def _turn_count(self) -> int:
+        return sum(1 for item in self._items if self._is_turn_start(item))
+
+    def _last_turn_start(self) -> int | None:
+        for index in range(len(self._items) - 1, -1, -1):
+            if self._is_turn_start(self._items[index]):
+                return index
+        return None
+
+    def _latest_turn(self) -> Mapping[str, Any] | None:
+        # The timeline is mutable. Locate the last start on each read and
+        # replay only its suffix. Legacy starts need the full ordinal count.
+        index = self._last_turn_start()
+        if index is None:
+            return None
+        if "index" not in self._items[index]:
+            return self._derive_turns()[-1]
+        return self._derive_turns(start=index)[0]
+
     def get_active_turn(self) -> Mapping[str, Any] | None:
-        turns = self._derive_turns()
-        if turns and turns[-1].get("status") == "in_progress":
-            return turns[-1]
+        turn = self._latest_turn()
+        if turn is not None and turn.get("status") == "in_progress":
+            return turn
         return None
 
     def get_active_turn_size(self) -> int:
@@ -1214,14 +1241,8 @@ class ChatMessages:
 
     def _last_turn_id(self) -> str | None:
         """Return the id of the latest started turn without deriving all turns."""
-        for item in reversed(self._items):
-            if (
-                item.get("type") == "turn"
-                and item.get("event") == "start"
-                and isinstance(item.get("turn_id"), str)
-            ):
-                return item["turn_id"]
-        return None
+        index = self._last_turn_start()
+        return self._items[index]["turn_id"] if index is not None else None
 
     def _to_state(self) -> Mapping[str, Any]:
         return {
@@ -1669,7 +1690,7 @@ class ChatMessages:
 
         return None
 
-    def _derive_turns(self) -> List[dict[str, Any]]:
+    def _derive_turns(self, *, start: int = 0) -> List[dict[str, Any]]:
         turns: list[dict[str, Any]] = []
         by_id: dict[str, dict[str, Any]] = {}
         status_by_event = {
@@ -1678,7 +1699,8 @@ class ChatMessages:
             "fail": "failed",
             "interrupt": "interrupted",
         }
-        for item_index, item in enumerate(self._items):
+        for item_index in range(start, len(self._items)):
+            item = self._items[item_index]
             if item.get("type") != "turn":
                 continue
             turn_id = item.get("turn_id")
