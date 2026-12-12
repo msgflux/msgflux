@@ -30,6 +30,7 @@ from msgflux.runtime.service.records import (
 )
 from msgflux.runtime.service.store import SQLiteServiceStore
 from msgflux.runtime.workspace.api import AgentWorkspace
+from msgflux.runtime.workspace.receipts import new_command_receipt
 
 
 def _service_process_agent(checkpoints):
@@ -117,6 +118,150 @@ async def test_duplicate_request_returns_same_run_and_conflicting_prompt_fails()
             await service.prompt(thread.thread_id, "different", request_id="req-1")
     finally:
         await service.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "damage", ["missing", "malformed", "wrong_shape", "segment", "oldest"]
+)
+async def test_sqlite_admission_rejects_corrupt_history_before_journaling(
+    tmp_path, damage
+):
+    store = SQLiteCheckpointStore(tmp_path / "checkpoints.db")
+    session = AgentSession(_agent(), checkpoint_store=store)
+    service = _service(lambda _thread_id: session)
+    try:
+        thread = await service.open_thread("main", thread_id="corrupt")
+        items = [{"role": "user", "content": str(i)} for i in range(513)]
+        store.commit_state(
+            session.namespace,
+            thread.thread_id,
+            "previous",
+            {"status": "completed", "messages": {"items": items}},
+        )
+        with store._conn:
+            if damage == "segment":
+                store._conn.execute("DELETE FROM checkpoint_manifest_segments")
+            else:
+                content = "0" if damage == "oldest" else "512"
+                row_id = store._conn.execute(
+                    "SELECT rowid FROM checkpoint_message_items WHERE item LIKE ?",
+                    (f'%"{content}"%',),
+                ).fetchone()[0]
+                if damage in {"missing", "oldest"}:
+                    store._conn.execute(
+                        "DELETE FROM checkpoint_message_items WHERE rowid=?", (row_id,)
+                    )
+                else:
+                    store._conn.execute(
+                        "UPDATE checkpoint_message_items SET item=? WHERE rowid=?",
+                        ("{" if damage == "malformed" else "[]", row_id),
+                    )
+        with pytest.raises(ValueError):
+            await service.prompt(thread.thread_id, "hello", request_id="rejected")
+        assert not store._conn.in_transaction
+        assert service.store.get(thread.thread_id, "rejected") is None
+        session.agent.generator.aforward.assert_not_awaited()
+    finally:
+        await service.aclose()
+        store.close()
+
+
+@pytest.mark.parametrize("with_output", [True, False])
+def test_sqlite_admission_reconciles_commands_against_history(tmp_path, with_output):
+    store = SQLiteCheckpointStore(tmp_path / "checkpoints.db")
+    try:
+        session = AgentSession(_agent(), checkpoint_store=store)
+        receipt = new_command_receipt(
+            workspace_reference=None,
+            backend="local",
+            run_id="r",
+            tool_call_id="call",
+            message_offset=1,
+        ).to_dict()
+        receipt["state"] = "completed"
+        items = [{"role": "tool", "tool_call_id": "call", "content": "old"}]
+        if with_output:
+            items.append({"role": "tool", "tool_call_id": "call", "content": "new"})
+        store.commit_state(
+            session.namespace,
+            "t",
+            "r",
+            {
+                "status": "completed",
+                "messages": {"items": items},
+                "runtime": {"extensions": {"command_receipts": [receipt]}},
+            },
+        )
+        if with_output:
+            AgentService._validate_new_input(session, "t")
+        else:
+            with pytest.raises(ServiceRecoveryRequiredError, match="command outcome"):
+                AgentService._validate_new_input(session, "t")
+    finally:
+        store.close()
+
+
+def test_sqlite_admission_validates_each_manifest_page_once(tmp_path):
+    store = SQLiteCheckpointStore(tmp_path / "checkpoints.db")
+    try:
+        session = AgentSession(_agent(), checkpoint_store=store)
+        items = [{"role": "user", "content": str(i)} for i in range(513)]
+        store.commit_state(
+            session.namespace,
+            "t",
+            "r",
+            {"status": "running", "messages": {"items": items}},
+        )
+        read = Mock(wraps=store._read_manifest_segment)
+        store._read_manifest_segment = read
+        with pytest.raises(ServiceRecoveryRequiredError, match="explicit recovery"):
+            AgentService._validate_new_input(session, "t")
+        pages = store._conn.execute(
+            "SELECT count(*) FROM checkpoint_manifest_segments"
+        ).fetchone()[0]
+        assert (
+            read.call_count
+            == len({call.args[2] for call in read.call_args_list})
+            == pages
+        )
+    finally:
+        store.close()
+
+
+def test_sqlite_admission_honors_custom_store(tmp_path):
+    class CustomStore(SQLiteCheckpointStore):
+        def load_latest_run(self, namespace, thread_id):
+            return {"status": "running"}
+
+    store = CustomStore(tmp_path / "checkpoints.db")
+    try:
+        session = AgentSession(_agent(), checkpoint_store=store)
+        with pytest.raises(ServiceRecoveryRequiredError, match="explicit recovery"):
+            AgentService._validate_new_input(session, "t")
+    finally:
+        store.close()
+
+
+def test_sqlite_admission_preserves_custom_validator_input(tmp_path):
+    store = SQLiteCheckpointStore(tmp_path / "checkpoints.db")
+    try:
+        session = AgentSession(_agent(), checkpoint_store=store)
+        validate = Mock()
+        session.agent._validate_checkpoint_command_receipts = validate
+        store.commit_state(
+            session.namespace,
+            "t",
+            "r",
+            {
+                "status": "interrupted",
+                "messages": {"items": [{"role": "user", "content": "hi"}]},
+            },
+        )
+        AgentService._validate_new_input(session, "t")
+        validate.assert_called_once_with(store.load_latest_run(session.namespace, "t"))
+    finally:
+        store.close()
 
 
 @pytest.mark.asyncio

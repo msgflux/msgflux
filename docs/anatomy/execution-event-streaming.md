@@ -384,6 +384,28 @@ The diagnostic `PRAGMA shrink_memory` runs after timing. A change in RSS also
 depends on allocator behavior, so it cannot measure live SQLite pages directly.
 This benchmark covers `watch_commits` storage reads, separate from HTTP SSE.
 
+### Measure checkpoint validation before prompt admission
+
+```bash
+uv run python scripts/benchmark_checkpoint_poll.py --admission
+```
+
+This mode seeds a completed run and measures the Agent service check performed
+before it admits a new prompt. It excludes HTTP, journal writes and model work.
+The reader uses the same separate writer process and memory probes as the
+checkpoint observation benchmark.
+
+For normalized SQLite checkpoints the service validates every manifest entry
+and payload in one read transaction. The built-in validator can discard each
+batch after validation when there are no workspace command receipts. It walks
+the manifest from newest to oldest so each page is read once, fetching payloads
+in batches of up to one manifest page. Missing or malformed payloads still block
+admission. The number of reads still grows with history length.
+
+Command reconciliation needs the full timeline to match tool outputs to their
+intent offsets. Custom validators and stores also keep their full checkpoint
+read. The Agent still restores the conversation for execution.
+
 ### Measure SQLite admission memory
 
 Run each case in a fresh process so the previous request cannot change the

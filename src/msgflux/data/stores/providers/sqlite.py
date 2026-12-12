@@ -40,6 +40,7 @@ import hashlib
 import sqlite3
 import time
 from concurrent.futures import Future
+from contextlib import contextmanager
 from copy import deepcopy
 from functools import wraps
 from itertools import islice
@@ -48,6 +49,7 @@ from queue import Empty, SimpleQueue
 from threading import Lock, RLock, Thread, current_thread
 from typing import (
     Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -1105,6 +1107,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         namespace: str,
         thread_id: str,
         state_text: str,
+        *,
+        needs_messages: Callable[[Mapping[str, Any]], bool] | None = None,
     ) -> Dict[str, Any]:
         state = self._deserialize(state_text)
         self._validate_checkpoint_envelope(state.get("_checkpoint"))
@@ -1114,12 +1118,24 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return state
 
         message_state = normalized_messages.get("state")
-        item_entries = self._stored_manifest_entries(
-            namespace, thread_id, normalized_messages
-        )
         if not isinstance(message_state, Mapping):
             raise ValueError("Checkpoint manifest is missing its message state")
 
+        if needs_messages is not None and not needs_messages(state):
+            # Discarded items need no chronological order. Walking head to
+            # parent validates the entire chain without rereading every page.
+            item_entries = self._reverse_history_entries(
+                namespace, thread_id, normalized_messages
+            )
+            for _ in self._iter_message_items(
+                namespace, thread_id, item_entries, batch_size=MANIFEST_PAGE_SIZE
+            ):
+                pass
+            return state
+
+        item_entries = self._stored_manifest_entries(
+            namespace, thread_id, normalized_messages
+        )
         messages = dict(message_state)
         messages["items"] = list(
             self._iter_message_items(namespace, thread_id, item_entries)
@@ -1188,6 +1204,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     namespace, thread_id, item_ref, item_text[item_ref]
                 )
                 yield restore_item_occurrence(payload, entry)
+            del item_text  # Release this batch before fetching the next.
 
     @staticmethod
     def _batch_item_refs(
@@ -1519,6 +1536,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             self._rollback_preserving_error(error)
             raise
 
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[None]:
+        # State and item rows must come from one snapshot. Never commit or
+        # roll back a transaction owned by the caller.
+        started = not self._conn.in_transaction
+        try:
+            if started:
+                self._conn.execute("BEGIN")
+            yield
+            if started:
+                self._conn.commit()
+        except BaseException as error:
+            if started:
+                self._rollback_preserving_error(error)
+            raise
+
     @_locked
     def load_state(
         self,
@@ -1526,28 +1559,35 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         thread_id: str,
         run_id: str,
     ) -> Mapping[str, Any] | None:
-        # State and item rows must come from one snapshot; an independent
-        # delete/clear between reads would otherwise look like corruption.
-        started = not self._conn.in_transaction
-        try:
-            if started:
-                self._conn.execute("BEGIN")
+        with self._read_snapshot():
             row = self._conn.execute(
                 _SELECT_STATE,
                 (namespace, thread_id, run_id),
             ).fetchone()
-            state = (
+            return (
                 None
                 if row is None
                 else self._denormalize_state(namespace, thread_id, row[0])
             )
-            if started:
-                self._conn.commit()
-            return state
-        except BaseException as error:
-            if started:
-                self._rollback_preserving_error(error)
-            raise
+
+    @_locked
+    def _load_latest_for_validation(
+        self,
+        namespace: str,
+        thread_id: str,
+        *,
+        needs_messages: Callable[[Mapping[str, Any]], bool],
+    ) -> Mapping[str, Any] | None:
+        """Validate all items, retaining them only if the run metadata requires it."""
+        with self._read_snapshot():
+            row = self._conn.execute(
+                _SELECT_LATEST_STATE, (namespace, thread_id)
+            ).fetchone()
+            if row is None:
+                return None
+            return self._denormalize_state(
+                namespace, thread_id, row[0], needs_messages=needs_messages
+            )
 
     @_locked
     def append_event(
@@ -1826,19 +1866,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         namespace: str,
         thread_id: str,
     ) -> Mapping[str, Any] | None:
-        # Selection and hydration must observe the same committed snapshot.
-        started = not self._conn.in_transaction
-        try:
-            if started:
-                self._conn.execute("BEGIN")
-            state = super().load_latest_run(namespace, thread_id)
-            if started:
-                self._conn.commit()
-            return state
-        except BaseException as error:
-            if started:
-                self._rollback_preserving_error(error)
-            raise
+        with self._read_snapshot():
+            return super().load_latest_run(namespace, thread_id)
 
     @_locked
     def load_history_page(
@@ -1850,18 +1879,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         at_item_id: str | None = None,
     ) -> HistoryPage:
         validate_history_window(limit, at_item_id)
-        started = not self._conn.in_transaction
-        try:
-            if started:
-                self._conn.execute("BEGIN")
-            page = self._load_history_page(namespace, thread_id, limit, at_item_id)
-            if started:
-                self._conn.commit()
-            return page
-        except BaseException as error:
-            if started:
-                self._rollback_preserving_error(error)
-            raise
+        with self._read_snapshot():
+            return self._load_history_page(namespace, thread_id, limit, at_item_id)
 
     def _load_history_page(self, namespace, thread_id, limit, at_item_id):
         row = self._conn.execute(

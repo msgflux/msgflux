@@ -371,6 +371,40 @@ def test_sqlite_checkpoint_store_can_finalize_from_worker_thread(tmp_path):
     store.close()
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_sqlite_validation_preserves_snapshot_and_caller_transaction(tmp_path, nested):
+    path = tmp_path / "checkpoints.db"
+    store = SQLiteCheckpointStore(path)
+    writer = SQLiteCheckpointStore(path)
+    try:
+        items = [{"role": "user", "content": str(i)} for i in range(513)]
+        store.commit_state(
+            "n", "t", "r", {"status": "completed", "messages": {"items": items}}
+        )
+
+        def delete_after_selection(_state):
+            assert writer.delete_run("n", "t", "r")
+            return False
+
+        if nested:
+            store._conn.execute("BEGIN")
+        state = store._load_latest_for_validation(
+            "n", "t", needs_messages=delete_after_selection
+        )
+        assert state["status"] == "completed"
+        assert "messages" not in state
+        assert store._conn.in_transaction is nested
+        if nested:
+            assert len(store.load_latest_run("n", "t")["messages"]["items"]) == len(
+                items
+            )
+            store._conn.rollback()
+        assert store._load_latest_for_validation("n", "t", needs_messages=bool) is None
+    finally:
+        writer.close()
+        store.close()
+
+
 def test_sqlite_load_state_keeps_snapshot_during_concurrent_delete(tmp_path):
     path = str(tmp_path / "snapshot.sqlite3")
     writer = SQLiteCheckpointStore(path)
