@@ -2,6 +2,7 @@
 
 import asyncio
 
+import msgspec
 import pytest
 
 from msgflux.exceptions import AbortRequestedError
@@ -83,6 +84,14 @@ class TestModelResponse:
         assert response.consume_reasoning() == "private reasoning"
         assert response.consume_reasoning_summary() == "safe summary"
         assert response.has_reasoning_summary is True
+
+
+def test_lm_stream_event_is_frozen_and_round_trips_as_an_object():
+    event = LMStreamEvent("output.delta", "hello")
+    assert msgspec.to_builtins(event) == {"type": "output.delta", "data": "hello"}
+    assert msgspec.json.decode(msgspec.json.encode(event), type=LMStreamEvent) == event
+    with pytest.raises(AttributeError):
+        event.data = "changed"
 
 
 class TestModelStreamResponse:
@@ -224,6 +233,40 @@ class TestModelStreamResponse:
             async for _ in response.consume():
                 pass
 
+    @pytest.mark.parametrize("parts", [("Olá", " 🌊", "!"), (b"a", b"b", b"c")])
+    def test_partial_reads_and_replacement_preserve_output_type(self, parts):
+        stream = ModelStreamResponse()
+        first, second, last = parts
+        stream.add(first)
+        stream.add(second)
+        partial = stream.data
+        stream.add(last)
+        assert partial == first + second
+        assert stream.data == partial + last
+        stream.data = first
+        stream.add(last)
+        stream.finish()
+        assert stream.data == first + last
+
+    def test_history_snapshots_materialize_independent_text_fields(self):
+        stream = ModelStreamResponse()
+        history = stream.chat_accumulator
+        history.begin_response_message(0, provider="test", api_mode="responses")
+        for part in ("a", "b"):
+            history.add_response_text(0, part)
+            history.add_reasoning(part, summary=part)
+        stream.add("hello")
+        stream.add(" world")
+        before = history.snapshot()
+        history.add_response_text(0, "c")
+        stream.add("!")
+        after = history.snapshot()
+        assert before[0]["content"][0]["text"] == "ab"
+        assert after[0]["content"][0]["text"] == "abc"
+        assert before[1]["text"] == before[1]["summary"] == "ab"
+        assert before[2]["content"] == "hello world"
+        assert after[2]["content"] == "hello world!"
+
     def test_model_stream_response_finalizer_runs_once(self):
         stream = ModelStreamResponse(mode="sync")
         final_states = []
@@ -335,6 +378,8 @@ class TestModelStreamResponse:
 
         first = [event async for event in stream.consume_events()]
         second = [event async for event in stream.consume_events()]
+        assert first[0] is second[0]
+        assert first[1] is second[1]
 
         assert (
             first
@@ -365,6 +410,31 @@ class TestModelStreamResponse:
         ]
         assert await first == expected
         assert await second == expected
+
+    @pytest.mark.asyncio
+    async def test_journal_readers_follow_threaded_bursts_at_different_offsets(self):
+        stream = ModelStreamResponse(mode="async")
+        stream.add("prefix")
+        slow = stream.consume_events()
+        assert (await anext(slow)).data == "prefix"
+
+        async def collect(events):
+            return [event.data async for event in events]
+
+        fast = asyncio.create_task(collect(stream.consume_events()))
+        await asyncio.sleep(0)
+        parts = [str(i) for i in range(257)]
+
+        def publish():
+            for part in parts:
+                stream.add(part)
+            stream.finish()
+
+        async with asyncio.timeout(3):
+            await asyncio.to_thread(publish)
+            assert await fast == ["prefix", *parts]
+            assert await collect(slow) == parts
+        assert not stream._event_subscribers
 
     def test_reasoning_summary_event_completes_when_stream_has_no_summary(self):
         stream = ModelStreamResponse(mode="sync")

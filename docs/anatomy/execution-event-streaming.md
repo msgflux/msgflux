@@ -72,6 +72,25 @@ thread events while application code independently consumes or replays the same
 `ModelStreamResponse`. The journal belongs to the response object and disappears
 with it; it is not a global or durable event log.
 
+The response collects text or byte chunks and joins them on a read of
+`response.data`, including final settlement. A direct assignment replaces
+the buffered content. The history accumulator separately joins text fields
+when creating a snapshot, preserving earlier snapshots as more deltas arrive.
+Consumers that need each delta should iterate the stream. Reading the full
+output after every delta still requires copying the growing result.
+
+The journal stores one frozen `LMStreamEvent` struct per published entry.
+Readers share those objects. Replaying a closed journal needs no subscriber
+or wakeup event. The journal retains the payloads until the response is
+released so late readers can replay them.
+
+Each reader keeps its own position in the journal. A reader that catches up
+registers for a wakeup under the same lock that protects appends and closure.
+The next append or close wakes it once, even if more events arrive before it
+resumes. Readers drain up to 64 events at a time and yield control after a full
+batch so a live HTTP watcher can send queued frames during a burst. Slow
+watchers still have independent buffer limits.
+
 ## Lifecycle Adaptation
 
 `Module._aconsume_event_response()` maps ordered LM events into public execution

@@ -233,6 +233,10 @@ async def _first_message_delta(watcher):
     raise AssertionError("Connection ended before the first text delta")
 
 
+# Larger than the default HTTP watcher buffer, with no provider I/O between chunks.
+_BURST = tuple(str(i) for i in range(2000))
+
+
 def _mock_chat_text_provider(monkeypatch, model, mode, release, *, second_release=None):
     request_count = 0
 
@@ -259,6 +263,9 @@ def _mock_chat_text_provider(monkeypatch, model, mode, release, *, second_releas
                 return
             yield event({"content": "First"})
             await (release if first_request else second_release).wait()
+            if mode == "burst":
+                for part in _BURST:
+                    yield event({"content": part})
             yield event({"content": " second"})
             if mode == "tool":
                 yield event(
@@ -281,7 +288,9 @@ def _mock_chat_text_provider(monkeypatch, model, mode, release, *, second_releas
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["final", "tool", "steering", "buffered", "nonstream"])
+@pytest.mark.parametrize(
+    "mode", ["final", "burst", "tool", "steering", "buffered", "nonstream"]
+)
 async def test_chat_text_crosses_sse_before_tool_classification(monkeypatch, mode):
     release = asyncio.Event()
     calls = []
@@ -294,7 +303,7 @@ async def test_chat_text_crosses_sse_before_tool_classification(monkeypatch, mod
     monkeypatch.setenv("OPENCODE_GO_API_KEY", "offline-test-key")
     model = OpenCodeGoChatCompletion("deepseek-v4.1-flash", retry=False)
     _mock_chat_text_provider(monkeypatch, model, mode, release)
-    incremental = mode in {"final", "tool", "steering"}
+    incremental = mode in {"final", "burst", "tool", "steering"}
     agent = Agent(
         name="main",
         model=model,
@@ -339,18 +348,16 @@ async def test_chat_text_crosses_sse_before_tool_classification(monkeypatch, mod
             ended = [event.data for event in received if event.type == "message.end"]
             deltas = [event.data for event in received if event.type == "message.delta"]
             if incremental:
+                expected = ["First", *(_BURST if mode == "burst" else ()), " second"]
                 assert [
                     delta["delta"]
                     for delta in deltas
                     if delta["message_id"] == message_id
-                ] == [
-                    "First",
-                    " second",
-                ]
+                ] == expected
                 assert ended[0] == {
                     "message_id": message_id,
                     "phase": "commentary" if mode == "tool" else "final",
-                    "content": "First second",
+                    "content": "".join(expected),
                 }
                 assert not any(event.type == "commentary.delta" for event in received)
             else:

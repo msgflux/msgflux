@@ -606,6 +606,20 @@ network traffic, model tokens or a total Agent memory budget. Timing includes
 tracing overhead. The synthetic burst intentionally prevents consumer drainage
 during publication; it is not a representative UI latency benchmark.
 
+To isolate the model event journal, run the following command in a fresh process.
+
+```bash
+uv run python scripts/benchmark_event_memory.py --journal-cycles 36 --events 100000 --payload-bytes 8
+```
+
+Each cycle publishes 100,000 eight-byte deltas directly into a new journal,
+closes it, then releases the response and runs garbage collection. This mode
+skips the compatibility queues and runs without allocation tracing.
+`response_released` checks a weak reference. The RSS fields report current
+process memory in bytes on Linux and are `null` without readable
+`/proc/self/smaps_rollup`. Compare later cycles with earlier ones. An allocator
+can keep pages available for reuse after the response has been released.
+
 Use the oversized-event and live-projection cases to check why a pending-event
 count alone cannot establish a byte budget. This script does not introduce output
 truncation, file spooling or new default limits.

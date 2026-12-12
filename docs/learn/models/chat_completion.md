@@ -2368,6 +2368,23 @@ providing one ordered LM event stream. `consume_events()` preserves the relative
 provider order across `reasoning.delta`, `reasoning_summary.delta`, and
 `output.delta`.
 
+Each `LMStreamEvent` is a frozen `msgspec.Struct`. Its fields remain accessible
+as `event.type` and `event.data`. Code that previously used
+`dataclasses.asdict()` can convert a JSON-compatible event with
+`msgspec.to_builtins()`.
+
+```python
+import msgspec
+from msgflux.models.response import LMStreamEvent
+
+event = LMStreamEvent("output.delta", "Hello")
+assert msgspec.to_builtins(event) == {"type": "output.delta", "data": "Hello"}
+```
+
+The example converts a text delta to a dictionary without modifying the event.
+Freezing the event prevents field reassignment. Treat nested payloads as shared
+because another reader may receive the same object.
+
 ??? info "How it works internally"
 
     When `stream=True`, the model returns a `ModelStreamResponse` instead of a

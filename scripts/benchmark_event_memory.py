@@ -13,8 +13,11 @@ import json
 import sys
 import time
 import tracemalloc
+import weakref
+from pathlib import Path
 
 from msgflux.exceptions import EventBufferOverflowError
+from msgflux.models.response import LMStreamEvent, ModelStreamResponse
 from msgflux.runtime.event_buffer import _EventBuffer
 from msgflux.runtime.event_hub import EventHub
 from msgflux.runtime.events import ExecutionEvent
@@ -117,7 +120,62 @@ async def measure(  # noqa: C901 - keep allocation and cleanup in one tracing in
         tracemalloc.stop()
 
 
+def _rss_bytes() -> int | None:
+    """Current Linux RSS, or None when procfs is unavailable."""
+    # Avoid text decoder allocations while the journal is resident.
+    try:
+        with Path("/proc/self/smaps_rollup").open("rb") as stats:
+            for line in stats:
+                if line.startswith(b"Rss:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+def journal_cycles(*, cycles: int, events: int, payload_bytes: int) -> dict:
+    """Isolate journal ownership from legacy channels and tracing overhead."""
+    if tracemalloc.is_tracing():
+        raise RuntimeError("Run journal RSS measurements without tracemalloc")
+    samples = []
+    gc.collect()
+    baseline = _rss_bytes()
+    for _ in range(cycles):
+        stream = ModelStreamResponse(mode="async")
+        reference = weakref.ref(stream)
+        for _index in range(events):
+            stream._add_event(
+                LMStreamEvent("output.delta", (b"x" * payload_bytes).decode())
+            )
+        stream._finish_events()
+        loaded = _rss_bytes()
+        del stream
+        gc.collect()
+        samples.append(
+            {
+                "closed_rss_bytes": loaded,
+                "after_gc_rss_bytes": _rss_bytes(),
+                "response_released": reference() is None,
+            }
+        )
+    return {
+        "scenario": "journal_cycles",
+        "events_per_cycle": events,
+        "payload_bytes_per_event": payload_bytes,
+        "baseline_rss_bytes": baseline,
+        "cycles": samples,
+    }
+
+
 async def run(args: argparse.Namespace) -> list[dict]:
+    if args.journal_cycles:
+        return [
+            journal_cycles(
+                cycles=args.journal_cycles,
+                events=args.events,
+                payload_bytes=args.payload_bytes,
+            )
+        ]
     return [
         await measure(
             scenario,
@@ -147,6 +205,11 @@ def main() -> None:
     parser.add_argument("--events", type=positive, default=20000)
     parser.add_argument("--payload-bytes", type=positive, default=1024)
     parser.add_argument("--limit", type=positive, default=256)
+    parser.add_argument(
+        "--journal-cycles",
+        type=positive,
+        help="Measure journal RSS separately over this many create/release cycles",
+    )
     args = parser.parse_args()
     sys.stdout.write(
         json.dumps({"measurements": asyncio.run(run(args))}, indent=2) + "\n"
