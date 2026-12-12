@@ -10,7 +10,7 @@ from time import monotonic, sleep
 
 import msgspec
 
-from msgflux._private.sqlite import prepare_sqlite_file
+from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.runtime.context import new_run_id
 from msgflux.runtime.permissions import ResourcePermission
 from msgflux.runtime.service.records import (
@@ -24,6 +24,28 @@ from msgflux.runtime.service.records import (
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 from msgflux.utils.time import utc_now_isoformat
 from msgflux.utils.validation import validate_model_path
+
+_PROMPT_CHUNK_CHARS = 32 * 1024
+_INSERT_ADMISSION = """INSERT INTO service_admissions
+    (thread_id, request_id, run_id, namespace, prompt,
+     fingerprint, status, account_name, reasoning_effort)
+    SELECT ?, ?, ?, ?, ?, ?, 'accepted', ?, ? WHERE ?1 IS NOT NULL"""
+
+
+def _admission_fingerprint(namespace: str, prompt: str) -> str:
+    """Hash the original JSON pair without encoding a large prompt all at once."""
+    if len(prompt) <= _PROMPT_CHUNK_CHARS:
+        return hashlib.sha256(msgspec.json.encode([namespace, prompt])).hexdigest()
+
+    digest = hashlib.sha256(b"[")
+    digest.update(msgspec.json.encode(namespace))
+    digest.update(b',"')
+    for start in range(0, len(prompt), _PROMPT_CHUNK_CHARS):
+        chunk = msgspec.json.encode(prompt[start : start + _PROMPT_CHUNK_CHARS])
+        # JSON escapes are per character. Only omit each chunk's outer quotes.
+        digest.update(memoryview(chunk)[1:-1])
+    digest.update(b'"]')
+    return digest.hexdigest()
 
 
 def validate_identifier(value: str, label: str) -> None:
@@ -535,7 +557,7 @@ class SQLiteServiceStore:
         validate_identifier(run_id, "run_id")
         validate_identifier(namespace, "namespace")
         request_id = f"checkpoint:{run_id}"
-        fingerprint = hashlib.sha256(msgspec.json.encode([namespace, ""])).hexdigest()
+        fingerprint = _admission_fingerprint(namespace, "")
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self.thread(thread_id)
@@ -619,13 +641,11 @@ class SQLiteServiceStore:
             prompt = msgspec.convert(prompt, type=str, strict=True)
         except (msgspec.ValidationError, TypeError) as error:
             raise ValueError("`prompt` must be a string") from error
-        fingerprint = hashlib.sha256(
-            msgspec.json.encode([namespace, prompt])
-        ).hexdigest()
+        fingerprint = _admission_fingerprint(namespace, prompt)
         with self._lock, self._connection:
             # Serialize admission across independent connections as well as callers.
             self._connection.execute("BEGIN IMMEDIATE")
-            self.thread(thread_id)
+            effort = self.thread_effort(thread_id)
             existing = self.get(thread_id, request_id)
             if existing is not None:
                 if (existing.namespace, existing.prompt) != (namespace, prompt):
@@ -633,23 +653,26 @@ class SQLiteServiceStore:
                 if check_account and existing.account_name != account_name:
                     raise ServiceConflictError("request_id identifies another account")
                 return existing
+            run_id = new_run_id()
+            params = (
+                thread_id,
+                request_id,
+                run_id,
+                namespace,
+                prompt,
+                fingerprint,
+                account_name,
+                effort,
+            )
             try:
-                self._connection.execute(
-                    """INSERT INTO service_admissions
-                    (thread_id, request_id, run_id, namespace, prompt,
-                     fingerprint, status, account_name, reasoning_effort)
-                    VALUES (?, ?, ?, ?, ?, ?, 'accepted', ?, ?)""",
-                    (
-                        thread_id,
-                        request_id,
-                        new_run_id(),
-                        namespace,
-                        prompt,
-                        fingerprint,
-                        account_name,
-                        self.thread_effort(thread_id),
-                    ),
+                inserted = execute_guarded_write(
+                    self._connection,
+                    _INSERT_ADMISSION,
+                    params,
+                    payload_chars=len(prompt),
                 )
+                if inserted != 1:
+                    raise sqlite3.IntegrityError("Admission was not inserted")
             except sqlite3.IntegrityError as error:
                 active = self._connection.execute(
                     """SELECT 1 FROM service_admissions WHERE thread_id=?
@@ -661,7 +684,13 @@ class SQLiteServiceStore:
                         "The thread has unfinished admitted work"
                     ) from error
                 raise
-            return self.get(thread_id, request_id)
+            return AdmissionRecord(
+                AdmissionReceipt(thread_id, request_id, run_id, "accepted"),
+                namespace,
+                prompt,
+                account_name=account_name,
+                reasoning_effort=effort,
+            )
 
     def claim(self, record: AdmissionRecord, owner_id: str) -> bool:
         validate_identifier(owner_id, "owner_id")
