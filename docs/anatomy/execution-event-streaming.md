@@ -383,3 +383,27 @@ Use `--cache-kib 512` to vary only the reader's SQLite page cache target.
 The diagnostic `PRAGMA shrink_memory` runs after timing. A change in RSS also
 depends on allocator behavior, so it cannot measure live SQLite pages directly.
 This benchmark covers `watch_commits` storage reads, separate from HTTP SSE.
+
+### Measure SQLite admission memory
+
+Run each case in a fresh process so the previous request cannot change the
+allocator's starting state. The second command creates an active request first
+and verifies that the store rejects another request for the same thread.
+
+```bash
+uv run python scripts/benchmark_service_admission.py
+uv run python scripts/benchmark_service_admission.py --busy
+```
+
+The default prompt contains 8 MiB of ASCII text. Use `--payload-bytes` to
+change it. Timing excludes prompt creation, GC and closing the database.
+On Linux the script samples RSS before creating the prompt, after dropping it
+and running GC, and after closing the store. Allocators may keep freed pages
+resident even after the connection closes.
+
+The store hashes prompts longer than 32,768 characters in chunks, preserving
+the original JSON fingerprint. A successful insert reuses the input string
+in the admission record. SQLite can keep the last parameters of a cached
+statement after both successful and rejected inserts. For long prompts the
+store rebinds that statement to nulls while the transaction is active. The
+query selects zero rows for a null thread ID, so no second row is written.
