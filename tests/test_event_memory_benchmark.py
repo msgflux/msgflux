@@ -60,3 +60,13 @@ async def test_measurement_preserves_external_tracing_session(benchmark):
         assert tracemalloc.is_tracing()
     finally:
         tracemalloc.stop()
+
+
+def test_journal_cycles_release_each_response(benchmark, monkeypatch):
+    readings = iter([100, 200, 150, 210, 150])
+    monkeypatch.setattr(benchmark, "_rss_bytes", lambda: next(readings))
+    report = benchmark.journal_cycles(cycles=2, events=4, payload_bytes=8)
+    assert report["baseline_rss_bytes"] == 100
+    assert [s["closed_rss_bytes"] for s in report["cycles"]] == [200, 210]
+    assert all(s["after_gc_rss_bytes"] == 150 for s in report["cycles"])
+    assert all(s["response_released"] for s in report["cycles"])
