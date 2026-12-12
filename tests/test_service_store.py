@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import multiprocessing
 import sqlite3
 import threading
@@ -14,7 +15,11 @@ from msgflux.runtime.service.records import (
     ServiceConflictError,
     ServiceThread,
 )
-from msgflux.runtime.service.store import SQLiteServiceStore, _enable_wal
+from msgflux.runtime.service.store import (
+    SQLiteServiceStore,
+    _enable_wal,
+    _PROMPT_CHUNK_CHARS,
+)
 
 
 def _claim_worker(path: str, owner_id: str, barrier, result_queue) -> None:
@@ -70,6 +75,49 @@ def _store(path: Path) -> SQLiteServiceStore:
     store = SQLiteServiceStore(path)
     store.bind_thread(ServiceThread("thread-1", "agent-1"))
     return store
+
+
+def test_large_admission_releases_bindings_without_extra_writes(tmp_path: Path) -> None:
+    path = tmp_path / "service.sqlite3"
+    store = _store(path)
+    namespace = 'a"b'
+    prompt = ("x" * (_PROMPT_CHUNK_CHARS - 1) + '\\"\n🔥\0') * 3
+    try:
+        store.set_thread_effort("thread-1", "high")
+        connection = store._connection
+        changes = connection.total_changes
+        writes = []
+
+        def trace(sql):
+            if sql.startswith("INSERT INTO service_admissions"):
+                writes.append("SELECT NULL" in sql)
+
+        connection.set_trace_callback(trace)
+        record = store.admit("thread-1", "one", prompt, namespace, "account")
+        assert record.prompt == prompt
+        assert record.reasoning_effort == "high"
+        assert record.account_name == "account"
+        assert store.admit("thread-1", "one", prompt, namespace, "account") == record
+        with pytest.raises(ServiceBusyError):
+            store.admit("thread-1", "two", prompt, namespace)
+        assert writes == [False, True, False, True]
+        assert connection.total_changes == changes + 1
+        assert not connection.in_transaction
+        assert store.get("thread-1", "two") is None
+        (fingerprint,) = connection.execute(
+            "SELECT fingerprint FROM service_admissions"
+        ).fetchone()
+        assert (
+            fingerprint
+            == hashlib.sha256(msgspec.json.encode([namespace, prompt])).hexdigest()
+        )
+    finally:
+        store.close()
+    reopened = SQLiteServiceStore(path)
+    try:
+        assert reopened.get("thread-1", "one") == record
+    finally:
+        reopened.close()
 
 
 def test_admission_deduplicates_and_survives_reopen(tmp_path: Path) -> None:
@@ -190,17 +238,22 @@ def test_wal_setup_does_not_retry_unrelated_operational_error(tmp_path: Path) ->
         connection.close()
 
 
+@pytest.mark.parametrize("failure", ["ABORT", "ROLLBACK", "IGNORE"])
 def test_failed_insert_rolls_back_without_acknowledging_admission(
     tmp_path: Path,
+    failure: str,
 ) -> None:
     path = tmp_path / "service.sqlite3"
     store = _store(path)
+    action = (
+        "IGNORE" if failure == "IGNORE" else f"{failure}, 'simulated disk-side failure'"
+    )
     store._connection.execute(
-        """CREATE TRIGGER reject_admission BEFORE INSERT ON service_admissions
-        BEGIN SELECT RAISE(ABORT, 'simulated disk-side failure'); END"""
+        f"""CREATE TRIGGER reject_admission BEFORE INSERT ON service_admissions
+        BEGIN SELECT RAISE({action}); END"""
     )
     with pytest.raises(sqlite3.IntegrityError):
-        store.admit("thread-1", "request-1", "hello", "default")
+        store.admit("thread-1", "request-1", "x" * (_PROMPT_CHUNK_CHARS + 1), "default")
     store.close()
 
     reopened = SQLiteServiceStore(path)

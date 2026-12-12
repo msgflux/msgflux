@@ -1,8 +1,8 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
 
 import pytest
+from msgspec.structs import asdict, replace
 
 from msgflux.data.stores import (
     CheckpointCursor,
@@ -161,3 +161,63 @@ def test_sqlite_independent_connection_snapshot_race(tmp_path):
     finally:
         reader.close()
         writer.close()
+
+
+def test_cursor_reads_skip_message_restore_and_keep_payloads_isolated(
+    store, monkeypatch
+):
+    state = {"messages": {"items": [{"role": "user", "content": "hello"}]}}
+    store.commit_state("a", "t", "r", state)
+    initial = store.read_commits("a", "t", "r")
+    initial.snapshot["messages"]["items"][0]["content"] = "changed"
+    assert store.load_state("a", "t", "r")["messages"]["items"][0]["content"] == "hello"
+    store.commit_state("a", "t", "r", state, event={"details": {"values": [1]}})
+
+    def no_restore(*_args, **_kwargs):
+        pytest.fail("A cursor read must not hydrate the conversation")
+
+    monkeypatch.setattr(store, "_denormalize_state", no_restore)
+    page = store.read_commits("a", "t", "r", after=initial.cursor)
+    assert page.snapshot is None
+    page.events[0].data["details"]["values"].append(2)
+    again = store.read_commits("a", "t", "r", after=initial.cursor)
+    assert again.events[0].data["details"]["values"] == [1]
+    assert not store.read_commits("a", "t", "r", after=page.cursor).events
+
+
+def test_sqlite_caught_up_read_skips_event_table_and_validates_envelope(tmp_path):
+    store = SQLiteCheckpointStore(str(tmp_path / "metadata.sqlite3"))
+    try:
+        commit(store, 0)
+        cursor = store.read_commits("a", "t", "r").cursor
+        statements = []
+        store._conn.set_trace_callback(statements.append)
+        assert not store.read_commits("a", "t", "r", after=cursor).events
+        store._conn.set_trace_callback(None)
+        assert not any("checkpoint_commits" in sql for sql in statements)
+        store._conn.execute(
+            "UPDATE checkpoints SET state = json_set(state, '$._checkpoint.schema_version', 2)"
+        )
+        store._conn.commit()
+        with pytest.raises(ValueError, match="Unsupported checkpoint schema"):
+            store.read_commits("a", "t", "r", after=cursor)
+        assert not store._conn.in_transaction
+    finally:
+        store.close()
+
+
+def test_cursor_json_and_immutable_replacement():
+    import msgspec
+
+    cursor = CheckpointCursor("a", "t", "r", "stream", 1)
+    assert msgspec.json.decode(msgspec.json.encode(cursor)) == {
+        "namespace": "a",
+        "thread_id": "t",
+        "run_id": "r",
+        "stream_id": "stream",
+        "revision": 1,
+    }
+    with pytest.raises(AttributeError):
+        cursor.revision = 2
+    with pytest.raises(CheckpointCursorError):
+        replace(cursor, revision=-1)

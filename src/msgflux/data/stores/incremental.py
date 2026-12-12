@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import re
 from copy import deepcopy
-from dataclasses import dataclass
 from typing import Any, Callable, Iterable, Mapping
 
 import msgspec
@@ -28,8 +27,7 @@ from msgflux.data.stores._manifest import (
 )
 
 
-@dataclass(frozen=True)
-class CheckpointBase:
+class CheckpointBase(msgspec.Struct, frozen=True):
     """Identity and fingerprint of the complete snapshot behind a suffix."""
 
     routing_id: str
@@ -58,8 +56,7 @@ class CheckpointBase:
             raise ValueError("Checkpoint base digest must be a SHA-256 hex string")
 
 
-@dataclass(frozen=True)
-class CheckpointTail:
+class CheckpointTail(msgspec.Struct, frozen=True):
     """Isolated suffix state with absolute offset and complete-base provenance.
 
     ``state["messages"]["items"]`` contains only occurrences at ``start`` and

@@ -1264,6 +1264,33 @@ The model receives:
 Use `user_message(...)` for new user turns. Use a machine-friendly source such
 as `policy`, `task`, or `operator` for state that is not a direct user request.
 
+### Copy task and inbox records
+
+`TaskProgress`, `TaskActivity`, `TaskRecord`, `AgentNotification` and
+`AgentControlMessage` are now `msgspec.Struct` types. Use
+`msgspec.structs.replace` in place of `dataclasses.replace` and call
+`to_dict()` for a detached snapshot. Control messages keep their fields
+frozen. Task records and notifications remain mutable.
+
+```python
+from msgspec.structs import replace
+
+from msgflux.runtime.agent_inbox import AgentNotification
+
+event = AgentNotification("n1", "task", metadata={"steps": ["read"]})
+completed = replace(event, status="completed")
+snapshot = completed.to_dict()
+snapshot["metadata"]["steps"].append("write")
+
+assert event.status is None
+assert completed.status == "completed"
+assert completed.metadata["steps"] == ["read"]
+```
+
+The replacement shares nested metadata with the original notification.
+Editing the snapshot's list leaves both notifications unchanged. A task
+snapshot also expands its progress record into a dictionary.
+
 ## Live authority
 
 `ExecutionScope` carries optional `principal` identity and immutable
@@ -3080,7 +3107,7 @@ at least one new-format atomic commit before it can be observed.
 
 ```python
 from contextlib import aclosing
-from dataclasses import asdict
+from msgspec.structs import asdict
 
 async with aclosing(agent.watch_commits("catalog:42", "publication:1")) as pages:
     async for page in pages:
@@ -3091,6 +3118,12 @@ async with aclosing(agent.watch_commits("catalog:42", "publication:1")) as pages
         save_cursor(asdict(page.cursor))
 ```
 
+The example stores the cursor as a flat mapping after processing each page.
+`CheckpointCursor`, `CommittedEvent` and `CheckpointPage` are frozen
+`msgspec.Struct` records. Use `msgspec.structs.asdict` for a shallow field
+mapping and `msgspec.structs.replace` for immutable updates. Previously
+persisted cursor mappings keep the same five fields.
+
 The first page contains an atomic snapshot and its cursor, with no old events.
 Subsequent pages contain only committed transitions. Persist the cursor **after**
 processing the entire page. Renderers should deduplicate by `event_id` when
@@ -3098,6 +3131,7 @@ replaying a page after a consumer crash. Each event also carries its own cursor
 for consumers that acknowledge individual events.
 
 ```python
+from msgspec.structs import asdict
 from msgflux.data.stores import CheckpointCursor
 
 cursor = CheckpointCursor(**load_cursor())
@@ -3113,6 +3147,9 @@ async with aclosing(agent.watch_commits(
 This resumes strictly after the supplied cursor, without replacing the consumer's
 existing snapshot. `CheckpointStore.read_commits(...)` and `aread_commits(...)`
 offer the same API as individual reads; an empty events page means caught up.
+On the built-in stores, cursor reads validate the checkpoint metadata without
+restoring conversation messages. Reading without a cursor still loads the
+full snapshot. A caught-up SQLite read skips the transition table.
 The watcher polls until closed, including after terminal status. Closing it or
 cancelling observation never sends cancellation to the producer.
 
@@ -3552,7 +3589,9 @@ constant latency for an indefinitely growing thread.
 incremental capability (`supports_incremental`). `load_tail()` recovers the last
 `limit` occurrences together with complete checkpoint control metadata, message
 container metadata and a `CheckpointBase` identifying the persisted snapshot.
-The returned `CheckpointTail.start` is the suffix's absolute occurrence offset;
+Both `CheckpointBase` and `CheckpointTail` are frozen `msgspec.Struct` records.
+Use `msgspec.structs.replace` in place of `dataclasses.replace` when copying
+these records. The returned `CheckpointTail.start` is the suffix's absolute occurrence offset;
 `tail.base.item_count` is the size of the complete history.
 
 ```python

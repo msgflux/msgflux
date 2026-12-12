@@ -3,6 +3,7 @@
 from shutil import copyfile
 from unittest.mock import Mock
 
+import msgspec
 import pytest
 
 from msgflux.data.stores import Store
@@ -10,6 +11,7 @@ from msgflux.nn import Agent
 from msgflux.runtime.agent_inbox import (
     AgentControlMessage,
     AgentInbox,
+    AgentNotification,
     InMemoryAgentInboxStore,
     SQLiteAgentInboxStore,
 )
@@ -18,6 +20,28 @@ from msgflux.runtime.context import ExecutionScope, execution_context
 
 def _memory_inbox(**kwargs):
     return AgentInbox(store=InMemoryAgentInboxStore(), **kwargs)
+
+
+def test_notification_struct_snapshots_and_control_isolation():
+    inbox = _memory_inbox()
+    control = AgentControlMessage("cancel", reason="stop", metadata={"items": [1]})
+    assert isinstance(control, msgspec.Struct)
+    with pytest.raises(AttributeError):
+        control.command = "pause"
+    notification = control.to_notification()
+    assert isinstance(notification, msgspec.Struct)
+    assert notification.metadata == {"items": [1], "reason": "stop"}
+    notification.metadata["items"].append(2)
+    assert control.metadata == {"items": [1]}
+    notification.to_dict()["metadata"]["items"].clear()
+    notification.status = "updated"
+    inbox.publish(notification)
+    notification.metadata["items"].clear()
+    stored = inbox.drain()[0]
+    assert stored.status == "updated"
+    assert stored.metadata["items"] == [1, 2]
+    assert AgentNotification("a", "task").metadata == {}
+    assert AgentControlMessage("cancel").control_id != control.control_id
 
 
 def test_agent_inbox_verbose_publish_and_drain_are_printed(capsys):

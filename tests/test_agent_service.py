@@ -3,6 +3,7 @@
 import asyncio
 import multiprocessing
 import os
+import sqlite3
 import threading
 from unittest.mock import AsyncMock, Mock
 
@@ -1125,3 +1126,42 @@ async def test_worker_cancellation_does_not_cancel_independent_waiter(cancel_wai
         await service.aclose()
         journal.close()
         await agent.aclose()
+
+
+@pytest.mark.asyncio
+async def test_receipt_polling_does_not_read_prompt_or_bypass_deletion(tmp_path):
+    store = SQLiteServiceStore(tmp_path / "receipts.db")
+    service = AgentService(store=store)
+
+    def authorize(action, table, column, _database, _source):
+        if (
+            action == sqlite3.SQLITE_READ
+            and table == "service_admissions"
+            and column == "prompt"
+        ):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    try:
+        store.bind_thread(ServiceThread("thread", "agent"))
+        record = store.admit("thread", "request", "x" * 65536, "agent")
+        assert store.claim(record, "worker")
+        run_id = record.receipt.run_id
+        store._connection.set_authorizer(authorize)
+        running = service.receipt("thread", "request")
+        assert running.status == "running"
+        assert service.receipt_for_run("thread", run_id) == running
+        settled = store.finish(running, "worker", "failed", error="failure")
+        assert settled.error == "failure"
+        assert settled.revision == running.revision + 1
+        assert service.receipt("thread", "request") == settled
+        assert service.receipt_for_run("thread", run_id) == settled
+        store.delete_thread("thread")
+        with pytest.raises(KeyError):
+            service.receipt("thread", "request")
+        with pytest.raises(KeyError):
+            service.receipt_for_run("thread", run_id)
+    finally:
+        store._connection.set_authorizer(None)
+        await service.aclose()
+        store.close()

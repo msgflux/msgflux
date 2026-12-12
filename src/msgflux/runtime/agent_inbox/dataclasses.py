@@ -1,36 +1,33 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass, field
 from typing import Any, Dict
 from uuid import uuid4
 
+import msgspec
+
+from msgflux._private.record_snapshot import SnapshotStruct
 from msgflux.utils.time import utc_now_isoformat
 
 
-@dataclass
-class AgentNotification:
+class AgentNotification(SnapshotStruct):
     notification_id: str
     source: str
     ref: str | None = None
     status: str | None = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
+    metadata: Dict[str, Any] = msgspec.field(default_factory=dict)
     dedupe_key: str | None = None
-    created_at: str = field(default_factory=utc_now_isoformat)
-
-    def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+    created_at: str = msgspec.field(default_factory=utc_now_isoformat)
 
 
-@dataclass(frozen=True)
-class AgentControlMessage:
+class AgentControlMessage(SnapshotStruct, frozen=True):
     """Runtime control signal delivered through an AgentInbox."""
 
     command: str
     reason: str | None = None
-    metadata: Dict[str, Any] = field(default_factory=dict)
-    control_id: str = field(default_factory=lambda: uuid4().hex[:8])
-    created_at: str = field(default_factory=utc_now_isoformat)
+    metadata: Dict[str, Any] = msgspec.field(default_factory=dict)
+    control_id: str = msgspec.field(default_factory=lambda: uuid4().hex[:8])
+    created_at: str = msgspec.field(default_factory=utc_now_isoformat)
 
     def to_notification(self) -> AgentNotification:
         metadata = deepcopy(self.metadata)

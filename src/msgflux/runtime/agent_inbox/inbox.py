@@ -531,12 +531,12 @@ class AgentInbox:
         self,
         notification: AgentNotification | AgentControlMessage | Mapping[str, Any],
     ) -> AgentNotification:
-        if isinstance(notification, AgentNotification):
-            notification = notification.to_dict()
         if isinstance(notification, AgentControlMessage):
             return notification.to_notification()
 
-        payload = dict(notification)
+        # Record snapshots already own a detached copy of their metadata.
+        detached = isinstance(notification, AgentNotification)
+        payload = notification.to_dict() if detached else dict(notification)
         source = payload.get("source")
         if not isinstance(source, str) or not source:
             raise ValueError("`AgentNotification.source` must be a non-empty string.")
@@ -569,7 +569,7 @@ class AgentInbox:
             source=source,
             ref=payload.get("ref"),
             status=payload.get("status"),
-            metadata=deepcopy(dict(metadata)),
+            metadata=dict(metadata) if detached else deepcopy(dict(metadata)),
             dedupe_key=payload.get("dedupe_key"),
             created_at=created_at,
         )

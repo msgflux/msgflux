@@ -1,8 +1,30 @@
-"""Private file creation for SQLite adapters using ordinary database paths."""
+"""Shared SQLite file and statement helpers."""
 
 import os
 import sqlite3
+from contextlib import suppress
 from pathlib import Path
+
+_MAX_CACHED_PAYLOAD_CHARS = 32 * 1024
+
+
+def execute_guarded_write(
+    connection: sqlite3.Connection, sql: str, params: tuple, *, payload_chars: int
+) -> int:
+    """Execute a write that affects zero rows when all parameters are NULL.
+
+    INSERT callers must guard their SELECT with WHERE ?1 IS NOT NULL.
+    UPDATE callers must match the key by equality with a bound parameter.
+    """
+    try:
+        return connection.execute(sql, params).rowcount
+    finally:
+        # A cached statement can retain its last bindings even after a failed
+        # write. Rebind large payloads without masking errors or opening a
+        # new transaction if SQLite already rolled back.
+        if payload_chars > _MAX_CACHED_PAYLOAD_CHARS and connection.in_transaction:
+            with suppress(sqlite3.Error):
+                connection.execute(sql, (None,) * len(params))
 
 
 def prepare_sqlite_file(path: str | os.PathLike[str]) -> None:

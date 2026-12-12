@@ -381,24 +381,21 @@ class InMemoryCheckpointStore(CheckpointStore, CheckpointStoreType):
 
     def read_commits(self, namespace, thread_id, run_id, *, after=None, limit=100):
         with self._lock:
-            state = self.load_state(namespace, thread_id, run_id)
-            latest = validate_read(state, namespace, thread_id, run_id, after, limit)
             run = self._get_run(namespace, thread_id, run_id)
-            records = (
-                []
-                if after is None
-                else list(
-                    islice(
-                        (
-                            (revision, data)
-                            for stream_id, revision, data in run.get("commits", [])
-                            if stream_id == latest.stream_id
-                            and revision > after.revision
-                        ),
-                        limit,
-                    )
+            state = run["state"] if run else None
+            if after is None and state is not None:
+                state = self._denormalize_state(namespace, thread_id, state)
+            latest = validate_read(state, namespace, thread_id, run_id, after, limit)
+            records = ()
+            if after is not None and after.revision < latest.revision:
+                records = islice(
+                    (
+                        (revision, deepcopy(data))
+                        for stream_id, revision, data in run.get("commits", [])
+                        if stream_id == latest.stream_id and revision > after.revision
+                    ),
+                    limit,
                 )
-            )
             return make_page(state, latest, after, records)
 
     def __init__(self) -> None:

@@ -4,6 +4,7 @@ import json
 from copy import deepcopy
 
 import pytest
+from msgspec.structs import force_setattr, replace
 
 from msgflux._private.chat_items import legacy_item_id
 from msgflux.chat_messages import ChatMessages
@@ -607,21 +608,10 @@ def test_base_scope_store_staleness_and_tampering_rejections(store, tmp_path):
 
 
 def base_with(base, **changes):
-    clone = object.__new__(CheckpointBase)
-    for field in (
-        "routing_id",
-        "namespace",
-        "thread_id",
-        "run_id",
-        "revision",
-        "item_count",
-        "digest",
-    ):
-        object.__setattr__(
-            clone,
-            field,
-            changes.get(field, getattr(base, field)),
-        )
+    # Deliberately bypass constructor checks to test validation at append time.
+    clone = replace(base)
+    for name, value in changes.items():
+        force_setattr(clone, name, value)
     return clone
 
 

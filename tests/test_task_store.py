@@ -8,7 +8,10 @@ import pytest
 from msgflux.tasks import (
     InMemoryTaskStore,
     SQLiteTaskStore,
+    TaskActivity,
     TaskIdCollisionError,
+    TaskProgress,
+    TaskRecord,
     TaskStore,
 )
 from msgflux.tools.shell import ShellCommandResult, ShellResult
@@ -21,6 +24,60 @@ class _DataclassResult:
 
 class _StructResult(msgspec.Struct):
     count: int
+
+
+def test_large_task_writes_and_metadata_updates_preserve_results(tmp_path):
+    store = SQLiteTaskStore(str(tmp_path / "large.sqlite3"))
+    try:
+        large = "x" * (64 * 1024)
+        store.create("tool", task_id="t", metadata={"original": large})
+        completed = store.complete("t", {"data": large})
+        assert completed.result == {"data": large}
+        store._conn.execute(
+            """CREATE TRIGGER reject_result_write BEFORE UPDATE OF result ON tasks
+            BEGIN SELECT RAISE(ABORT, 'unexpected result write'); END"""
+        )
+        changes = store._conn.total_changes
+        updated = store.update_metadata("t", {"other": True})
+        assert store._conn.total_changes == changes + 1
+        assert updated.result == completed.result
+        assert updated.status == "completed"
+        assert updated.metadata == {**completed.metadata, "other": True}
+        assert store.list() == [updated]
+    finally:
+        store.close()
+
+
+def test_task_struct_snapshots_detach_progress_metadata_and_results():
+    task = TaskRecord("id", "tool", "running", "start", "now")
+    other = TaskRecord("other", "tool", "running", "start", "now")
+    activity = TaskActivity("id", "step", "starting", "now")
+    assert all(
+        isinstance(record, msgspec.Struct) for record in (task, task.progress, activity)
+    )
+    task.progress.current = 2
+    task.metadata["items"] = [1]
+    activity.metadata = task.metadata
+    task.result = (_DataclassResult(7), {"data": bytearray(b"abc")}, _StructResult(9))
+
+    snapshot = task.to_dict()
+    assert snapshot["progress"] == TaskProgress(current=2).to_dict()
+    assert snapshot["result"] == (
+        {"count": 7},
+        {"data": bytearray(b"abc")},
+        _StructResult(9),
+    )
+    snapshot["progress"]["current"] = 3
+    snapshot["metadata"]["items"].append(2)
+    snapshot["result"][1]["data"].clear()
+    snapshot["result"][2].count = 0
+    activity.to_dict()["metadata"]["items"].clear()
+    assert task.progress.current == 2
+    assert task.metadata == {"items": [1]}
+    assert task.result[1]["data"] == b"abc"
+    assert task.result[2].count == 9
+    assert other.progress.current is None
+    assert other.metadata == {}
 
 
 @pytest.mark.parametrize(

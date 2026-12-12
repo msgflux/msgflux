@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import time
 from copy import deepcopy
-from dataclasses import replace
 from threading import RLock
 from typing import Any, Dict, List, Mapping
 from uuid import uuid4
+
+from msgspec.structs import replace
 
 from msgflux.exceptions import TaskIdCollisionError
 from msgflux.tasks.dataclasses import TaskActivity, TaskRecord

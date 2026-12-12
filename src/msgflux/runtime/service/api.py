@@ -1050,7 +1050,7 @@ class AgentService:
         self._require_no_maintenance(thread_id)
         self._require_open()
         self._notify_before_write()
-        existing = self.store.get(thread_id, request_id)
+        existing = self.store._get_receipt(thread_id, request_id)
         if existing is None:
             self._validate_new_input(session, thread_id)
             session.bind_resources(thread_id, create=True)
@@ -1156,8 +1156,7 @@ class AgentService:
                 claimed = self.store.claim(record, self._owner_id)
                 if not claimed:
                     return
-                claimed_record = self.store.get(receipt.thread_id, receipt.request_id)
-                worker.receipt = claimed_record.receipt
+                worker.receipt = self.receipt(receipt.thread_id, receipt.request_id)
                 receipt = worker.receipt
                 span = spans.enter_context(
                     execution_span(
@@ -1276,17 +1275,17 @@ class AgentService:
         return status
 
     def receipt(self, thread_id: str, request_id: str) -> AdmissionReceipt:
-        record = self.store.get(thread_id, request_id)
-        if record is None:
+        receipt = self.store._get_receipt(thread_id, request_id)
+        if receipt is None:
             raise KeyError(request_id)
-        return record.receipt
+        return receipt
 
     def receipt_for_run(self, thread_id: str, run_id: str) -> AdmissionReceipt:
         """Look up an admission by its durable execution identity."""
-        record = self.store.get_for_run(thread_id, run_id)
-        if record is None:
+        receipt = self.store._get_receipt(thread_id, run_id, by_run=True)
+        if receipt is None:
             raise KeyError(run_id)
-        return record.receipt
+        return receipt
 
     async def run_activity(self, thread_id: str, run_id: str) -> RunActivity:
         """Read bounded local activity without loading a session or checkpoint.
@@ -1659,10 +1658,8 @@ class AgentService:
                 if state.get("status") in {"completed", "interrupted"}:
                     if not self.store.claim(record, self._owner_id):
                         raise ServiceConflictError("Another worker claimed recovery")
-                    claimed = self.store.get(thread_id, request_id)
-                    return self.store.finish(
-                        claimed.receipt, self._owner_id, state["status"]
-                    )
+                    claimed = self.receipt(thread_id, request_id)
+                    return self.store.finish(claimed, self._owner_id, state["status"])
                 self._schedule(record, session)
                 return record.receipt
 

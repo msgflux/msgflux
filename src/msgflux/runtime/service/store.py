@@ -10,7 +10,7 @@ from time import monotonic, sleep
 
 import msgspec
 
-from msgflux._private.sqlite import prepare_sqlite_file
+from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.runtime.context import new_run_id
 from msgflux.runtime.permissions import ResourcePermission
 from msgflux.runtime.service.records import (
@@ -24,6 +24,28 @@ from msgflux.runtime.service.records import (
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 from msgflux.utils.time import utc_now_isoformat
 from msgflux.utils.validation import validate_model_path
+
+_PROMPT_CHUNK_CHARS = 32 * 1024
+_INSERT_ADMISSION = """INSERT INTO service_admissions
+    (thread_id, request_id, run_id, namespace, prompt,
+     fingerprint, status, account_name, reasoning_effort)
+    SELECT ?, ?, ?, ?, ?, ?, 'accepted', ?, ? WHERE ?1 IS NOT NULL"""
+
+
+def _admission_fingerprint(namespace: str, prompt: str) -> str:
+    """Hash the original JSON pair without encoding a large prompt all at once."""
+    if len(prompt) <= _PROMPT_CHUNK_CHARS:
+        return hashlib.sha256(msgspec.json.encode([namespace, prompt])).hexdigest()
+
+    digest = hashlib.sha256(b"[")
+    digest.update(msgspec.json.encode(namespace))
+    digest.update(b',"')
+    for start in range(0, len(prompt), _PROMPT_CHUNK_CHARS):
+        chunk = msgspec.json.encode(prompt[start : start + _PROMPT_CHUNK_CHARS])
+        # JSON escapes are per character. Only omit each chunk's outer quotes.
+        digest.update(memoryview(chunk)[1:-1])
+    digest.update(b'"]')
+    return digest.hexdigest()
 
 
 def validate_identifier(value: str, label: str) -> None:
@@ -442,17 +464,20 @@ class SQLiteServiceStore:
         return tuple(self._workspace_policy(row) for row in rows)
 
     @staticmethod
-    def _record(row: sqlite3.Row) -> AdmissionRecord:
+    def _receipt(row: sqlite3.Row) -> AdmissionReceipt:
+        return AdmissionReceipt(
+            row["thread_id"],
+            row["request_id"],
+            row["run_id"],
+            row["status"],
+            row["error"],
+            revision=row["revision"],
+        )
+
+    @classmethod
+    def _record(cls, row: sqlite3.Row) -> AdmissionRecord:
         return AdmissionRecord(
-            AdmissionReceipt(
-                row["thread_id"],
-                row["request_id"],
-                row["run_id"],
-                row["status"],
-                row["error"],
-                1,
-                row["revision"],
-            ),
+            cls._receipt(row),
             row["namespace"],
             row["prompt"],
             row["owner_id"],
@@ -460,27 +485,45 @@ class SQLiteServiceStore:
             row["reasoning_effort"],
         )
 
-    def get(self, thread_id: str, request_id: str) -> AdmissionRecord | None:
-        with self._lock:
-            row = self._connection.execute(
-                """SELECT admission.* FROM service_admissions AS admission
+    def _admission_row(
+        self,
+        thread_id: str,
+        key: str,
+        *,
+        by_run: bool = False,
+        receipt_only: bool = False,
+    ) -> sqlite3.Row | None:
+        # Project receipts in SQL so status polling never materializes the prompt.
+        select = (
+            "SELECT a.thread_id, a.request_id, a.run_id, a.status, a.error, a.revision "
+            if receipt_only
+            else "SELECT a.* "
+        )
+        if by_run:
+            validate_identifier(thread_id, "thread_id")
+            validate_identifier(key, "run_id")
+            self.thread(thread_id)
+            query = "FROM service_admissions AS a WHERE a.thread_id=? AND a.run_id=?"
+        else:
+            query = """FROM service_admissions AS a
                 JOIN service_threads AS thread USING (thread_id)
-                WHERE admission.thread_id=? AND admission.request_id=?
-                AND thread.deleted_at IS NULL""",
-                (thread_id, request_id),
-            ).fetchone()
+                WHERE a.thread_id=? AND a.request_id=? AND thread.deleted_at IS NULL"""
+        with self._lock:
+            return self._connection.execute(select + query, (thread_id, key)).fetchone()
+
+    def _get_receipt(
+        self, thread_id: str, key: str, *, by_run: bool = False
+    ) -> AdmissionReceipt | None:
+        row = self._admission_row(thread_id, key, by_run=by_run, receipt_only=True)
+        return self._receipt(row) if row is not None else None
+
+    def get(self, thread_id: str, request_id: str) -> AdmissionRecord | None:
+        row = self._admission_row(thread_id, request_id)
         return self._record(row) if row is not None else None
 
     def get_for_run(self, thread_id: str, run_id: str) -> AdmissionRecord | None:
         """Find the journal entry for a checkpoint run identity."""
-        validate_identifier(thread_id, "thread_id")
-        validate_identifier(run_id, "run_id")
-        self.thread(thread_id)
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT * FROM service_admissions WHERE thread_id=? AND run_id=?",
-                (thread_id, run_id),
-            ).fetchone()
+        row = self._admission_row(thread_id, run_id, by_run=True)
         return self._record(row) if row is not None else None
 
     def latest_admission(self, thread_id: str) -> AdmissionRecord | None:
@@ -514,7 +557,7 @@ class SQLiteServiceStore:
         validate_identifier(run_id, "run_id")
         validate_identifier(namespace, "namespace")
         request_id = f"checkpoint:{run_id}"
-        fingerprint = hashlib.sha256(msgspec.json.encode([namespace, ""])).hexdigest()
+        fingerprint = _admission_fingerprint(namespace, "")
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self.thread(thread_id)
@@ -598,13 +641,11 @@ class SQLiteServiceStore:
             prompt = msgspec.convert(prompt, type=str, strict=True)
         except (msgspec.ValidationError, TypeError) as error:
             raise ValueError("`prompt` must be a string") from error
-        fingerprint = hashlib.sha256(
-            msgspec.json.encode([namespace, prompt])
-        ).hexdigest()
+        fingerprint = _admission_fingerprint(namespace, prompt)
         with self._lock, self._connection:
             # Serialize admission across independent connections as well as callers.
             self._connection.execute("BEGIN IMMEDIATE")
-            self.thread(thread_id)
+            effort = self.thread_effort(thread_id)
             existing = self.get(thread_id, request_id)
             if existing is not None:
                 if (existing.namespace, existing.prompt) != (namespace, prompt):
@@ -612,23 +653,26 @@ class SQLiteServiceStore:
                 if check_account and existing.account_name != account_name:
                     raise ServiceConflictError("request_id identifies another account")
                 return existing
+            run_id = new_run_id()
+            params = (
+                thread_id,
+                request_id,
+                run_id,
+                namespace,
+                prompt,
+                fingerprint,
+                account_name,
+                effort,
+            )
             try:
-                self._connection.execute(
-                    """INSERT INTO service_admissions
-                    (thread_id, request_id, run_id, namespace, prompt,
-                     fingerprint, status, account_name, reasoning_effort)
-                    VALUES (?, ?, ?, ?, ?, ?, 'accepted', ?, ?)""",
-                    (
-                        thread_id,
-                        request_id,
-                        new_run_id(),
-                        namespace,
-                        prompt,
-                        fingerprint,
-                        account_name,
-                        self.thread_effort(thread_id),
-                    ),
+                inserted = execute_guarded_write(
+                    self._connection,
+                    _INSERT_ADMISSION,
+                    params,
+                    payload_chars=len(prompt),
                 )
+                if inserted != 1:
+                    raise sqlite3.IntegrityError("Admission was not inserted")
             except sqlite3.IntegrityError as error:
                 active = self._connection.execute(
                     """SELECT 1 FROM service_admissions WHERE thread_id=?
@@ -640,7 +684,13 @@ class SQLiteServiceStore:
                         "The thread has unfinished admitted work"
                     ) from error
                 raise
-            return self.get(thread_id, request_id)
+            return AdmissionRecord(
+                AdmissionReceipt(thread_id, request_id, run_id, "accepted"),
+                namespace,
+                prompt,
+                account_name=account_name,
+                reasoning_effort=effort,
+            )
 
     def claim(self, record: AdmissionRecord, owner_id: str) -> bool:
         validate_identifier(owner_id, "owner_id")
@@ -695,7 +745,10 @@ class SQLiteServiceStore:
                 raise ServiceConflictError(
                     "The admission is no longer owned by this worker"
                 )
-            return self.get(receipt.thread_id, receipt.request_id).receipt
+            settled = self._get_receipt(receipt.thread_id, receipt.request_id)
+            if settled is None:
+                raise KeyError(receipt.request_id)
+            return settled
 
     def prepare_resume(self, record: AdmissionRecord) -> AdmissionRecord:
         """CAS after the trusted host has established old-worker quiescence."""
