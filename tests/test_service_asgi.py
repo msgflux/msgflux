@@ -1,5 +1,6 @@
 """Native ASGI request boundaries, middleware ordering and ownership."""
 
+import weakref
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -54,6 +55,49 @@ async def test_declared_and_streamed_body_limits_and_disconnect(monkeypatch):
     )
     assert messages[0]["status"] == 404
     service.open_thread.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fragmented_prompt_releases_body_before_session_load(monkeypatch):
+    buffers = []
+
+    class TrackedBody(bytearray):
+        def __init__(self):
+            super().__init__()
+            buffers.append(weakref.ref(self))
+
+    monkeypatch.setattr(asgi, "bytearray", TrackedBody, raising=False)
+    observed = []
+
+    async def prompt(thread_id, text, **kwargs):
+        observed.append((thread_id, text, kwargs["request_id"], buffers[0]() is None))
+        raise KeyError(thread_id)
+
+    app = create_service_app(Mock(prompt=prompt), token="secret")
+    scope = scope_for("/v1/threads/t/prompt", "POST", [_AUTH])
+    receive = AsyncMock(
+        side_effect=[
+            {"type": "http.request", "body": b'{"prompt":"hel', "more_body": True},
+            {"type": "http.request", "body": b'lo","request_id":"r"}'},
+        ]
+    )
+    send = AsyncMock()
+    await app(scope, receive, send)
+    assert observed == [("t", "hello", "r", True)]
+    assert send.await_args_list[0].args[0]["status"] == 404
+
+
+@pytest.mark.asyncio
+async def test_single_chunk_is_borrowed_from_middleware():
+    body = bytearray(b'{"thread_id":"t"}')
+    service = Mock(open_thread=AsyncMock(side_effect=KeyError()))
+    messages, _ = await _request(
+        create_service_app(service, token="secret"),
+        [_AUTH],
+        [{"type": "http.request", "body": body}],
+    )
+    assert messages[0]["status"] == 404
+    assert body == b'{"thread_id":"t"}'
 
 
 @pytest.mark.asyncio

@@ -17,18 +17,15 @@ from math import ceil
 from statistics import median
 from time import perf_counter_ns
 
-import uvicorn
+from _service_benchmark import HOST, TOKEN, serve
 from benchmark_event_memory import _rss_bytes, positive
 
 from msgflux._private.event_loop import new_event_loop
 from msgflux.runtime.event_hub import EventHub
 from msgflux.runtime.events import ExecutionEvent
 from msgflux.runtime.service.http import ServiceHTTPConfig, create_service_app
-from msgflux.runtime.service.local.runner import _service_socket
 
 _ORIGIN = "http://localhost:3000"
-_TOKEN = "offline-benchmark"  # noqa: S105 - synthetic loopback fixture
-_HOST = "127.0.0.1"
 
 
 class _EventSource:
@@ -70,14 +67,14 @@ def _client(args):
 
     digest = hashlib.sha256()
     first, total = [], []
-    client = HTTPConnection(_HOST, args.port, timeout=10)
+    client = HTTPConnection(HOST, args.port, timeout=10)
     try:
         for index in range(args.warmup + args.requests):
             started = perf_counter_ns()
             client.request(
                 "GET",
                 f"/v1/threads/t-{index}/watch",
-                headers={"Authorization": f"Bearer {_TOKEN}", "Origin": _ORIGIN},
+                headers={"Authorization": f"Bearer {TOKEN}", "Origin": _ORIGIN},
             )
             response = client.getresponse()
             if (
@@ -111,52 +108,34 @@ def _client(args):
 async def _measure(args):
     app = create_service_app(
         _EventSource(args.events),
-        token=_TOKEN,
+        token=TOKEN,
         event_buffer_limit=args.events,
         http_config=ServiceHTTPConfig((_ORIGIN,)),
     )
-    config = uvicorn.Config(
-        app, http="h11", ws="none", access_log=False, log_level="error"
-    )
-    server = uvicorn.Server(config)
-    with _service_socket() as listener:
-        listener.bind((_HOST, 0))
-        listener.listen()
-        listener.setblocking(False)
-        port = listener.getsockname()[1]
-        task = asyncio.create_task(server.serve(sockets=[listener]))
-        try:
-            while not server.started:
-                if task.done():
-                    await task
-                    raise RuntimeError("Server stopped during startup")
-                await asyncio.sleep(0.01)
-            gc.collect()
-            initial = _rss_bytes()
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable,
-                __file__,
-                *sys.argv[1:],
-                "--port",
-                str(port),
-                stdout=asyncio.subprocess.PIPE,
-            )
-            output, _ = await proc.communicate()
-            if proc.returncode:
-                raise RuntimeError("SSE benchmark client failed")
-            gc.collect()
-            return {
-                "loop": type(asyncio.get_running_loop()).__module__,
-                "events": args.events,
-                "warmup": args.warmup,
-                "requests": args.requests,
-                "initial_rss_bytes": initial,
-                "final_rss_bytes": _rss_bytes(),
-                **json.loads(output),
-            }
-        finally:
-            server.should_exit = True
-            await task
+    async with serve(app) as port:
+        gc.collect()
+        initial = _rss_bytes()
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            __file__,
+            *sys.argv[1:],
+            "--port",
+            str(port),
+            stdout=asyncio.subprocess.PIPE,
+        )
+        output, _ = await proc.communicate()
+        if proc.returncode:
+            raise RuntimeError("SSE benchmark client failed")
+        gc.collect()
+        return {
+            "loop": type(asyncio.get_running_loop()).__module__,
+            "events": args.events,
+            "warmup": args.warmup,
+            "requests": args.requests,
+            "initial_rss_bytes": initial,
+            "final_rss_bytes": _rss_bytes(),
+            **json.loads(output),
+        }
 
 
 def main():

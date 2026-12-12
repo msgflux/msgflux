@@ -426,6 +426,13 @@ class ToolBackground(ToolLibraryOperator):
         background_tools = list(
             cls._iter_background_tools(library, include_deferred=include_deferred)
         )
+        # A new library has no controls to install or remove. Include deferred
+        # controls in this check so removing the last source still cleans up.
+        if not background_tools and not any(
+            cls.is_reserved_definition(item) for item in library.registry.definitions()
+        ):
+            disabled_tool_names.clear()
+            return
         all_task_tools = cls._all_task_tools(
             base_tools=base_tools,
             capability_tools=capability_tools,

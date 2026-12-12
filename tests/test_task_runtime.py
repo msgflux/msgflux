@@ -267,6 +267,16 @@ def test_tool_library_uses_context_task_store_without_replacing_default():
     assert with_context_status["status"] == "completed"
 
 
+def test_inactive_background_extension_skips_task_definition_compilation():
+    with patch.object(ToolLibrary, "inspect_tool_definition") as inspect_tool:
+        library = ToolLibrary(name="lib", tools=[])
+        extension = library.extensions["background_tasks"]
+        extension.disabled_tool_names.add("task_status")
+        extension.sync(library)
+        inspect_tool.assert_not_called()
+        assert not extension.disabled_tool_names
+
+
 def test_background_task_tools_follow_background_tool_lifecycle():
     @mf.tool_config(background=True)
     def first_job(value: int) -> int:
