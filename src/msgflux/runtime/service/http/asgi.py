@@ -105,16 +105,19 @@ async def _body(receive, headers):
         raise ValueError("Invalid Content-Length")
     if int(length) > _MAX_BODY_BYTES:
         raise _TooLargeError
-    chunks = bytearray()
+    chunks = None
     while True:
         message = await receive()
         if message["type"] == "http.disconnect":
             return None
         chunk = message.get("body", b"")
-        if len(chunks) + len(chunk) > _MAX_BODY_BYTES:
+        if (len(chunks) if chunks else 0) + len(chunk) > _MAX_BODY_BYTES:
             raise _TooLargeError
-        if not chunks and not message.get("more_body"):
-            return chunk
+        if chunks is None:
+            if not message.get("more_body"):
+                # bytes() reuses immutable ASGI chunks and protects borrowed buffers.
+                return bytes(chunk)
+            chunks = bytearray()
         chunks.extend(chunk)
         if not message.get("more_body"):
             return chunks
@@ -142,6 +145,11 @@ class _Route:
                 if raw is None:
                     return None
                 params["data"] = self.decoder.decode(raw)
+                # Drop the body before session loading can suspend. Shrink our
+                # assembly buffer first to reduce allocator retention on large POSTs.
+                if isinstance(raw, bytearray):
+                    raw.clear()
+                del raw
             if self.include_headers:
                 params["headers"] = dict(scope["headers"])
             if self.query and scope.get("query_string"):
