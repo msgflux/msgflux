@@ -420,11 +420,11 @@ MSGFLUX_EVENT_LOOP=asyncio uv run --extra service python scripts/benchmark_servi
 ```
 
 The client sends authenticated requests over loopback TCP from a separate
-process. Each request uses a fresh thread bound to a temporary SQLite journal.
+process. The service binds threads to a temporary SQLite admission journal.
 The service runs an Agent with a fixed local reply. After one warm-up run,
 `cold` includes loading the session and `ready` loads it before the timed
-request. Both modes measure the time from sending the prompt to reading the
-HTTP 202 response. The benchmark checks completion and releases the session
+request. Both use fresh threads and measure the time from sending the prompt
+to reading the HTTP 202 response. The benchmark checks completion and releases the session
 outside that interval. These timings exclude waiting for model output.
 
 The default timing workload sends 25 batches of four 4 KiB prompts. Adjust
@@ -439,3 +439,25 @@ Python peak includes execution. This deliberately synchronizes requests
 and enables allocation tracing, so the script omits latency percentiles.
 On Linux, `process_peak_rss_bytes` covers the server process lifetime,
 including warm-up. RSS can include freed pages retained by the allocator.
+
+### Measure repeated prompts on active sessions
+
+Use `active` to keep one loaded session per client connection for all batches.
+The first command exercises four concurrent sessions. The second isolates
+the cost of growing a single conversation with SQLite checkpoints enabled.
+
+```bash
+MSGFLUX_EVENT_LOOP=asyncio uv run --extra service python scripts/benchmark_service_prompt.py --mode active
+MSGFLUX_EVENT_LOOP=asyncio uv run --extra service python scripts/benchmark_service_prompt.py --mode active --checkpoints --concurrency 1 --rounds 64
+```
+
+Each round sends a distinct request ID on each thread and waits for all
+workers to settle before the next round. The service releases the sessions
+after the final round. The optional `--checkpoints` flag stores conversation
+history in a second temporary database, separate from the admission journal.
+
+Compare the early and late medians over the first and last quarter of rounds.
+Admission ends at the HTTP 202 response. Batch completion includes the client
+process round trip and all worker execution through the terminal receipts.
+Measuring both reveals when work shifts past the response and when the total
+time also drops.
