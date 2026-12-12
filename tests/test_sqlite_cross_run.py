@@ -1,0 +1,220 @@
+"""Fresh runs may share a proven SQLite prefix without sharing mutable items."""
+
+import hashlib
+import sqlite3
+from copy import deepcopy
+from unittest.mock import Mock
+
+import pytest
+
+from msgflux._private import checkpoint_write
+from msgflux.data.stores import SQLiteCheckpointStore
+from msgflux.data.stores._json import fingerprint_items
+from msgflux.data.stores._manifest import MANIFEST_PAGE_SIZE, _canonical_json
+from msgflux.chat_messages import ChatMessages
+from msgflux.nn import Agent
+from msgflux.runtime import ExecutionScope
+from tests.test_checkpoint_restore_validation import _CountingModel
+
+
+def _item(index):
+    return {
+        "item_id": str(index),
+        "role": "assistant",
+        "tool_calls": [{"arguments": {"value": index}}],
+    }
+
+
+def _items(count=MANIFEST_PAGE_SIZE + 1):
+    return [_item(index) for index in range(count)]
+
+
+def _commit(store, items, run="first", *, thread="thread", namespace="ns"):
+    return store.commit_state(
+        namespace,
+        thread,
+        run,
+        {"status": "completed", "messages": {"items": items}},
+        expected_revision=0,
+        event={"event_type": "checkpoint"},
+    )
+
+
+@pytest.fixture
+def store(tmp_path):
+    checkpoints = SQLiteCheckpointStore(tmp_path / "history.db")
+    try:
+        yield checkpoints
+    finally:
+        checkpoints.close()
+
+
+def _count_writes(store, monkeypatch):
+    calls = Mock(wraps=store._item_ref)
+    monkeypatch.setattr(store, "_item_ref", calls)
+    return calls
+
+
+@pytest.mark.parametrize("length", [129, 255, 256, 257])
+@pytest.mark.parametrize("extra", [0, 4, 130])
+def test_only_suffix_is_addressed_and_survives_prefix_deletion(
+    store, length, extra, monkeypatch
+):
+    items = _items(length)
+    first = _commit(store, items)
+    writes = _count_writes(store, monkeypatch)
+    items.extend(_item(length + i) for i in range(extra))
+    second = _commit(store, items, "second")
+    assert writes.call_count == extra
+    assert first.revision == second.revision == 1
+    assert (
+        first.state["_checkpoint"]["stream_id"]
+        != second.state["_checkpoint"]["stream_id"]
+    )
+    assert store.load_state("ns", "thread", "first") == first.state
+    assert store.delete_run("ns", "thread", "first")
+    assert store.load_state("ns", "thread", "second") == second.state
+    assert second.state["messages"]["items"] == items
+
+
+@pytest.mark.parametrize(
+    "change", ["nested", "order", "ids", "truncate", "missing", "opaque"]
+)
+def test_prefix_change_forces_full_write(store, monkeypatch, change):
+    items = _items(150)
+    first = _commit(store, items)
+    writes = _count_writes(store, monkeypatch)
+    if change == "nested":
+        # Python considers False and 0 equal. The persisted JSON must distinguish them.
+        items[0]["tool_calls"][0]["arguments"]["value"] = False
+    elif change == "order":
+        items.reverse()
+    elif change == "ids":
+        items[0]["item_id"] = "replaced"
+    elif change == "truncate":
+        items.pop()
+    elif change == "missing":
+        del items[0]["item_id"]
+    elif change == "opaque":
+        items[0]["tool_calls"][0]["arguments"]["value"] = (1, 2)
+    items.append(_item(999))
+    _commit(store, items, "new")
+    assert writes.call_count == len(items)
+    assert store.load_state("ns", "thread", "first") == first.state
+    current = store.load_state("ns", "thread", "new")["messages"]["items"]
+    if change == "nested":
+        assert current[0]["tool_calls"][0]["arguments"]["value"] is False
+    elif change == "missing":
+        assert current[0]["item_id"]
+    elif change == "opaque":
+        assert current[0]["tool_calls"][0]["arguments"]["value"] == [1, 2]
+    else:
+        assert current == items
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_changed_database_disables_reuse(store, tmp_path, monkeypatch, external):
+    items = _items()
+    _commit(store, items)
+    writer = sqlite3.connect(tmp_path / "history.db") if external else store._conn
+    try:
+        with writer:
+            writer.execute("DELETE FROM checkpoint_message_items")
+    finally:
+        if external:
+            writer.close()
+    writes = _count_writes(store, monkeypatch)
+    items.append(_item(222))
+    ack = _commit(store, items, "second")
+    assert writes.call_count == len(items)
+    assert store.load_state("ns", "thread", "second") == ack.state
+
+
+@pytest.mark.parametrize("scope", [{"thread": "another"}, {"namespace": "another"}])
+def test_cross_scope_never_shares_rows(store, scope, monkeypatch):
+    items = _items()
+    _commit(store, items)
+    writes = _count_writes(store, monkeypatch)
+    _commit(store, items, **scope)
+    assert writes.call_count == len(items)
+
+
+def test_duplicate_suffix_rolls_back_and_does_not_publish_proof(store):
+    items = _items()
+    first = _commit(store, items)
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        _commit(store, [*items, _item(222), _item(0)], "duplicate")
+    assert store.load_state("ns", "thread", "duplicate") is None
+    assert store.load_state("ns", "thread", "first") == first.state
+    assert store._last_history.base is first.base
+    assert not store._conn.in_transaction
+
+
+def test_commit_failure_cannot_publish_proof(store):
+    items = _items()
+    first = _commit(store, items)
+    store._conn.execute("""
+        CREATE TRIGGER reject_new BEFORE INSERT ON checkpoint_commits
+        WHEN NEW.run_id = 'rejected' BEGIN SELECT RAISE(ABORT, 'rejected'); END
+    """)
+    with pytest.raises(sqlite3.IntegrityError, match="rejected"):
+        _commit(store, [*items, _item(333)], "rejected")
+    assert store._last_history.base is first.base
+    assert store.load_state("ns", "thread", "rejected") is None
+    retry = _commit(store, [*items, _item(333)], "retry")
+    assert store.load_state("ns", "thread", "retry") == retry.state
+
+
+def test_tracker_uses_only_its_own_commit_digest(store, monkeypatch):
+    first = _commit(store, _items())
+    fingerprint = Mock(wraps=fingerprint_items)
+    monkeypatch.setattr(checkpoint_write, "fingerprint_items", fingerprint)
+    tracker = checkpoint_write.tracker_from_commit(first, store)
+    assert tracker is not None
+    fingerprint.assert_not_called()
+    assert store._committed_history_digest(deepcopy(first.base)) is None
+    _commit(store, _items(140), "later")
+    assert checkpoint_write.tracker_from_commit(first, store) == tracker
+    fingerprint.assert_called_once()
+
+
+@pytest.mark.parametrize("count", [0, 1, 3])
+def test_fingerprint_preserves_length_framing(count):
+    items = [{"a": 2, "b": 1}, {"key": [True, "é", 1.5]}, {"value": None}]
+    frames = [_canonical_json(item) for item in items]
+    frames = [len(data).to_bytes(8, "big") + data for data in frames]
+    assert fingerprint_items(items, count) == (
+        hashlib.sha256(b"".join(frames[:count])).hexdigest(),
+        hashlib.sha256(b"".join(frames)).hexdigest(),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [True, False])
+async def test_agent_hook_can_change_an_earlier_message(store, monkeypatch, edit):
+    messages = ChatMessages(namespace="ns", thread_id="thread")
+    for index in range(34):
+        messages.begin_turn(turn_id=f"turn-{index}")
+        messages.add_user(f"previous {index}")
+        messages.add_assistant("answer")
+        messages.end_turn()
+    messages[1]["metadata"] = {"nested": [1]}
+    first = _commit(store, messages._to_state()["items"])
+    writes = _count_writes(store, monkeypatch)
+    agent = Agent(name="ns", model=_CountingModel(), checkpoint_store=store)
+
+    def edit_history(_agent, _args, kwargs):
+        if edit:
+            kwargs["messages"][1]["metadata"]["nested"].append(2)
+
+    agent.register_forward_pre_hook(edit_history)
+    try:
+        scope = ExecutionScope(namespace="ns", thread_id="thread", run_id="new")
+        await agent.acall("hello", messages=messages, scope=scope)
+        latest = store.load_state("ns", "thread", "new")
+        items = latest["messages"]["items"]
+        assert items[1]["metadata"]["nested"] == ([1, 2] if edit else [1])
+        assert writes.call_count == (len(items) if edit else 4)
+        assert store.load_state("ns", "thread", "first") == first.state
+    finally:
+        await agent.aclose()

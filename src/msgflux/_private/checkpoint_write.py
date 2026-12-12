@@ -14,12 +14,11 @@ corruption errors with an implicit full retry.
 
 from __future__ import annotations
 
-import hashlib
 from typing import Any, Mapping
 
 import msgspec
 
-from msgflux.data.stores._manifest import _canonical_json
+from msgflux.data.stores._json import fingerprint_items
 from msgflux.data.stores.base import AsyncCheckpointStore
 from msgflux.data.stores.incremental import (
     CheckpointBase,
@@ -67,26 +66,6 @@ def _messages_and_items(
     return messages, items
 
 
-def _fingerprint(items: list[Any], prefix_count: int) -> tuple[str, str]:
-    """Hash canonical typed JSON items in one pass with O(max item) memory.
-
-    Each item is framed with its byte length so concatenations cannot alias.
-    The prefix digest covers the first ``prefix_count`` items; the whole digest
-    covers every item and is stored in the next tracker.
-    """
-    prefix = hashlib.sha256()
-    whole = hashlib.sha256()
-    for index, item in enumerate(items):
-        if not is_plain_json(item):
-            raise ValueError("Automatic checkpoint hashing requires plain JSON items")
-        encoded = _canonical_json(item)
-        frame = len(encoded).to_bytes(8, "big") + encoded
-        whole.update(frame)
-        if index < prefix_count:
-            prefix.update(frame)
-    return prefix.hexdigest(), whole.hexdigest()
-
-
 def _keysets(
     state: Mapping[str, Any], messages: Mapping[str, Any]
 ) -> tuple[frozenset[str], frozenset[str]]:
@@ -121,7 +100,7 @@ def _updates_are_json_native(
 
 
 def seed_tracker(
-    base: CheckpointBase | None, state: Mapping[str, Any]
+    base: CheckpointBase | None, state: Mapping[str, Any], *, digest: str | None = None
 ) -> CheckpointTracker | None:
     """Build a tracker from an actual committed state, or disable tracking."""
     try:
@@ -133,7 +112,8 @@ def seed_tracker(
         messages, items = resolved
         if len(items) != base.item_count:
             return None
-        _, digest = _fingerprint(items, 0)
+        if digest is None:
+            _, digest = fingerprint_items(items, 0)
         control_keys, message_keys = _keysets(state, messages)
         return CheckpointTracker(
             base=base,
@@ -156,7 +136,10 @@ def tracker_from_commit(
             and getattr(store, "supports_agent_incremental", False) is not True
         ):
             return None
-        return seed_tracker(getattr(committed, "base", None), committed.state)
+        base = getattr(committed, "base", None)
+        lookup = getattr(type(store), "_committed_history_digest", None)
+        digest = lookup(store, base) if base is not None and callable(lookup) else None
+        return seed_tracker(base, committed.state, digest=digest)
     except Exception:
         return None
 
@@ -306,7 +289,7 @@ def _matching_state(
     if control_keys != tracker.control_keys or message_keys != tracker.message_keys:
         return None
     try:
-        prefix_digest, digest = _fingerprint(items, tracker.count)
+        prefix_digest, digest = fingerprint_items(items, tracker.count)
     except _QUALIFICATION_ERRORS:
         return None
     if prefix_digest != tracker.digest:
