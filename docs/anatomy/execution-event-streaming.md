@@ -407,3 +407,35 @@ in the admission record. SQLite can keep the last parameters of a cached
 statement after both successful and rejected inserts. For long prompts the
 store rebinds that statement to nulls while the transaction is active. The
 query selects zero rows for a null thread ID, so no second row is written.
+
+### Measure prompt admission over HTTP
+
+Use separate processes for session startup, preloaded sessions and memory
+sampling. These examples use the same event loop for all three runs.
+
+```bash
+MSGFLUX_EVENT_LOOP=asyncio uv run --extra service python scripts/benchmark_service_prompt.py --mode cold
+MSGFLUX_EVENT_LOOP=asyncio uv run --extra service python scripts/benchmark_service_prompt.py --mode ready
+MSGFLUX_EVENT_LOOP=asyncio uv run --extra service python scripts/benchmark_service_prompt.py --mode memory --payload-bytes 8388608
+```
+
+The client sends authenticated requests over loopback TCP from a separate
+process. Each request uses a fresh thread bound to a temporary SQLite journal.
+The service runs an Agent with a fixed local reply. After one warm-up run,
+`cold` includes loading the session and `ready` loads it before the timed
+request. Both modes measure the time from sending the prompt to reading the
+HTTP 202 response. The benchmark checks completion and releases the session
+outside that interval. These timings exclude waiting for model output.
+
+The default timing workload sends 25 batches of four 4 KiB prompts. Adjust
+`--rounds`, `--concurrency` and `--payload-bytes` to vary the workload.
+The script reports p50, p95 and p99. Use enough requests to estimate the tail
+and repeat each run when comparing versions.
+
+Memory mode pauses one batch at the session factory until every prompt has
+been decoded. It samples live Python allocations and Linux RSS there, then
+releases the batch and samples again after session cleanup and GC. The
+Python peak includes execution. This deliberately synchronizes requests
+and enables allocation tracing, so the script omits latency percentiles.
+On Linux, `process_peak_rss_bytes` covers the server process lifetime,
+including warm-up. RSS can include freed pages retained by the allocator.
