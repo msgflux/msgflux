@@ -25,6 +25,7 @@
 
 import asyncio
 import os
+import re
 from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from shutil import get_terminal_size
@@ -127,12 +128,22 @@ def _status_rows(text, width):
     return wrap_ansi("\n".join(lines), width, break_words=True)
 
 
+# After sanitizing controls and expanding tabs, printable Latin-1 occupies
+# one cell per character. Other scripts may need wide or combining cells.
+_OUTSIDE_LATIN1 = re.compile(r"[^\x00-\xff]")
+
+
 def _plain_rows(text, width):
     text = safe(text).expandtabs()
-    if width > 0 and text.isascii():
+    if width > 0 and (text.isascii() or not _OUTSIDE_LATIN1.search(text)):
         lines = text.removesuffix("\n").split("\n")
         if all(len(line) <= width for line in lines):
             return lines
+        return [
+            line[start : start + width]
+            for line in lines
+            for start in range(0, max(1, len(line)), width)
+        ]
     return wrap_ansi(text, width, break_words=True)
 
 

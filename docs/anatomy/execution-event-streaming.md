@@ -302,6 +302,10 @@ MFX wakes its painter on invalidation and limits continuous redraws to 60 fps.
 Idle checks for terminal size and animation continue at roughly 30 Hz.
 Extensions receive every event even when several deltas share a frame.
 
+For plain text, MFX sanitizes controls and expands tabs before wrapping.
+Printable Latin-1 text wraps by slicing at the column boundary. For text with
+other characters, MFX delegates to Termflow for terminal cell widths.
+
 To sample latency during local development, configure a file handler before
 starting MFX in the same process.
 
