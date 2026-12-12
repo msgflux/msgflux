@@ -3120,6 +3120,9 @@ async with aclosing(agent.watch_commits(
 This resumes strictly after the supplied cursor, without replacing the consumer's
 existing snapshot. `CheckpointStore.read_commits(...)` and `aread_commits(...)`
 offer the same API as individual reads; an empty events page means caught up.
+On the built-in stores, cursor reads validate the checkpoint metadata without
+restoring conversation messages. Reading without a cursor still loads the
+full snapshot. A caught-up SQLite read skips the transition table.
 The watcher polls until closed, including after terminal status. Closing it or
 cancelling observation never sends cancellation to the producer.
 

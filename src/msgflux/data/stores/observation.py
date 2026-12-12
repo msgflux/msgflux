@@ -2,10 +2,11 @@
 
 import asyncio
 import math
-from copy import deepcopy
 from typing import Any, Mapping
 
 import msgspec
+
+from msgflux.data.stores.base import CheckpointStore
 
 
 class CheckpointCursorError(ValueError):
@@ -48,6 +49,9 @@ def validate_read(state, namespace, thread_id, run_id, after, limit):
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("limit must be between 1 and 1000")
     checkpoint = (state or {}).get("_checkpoint", {})
+    if after is not None:
+        # Cursor reads bypass full state restoration, including its validation.
+        CheckpointStore._validate_checkpoint_envelope(checkpoint)
     stream_id = checkpoint.get("stream_id")
     if not stream_id:
         raise CheckpointCursorError("Run has no durable commit stream")
@@ -70,8 +74,9 @@ def validate_read(state, namespace, thread_id, run_id, after, limit):
 
 
 def make_page(state, latest, after, records):
+    """Providers supply a detached snapshot or independently owned event payloads."""
     if after is None:
-        return CheckpointPage(latest, snapshot=deepcopy(state))
+        return CheckpointPage(latest, snapshot=state)
     events = []
     revision = after.revision
     for number, data in records:
@@ -81,7 +86,7 @@ def make_page(state, latest, after, records):
         cursor = CheckpointCursor(
             latest.namespace, latest.thread_id, latest.run_id, latest.stream_id, number
         )
-        events.append(CommittedEvent(cursor, deepcopy(data)))
+        events.append(CommittedEvent(cursor, data))
     if not events and revision < latest.revision:
         raise CheckpointCursorError("Durable event history is unavailable")
     return CheckpointPage(events[-1].cursor if events else after, events=tuple(events))
@@ -113,5 +118,6 @@ async def observe_checkpoints(
         if page.snapshot is not None or page.events:
             cursor = page.cursor
             yield page
+            del page  # Release the snapshot before waiting for the next read.
         else:
             await asyncio.sleep(poll_interval)

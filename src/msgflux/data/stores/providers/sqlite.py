@@ -920,12 +920,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def read_commits(self, namespace, thread_id, run_id, *, after=None, limit=100):
         try:
             self._conn.execute("BEGIN")
-            state = self.load_state(namespace, thread_id, run_id)
+            if after is None:
+                state = self.load_state(namespace, thread_id, run_id)
+            else:
+                # The normalized row holds the stream identity and revision.
+                # Never hydrate manifest pages or message bodies for a cursor.
+                row = self._conn.execute(
+                    _SELECT_STATE, (namespace, thread_id, run_id)
+                ).fetchone()
+                state = self._deserialize(row[0]) if row else None
             latest = validate_read(state, namespace, thread_id, run_id, after, limit)
-            rows = (
-                []
-                if after is None
-                else self._conn.execute(
+            records = ()
+            if after is not None and after.revision < latest.revision:
+                rows = self._conn.execute(
                     "SELECT revision, data FROM checkpoint_commits "
                     "WHERE namespace=? AND thread_id=? AND run_id=? AND stream_id=? "
                     "AND revision>? ORDER BY revision LIMIT ?",
@@ -937,14 +944,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                         after.revision,
                         limit,
                     ),
-                ).fetchall()
-            )
-            page = make_page(
-                state,
-                latest,
-                after,
-                [(revision, self._deserialize(data)) for revision, data in rows],
-            )
+                )
+                records = (
+                    (revision, self._deserialize(data)) for revision, data in rows
+                )
+            page = make_page(state, latest, after, records)
             self._conn.commit()
             return page
         except BaseException as error:
