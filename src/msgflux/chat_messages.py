@@ -289,12 +289,16 @@ class ChatMessages:
         *,
         metadata: Mapping[str, Any] | None = None,
     ) -> None:
-        if self.get_active_turn() is not None:
+        turn = self._latest_turn()
+        if turn is not None and turn.get("status") == "in_progress":
             raise RuntimeError("Cannot resume a turn while another turn is active")
-        matches = [turn for turn in self.turns if turn.get("turn_id") == turn_id]
-        if not matches:
+        if turn is None or turn["turn_id"] != turn_id:
+            turn = next(
+                (item for item in reversed(self.turns) if item["turn_id"] == turn_id),
+                None,
+            )
+        if turn is None:
             raise ValueError(f"Unknown turn_id `{turn_id}`")
-        turn = matches[-1]
         if turn.get("status") not in {"paused", "failed"}:
             raise ValueError(
                 f"Turn `{turn_id}` cannot resume from status `{turn.get('status')}`"

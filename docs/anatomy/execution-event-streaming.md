@@ -406,6 +406,24 @@ Command reconciliation needs the full timeline to match tool outputs to their
 intent offsets. Custom validators and stores also keep their full checkpoint
 read. The Agent still restores the conversation for execution.
 
+### Measure Agent history restoration
+
+```bash
+uv run python scripts/benchmark_checkpoint_poll.py --restore continue
+uv run python scripts/benchmark_checkpoint_poll.py --restore resume
+```
+
+Both commands seed 512 turns by default. Each turn has a start, a user message,
+an assistant reply and a closing event. Set `--items` to a multiple of four
+to change the timeline length. The payload size applies to each message.
+
+The first command loads a completed conversation for a new run. The second
+restores a paused run and resumes the last turn. Both include SQLite reads,
+validation and ChatMessages hydration. They exclude model execution, HTTP and
+the admission journal. Each full read visits the manifest pages once and
+reverses the resulting list in place to recover chronological order.
+Restoration still needs memory proportional to the full conversation.
+
 ### Measure SQLite admission memory
 
 Run each case in a fresh process so the previous request cannot change the
