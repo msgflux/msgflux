@@ -7,6 +7,7 @@ behaviour these stores historically relied on; anything else falls back to
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from typing import Any
@@ -92,3 +93,22 @@ def _plain_json_value(value: Any, active: set[int]) -> bool:
         )
     finally:
         active.remove(identity)
+
+
+def fingerprint_items(items: list[Any], prefix_count: int) -> tuple[str, str]:
+    """Return the existing length-framed prefix and full checkpoint hashes.
+
+    Sample a single SHA-256 stream at the prefix boundary. Each item is
+    qualified once before canonical encoding, using O(largest item) scratch.
+    """
+    digest = hashlib.sha256()
+    prefix = digest.hexdigest()
+    for index, item in enumerate(items, 1):
+        if not is_plain_json(item):
+            raise ValueError("Automatic checkpoint hashing requires plain JSON items")
+        encoded = encode_canonical_json(item)
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+        if index == prefix_count:
+            prefix = digest.hexdigest()
+    return prefix, digest.hexdigest()

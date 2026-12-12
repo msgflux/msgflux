@@ -60,6 +60,8 @@ from typing import (
 )
 from uuid import uuid4
 
+import msgspec
+
 from msgflux._private.chat_items import (
     legacy_item_id,
     restore_item_occurrence,
@@ -67,7 +69,11 @@ from msgflux._private.chat_items import (
 )
 from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
 from msgflux._private.sqlite import prepare_sqlite_file
-from msgflux.data.stores._json import decode_json_text, encode_json_text
+from msgflux.data.stores._json import (
+    decode_json_text,
+    encode_json_text,
+    fingerprint_items,
+)
 from msgflux.data.stores._manifest import (
     MANIFEST_PAGE_SIZE,
     append_manifest,
@@ -164,6 +170,16 @@ _MAX_APPEND_BATCH = 64
 
 def _text_digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
+
+
+class _CommittedHistory(msgspec.Struct, frozen=True):
+    """Proof for one segmented history. Never retain the timeline itself."""
+
+    base: CheckpointBase
+    manifest: dict[str, Any]
+    digest: str
+    changes: int
+    data_version: int
 
 
 class _AppendJob:
@@ -1004,6 +1020,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self._lock = RLock()
         self._base_cache: Dict[tuple[str, str, str], tuple[bytes, CheckpointBase]] = {}
         self._head_cache: Dict[str, Dict[str, Any]] = {}
+        self._last_history: _CommittedHistory | None = None
         self._group_commit = bool(group_commit)
         self._writer_guard = Lock()
         self._writer_queue: SimpleQueue = SimpleQueue()
@@ -1048,27 +1065,65 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def _deserialize(text: str) -> Dict[str, Any]:
         return decode_json_text(text)
 
-    def _normalize_state(
-        self,
-        namespace: str,
-        thread_id: str,
-        state: Mapping[str, Any],
-        now: float,
-        executor: Any | None = None,
-    ) -> Dict[str, Any]:
-        normalized = dict(state)
-        messages = normalized.pop("messages", None)
-        if not isinstance(messages, Mapping):
-            return normalized
+    def _committed_history_digest(self, base: CheckpointBase) -> str | None:
+        # The Agent may receive its acknowledgement after another commit.
+        # Only reuse the digest for this exact immutable base object.
+        history = self._last_history
+        if history is not None and history.base is base:
+            return history.digest
+        return None
 
+    def _plan_history_reuse(self, namespace, thread_id, state):
+        """Qualify a fresh run against the last durable segmented prefix."""
+        messages = state.get("messages")
+        if type(self) is not SQLiteCheckpointStore or type(messages) is not dict:
+            return None, None
         items = messages.get("items")
-        if not isinstance(items, list):
-            return normalized
+        if type(items) is not list or len(items) <= MANIFEST_PAGE_SIZE:
+            return None, None
 
-        target = executor or self._conn
+        previous = self._last_history
+        count = previous.base.item_count if previous is not None else 0
+        # Public histories are mutable, including nested tool arguments. IDs
+        # alone cannot prove the old payloads are still correct.
+        try:
+            prefix, digest = fingerprint_items(items, count)
+        except (
+            TypeError,
+            ValueError,
+            RecursionError,
+            OverflowError,
+            msgspec.EncodeError,
+        ):
+            return None, None
+        if any(
+            type(item) is not dict
+            or type(item.get("item_id")) is not str
+            or not item["item_id"]
+            for item in items
+        ):
+            return None, None
+        if (
+            previous is not None
+            and previous.base.namespace == namespace
+            and previous.base.thread_id == thread_id
+            and count <= len(items)
+            and previous.digest == prefix
+            and previous.changes == self._conn.total_changes
+            and previous.data_version == self._data_version()
+        ):
+            return previous.manifest, digest
+        return None, digest
+
+    def _data_version(self) -> int:
+        return self._conn.execute("PRAGMA data_version").fetchone()[0]
+
+    def _store_message_entries(self, namespace, thread_id, items, start, now, target):
+        """Store the changed suffix after an already proven prefix."""
         item_entries = []
         item_ids: set[str] = set()
-        for index, item in enumerate(items):
+        incoming = islice(items, start, None) if start else items
+        for index, item in enumerate(incoming, start):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
                 thread_id=thread_id,
@@ -1094,9 +1149,44 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 ),
             )
 
+        # The proven prefix was already checked for uniqueness. Keep only
+        # the incoming IDs while checking for collisions with older items.
+        if start and item_ids:
+            for item in islice(items, start):
+                if item["item_id"] in item_ids:
+                    raise ValueError(
+                        f"Duplicate ChatMessages item_id `{item['item_id']}`."
+                    )
+
+        return item_entries
+
+    def _normalize_state(
+        self,
+        namespace: str,
+        thread_id: str,
+        state: Mapping[str, Any],
+        now: float,
+        executor: Any | None = None,
+        *,
+        prefix: Mapping[str, Any] | None = None,
+    ) -> Dict[str, Any]:
+        normalized = dict(state)
+        messages = normalized.pop("messages", None)
+        if not isinstance(messages, Mapping):
+            return normalized
+
+        items = messages.get("items")
+        if not isinstance(items, list):
+            return normalized
+
+        target = executor or self._conn
+        start = prefix["count"] if prefix is not None else 0
+        item_entries = self._store_message_entries(
+            namespace, thread_id, items, start, now, target
+        )
         message_state = dict(messages)
         message_state.pop("items", None)
-        if len(item_entries) <= MANIFEST_PAGE_SIZE:
+        if prefix is None and len(item_entries) <= MANIFEST_PAGE_SIZE:
             normalized["_messages"] = {
                 "state": message_state,
                 "item_entries": item_entries,
@@ -1113,10 +1203,16 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 executor=target,
             )
 
-        normalized["_messages"] = {
-            "state": message_state,
-            "manifest": build_manifest(item_entries, write_page),
-        }
+        if prefix is None:
+            manifest = build_manifest(item_entries, write_page)
+        else:
+            manifest = append_manifest(
+                prefix,
+                item_entries,
+                lambda ref: self._read_manifest_segment(namespace, thread_id, ref),
+                write_page,
+            )
+        normalized["_messages"] = {"state": message_state, "manifest": manifest}
         return normalized
 
     def _history_stamp(self, namespace, thread_id, state_text):
@@ -1128,7 +1224,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             thread_id,
             _text_digest(state_text),
             self._conn.total_changes,
-            self._conn.execute("PRAGMA data_version").fetchone()[0],
+            self._data_version(),
         )
 
     def _take_admitted_items(self, namespace, thread_id, state_text):
@@ -1732,8 +1828,18 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 head_item_id=head_item_id,
                 extension_state=extension_state,
             )
+            prefix, digest = (
+                self._plan_history_reuse(namespace, thread_id, committed)
+                if row is None
+                else (None, None)
+            )
             normalized = self._normalize_state(
-                namespace, thread_id, committed, now, executor=cur
+                namespace,
+                thread_id,
+                committed,
+                now,
+                executor=cur,
+                **({"prefix": prefix} if prefix is not None else {}),
             )
             gc_segments = row is not None and replacement_needs_segment_gc(
                 self._deserialize(row[0]), normalized
@@ -1785,7 +1891,21 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             commit_base = optional_snapshot_base(
                 self.routing_id, namespace, thread_id, run_id, normalized
             )
+            # Sample both counters while BEGIN IMMEDIATE still excludes other
+            # writers. A failed commit must never publish its manifest.
+            history = (
+                _CommittedHistory(
+                    commit_base,
+                    normalized["_messages"]["manifest"],
+                    digest,
+                    self._conn.total_changes,
+                    self._data_version(),
+                )
+                if digest is not None and commit_base is not None
+                else None
+            )
             self._conn.commit()
+            self._last_history = history
             return CheckpointCommit(
                 next_revision,
                 committed,

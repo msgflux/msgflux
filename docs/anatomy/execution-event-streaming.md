@@ -491,6 +491,46 @@ the probe also reports RSS after garbage collection with sessions loaded,
 idle, released and after closing both stores. Resident memory can stay high
 even with zero pending rows.
 
+### Reusing SQLite pages across runs
+
+A continued conversation starts a new run with its own stream and revision.
+The first save has no same-run append tracker. For segmented histories, the
+built-in SQLite store remembers one successful commit's base, manifest
+descriptor, content digest and database change counters. The retained record
+contains no messages or list of occurrence IDs.
+
+While holding the SQLite writer transaction, the store checks the namespace,
+thread, local changes and SQLite data version. It also compares the digest of
+the incoming prefix with the committed digest. A hook can change nested tool
+arguments without changing an occurrence ID, so checking IDs alone would
+lose edits. One pass over the canonical JSON yields both the prefix and full
+digests. The Agent can reuse the latter to initialize its tracker only for
+the exact base returned by that commit.
+
+When the checks pass, the store calculates content addresses and issues
+payload inserts only for new occurrences. It checks incoming IDs against
+the prefix, shares complete manifest pages and rewrites a partial tail if
+needed. The earlier run keeps its original pages. A rollback leaves the last
+successful record intact. A changed prefix, intervening database write, new
+connection, missing IDs or unsupported item values use the regular full
+write. Same-run revisions keep their existing integrity checks.
+
+The SQL work for a matching prefix scales with the suffix. Checking a mutable
+timeline and copying the checkpoint still take time proportional to history
+length. The following probes compare an append-only conversation with one
+whose first user message changes on every turn.
+
+```bash
+uv run python scripts/benchmark_checkpoint_writes.py --turns 512
+uv run python scripts/benchmark_checkpoint_writes.py --turns 512 --edit
+```
+
+Each timed iteration adds four items, commits a new run and prepares the
+Agent tracker. The probe measures peak Python allocations and counts SQL
+insert attempts in two separate untimed iterations. It verifies the final
+checkpoint against the supplied messages. The probe excludes model inference,
+service admission and Agent staging.
+
 ### Measure SQLite admission memory
 
 Run each case in a fresh process so the previous request cannot change the
