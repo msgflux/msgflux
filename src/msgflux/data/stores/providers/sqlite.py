@@ -1121,25 +1121,23 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         if not isinstance(message_state, Mapping):
             raise ValueError("Checkpoint manifest is missing its message state")
 
+        # Following parent links validates each page once. Full reads already
+        # need a list, so restore chronological order in place after decoding.
+        entries = self._reverse_history_entries(
+            namespace, thread_id, normalized_messages
+        )
+        items = self._iter_message_items(
+            namespace, thread_id, entries, batch_size=MANIFEST_PAGE_SIZE
+        )
         if needs_messages is not None and not needs_messages(state):
-            # Discarded items need no chronological order. Walking head to
-            # parent validates the entire chain without rereading every page.
-            item_entries = self._reverse_history_entries(
-                namespace, thread_id, normalized_messages
-            )
-            for _ in self._iter_message_items(
-                namespace, thread_id, item_entries, batch_size=MANIFEST_PAGE_SIZE
-            ):
+            for _ in items:
                 pass
             return state
 
-        item_entries = self._stored_manifest_entries(
-            namespace, thread_id, normalized_messages
-        )
         messages = dict(message_state)
-        messages["items"] = list(
-            self._iter_message_items(namespace, thread_id, item_entries)
-        )
+        restored = list(items)
+        restored.reverse()
+        messages["items"] = restored
         state["messages"] = messages
         return state
 

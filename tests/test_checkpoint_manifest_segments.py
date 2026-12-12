@@ -880,3 +880,26 @@ def test_legacy_inline_entries_still_validate_item_refs(store):
 
     with pytest.raises(ValueError, match="missing or corrupted"):
         store.load_state(NAMESPACE, THREAD, "run")
+
+
+def test_sqlite_full_restore_reads_each_page_once_and_preserves_order(
+    tmp_path, monkeypatch
+):
+    store = SQLiteCheckpointStore(tmp_path / "restore.sqlite3")
+    try:
+        state = _state(2 * MANIFEST_PAGE_SIZE + 1)
+        items = state["messages"]["items"]
+        items[-1]["content"] = items[0]["content"]
+        store.save_state(NAMESPACE, THREAD, "run", state)
+        pages = []
+        read = store._read_manifest_segment
+
+        def track(namespace, thread_id, ref):
+            pages.append(ref)
+            return read(namespace, thread_id, ref)
+
+        monkeypatch.setattr(store, "_read_manifest_segment", track)
+        assert store.load_state(NAMESPACE, THREAD, "run") == state
+        assert len(pages) == len(set(pages)) == 3
+    finally:
+        store.close()
