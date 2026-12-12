@@ -2,6 +2,7 @@
 
 import asyncio
 
+import msgspec
 import pytest
 
 from msgflux.exceptions import AbortRequestedError
@@ -83,6 +84,14 @@ class TestModelResponse:
         assert response.consume_reasoning() == "private reasoning"
         assert response.consume_reasoning_summary() == "safe summary"
         assert response.has_reasoning_summary is True
+
+
+def test_lm_stream_event_is_frozen_and_round_trips_as_an_object():
+    event = LMStreamEvent("output.delta", "hello")
+    assert msgspec.to_builtins(event) == {"type": "output.delta", "data": "hello"}
+    assert msgspec.json.decode(msgspec.json.encode(event), type=LMStreamEvent) == event
+    with pytest.raises(AttributeError):
+        event.data = "changed"
 
 
 class TestModelStreamResponse:
@@ -369,6 +378,8 @@ class TestModelStreamResponse:
 
         first = [event async for event in stream.consume_events()]
         second = [event async for event in stream.consume_events()]
+        assert first[0] is second[0]
+        assert first[1] is second[1]
 
         assert (
             first
@@ -399,6 +410,31 @@ class TestModelStreamResponse:
         ]
         assert await first == expected
         assert await second == expected
+
+    @pytest.mark.asyncio
+    async def test_journal_readers_follow_threaded_bursts_at_different_offsets(self):
+        stream = ModelStreamResponse(mode="async")
+        stream.add("prefix")
+        slow = stream.consume_events()
+        assert (await anext(slow)).data == "prefix"
+
+        async def collect(events):
+            return [event.data async for event in events]
+
+        fast = asyncio.create_task(collect(stream.consume_events()))
+        await asyncio.sleep(0)
+        parts = [str(i) for i in range(257)]
+
+        def publish():
+            for part in parts:
+                stream.add(part)
+            stream.finish()
+
+        async with asyncio.timeout(3):
+            await asyncio.to_thread(publish)
+            assert await fast == ["prefix", *parts]
+            assert await collect(slow) == parts
+        assert not stream._event_subscribers
 
     def test_reasoning_summary_event_completes_when_stream_has_no_summary(self):
         stream = ModelStreamResponse(mode="sync")

@@ -10,6 +10,8 @@ from contextlib import aclosing
 from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Literal, Optional, Union
 
+import msgspec
+
 from msgflux._private.chat_items import new_item_id
 from msgflux._private.chat_stream_accumulator import ChatStreamAccumulator
 from msgflux.exceptions import AbortRequestedError
@@ -17,6 +19,13 @@ from msgflux.logger import init_logger
 
 logger = init_logger(__name__)
 _STREAM_CONSUMER_OWNERSHIP_LOCK = threading.RLock()
+_JOURNAL_BATCH_SIZE = 64
+
+
+class _JournalSubscriber(msgspec.Struct, eq=False):
+    loop: asyncio.AbstractEventLoop
+    ready: asyncio.Event
+    waiting: bool = False
 
 
 @dataclass(frozen=True)
@@ -31,8 +40,7 @@ class StreamFinalState:
     items: list[dict[str, Any]]
 
 
-@dataclass(frozen=True)
-class LMStreamEvent:
+class LMStreamEvent(msgspec.Struct, frozen=True):
     """One provider-ordered event produced by a streaming language model."""
 
     type: Literal[
@@ -249,21 +257,24 @@ class BaseStreamResponse(CoreResponse):
             if self._events_closed:
                 return
             self._events_closed = True
-            subscribers = tuple(self._event_subscribers)
+            self._wake_journal_readers()
             self._event_subscribers.clear()
-        for loop, queue in subscribers:
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(queue.put_nowait, None)
 
     def _add_event(self, event: LMStreamEvent) -> None:
         with self._event_queue_lock:
             if self._events_closed:
                 raise RuntimeError("Cannot add an event to a closed stream.")
             self._events.append(event)
-            subscribers = tuple(self._event_subscribers)
-        for loop, queue in subscribers:
-            if not loop.is_closed():
-                loop.call_soon_threadsafe(queue.put_nowait, event)
+            self._wake_journal_readers()
+
+    def _wake_journal_readers(self) -> None:
+        # Called under the journal lock. Only the first append after a reader
+        # catches up needs to schedule a wakeup on its loop.
+        for reader in self._event_subscribers:
+            if reader.waiting:
+                reader.waiting = False
+                if not reader.loop.is_closed():
+                    reader.loop.call_soon_threadsafe(reader.ready.set)
 
     def finish_reasoning(self) -> None:
         """Close the reasoning stream without finalizing the content stream."""
@@ -1038,27 +1049,37 @@ class BaseStreamResponse(CoreResponse):
             self._adopt_continuation_state(continuation)
 
     async def _iter_event_journal(self, offset: int = 0):
-        loop = asyncio.get_running_loop()
-        queue = asyncio.Queue()
-        subscriber = (loop, queue)
+        subscriber = None
         with self._event_queue_lock:
-            events = tuple(self._events[offset:])
-            closed = self._events_closed
-            if not closed:
+            if not self._events_closed:
+                subscriber = _JournalSubscriber(
+                    asyncio.get_running_loop(), asyncio.Event()
+                )
                 self._event_subscribers.append(subscriber)
         try:
-            for event in events:
-                yield event
-            if not closed:
-                while True:
-                    event = await queue.get()
-                    if event is None:
-                        break
+            while True:
+                with self._event_queue_lock:
+                    events = self._events[offset : offset + _JOURNAL_BATCH_SIZE]
+                    if not events:
+                        if subscriber is None or self._events_closed:
+                            return
+                        subscriber.ready.clear()
+                        subscriber.waiting = True
+                if not events:
+                    await subscriber.ready.wait()
+                    continue
+                for event in events:
                     yield event
+                offset += len(events)
+                # A hot journal can otherwise monopolize the loop and overflow
+                # attached watchers before they get a chance to send any data.
+                if len(events) == _JOURNAL_BATCH_SIZE:
+                    await asyncio.sleep(0)
         finally:
-            with self._event_queue_lock:
-                if subscriber in self._event_subscribers:
-                    self._event_subscribers.remove(subscriber)
+            if subscriber is not None:
+                with self._event_queue_lock:
+                    if subscriber in self._event_subscribers:
+                        self._event_subscribers.remove(subscriber)
 
     async def _consume_own_events(self, offset: int):
         primary_error = None
