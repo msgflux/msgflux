@@ -15,8 +15,9 @@ corruption errors with an implicit full retry.
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
 from typing import Any, Mapping
+
+import msgspec
 
 from msgflux.data.stores._manifest import _canonical_json
 from msgflux.data.stores.base import AsyncCheckpointStore
@@ -31,8 +32,7 @@ _CONTAINER_KEYS = frozenset({"items"})
 _QUALIFICATION_ERRORS = (TypeError, ValueError, RecursionError)
 
 
-@dataclass(frozen=True)
-class CheckpointTracker:
+class CheckpointTracker(msgspec.Struct, frozen=True):
     """Opaque validation token for the last atomically committed full state."""
 
     base: CheckpointBase
@@ -42,8 +42,7 @@ class CheckpointTracker:
     message_keys: frozenset[str]
 
 
-@dataclass(frozen=True)
-class AppendPlan:
+class AppendPlan(msgspec.Struct, frozen=True):
     """Delta and control updates ready to be appended to ``base``."""
 
     base: CheckpointBase

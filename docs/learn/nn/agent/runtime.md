@@ -3080,7 +3080,7 @@ at least one new-format atomic commit before it can be observed.
 
 ```python
 from contextlib import aclosing
-from dataclasses import asdict
+from msgspec.structs import asdict
 
 async with aclosing(agent.watch_commits("catalog:42", "publication:1")) as pages:
     async for page in pages:
@@ -3091,6 +3091,12 @@ async with aclosing(agent.watch_commits("catalog:42", "publication:1")) as pages
         save_cursor(asdict(page.cursor))
 ```
 
+The example stores the cursor as a flat mapping after processing each page.
+`CheckpointCursor`, `CommittedEvent` and `CheckpointPage` are frozen
+`msgspec.Struct` records. Use `msgspec.structs.asdict` for a shallow field
+mapping and `msgspec.structs.replace` for immutable updates. Previously
+persisted cursor mappings keep the same five fields.
+
 The first page contains an atomic snapshot and its cursor, with no old events.
 Subsequent pages contain only committed transitions. Persist the cursor **after**
 processing the entire page. Renderers should deduplicate by `event_id` when
@@ -3098,6 +3104,7 @@ replaying a page after a consumer crash. Each event also carries its own cursor
 for consumers that acknowledge individual events.
 
 ```python
+from msgspec.structs import asdict
 from msgflux.data.stores import CheckpointCursor
 
 cursor = CheckpointCursor(**load_cursor())
@@ -3552,7 +3559,9 @@ constant latency for an indefinitely growing thread.
 incremental capability (`supports_incremental`). `load_tail()` recovers the last
 `limit` occurrences together with complete checkpoint control metadata, message
 container metadata and a `CheckpointBase` identifying the persisted snapshot.
-The returned `CheckpointTail.start` is the suffix's absolute occurrence offset;
+Both `CheckpointBase` and `CheckpointTail` are frozen `msgspec.Struct` records.
+Use `msgspec.structs.replace` in place of `dataclasses.replace` when copying
+these records. The returned `CheckpointTail.start` is the suffix's absolute occurrence offset;
 `tail.base.item_count` is the size of the complete history.
 
 ```python

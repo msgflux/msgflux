@@ -3,16 +3,16 @@
 import asyncio
 import math
 from copy import deepcopy
-from dataclasses import dataclass
 from typing import Any, Mapping
+
+import msgspec
 
 
 class CheckpointCursorError(ValueError):
     """Cursor identity is stale, unavailable or separated by a history gap."""
 
 
-@dataclass(frozen=True)
-class CheckpointCursor:
+class CheckpointCursor(msgspec.Struct, frozen=True):
     namespace: str
     thread_id: str
     run_id: str
@@ -29,8 +29,7 @@ class CheckpointCursor:
             )
 
 
-@dataclass(frozen=True)
-class CommittedEvent:
+class CommittedEvent(msgspec.Struct, frozen=True):
     cursor: CheckpointCursor
     data: Mapping[str, Any]
 
@@ -39,8 +38,7 @@ class CommittedEvent:
         return f"{self.cursor.stream_id}:{self.cursor.revision}"
 
 
-@dataclass(frozen=True)
-class CheckpointPage:
+class CheckpointPage(msgspec.Struct, frozen=True):
     cursor: CheckpointCursor
     snapshot: Mapping[str, Any] | None = None
     events: tuple[CommittedEvent, ...] = ()

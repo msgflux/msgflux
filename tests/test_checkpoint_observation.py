@@ -1,8 +1,8 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
 
 import pytest
+from msgspec.structs import asdict, replace
 
 from msgflux.data.stores import (
     CheckpointCursor,
@@ -161,3 +161,20 @@ def test_sqlite_independent_connection_snapshot_race(tmp_path):
     finally:
         reader.close()
         writer.close()
+
+
+def test_cursor_json_and_immutable_replacement():
+    import msgspec
+
+    cursor = CheckpointCursor("a", "t", "r", "stream", 1)
+    assert msgspec.json.decode(msgspec.json.encode(cursor)) == {
+        "namespace": "a",
+        "thread_id": "t",
+        "run_id": "r",
+        "stream_id": "stream",
+        "revision": 1,
+    }
+    with pytest.raises(AttributeError):
+        cursor.revision = 2
+    with pytest.raises(CheckpointCursorError):
+        replace(cursor, revision=-1)
