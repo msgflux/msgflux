@@ -577,3 +577,17 @@ def test_compaction_state_roundtrip_and_examples_ignore_operation():
     assert restored.to_examples()[0].labels == {
         "trajectory": [{"type": "message", "role": "assistant", "content": "answer"}]
     }
+
+
+def test_resume_older_and_legacy_turns_preserves_index():
+    chat = ChatMessages(thread_id="thread")
+    chat.begin_turn(turn_id="older")
+    chat.end_turn(event="pause")
+    chat.begin_turn(turn_id="latest")
+    chat.end_turn(event="fail")
+    del chat[2]["index"]
+    chat.resume_turn("older")
+    assert chat[-1]["index"] == 0
+    chat.resume_turn("latest")
+    assert chat[-1]["index"] == 1
+    assert chat.get_active_turn() == chat.turns[-1]

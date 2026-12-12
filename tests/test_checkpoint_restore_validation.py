@@ -202,3 +202,81 @@ async def test_service_refuses_malformed_checkpoint_before_resume_admission():
     assert any(
         item.get("content") == "saved prompt" for item in saved["messages"]["items"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_continuation_checks_current_once_and_isolates_history(
+    asynchronous, existing
+):
+    store = InMemoryCheckpointStore()
+    agent = Agent(name="agent", model=_CountingModel(), checkpoint_store=store)
+    history = _paused_history()._to_state()
+    history["items"][0]["metadata"] = {"nested": [1]}
+    latest = {"status": "completed", "messages": history}
+    lookup = AsyncMock if asynchronous else Mock
+    current = lookup(return_value=latest if existing else None)
+    previous = lookup(return_value=latest)
+    if asynchronous:
+        store.aload_state, store.aload_latest_run = current, previous
+        restore = agent._acontinue_thread_from_checkpoint
+    else:
+        store.load_state, store.load_latest_run = current, previous
+        restore = agent._continue_thread_from_checkpoint
+
+    try:
+        empty = ChatMessages()
+        result = restore(
+            messages=empty,
+            vars={},
+            model_preference=None,
+            thread_id="thread",
+            run_id="next",
+        )
+        restored, _, _ = await result if asynchronous else result
+        current.assert_called_once_with("agent", "thread", "next")
+        if existing:
+            previous.assert_not_called()
+            assert restored is empty
+        else:
+            previous.assert_called_once_with("agent", "thread")
+            restored[0]["metadata"]["nested"].append(2)
+            assert history["items"][0]["metadata"] == {"nested": [1]}
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("event", ["pause", "fail", None])
+async def test_resume_uses_only_indexed_last_turn(monkeypatch, asynchronous, event):
+    store = InMemoryCheckpointStore()
+    agent = Agent(name="agent", model=_CountingModel(), checkpoint_store=store)
+    history = _paused_history("previous")
+    history.end_turn()
+    history.begin_turn(turn_id="run")
+    if event:
+        history.end_turn(event=event)
+    store.save_state(
+        "agent", "thread", "run", {"status": "paused", "messages": history._to_state()}
+    )
+    scope = ExecutionScope(thread_id="thread", namespace="agent", run_id="run")
+
+    def reject_full_replay(_messages):
+        raise AssertionError(
+            "Restoring the latest turn should not replay the full history"
+        )
+
+    monkeypatch.setattr(ChatMessages, "turns", property(reject_full_replay))
+    try:
+        if asynchronous:
+            result = await agent._atry_resume_from_checkpoint(None, scope=scope)
+        else:
+            result = agent._try_resume_from_checkpoint(None, scope=scope)
+        restored = result["messages"]
+        assert restored.get_active_turn()["turn_id"] == "run"
+        assert restored[-1]["event"] == ("resume" if event else "start")
+        assert len(restored) == len(history) + int(event is not None)
+    finally:
+        await agent.aclose()

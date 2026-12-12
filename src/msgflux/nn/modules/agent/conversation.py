@@ -109,6 +109,7 @@ def _select_checkpoint_state(
     origin: _HistoryOrigin | None,
     *,
     allow_latest: bool = True,
+    allow_current: bool = True,
 ) -> Mapping[str, Any] | None:
     current = (
         store.load_state(namespace, thread_id, run_id) if run_id is not None else None
@@ -122,7 +123,7 @@ def _select_checkpoint_state(
         allow_latest=allow_latest,
     )
     if selection == "current":
-        return current
+        return current if allow_current else None
     if selection == "fresh":
         return None
     if selection == "source":
@@ -141,6 +142,7 @@ async def _aselect_checkpoint_state(
     origin: _HistoryOrigin | None,
     *,
     allow_latest: bool = True,
+    allow_current: bool = True,
 ) -> Mapping[str, Any] | None:
     current = None
     if run_id is not None:
@@ -158,7 +160,7 @@ async def _aselect_checkpoint_state(
         allow_latest=allow_latest,
     )
     if selection == "current":
-        return current
+        return current if allow_current else None
     if selection == "fresh":
         return None
     if selection == "source":
@@ -1740,11 +1742,13 @@ class AgentConversationMixin:
             return messages, vars, model_preference
 
         namespace = self.get_module_name()
-        if checkpoint_store.load_state(namespace, thread_id, run_id) is not None:
-            return messages, vars, model_preference
-
         latest = _select_checkpoint_state(
-            checkpoint_store, namespace, thread_id, run_id, _get_history_origin()
+            checkpoint_store,
+            namespace,
+            thread_id,
+            run_id,
+            _get_history_origin(),
+            allow_current=False,
         )
         if latest is None:
             return messages, vars, model_preference
@@ -1780,15 +1784,13 @@ class AgentConversationMixin:
             return messages, vars, model_preference
 
         namespace = self.get_module_name()
-        if hasattr(checkpoint_store, "aload_state"):
-            current = await checkpoint_store.aload_state(namespace, thread_id, run_id)
-        else:
-            current = checkpoint_store.load_state(namespace, thread_id, run_id)
-        if current is not None:
-            return messages, vars, model_preference
-
         latest = await _aselect_checkpoint_state(
-            checkpoint_store, namespace, thread_id, run_id, _get_history_origin()
+            checkpoint_store,
+            namespace,
+            thread_id,
+            run_id,
+            _get_history_origin(),
+            allow_current=False,
         )
         if latest is None:
             return messages, vars, model_preference
@@ -1826,38 +1828,7 @@ class AgentConversationMixin:
             effective_thread_id,
             run_id,
         )
-        if state is None:
-            return None
-        if state.get("status") in {"completed", "interrupted"}:
-            raise ValueError(
-                f"Run `{run_id}` already reached terminal status "
-                f"`{state.get('status')}`. Use a new run_id to continue thread "
-                f"`{effective_thread_id}`."
-            )
-
-        messages_state = self._validated_checkpoint_messages(state)
-        self._validate_checkpoint_command_receipts(state)
-        self._validate_checkpoint_workspace(state, scope=scope)
-
-        self._restore_agent_run(state, effective_thread_id, run_id)
-        restored = ChatMessages()
-        restored._hydrate_state(messages_state)
-        if not restored.turns or restored.turns[-1]["turn_id"] != run_id:
-            restored.begin_turn(turn_id=run_id)
-        elif restored.get_active_turn() is None:
-            restored.resume_turn(run_id, metadata={"source": "checkpoint"})
-        effective_scope = (scope or get_execution_context()["scope"]).with_overrides(
-            thread_id=effective_thread_id,
-            namespace=self.get_module_name(),
-            run_id=run_id,
-            parent_run_id=state.get("scope", {}).get("parent_run_id"),
-            root_run_id=state.get("scope", {}).get("root_run_id"),
-        )
-        return {
-            "messages": restored,
-            "model_preference": state.get("model_preference"),
-            "scope": effective_scope,
-        }
+        return self._resume_checkpoint_state(state, effective_thread_id, run_id, scope)
 
     async def _atry_resume_from_checkpoint(
         self,
@@ -1889,6 +1860,15 @@ class AgentConversationMixin:
                 run_id,
             )
 
+        return self._resume_checkpoint_state(state, effective_thread_id, run_id, scope)
+
+    def _resume_checkpoint_state(
+        self,
+        state: Mapping[str, Any] | None,
+        effective_thread_id: str,
+        run_id: str,
+        scope: ExecutionScope | None,
+    ) -> Mapping[str, Any] | None:
         if state is None:
             return None
         if state.get("status") in {"completed", "interrupted"}:
@@ -1905,7 +1885,7 @@ class AgentConversationMixin:
         self._restore_agent_run(state, effective_thread_id, run_id)
         restored = ChatMessages()
         restored._hydrate_state(messages_state)
-        if not restored.turns or restored.turns[-1]["turn_id"] != run_id:
+        if restored._last_turn_id() != run_id:
             restored.begin_turn(turn_id=run_id)
         elif restored.get_active_turn() is None:
             restored.resume_turn(run_id, metadata={"source": "checkpoint"})
