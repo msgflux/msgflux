@@ -1264,6 +1264,33 @@ The model receives:
 Use `user_message(...)` for new user turns. Use a machine-friendly source such
 as `policy`, `task`, or `operator` for state that is not a direct user request.
 
+### Copy task and inbox records
+
+`TaskProgress`, `TaskActivity`, `TaskRecord`, `AgentNotification` and
+`AgentControlMessage` are now `msgspec.Struct` types. Use
+`msgspec.structs.replace` in place of `dataclasses.replace` and call
+`to_dict()` for a detached snapshot. Control messages keep their fields
+frozen. Task records and notifications remain mutable.
+
+```python
+from msgspec.structs import replace
+
+from msgflux.runtime.agent_inbox import AgentNotification
+
+event = AgentNotification("n1", "task", metadata={"steps": ["read"]})
+completed = replace(event, status="completed")
+snapshot = completed.to_dict()
+snapshot["metadata"]["steps"].append("write")
+
+assert event.status is None
+assert completed.status == "completed"
+assert completed.metadata["steps"] == ["read"]
+```
+
+The replacement shares nested metadata with the original notification.
+Editing the snapshot's list leaves both notifications unchanged. A task
+snapshot also expands its progress record into a dictionary.
+
 ## Live authority
 
 `ExecutionScope` carries optional `principal` identity and immutable
