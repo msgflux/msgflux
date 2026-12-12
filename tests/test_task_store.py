@@ -23,6 +23,28 @@ class _StructResult(msgspec.Struct):
     count: int
 
 
+def test_large_task_writes_and_metadata_updates_preserve_results(tmp_path):
+    store = SQLiteTaskStore(str(tmp_path / "large.sqlite3"))
+    try:
+        large = "x" * (64 * 1024)
+        store.create("tool", task_id="t", metadata={"original": large})
+        completed = store.complete("t", {"data": large})
+        assert completed.result == {"data": large}
+        store._conn.execute(
+            """CREATE TRIGGER reject_result_write BEFORE UPDATE OF result ON tasks
+            BEGIN SELECT RAISE(ABORT, 'unexpected result write'); END"""
+        )
+        changes = store._conn.total_changes
+        updated = store.update_metadata("t", {"other": True})
+        assert store._conn.total_changes == changes + 1
+        assert updated.result == completed.result
+        assert updated.status == "completed"
+        assert updated.metadata == {**completed.metadata, "other": True}
+        assert store.list() == [updated]
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(
     ("result", "expected"),
     [

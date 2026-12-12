@@ -1,7 +1,10 @@
 """Concurrent task metadata updates must not overwrite sibling adapter writes."""
 
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event, get_ident
+
+import pytest
 
 from msgflux.tasks import SQLiteTaskStore
 
@@ -144,21 +147,16 @@ def test_metadata_update_failure_rolls_back_and_store_remains_usable(tmp_path):
     database_path = str(tmp_path / "metadata-rollback.sqlite3")
     store = SQLiteTaskStore(database_path)
     store.create("worker", task_id="shared", metadata={"original": True})
-    original_save = store._save_task
-
-    def fail_save(_task):
-        raise RuntimeError("metadata save failed")
-
-    store._save_task = fail_save
+    store._conn.execute(
+        """CREATE TRIGGER reject_metadata BEFORE UPDATE OF metadata ON tasks
+        BEGIN SELECT RAISE(ABORT, 'metadata save failed'); END"""
+    )
     try:
-        try:
+        with pytest.raises(sqlite3.IntegrityError, match="metadata save failed"):
             store.update_metadata("shared", {"partial": "must roll back"})
-        except RuntimeError as error:
-            assert str(error) == "metadata save failed"
-        else:
-            raise AssertionError("expected metadata update failure")
 
-        store._save_task = original_save
+        assert not store._conn.in_transaction
+        store._conn.execute("DROP TRIGGER reject_metadata")
         task = store.get("shared")
         assert task.metadata == {"original": True}
         updated = store.update_metadata("shared", {"recovered": True})

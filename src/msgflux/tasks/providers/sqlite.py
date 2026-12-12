@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import msgspec
 
-from msgflux._private.sqlite import prepare_sqlite_file
+from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.exceptions import TaskIdCollisionError
 from msgflux.tasks.dataclasses import TaskActivity, TaskProgress, TaskRecord
 from msgflux.tasks.lease import TaskLease
@@ -69,6 +69,28 @@ CREATE TABLE IF NOT EXISTS task_worker_leases (
     FOREIGN KEY (task_id) REFERENCES tasks(task_id) ON DELETE CASCADE
 );
 """
+
+
+_INSERT_TASK = """
+    INSERT INTO tasks
+        (task_id, tool_name, status, created_at, updated_at,
+         completed_at, result, error, progress, metadata)
+    SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ?1 IS NOT NULL
+"""
+_UPSERT_TASK = (
+    _INSERT_TASK
+    + """
+    ON CONFLICT(task_id) DO UPDATE SET
+        tool_name=excluded.tool_name,
+        status=excluded.status,
+        updated_at=excluded.updated_at,
+        completed_at=excluded.completed_at,
+        result=excluded.result,
+        error=excluded.error,
+        progress=excluded.progress,
+        metadata=excluded.metadata
+"""
+)
 
 
 @register_task_store
@@ -259,45 +281,16 @@ class SQLiteTaskStore(SQLiteTaskStoreType):
             metadata=self._deserialize(row[9]),
         )
 
-    def _save_task(self, task: TaskRecord) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO tasks
-                (task_id, tool_name, status, created_at, updated_at,
-                 completed_at, result, error, progress, metadata)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(task_id) DO UPDATE SET
-                tool_name=excluded.tool_name,
-                status=excluded.status,
-                updated_at=excluded.updated_at,
-                completed_at=excluded.completed_at,
-                result=excluded.result,
-                error=excluded.error,
-                progress=excluded.progress,
-                metadata=excluded.metadata
-            """,
-            (
-                task.task_id,
-                task.tool_name,
-                task.status,
-                task.created_at,
-                task.updated_at,
-                task.completed_at,
-                self._serialize(task.result),
-                task.error,
-                self._serialize(task.progress.to_dict()),
-                self._serialize(task.metadata),
-            ),
+    def _save_task(self, task: TaskRecord, *, insert_only: bool = False) -> None:
+        result = self._serialize(task.result)
+        progress = self._serialize(task.progress.to_dict())
+        metadata = self._serialize(task.metadata)
+        payload_chars = (
+            len(result) + len(progress) + len(metadata) + len(task.error or "")
         )
-
-    def _insert_task(self, task: TaskRecord) -> None:
-        self._conn.execute(
-            """
-            INSERT INTO tasks
-                (task_id, tool_name, status, created_at, updated_at,
-                 completed_at, result, error, progress, metadata)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+        execute_guarded_write(
+            self._conn,
+            _INSERT_TASK if insert_only else _UPSERT_TASK,
             (
                 task.task_id,
                 task.tool_name,
@@ -305,11 +298,12 @@ class SQLiteTaskStore(SQLiteTaskStoreType):
                 task.created_at,
                 task.updated_at,
                 task.completed_at,
-                self._serialize(task.result),
+                result,
                 task.error,
-                self._serialize(task.progress.to_dict()),
-                self._serialize(task.metadata),
+                progress,
+                metadata,
             ),
+            payload_chars=payload_chars,
         )
 
     def _append_activity(
@@ -361,7 +355,7 @@ class SQLiteTaskStore(SQLiteTaskStoreType):
                 metadata=dict(metadata or {}),
             )
             try:
-                self._insert_task(task)
+                self._save_task(task, insert_only=True)
             except sqlite3.IntegrityError as exc:
                 self._rollback_preserving_error(exc)
                 raise TaskIdCollisionError(task.task_id) from exc
@@ -550,13 +544,18 @@ class SQLiteTaskStore(SQLiteTaskStoreType):
         with self._lock:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
-                task = self.get(task_id)
+                task = self.get(task_id, include_result=False)
                 if task is None:
                     self._conn.rollback()
                     return None
                 task.metadata.update(dict(metadata))
-                task.updated_at = utc_now_isoformat()
-                self._save_task(task)
+                encoded = self._serialize(task.metadata)
+                execute_guarded_write(
+                    self._conn,
+                    "UPDATE tasks SET metadata=?, updated_at=? WHERE task_id=?",
+                    (encoded, utc_now_isoformat(), task.task_id),
+                    payload_chars=len(encoded),
+                )
                 self._conn.commit()
                 return self.get(task.task_id)
             except BaseException as error:
