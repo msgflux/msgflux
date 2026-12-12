@@ -122,7 +122,7 @@ def test_manual_compaction_skips_missing_completed_turn_and_honors_veto():
     agent, _store, scope = paused_agent(history=False)
     assert agent.compact(scope=scope).reason == "no_completed_turn"
     agent, _store, scope = paused_agent()
-    from dataclasses import replace
+    from msgspec.structs import replace
 
     Hook(
         event="before_compaction", handler=lambda event: replace(event, action="skip")

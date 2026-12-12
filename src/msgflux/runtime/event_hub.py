@@ -4,20 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from dataclasses import dataclass, field, replace
 from traceback import clear_frames
 from typing import TYPE_CHECKING, Any, Callable, Mapping
 
+import msgspec
+
 from msgflux.exceptions import EventBufferOverflowError
+from msgflux.runtime.approvals.records import ApprovalRecord
 from msgflux.runtime.event_buffer import _EventBuffer, validate_event_buffer_limit
 
 if TYPE_CHECKING:
-    from msgflux.runtime.approvals.records import ApprovalRecord
     from msgflux.runtime.events import ExecutionEvent
 
 
-@dataclass(frozen=True)
-class LiveRunSnapshot:
+class LiveRunSnapshot(msgspec.Struct, frozen=True):
     """Current presentation state for one active run source."""
 
     run_id: str | None
@@ -29,29 +29,26 @@ class LiveRunSnapshot:
     message_id: str | None = None
 
 
-@dataclass(frozen=True)
-class RunningToolSnapshot:
+class RunningToolSnapshot(msgspec.Struct, frozen=True):
     """One tool invocation that has started but not settled."""
 
     run_id: str | None
     source_path: tuple[str, ...]
     tool_call_id: str | None
     tool_name: str | None
-    arguments: Mapping[str, Any] = field(default_factory=dict)
+    arguments: Mapping[str, Any] = msgspec.field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class BackgroundTaskSnapshot:
+class BackgroundTaskSnapshot(msgspec.Struct, frozen=True):
     """One process-local background task that has not settled."""
 
     task_id: str
     tool_name: str | None
     status: str | None
-    progress: Mapping[str, Any] = field(default_factory=dict)
+    progress: Mapping[str, Any] = msgspec.field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class ThreadSnapshot:
+class ThreadSnapshot(msgspec.Struct, frozen=True):
     """Durable conversation state combined with process-local live state."""
 
     thread_id: str
@@ -74,17 +71,16 @@ class ThreadSnapshot:
         return active.streaming_message if active is not None else None
 
 
-@dataclass
-class _LiveRun:
+class _LiveRun(msgspec.Struct):
     run_id: str | None
     source_path: tuple[str, ...]
     namespace: str | None = None
     streaming_message: Any = None
     reasoning: str | None = None
     reasoning_summary: str | None = None
-    message_chunks: list[Any] = field(default_factory=list)
-    reasoning_chunks: list[Any] = field(default_factory=list)
-    reasoning_summary_chunks: list[Any] = field(default_factory=list)
+    message_chunks: list[Any] = msgspec.field(default_factory=list)
+    reasoning_chunks: list[Any] = msgspec.field(default_factory=list)
+    reasoning_summary_chunks: list[Any] = msgspec.field(default_factory=list)
     message_id: str | None = None
 
     @staticmethod
@@ -123,15 +119,16 @@ class _LiveRun:
         )
 
 
-@dataclass
-class _ThreadLiveState:
-    runs: dict[tuple[str | None, tuple[str, ...]], _LiveRun] = field(
+class _ThreadLiveState(msgspec.Struct):
+    runs: dict[tuple[str | None, tuple[str, ...]], _LiveRun] = msgspec.field(
         default_factory=dict
     )
     tools: dict[tuple[str | None, tuple[str, ...], str | None], RunningToolSnapshot] = (
-        field(default_factory=dict)
+        msgspec.field(default_factory=dict)
     )
-    background_tasks: dict[str, BackgroundTaskSnapshot] = field(default_factory=dict)
+    background_tasks: dict[str, BackgroundTaskSnapshot] = msgspec.field(
+        default_factory=dict
+    )
 
     @property
     def active(self) -> bool:
@@ -255,7 +252,7 @@ async def _read_durable_snapshot(
     def read():
         nonlocal load_messages, load_approvals
         try:
-            return replace(
+            return msgspec.structs.replace(
                 snapshot,
                 messages=load_messages() if load_messages is not None else None,
                 approvals=load_approvals() if load_approvals is not None else (),
@@ -315,7 +312,9 @@ class EventHub:
         if not isinstance(thread_id, str) or not thread_id:
             return
         with self._lock:
-            state = self._threads.setdefault(thread_id, _ThreadLiveState())
+            state = self._threads.get(thread_id)
+            if state is None:
+                state = self._threads[thread_id] = _ThreadLiveState()
             self._reduce(state, event)
             watchers = tuple(self._watchers.get(thread_id, ()))
             for watcher in watchers:

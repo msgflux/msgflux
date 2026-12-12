@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-from dataclasses import replace
 from itertools import chain
 from typing import Iterator
 
 import msgspec
+from msgspec.structs import replace
 
 from msgflux.nn.extensions.base import AgentExtension
 from msgflux.nn.extensions.prompt import _append_section

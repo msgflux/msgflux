@@ -84,6 +84,13 @@ Documentation = "https://github.com/msgflux/msgflux"
 Repository = "https://github.com/msgflux/msgflux"
 
 [project.optional-dependencies]
+zuvloop = [
+    """zuvloop==0.0.22 ; \
+        implementation_name == 'cpython' and python_version >= '3.12' and python_version < '3.16' and \
+        ((sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or \
+         (sys_platform == 'darwin' and (platform_machine == 'x86_64' or platform_machine == 'arm64')) or \
+         (sys_platform == 'win32' and (platform_machine == 'AMD64' or platform_machine == 'ARM64')))""",
+]
 plot = [
     "code2mermaid>=0.3.0",
     "mermaid-py>=0.8.0",

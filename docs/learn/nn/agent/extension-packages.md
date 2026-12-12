@@ -51,7 +51,7 @@ Leave `src/demo_agent_extensions/__init__.py` empty. Save both implementations
 in `src/demo_agent_extensions/extensions.py`:
 
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 from msgflux.nn import AgentExtension
 from msgflux.nn.hooks import Hook, ModelContext
@@ -85,7 +85,7 @@ class RequestCounter(AgentExtension):
 ```
 
 `PromptSuffix` changes the rendered system prompt for each model request; it
-does not mutate the Agent's canonical prompt. Hook contexts are dataclasses,
+does not mutate the Agent's canonical prompt. Hook contexts are frozen msgspec structs,
 so the handler returns a replaced `ModelContext`.
 
 `RequestCounter` keeps serializable state under its extension name. The count

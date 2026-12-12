@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from inspect import cleandoc
 from typing import Any, Callable, List, Mapping, Union
+
+from msgspec.structs import replace
 
 from msgflux.core.examples import Example, ExampleCollection
 from msgflux.nn.extensions.base import AgentExtension

@@ -7,7 +7,6 @@ import threading
 from collections import deque
 from concurrent.futures import Future
 from contextlib import aclosing
-from dataclasses import dataclass
 from typing import Any, AsyncGenerator, Literal, Optional, Union
 
 import msgspec
@@ -28,8 +27,7 @@ class _JournalSubscriber(msgspec.Struct, eq=False):
     waiting: bool = False
 
 
-@dataclass(frozen=True)
-class StreamFinalState:
+class StreamFinalState(msgspec.Struct, frozen=True):
     status: Literal["completed", "failed", "interrupted"]
     response_type: str | None
     output: Any
@@ -400,6 +398,8 @@ class BaseStreamResponse(CoreResponse):
             if self._consumer_finalized:
                 return
             self._consumer_finalized = True
+            if not self._consumer_finalizers:
+                return
             finalizers = list(self._consumer_finalizers)
             self._consumer_finalizers.clear()
             final_state = self._build_final_state()
@@ -681,6 +681,8 @@ class BaseStreamResponse(CoreResponse):
                 return
             self._finalized = True
             self._final_status = status
+            if not self._finalizers:
+                return
             finalizers = list(self._finalizers)
             self._finalizers.clear()
             final_state = self._build_final_state(status=status)

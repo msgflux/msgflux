@@ -4,7 +4,7 @@ import asyncio
 import os
 import subprocess
 import sys
-from dataclasses import replace
+from msgspec.structs import replace
 from pathlib import Path
 
 import pytest

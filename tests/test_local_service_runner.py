@@ -1,6 +1,7 @@
 """Lifecycle contracts for the foreground local service runner."""
 
 import asyncio
+import socket
 from pathlib import Path
 
 import pytest
@@ -10,7 +11,7 @@ from msgflux.nn import Agent
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 from msgflux.runtime.service.http.client import AgentServiceClient
 from msgflux.runtime.service.local.files import process_lock, read_record
-from msgflux.runtime.service.local.runner import serve_local_service
+from msgflux.runtime.service.local.runner import _service_socket, serve_local_service
 
 _closed_sessions: list[str] = []
 
@@ -46,6 +47,30 @@ async def _wait_for_record(runtime_dir: Path):
             return record
         await asyncio.sleep(0.01)
     raise AssertionError("local runner did not publish its ready record")
+
+
+@pytest.mark.asyncio
+async def test_local_socket_enables_nodelay_on_accepted_connections():
+    accepted = asyncio.get_running_loop().create_future()
+
+    def connected(reader, writer):
+        accepted.set_result(writer)
+
+    with _service_socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        async with await asyncio.start_server(connected, sock=listener) as server:
+            _, client = await asyncio.open_connection(*server.sockets[0].getsockname())
+            try:
+                peer = await asyncio.wait_for(accepted, timeout=5)
+                try:
+                    sock = peer.get_extra_info("socket")
+                    assert sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+                finally:
+                    peer.close()
+                    await peer.wait_closed()
+            finally:
+                client.close()
+                await client.wait_closed()
 
 
 @pytest.mark.asyncio

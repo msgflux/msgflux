@@ -17,6 +17,30 @@ uv add 'msgflux[coding,service]'
 The process manager uses POSIX locks; the native HTTP client remains usable on
 other platforms.
 
+## Choose An Event Loop
+
+Set `MSGFLUX_EVENT_LOOP` before importing msgFlux or starting the daemon.
+The setting applies to the local service and asynchronous executor workers.
+An application hosting the HTTP adapter keeps control of its own event loop.
+Restart any existing daemon for the change to take effect.
+
+```bash
+uv add 'msgflux[service,zuvloop]'
+MSGFLUX_EVENT_LOOP=zuvloop uv run msgflux service serve
+```
+
+This installs the optional backend and starts the configured service with
+zuvloop. The default, `auto`, prefers uvloop on CPython outside Windows
+and otherwise uses the current asyncio policy. Explicit choices are
+`asyncio`, `uvloop` and `zuvloop`. An unavailable explicit backend raises
+an error. To select the standard library, run
+`MSGFLUX_EVENT_LOOP=asyncio uv run msgflux service serve`.
+
+The [zuvloop 0.0.22 wheels](https://pypi.org/project/zuvloop/0.0.22/#files)
+target CPython 3.12–3.15 on Linux, macOS and Windows (x86-64 and ARM64).
+Free-threaded wheels cover 3.14 and 3.15 only. Check the wheel tags for
+your OS and C library. The local process manager still requires POSIX.
+
 ## Automatic Endpoint Discovery
 
 `connect_local_service()` ensures that the configured backend is ready before

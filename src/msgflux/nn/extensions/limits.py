@@ -1,6 +1,6 @@
 """Terminal tool-round policy, independent of the model wire protocol."""
 
-from dataclasses import replace
+from msgspec.structs import replace
 
 from msgflux.core.dotdict import dotdict
 from msgflux.nn.extensions.base import AgentExtension

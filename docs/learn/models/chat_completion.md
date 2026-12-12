@@ -2838,6 +2838,22 @@ that snapshot as `StreamFinalState.items`. Durable agents append those items
 once at the terminal stream boundary, avoiding a second copy assembled from
 the aggregate output and reasoning strings.
 
+`StreamFinalState` is a frozen `msgspec.Struct`. The runtime builds its
+history snapshot only when a registered finalizer needs it. A finalizer added
+after completion still receives the settled output and history.
+
+```python
+from msgflux.models.response import ModelStreamResponse
+
+stream = ModelStreamResponse()
+stream.add("done")
+stream.finish()
+stream.add_finalizer(lambda state: print(state.items[0]["content"]))
+```
+
+This registers a callback after the stream finishes and prints `done` from
+the history snapshot.
+
 Normalized reasoning uses `text` and `summary`. Exact provider-only data is
 kept under `provider_state`. New state records identify the `provider`,
 `api_mode`, and reasoning `codec`; opaque data is replayed only when that

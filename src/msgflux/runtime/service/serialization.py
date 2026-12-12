@@ -1,6 +1,5 @@
 """Convert runtime presentation state to portable service records."""
 
-from dataclasses import replace
 from typing import Any
 
 import msgspec
@@ -70,7 +69,9 @@ def encode_snapshot(snapshot: ThreadSnapshot) -> bytes:
     """
     history = snapshot.messages
     if isinstance(history, HistoryPage):
-        snapshot = replace(snapshot, messages=_encode_snapshot_value(history))
+        snapshot = msgspec.structs.replace(
+            snapshot, messages=_encode_snapshot_value(history)
+        )
     values = msgspec.to_builtins(
         snapshot, str_keys=True, enc_hook=_encode_snapshot_value
     )

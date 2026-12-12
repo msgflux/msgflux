@@ -1,6 +1,7 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from msgspec.structs import replace as replace_event
 from threading import Barrier, Event
 from unittest.mock import AsyncMock, Mock
 
@@ -336,7 +337,7 @@ def test_final_hook_arguments_cannot_reuse_approval():
     agent.decide_approval(record.request_id, approved=True, decided_by="human")
     Hook(
         event="before_tool",
-        handler=lambda payload: replace(payload, arguments={"query": "changed"}),
+        handler=lambda payload: replace_event(payload, arguments={"query": "changed"}),
     ).register(agent)
     assert agent("ignored", scope=scope()) == "done"
     assert calls == []

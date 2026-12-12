@@ -1,4 +1,4 @@
-from dataclasses import replace
+from msgspec.structs import replace
 from threading import Event
 
 import msgspec

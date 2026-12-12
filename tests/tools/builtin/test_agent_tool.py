@@ -1,5 +1,5 @@
 import asyncio
-from dataclasses import replace
+from msgspec.structs import replace
 from unittest.mock import Mock
 
 import msgflux as mf

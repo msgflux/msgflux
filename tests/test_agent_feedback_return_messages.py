@@ -1,6 +1,6 @@
 """return_messages must accept ordinary feedback-hook results."""
 
-from dataclasses import replace
+from msgspec.structs import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest

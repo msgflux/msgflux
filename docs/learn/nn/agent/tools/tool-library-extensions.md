@@ -16,7 +16,7 @@ This extension contributes one tool and adjusts its validated arguments before
 execution:
 
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 from msgflux.nn import ToolLibrary, ToolLibraryExtension
 from msgflux.nn.hooks import Hook

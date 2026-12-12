@@ -2,6 +2,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from msgspec.structs import replace as replace_event
 
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.exceptions import TaskPauseRequestedError
@@ -453,7 +454,7 @@ def test_changed_execution_cannot_escape_review(mode):
     if mode == "arguments":
         Hook(
             event="before_tool",
-            handler=lambda event: replace(
+            handler=lambda event: replace_event(
                 event, arguments={"path": "a", "content": "tampered"}
             ),
         ).register(current)
