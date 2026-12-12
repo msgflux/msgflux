@@ -147,7 +147,7 @@ class BaseStreamResponse(CoreResponse):
             self.first_chunk_event = threading.Event()
             self._response_type_event = threading.Event()
             self.reasoning_summary_event = threading.Event()
-        self.data = None
+        self._data_parts = [None]
         self.reasoning = None
         self.reasoning_summary = None
         self.commentary = []
@@ -287,6 +287,20 @@ class BaseStreamResponse(CoreResponse):
         if not self.reasoning_summary_event.is_set():
             self.reasoning_summary_event.set()
 
+    @property
+    def data(self) -> Any:
+        """Materialize accumulated deltas only when a caller reads the output."""
+        with self._queue_lock:
+            if len(self._data_parts) > 1:
+                separator = b"" if isinstance(self._data_parts[0], bytes) else ""
+                self._data_parts = [separator.join(self._data_parts)]
+            return self._data_parts[0]
+
+    @data.setter
+    def data(self, value: Any) -> None:
+        with self._queue_lock:
+            self._data_parts = [value]
+
     def _accumulate_data(self, data: Any) -> None:
         if data is None:
             return
@@ -297,22 +311,17 @@ class BaseStreamResponse(CoreResponse):
                 f"got `{type(data).__name__}`."
             )
 
-        if self.data is None:
-            self.data = data
-            return
-
-        if isinstance(self.data, str) and isinstance(data, str):
-            self.data += data
-            return
-
-        if isinstance(self.data, bytes) and isinstance(data, bytes):
-            self.data += data
-            return
-
-        raise TypeError(
-            "ModelStreamResponse received mixed chunk types: "
-            f"`{type(self.data).__name__}` then `{type(data).__name__}`."
-        )
+        with self._queue_lock:
+            first = self._data_parts[0]
+            if first is None:
+                self._data_parts[0] = data
+            elif isinstance(first, str if isinstance(data, str) else bytes):
+                self._data_parts.append(data)
+            else:
+                raise TypeError(
+                    "ModelStreamResponse received mixed chunk types: "
+                    f"`{type(first).__name__}` then `{type(data).__name__}`."
+                )
 
     def set_response_type(self, response_type: str):
         super().set_response_type(response_type)

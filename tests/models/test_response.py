@@ -224,6 +224,40 @@ class TestModelStreamResponse:
             async for _ in response.consume():
                 pass
 
+    @pytest.mark.parametrize("parts", [("Olá", " 🌊", "!"), (b"a", b"b", b"c")])
+    def test_partial_reads_and_replacement_preserve_output_type(self, parts):
+        stream = ModelStreamResponse()
+        first, second, last = parts
+        stream.add(first)
+        stream.add(second)
+        partial = stream.data
+        stream.add(last)
+        assert partial == first + second
+        assert stream.data == partial + last
+        stream.data = first
+        stream.add(last)
+        stream.finish()
+        assert stream.data == first + last
+
+    def test_history_snapshots_materialize_independent_text_fields(self):
+        stream = ModelStreamResponse()
+        history = stream.chat_accumulator
+        history.begin_response_message(0, provider="test", api_mode="responses")
+        for part in ("a", "b"):
+            history.add_response_text(0, part)
+            history.add_reasoning(part, summary=part)
+        stream.add("hello")
+        stream.add(" world")
+        before = history.snapshot()
+        history.add_response_text(0, "c")
+        stream.add("!")
+        after = history.snapshot()
+        assert before[0]["content"][0]["text"] == "ab"
+        assert after[0]["content"][0]["text"] == "abc"
+        assert before[1]["text"] == before[1]["summary"] == "ab"
+        assert before[2]["content"] == "hello world"
+        assert after[2]["content"] == "hello world!"
+
     def test_model_stream_response_finalizer_runs_once(self):
         stream = ModelStreamResponse(mode="sync")
         final_states = []

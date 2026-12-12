@@ -7,6 +7,20 @@ from copy import deepcopy
 from typing import Any, Mapping
 
 
+class _TextParts(list[str]):
+    """Keep deltas private and materialize strings at the snapshot boundary."""
+
+    def __deepcopy__(self, memo):
+        return "".join(self)
+
+
+def _append_text(item, key, delta):
+    value = item.get(key, "")
+    if not isinstance(value, _TextParts):
+        value = item[key] = _TextParts([value])
+    value.append(delta)
+
+
 class ChatStreamAccumulator:
     """Accumulate stream deltas without exposing partial items to checkpoints.
 
@@ -29,9 +43,9 @@ class ChatStreamAccumulator:
             if self._items and self._items[-1].get("type") == "message":
                 current = self._items[-1]
                 if current.get("role") == role and isinstance(
-                    current.get("content"), str
+                    current.get("content"), (str, _TextParts)
                 ):
-                    current["content"] += delta
+                    _append_text(current, "content", delta)
                     return
             self._items.append({"type": "message", "role": role, "content": delta})
 
@@ -75,7 +89,7 @@ class ChatStreamAccumulator:
                 return
             content = item["content"]
             if content and content[-1].get("type") == "output_text":
-                content[-1]["text"] += delta
+                _append_text(content[-1], "text", delta)
             else:
                 content.append({"type": "output_text", "text": delta})
 
@@ -138,9 +152,9 @@ class ChatStreamAccumulator:
             if item_id:
                 self._reasoning_items[item_id] = item
             if delta:
-                item["text"] = f"{item.get('text', '')}{delta}"
+                _append_text(item, "text", delta)
             if summary:
-                item["summary"] = f"{item.get('summary', '')}{summary}"
+                _append_text(item, "summary", summary)
             if provider_state is not None:
                 existing = item.get("provider_state")
                 if (
