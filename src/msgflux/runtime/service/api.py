@@ -16,6 +16,7 @@ import msgspec
 from opentelemetry.trace import SpanContext
 
 from msgflux.accounts.store import AccountError, Accounts
+from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.exceptions import (
     AbortRequestedError,
     TaskInterruptRequestedError,
@@ -1003,11 +1004,36 @@ class AgentService:
             raise ServiceRecoveryRequiredError(str(exc)) from exc
 
     @staticmethod
-    def _validate_new_input(session: AgentSession, thread_id: str) -> None:
+    def _load_admission_checkpoint(session: AgentSession, thread_id: str):
         store = session.checkpoint_store
         if store is None:
-            return
-        state = store.load_latest_run(session.namespace, thread_id)
+            return None
+        if type(store) is not SQLiteCheckpointStore:
+            return store.load_latest_run(session.namespace, thread_id)
+
+        from msgflux.nn.modules.agent.conversation import (  # noqa: PLC0415
+            AgentConversationMixin,
+            _checkpoint_command_receipts,
+        )
+
+        # A custom validator can inspect messages even without receipts.
+        validator = getattr(
+            session.agent, "_validate_checkpoint_command_receipts", None
+        )
+        if (
+            validator
+            is not AgentConversationMixin._validate_checkpoint_command_receipts
+        ):
+            return store.load_latest_run(session.namespace, thread_id)
+        return store._load_latest_for_validation(
+            session.namespace,
+            thread_id,
+            needs_messages=lambda run: bool(_checkpoint_command_receipts(run)),
+        )
+
+    @staticmethod
+    def _validate_new_input(session: AgentSession, thread_id: str) -> None:
+        state = AgentService._load_admission_checkpoint(session, thread_id)
         if state is None:
             return
         AgentService._validate_command_receipts(session, state)

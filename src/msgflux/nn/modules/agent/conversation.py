@@ -186,6 +186,11 @@ def _missing_origin_checkpoint(
     )
 
 
+def _checkpoint_command_receipts(state):
+    """Receipts whose reconciliation may need the checkpoint message history."""
+    return state.get("runtime", {}).get("extensions", {}).get("command_receipts", [])
+
+
 class AgentConversationMixin:
     """Conversation state, inbox, checkpoint, and durable-resume behavior."""
 
@@ -1927,10 +1932,10 @@ class AgentConversationMixin:
             unresolved_command_receipts,
         )
 
-        extensions = state.get("runtime", {}).get("extensions", {})
-        receipts = extensions.get("command_receipts", [])
+        receipts = _checkpoint_command_receipts(state)
         if not receipts:
             return
+        extensions = state["runtime"]["extensions"]
         receipts = [decode_command_receipt(item) for item in receipts]
         reconciled = resolved_command_execution_ids(extensions, receipts=receipts)
         messages = state.get("messages", {}).get("items", [])
