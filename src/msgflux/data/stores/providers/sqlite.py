@@ -333,6 +333,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             SQLiteCheckpointStore._agent_commit_implementation
         )
 
+    def _can_transfer_history(self) -> bool:
+        """Fresh JSON containers belong to the reader, even for repeated refs.
+
+        A wrapper may cache or expose the state elsewhere. Only opt in for
+        the original synchronous reads used by both Agent execution paths.
+        """
+        return (
+            type(self) is SQLiteCheckpointStore
+            and getattr(self.load_state, "__func__", None)
+            is SQLiteCheckpointStore._agent_load_implementation
+            and getattr(self.load_latest_run, "__func__", None)
+            is SQLiteCheckpointStore._agent_latest_implementation
+            and not hasattr(self, "aload_state")
+            and not hasattr(self, "aload_latest_run")
+        )
+
     def _write_manifest_page(
         self,
         namespace: str,
@@ -1866,6 +1882,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> Mapping[str, Any] | None:
         with self._read_snapshot():
             return super().load_latest_run(namespace, thread_id)
+
+    # As with commits, honor class-level wrappers installed after import.
+    _agent_load_implementation = load_state
+    _agent_latest_implementation = load_latest_run
 
     @_locked
     def load_history_page(

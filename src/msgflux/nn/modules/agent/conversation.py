@@ -193,25 +193,56 @@ def _checkpoint_command_receipts(state):
     return state.get("runtime", {}).get("extensions", {}).get("command_receipts", [])
 
 
+def _checkpoint_message_state(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Check the timeline shape before resume hooks or runtime restoration."""
+    if not isinstance(state, Mapping):
+        raise ValueError("Checkpoint state must be a mapping.")
+    messages = state.get("messages", {})
+    if not isinstance(messages, Mapping):
+        raise ValueError("Checkpoint messages must be a mapping.")
+    items = messages.get("items", [])
+    if not isinstance(items, list):
+        raise ValueError("Checkpoint messages `items` must be a list.")
+    if any(type(item) is not dict and not isinstance(item, Mapping) for item in items):
+        raise ValueError("Checkpoint message items must be mappings.")
+    normalized = dict(messages)
+    normalized["items"] = items
+    return normalized
+
+
+def _can_transfer_history(store, agent) -> bool:
+    """Require a reader that opts in and validators that do not retain state."""
+    # Look up the capability on the class so a delegating proxy cannot
+    # accidentally inherit a wrapped store's ownership guarantee.
+    transfer = getattr(type(store), "_can_transfer_history", None)
+    return (
+        callable(transfer)
+        and transfer(store) is True
+        and agent._validated_checkpoint_messages
+        is AgentConversationMixin._validated_checkpoint_messages
+        and agent._validate_checkpoint_command_receipts
+        is AgentConversationMixin._validate_checkpoint_command_receipts
+        and getattr(agent._validate_checkpoint_workspace, "__func__", None)
+        is AgentConversationMixin._validate_checkpoint_workspace
+        and getattr(agent._restore_agent_run, "__func__", None)
+        is AgentConversationMixin._restore_agent_run
+    )
+
+
 class AgentConversationMixin:
     """Conversation state, inbox, checkpoint, and durable-resume behavior."""
 
     @staticmethod
     def _validated_checkpoint_messages(state: Mapping[str, Any]) -> Mapping[str, Any]:
-        """Validate and normalize stored conversation before resuming a run."""
-        if not isinstance(state, Mapping):
-            raise ValueError("Checkpoint state must be a mapping.")
-        messages = state.get("messages", {})
-        if not isinstance(messages, Mapping):
-            raise ValueError("Checkpoint messages must be a mapping.")
-        items = messages.get("items", [])
-        if not isinstance(items, list):
-            raise ValueError("Checkpoint messages `items` must be a list.")
-        if any(not isinstance(item, Mapping) for item in items):
-            raise ValueError("Checkpoint message items must be mappings.")
-        normalized = dict(messages)
-        normalized["items"] = [dict(item) for item in items]
+        """Normalize borrowed mappings before defensive hydration."""
+        normalized = _checkpoint_message_state(state)
+        normalized["items"] = [dict(item) for item in normalized["items"]]
         return normalized
+
+    def _messages_for_restore(self, state, *, owned: bool):
+        if owned:
+            return _checkpoint_message_state(state)
+        return self._validated_checkpoint_messages(state)
 
     def get_model_configuration(
         self, *, scope: ExecutionScope | None = None
@@ -1742,6 +1773,7 @@ class AgentConversationMixin:
             return messages, vars, model_preference
 
         namespace = self.get_module_name()
+        owned = _can_transfer_history(checkpoint_store, self)
         latest = _select_checkpoint_state(
             checkpoint_store,
             namespace,
@@ -1753,16 +1785,9 @@ class AgentConversationMixin:
         if latest is None:
             return messages, vars, model_preference
 
-        restored = ChatMessages()
-        restored._hydrate_state(self._validated_checkpoint_messages(latest))
-        restored.configure_thread(thread_id=thread_id, namespace=namespace)
-
-        restored_model_preference = (
-            model_preference
-            if model_preference is not None
-            else latest.get("model_preference")
+        return self._restore_thread_history(
+            latest, thread_id, namespace, vars, model_preference, owned=owned
         )
-        return restored, vars, restored_model_preference
 
     async def _acontinue_thread_from_checkpoint(
         self,
@@ -1784,6 +1809,7 @@ class AgentConversationMixin:
             return messages, vars, model_preference
 
         namespace = self.get_module_name()
+        owned = _can_transfer_history(checkpoint_store, self)
         latest = await _aselect_checkpoint_state(
             checkpoint_store,
             namespace,
@@ -1795,8 +1821,16 @@ class AgentConversationMixin:
         if latest is None:
             return messages, vars, model_preference
 
+        return self._restore_thread_history(
+            latest, thread_id, namespace, vars, model_preference, owned=owned
+        )
+
+    def _restore_thread_history(
+        self, latest, thread_id, namespace, vars, model_preference, *, owned: bool
+    ):
+        messages_state = self._messages_for_restore(latest, owned=owned)
         restored = ChatMessages()
-        restored._hydrate_state(self._validated_checkpoint_messages(latest))
+        restored._hydrate_state(messages_state, take_ownership=owned)
         restored.configure_thread(thread_id=thread_id, namespace=namespace)
 
         restored_model_preference = (
@@ -1819,6 +1853,7 @@ class AgentConversationMixin:
         if not isinstance(run_id, str) or not run_id:
             return None
 
+        owned = _can_transfer_history(checkpoint_store, self)
         effective_thread_id = self._resolve_thread_id(
             messages=messages_kwarg,
             thread_id=scope.thread_id if scope is not None else None,
@@ -1828,7 +1863,9 @@ class AgentConversationMixin:
             effective_thread_id,
             run_id,
         )
-        return self._resume_checkpoint_state(state, effective_thread_id, run_id, scope)
+        return self._resume_checkpoint_state(
+            state, effective_thread_id, run_id, scope, owned=owned
+        )
 
     async def _atry_resume_from_checkpoint(
         self,
@@ -1843,6 +1880,7 @@ class AgentConversationMixin:
         if not isinstance(run_id, str) or not run_id:
             return None
 
+        owned = _can_transfer_history(checkpoint_store, self)
         effective_thread_id = self._resolve_thread_id(
             messages=messages_kwarg,
             thread_id=scope.thread_id if scope is not None else None,
@@ -1860,7 +1898,9 @@ class AgentConversationMixin:
                 run_id,
             )
 
-        return self._resume_checkpoint_state(state, effective_thread_id, run_id, scope)
+        return self._resume_checkpoint_state(
+            state, effective_thread_id, run_id, scope, owned=owned
+        )
 
     def _resume_checkpoint_state(
         self,
@@ -1868,6 +1908,8 @@ class AgentConversationMixin:
         effective_thread_id: str,
         run_id: str,
         scope: ExecutionScope | None,
+        *,
+        owned: bool = False,
     ) -> Mapping[str, Any] | None:
         if state is None:
             return None
@@ -1878,13 +1920,13 @@ class AgentConversationMixin:
                 f"`{effective_thread_id}`."
             )
 
-        messages_state = self._validated_checkpoint_messages(state)
+        messages_state = self._messages_for_restore(state, owned=owned)
         self._validate_checkpoint_command_receipts(state)
         self._validate_checkpoint_workspace(state, scope=scope)
 
         self._restore_agent_run(state, effective_thread_id, run_id)
         restored = ChatMessages()
-        restored._hydrate_state(messages_state)
+        restored._hydrate_state(messages_state, take_ownership=owned)
         if restored._last_turn_id() != run_id:
             restored.begin_turn(turn_id=run_id)
         elif restored.get_active_turn() is None:
