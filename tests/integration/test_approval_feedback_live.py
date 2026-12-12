@@ -13,7 +13,7 @@ from uuid import uuid4
 import httpx2
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 
 from msgflux import Model
 from msgflux.data.stores import SQLiteCheckpointStore

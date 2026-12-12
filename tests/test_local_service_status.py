@@ -8,7 +8,7 @@ import sys
 import msgspec
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="POSIX local daemon")
 
 from msgflux.runtime.service.local import connect_local_service, inspect_local_service

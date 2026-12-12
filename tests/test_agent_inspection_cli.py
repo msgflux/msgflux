@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx2
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytest.importorskip("uvicorn")
 
 from msgflux.runtime.service import AgentService, SQLiteServiceStore

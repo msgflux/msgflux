@@ -864,9 +864,8 @@ async def test_acquire_policy_refresh_failure_releases_session_pin(tmp_path):
 async def test_approval_survives_release_http_snapshot_and_resume_without_repeat(
     tmp_path,
 ):
-    pytest.importorskip("litestar")
-    httpx = pytest.importorskip("httpx2")
-    from litestar.testing import AsyncTestClient
+    pytest.importorskip("opentelemetry.instrumentation.asgi")
+    from tests.service_asgi import asgi_client
 
     from msgflux.runtime import AgentApprovals, SQLiteApprovalStore
     from msgflux.data.stores import SQLiteCheckpointStore
@@ -915,7 +914,7 @@ async def test_approval_survives_release_http_snapshot_and_resume_without_repeat
         first_agent = agents[0]
         assert await service.release_session(thread.thread_id) is True
 
-        async with AsyncTestClient(app=app) as client:
+        async with asgi_client(app) as client:
             response = await client.get(
                 f"/v1/threads/{thread.thread_id}/snapshot",
                 headers={"Authorization": "Bearer release-token"},

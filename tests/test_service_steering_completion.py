@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytest.importorskip("uvicorn")
 
 from msgflux.data.stores import SQLiteCheckpointStore

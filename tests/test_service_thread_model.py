@@ -11,7 +11,7 @@ from msgflux.runtime.service import AgentService, AgentSession, ServiceConflictE
 from msgflux.runtime.service.records import AgentConfiguration, ServiceThread
 from msgflux.runtime.service.store import SQLiteServiceStore
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 
 from msgflux.runtime.service.http.app import create_service_app
 from msgflux.runtime.service.http.client import AgentServiceClient

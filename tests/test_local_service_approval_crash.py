@@ -6,7 +6,7 @@ import signal
 import pytest
 import pytest_asyncio
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytest.importorskip("uvicorn")
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="Local daemon uses POSIX locks"
