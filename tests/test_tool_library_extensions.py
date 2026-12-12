@@ -1,6 +1,6 @@
 import asyncio
 from copy import deepcopy
-from dataclasses import replace
+from msgspec.structs import replace
 
 import pytest
 

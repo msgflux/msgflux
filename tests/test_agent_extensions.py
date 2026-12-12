@@ -1,6 +1,6 @@
 import asyncio
 import threading
-from dataclasses import replace
+from msgspec.structs import replace
 from unittest.mock import Mock
 
 import msgspec
@@ -1330,3 +1330,19 @@ async def test_abort_cancels_foreground_async_tool():
             await run
 
     assert cancelled.is_set()
+
+
+def test_hook_context_keeps_keyword_only_fields_and_isolated_defaults():
+    scope = ExecutionScope()
+    context = ModelRequestContext(scope=scope, messages=[])
+    other = ModelRequestContext(scope=scope, messages=[])
+    assert context.vars is not other.vars
+    assert context.extra is not other.extra
+    with pytest.raises(TypeError):
+        ModelRequestContext(scope, messages=[])
+    with pytest.raises(AttributeError):
+        context.stream = True
+    changed = replace(context, stream=True)
+    assert changed.stream and not context.stream
+    assert changed.scope is scope
+    assert changed.to_parameters()["stream"] is True

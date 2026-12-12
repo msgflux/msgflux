@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, Mapping
+
+import msgspec
 
 from msgflux.runtime.context import ExecutionScope
 
@@ -33,16 +34,14 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True)
-class BeforeRun:
+class BeforeRun(msgspec.Struct, frozen=True):
     """Input accepted by a fresh Agent run."""
 
     message: Any
-    kwargs: Mapping[str, Any] = field(default_factory=dict)
+    kwargs: Mapping[str, Any] = msgspec.field(default_factory=dict)
 
 
-@dataclass(frozen=True)
-class BeforeResume:
+class BeforeResume(msgspec.Struct, frozen=True):
     """Durable state that may be transformed before execution resumes.
 
     Hooks may replace messages, model preference, or non-identity scope fields.
@@ -54,16 +53,14 @@ class BeforeResume:
     model_preference: str | None = None
 
 
-@dataclass(frozen=True, kw_only=True)
-class AgentContext:
+class AgentContext(msgspec.Struct, frozen=True, kw_only=True):
     """Runtime context shared by Agent lifecycle payloads."""
 
     scope: ExecutionScope
-    vars: Mapping[str, Any] = field(default_factory=dict)
+    vars: Mapping[str, Any] = msgspec.field(default_factory=dict)
 
 
-@dataclass(frozen=True, kw_only=True)
-class BeforeCompaction(AgentContext):
+class BeforeCompaction(AgentContext, frozen=True, kw_only=True):
     """Automatic compaction decision before a Model creates a context view."""
 
     messages: Any
@@ -76,31 +73,27 @@ class BeforeCompaction(AgentContext):
     trigger_tokens: int | None = None
 
 
-@dataclass(frozen=True, kw_only=True)
-class ConversationContext(AgentContext):
+class ConversationContext(AgentContext, frozen=True, kw_only=True):
     """Conversation prepared for one model request."""
 
     messages: Any
 
 
-@dataclass(frozen=True, kw_only=True)
-class NotificationContext(AgentContext):
+class NotificationContext(AgentContext, frozen=True, kw_only=True):
     """Pending non-control notifications before they enter model context."""
 
     notifications: tuple[AgentNotification, ...] = ()
     messages: Any = None
 
 
-@dataclass(frozen=True, kw_only=True)
-class ToolCatalogContext(AgentContext):
+class ToolCatalogContext(AgentContext, frozen=True, kw_only=True):
     """Logical tool catalog prepared for one model request."""
 
     catalog: ToolCatalogView
     messages: Any = None
 
 
-@dataclass(frozen=True, kw_only=True)
-class ModelContext(AgentContext):
+class ModelContext(AgentContext, frozen=True, kw_only=True):
     """Model-facing prompt and read-only catalog exposed to prompt extensions.
 
     ``transform_system_prompt`` consumes only ``system_prompt``. The catalog provides
@@ -118,8 +111,7 @@ class ModelContext(AgentContext):
         return frozenset(entry.name for entry in self.tool_catalog.visible_entries())
 
 
-@dataclass(frozen=True, kw_only=True)
-class ModelRequestContext(AgentContext):
+class ModelRequestContext(AgentContext, frozen=True, kw_only=True):
     """Provider-neutral parameters immediately before an LM call."""
 
     messages: Any
@@ -129,7 +121,7 @@ class ModelRequestContext(AgentContext):
     stream: bool = False
     generation_schema: Any = None
     model_preference: str | None = None
-    extra: Mapping[str, Any] = field(default_factory=dict)
+    extra: Mapping[str, Any] = msgspec.field(default_factory=dict)
 
     @classmethod
     def from_parameters(
@@ -178,23 +170,20 @@ class ModelRequestContext(AgentContext):
         return parameters
 
 
-@dataclass(frozen=True, kw_only=True)
-class ModelResponseContext(AgentContext):
+class ModelResponseContext(AgentContext, frozen=True, kw_only=True):
     """Settled non-streaming LM response before canonical history is updated."""
 
     response: Any
     request: ModelRequestContext
 
 
-@dataclass(frozen=True, kw_only=True)
-class OutputContext(AgentContext):
+class OutputContext(AgentContext, frozen=True, kw_only=True):
     """Settled Agent output before presentation to the caller."""
 
     output: Any
 
 
-@dataclass(frozen=True, kw_only=True)
-class ToolFeedbackContext(AgentContext):
+class ToolFeedbackContext(AgentContext, frozen=True, kw_only=True):
     """Tool outcomes awaiting an Agent-level continuation decision."""
 
     intents: tuple[ToolIntent, ...]
@@ -205,8 +194,7 @@ class ToolFeedbackContext(AgentContext):
     output: Any = None
 
 
-@dataclass(frozen=True, kw_only=True)
-class ContinuationContext(AgentContext):
+class ContinuationContext(AgentContext, frozen=True, kw_only=True):
     """A safe boundary where execution policies may stop the Agent loop."""
 
     phase: Literal["before_request", "after_tools"]
@@ -218,8 +206,7 @@ class ContinuationContext(AgentContext):
     stop_reason: str | None = None
 
 
-@dataclass(frozen=True, kw_only=True)
-class RunEndContext(AgentContext):
+class RunEndContext(AgentContext, frozen=True, kw_only=True):
     """Terminal Agent outcome around the durable run boundary."""
 
     outcome: Literal["completed", "failed", "interrupted", "paused"]
@@ -228,34 +215,31 @@ class RunEndContext(AgentContext):
     error: BaseException | None = None
 
 
-@dataclass(frozen=True)
-class BeforeTool:
+class BeforeTool(msgspec.Struct, frozen=True):
     """A resolved and validated tool call awaiting execution."""
 
     tool_call_id: str
     tool_name: str
-    arguments: Mapping[str, Any] = field(default_factory=dict)
+    arguments: Mapping[str, Any] = msgspec.field(default_factory=dict)
     block: str | None = None
 
 
-@dataclass(frozen=True)
-class BeforeToolDispatch:
+class BeforeToolDispatch(msgspec.Struct, frozen=True):
     """A validated tool call immediately before dispatch."""
 
     tool_call_id: str
     tool_name: str
-    arguments: Mapping[str, Any] = field(default_factory=dict)
-    config: Mapping[str, Any] = field(default_factory=dict)
+    arguments: Mapping[str, Any] = msgspec.field(default_factory=dict)
+    config: Mapping[str, Any] = msgspec.field(default_factory=dict)
     dispatch_mode: Literal["foreground", "background", "detached"] = "foreground"
     block: str | None = None
 
 
-@dataclass(frozen=True)
-class AfterTool:
+class AfterTool(msgspec.Struct, frozen=True):
     """A tool outcome before it becomes an Agent tool result."""
 
     tool_call_id: str
     tool_name: str
-    arguments: Mapping[str, Any] = field(default_factory=dict)
+    arguments: Mapping[str, Any] = msgspec.field(default_factory=dict)
     result: Any = None
     error: BaseException | str | None = None

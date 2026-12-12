@@ -48,7 +48,7 @@ only when `commit_state()` provides the same atomic compare-and-swap contract.
 ### Hooks and tools
 
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 import msgflux.nn as nn
 from msgflux.nn.hooks import Hook, ModelContext
@@ -161,7 +161,7 @@ active execution `scope` and runtime `vars`. `ModelContext` adds the rendered
 `prompt` and a read-only active `tool_catalog`; `OutputContext` adds the settled
 presentation-only `output`. The catalog is available so prompt extensions can
 describe the active tools, but this hook does not change the request tool
-surface. Return a replaced dataclass to modify supported fields. Avoid storing
+surface. Use `msgspec.structs.replace` to modify supported fields. Avoid storing
 per-run data on the extension instance because one Agent may execute multiple
 threads concurrently.
 
@@ -237,7 +237,7 @@ Agent coordination path; a hook with a matching event name alone cannot turn
 that path on. Custom extensions can declare it with:
 
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 import msgflux.nn as nn
 from msgflux.nn.hooks import BeforeCompaction, Hook
@@ -289,7 +289,7 @@ Replace the built-in by supplying an extension with the same name. This example
 adds an application-specific `approval` feedback mode:
 
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 import msgflux.nn as nn
 from msgflux.tools.config import tool_config

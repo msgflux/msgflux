@@ -1,6 +1,6 @@
 """Stream finalization seals steering on paused terminal settlement."""
 
-from dataclasses import replace
+from msgspec.structs import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest

@@ -2,7 +2,7 @@
 library-aware tools."""
 
 from concurrent.futures import CancelledError as FutureCancelledError, Future
-from dataclasses import replace
+from msgspec.structs import replace
 import threading
 import time
 from types import SimpleNamespace

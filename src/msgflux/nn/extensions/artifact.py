@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from threading import RLock
 from typing import Mapping
+
+from msgspec.structs import replace
 
 from msgflux.nn.extensions.base import AgentExtension
 from msgflux.nn.hooks import Hook

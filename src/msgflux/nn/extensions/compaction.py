@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
-
 import msgspec
+from msgspec.structs import replace
 
 from msgflux.nn.extensions.base import AgentExtension
 from msgflux.nn.hooks import BeforeCompaction, Hook

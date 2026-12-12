@@ -5,11 +5,11 @@
 import asyncio
 import weakref
 from concurrent.futures import CancelledError as FutureCancelledError
-from dataclasses import replace
 from functools import partial
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import msgspec
+from msgspec.structs import replace
 
 import msgflux.nn.functional as F
 from msgflux.chat_messages import ChatMessages

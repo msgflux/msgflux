@@ -8,8 +8,14 @@ Lifecycle hooks attach to a named execution boundary instead of a Python method.
 This keeps extensions independent from internal method names and allows the same
 hook to work in synchronous and asynchronous execution.
 
+Lifecycle payloads are frozen `msgspec.Struct` records. When migrating an
+extension, switch the hook's `replace` import from `dataclasses` to
+`msgspec.structs`. Use `msgspec.structs.asdict(ctx)` for a shallow field
+mapping. Nested objects are shared, so copy any mapping you need to edit.
+`ctx.scope` remains an `ExecutionScope` dataclass.
+
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 from msgflux.nn.hooks import Hook
 
@@ -79,7 +85,7 @@ Import typed payloads from `msgflux.nn.hooks`. Dataclass replacement keeps a
 handler explicit and preserves fields added to the contract later:
 
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 from msgflux.nn.hooks import BeforeTool, Hook
 
@@ -151,7 +157,7 @@ and provider compilation.
 regular entries with `with_tools(...)` instead of rebuilding schemas:
 
 ```python
-from dataclasses import replace
+from msgspec.structs import replace
 
 from msgflux.nn.hooks import Hook
 from msgflux.tools import ToolCatalogView

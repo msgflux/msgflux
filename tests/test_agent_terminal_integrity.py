@@ -1,7 +1,7 @@
 """End-to-end invariants shared by native and structured tool loops."""
 
 import asyncio
-from dataclasses import replace
+from msgspec.structs import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest

@@ -18,7 +18,7 @@ from tests.test_local_service_manifest import clean_manifest_runtime
 
 _PLUGIN = """
 import os
-from dataclasses import replace
+from msgspec.structs import replace
 from pathlib import Path
 from uuid import uuid4
 from msgflux.nn.extensions import AgentExtension
