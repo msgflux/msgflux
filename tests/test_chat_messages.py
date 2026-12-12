@@ -591,3 +591,40 @@ def test_resume_older_and_legacy_turns_preserves_index():
     chat.resume_turn("latest")
     assert chat[-1]["index"] == 1
     assert chat.get_active_turn() == chat.turns[-1]
+
+
+def test_publish_staged_history_copies_once_and_keeps_containers_independent():
+    copied = []
+
+    class CopyProbe:
+        def __deepcopy__(self, memo):
+            copied.append(True)
+            return CopyProbe()
+
+    staged = ChatMessages(thread_id="t", namespace="agent")
+    staged.add_user("original")
+    staged[0]["metadata"] = {"data": [1], "probe": CopyProbe()}
+    staged.metadata = {"tags": ["t"]}
+    original = ChatMessages()
+    original._replace_from(staged)
+    assert len(copied) == 1
+    original[0]["metadata"]["data"].append(2)
+    staged.metadata["tags"].append("other")
+    assert staged[0]["metadata"]["data"] == [1]
+    assert original.metadata["tags"] == ["t"]
+    assert original.thread_id == "t"
+    assert original[0]["item_id"] == staged[0]["item_id"]
+
+
+def test_publish_custom_serialized_history_copies_borrowed_snapshot():
+    staged = ChatMessages()
+    staged.add_user("original")
+    snapshot = staged._to_state()
+    snapshot["metadata"]["tags"] = ["t"]
+    staged._to_state = lambda: snapshot
+    original = ChatMessages()
+    original._replace_from(staged)
+    original.metadata["tags"].append("other")
+    original[0]["content"] = "edited"
+    assert snapshot["metadata"]["tags"] == ["t"]
+    assert snapshot["items"][0]["content"] == "original"

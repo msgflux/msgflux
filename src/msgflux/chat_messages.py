@@ -1256,6 +1256,18 @@ class ChatMessages:
             "namespace": self.namespace,
         }
 
+    def _replace_from(self, source: ChatMessages) -> None:
+        """Publish a staged conversation without copying its snapshot twice."""
+        if (
+            type(source) is ChatMessages
+            and type(self) is ChatMessages
+            and getattr(source._to_state, "__func__", None) is ChatMessages._to_state
+        ):
+            # _to_state already detached the mutable items and metadata.
+            self._hydrate_state(source._to_state(), take_ownership=True)
+        else:
+            self._hydrate_state(source._to_state())
+
     def _hydrate_state(
         self, state: Mapping[str, Any], *, take_ownership: bool = False
     ) -> None:

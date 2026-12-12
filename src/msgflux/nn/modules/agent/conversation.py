@@ -473,7 +473,7 @@ class AgentConversationMixin:
             and isinstance(staged, ChatMessages)
             and original is not staged
         ):
-            original._hydrate_state(staged._to_state())
+            original._replace_from(staged)
 
     @staticmethod
     def _emit_notification_drain(notification_ids) -> None:
@@ -1170,7 +1170,7 @@ class AgentConversationMixin:
                             "the completed stream was checkpointed but was not allowed "
                             "to overwrite the newer in-memory history."
                         )
-                    messages._hydrate_state(settled._to_state())
+                    messages._replace_from(settled)
             finally:
                 messages._release_stream(run_id)
 
