@@ -1256,7 +1256,26 @@ class ChatMessages:
             "namespace": self.namespace,
         }
 
-    def _hydrate_state(self, state: Mapping[str, Any]) -> None:
+    def _replace_from(self, source: ChatMessages) -> None:
+        """Publish a staged conversation without copying its snapshot twice."""
+        if (
+            type(source) is ChatMessages
+            and type(self) is ChatMessages
+            and getattr(source._to_state, "__func__", None) is ChatMessages._to_state
+        ):
+            # _to_state already detached the mutable items and metadata.
+            self._hydrate_state(source._to_state(), take_ownership=True)
+        else:
+            self._hydrate_state(source._to_state())
+
+    def _hydrate_state(
+        self, state: Mapping[str, Any], *, take_ownership: bool = False
+    ) -> None:
+        """Restore a timeline, copying borrowed state by default.
+
+        Only a freshly decoded, exclusively owned snapshot can be transferred.
+        Assigning legacy IDs below can mutate its items even during hydration.
+        """
         if not isinstance(state, Mapping):
             return
 
@@ -1270,30 +1289,36 @@ class ChatMessages:
 
         items = state.get("items")
         if isinstance(items, list):
-            restored_items = self._safe_copy(items)
-            seen_ids: set[str] = set()
-            for index, item in enumerate(restored_items):
-                if not isinstance(item, dict):
-                    continue
-                item_id = item.get("item_id")
-                if not isinstance(item_id, str) or not item_id:
-                    item_id = legacy_item_id(
-                        namespace=self.namespace,
-                        thread_id=self.thread_id,
-                        index=index,
-                        item=item,
-                    )
-                    item["item_id"] = item_id
-                if item_id in seen_ids:
-                    raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
-                seen_ids.add(item_id)
+            restored_items = items if take_ownership else self._safe_copy(items)
+            self._restore_item_ids(restored_items)
             self._items = restored_items
 
         metadata = state.get("metadata")
-        if isinstance(metadata, Mapping):
+        if take_ownership and type(metadata) is dict:
+            self.metadata = metadata
+        elif isinstance(metadata, Mapping):
             self.metadata = self._safe_copy(dict(metadata))
         else:
             self.metadata = {}
+
+    def _restore_item_ids(self, items: list[dict[str, Any]]) -> None:
+        """Assign deterministic legacy IDs and reject duplicated occurrences."""
+        seen_ids: set[str] = set()
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            item_id = item.get("item_id")
+            if not isinstance(item_id, str) or not item_id:
+                item_id = legacy_item_id(
+                    namespace=self.namespace,
+                    thread_id=self.thread_id,
+                    index=index,
+                    item=item,
+                )
+                item["item_id"] = item_id
+            if item_id in seen_ids:
+                raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
+            seen_ids.add(item_id)
 
     def _chatml_message_to_response(self, message: Mapping[str, Any]) -> dict[str, Any]:
         role = message.get("role")

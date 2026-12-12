@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.data.stores import InMemoryCheckpointStore
+from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.models.response import ModelResponse
 from msgflux.nn import Agent
@@ -278,5 +278,140 @@ async def test_resume_uses_only_indexed_last_turn(monkeypatch, asynchronous, eve
         assert restored.get_active_turn()["turn_id"] == "run"
         assert restored[-1]["event"] == ("resume" if event else "start")
         assert len(restored) == len(history) + int(event is not None)
+    finally:
+        await agent.aclose()
+
+
+@pytest.fixture
+def sqlite_history(tmp_path):
+    store = SQLiteCheckpointStore(tmp_path / "restore.db")
+    messages = ChatMessages(thread_id="thread", namespace="agent")
+    messages.metadata = {"tags": ["saved"]}
+    messages.begin_turn(turn_id="run")
+    for _ in range(2):
+        messages.append(
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "text", "text": "saved"}],
+                "metadata": {"nested": [1]},
+            }
+        )
+    messages.end_turn(event="pause")
+    store.save_state(
+        "agent",
+        "thread",
+        "run",
+        {
+            "status": "paused",
+            "messages": messages._to_state(),
+            "runtime": {},
+        },
+    )
+    try:
+        yield store
+    finally:
+        store.close()
+
+
+async def _restore_history(agent, *, resume, asynchronous):
+    if resume:
+        scope = ExecutionScope(thread_id="thread", namespace="agent", run_id="run")
+        if asynchronous:
+            result = await agent._atry_resume_from_checkpoint(None, scope=scope)
+        else:
+            result = agent._try_resume_from_checkpoint(None, scope=scope)
+        return result["messages"]
+
+    kwargs = {
+        "messages": ChatMessages(),
+        "vars": {},
+        "model_preference": None,
+        "thread_id": "thread",
+        "run_id": "next",
+    }
+    if asynchronous:
+        result = await agent._acontinue_thread_from_checkpoint(**kwargs)
+    else:
+        result = agent._continue_thread_from_checkpoint(**kwargs)
+    return result[0]
+
+
+def _mutate_restored_history(history):
+    history[1]["content"][0]["text"] = "changed"
+    history[1]["metadata"]["nested"].append(2)
+    history.metadata["tags"].append("changed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("resume", [False, True])
+async def test_sqlite_transfers_fresh_history_without_aliasing(
+    sqlite_history, monkeypatch, asynchronous, resume
+):
+    store = sqlite_history
+    agent = Agent(name="agent", model=_CountingModel(), checkpoint_store=store)
+    before = store.load_state("agent", "thread", "run")
+    # The two occurrences share one serialized payload but need separate values.
+    assert (
+        store._conn.execute("SELECT COUNT(*) FROM checkpoint_message_items").fetchone()[
+            0
+        ]
+        == 3
+    )
+    hydrate = ChatMessages._hydrate_state
+    transfers = []
+
+    def check_transfer(self, state, **kwargs):
+        hydrate(self, state, **kwargs)
+        transfers.append(
+            self._items is state["items"] and self.metadata is state["metadata"]
+        )
+
+    monkeypatch.setattr(ChatMessages, "_hydrate_state", check_transfer)
+    try:
+        first = await _restore_history(agent, resume=resume, asynchronous=asynchronous)
+        second = await _restore_history(agent, resume=resume, asynchronous=asynchronous)
+        assert transfers == [True, True]
+        _mutate_restored_history(first)
+        assert first[2] == before["messages"]["items"][2]
+        assert second[1] == before["messages"]["items"][1]
+        assert second.metadata == before["messages"]["metadata"]
+        assert store.load_state("agent", "thread", "run") == before
+        assert first[-1]["event"] == ("resume" if resume else "pause")
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["instance", "class", "async", "validator"])
+async def test_sqlite_borrowed_snapshot_remains_isolated(
+    sqlite_history, monkeypatch, source
+):
+    store = sqlite_history
+    agent = Agent(name="agent", model=_CountingModel(), checkpoint_store=store)
+    borrowed = store.load_state("agent", "thread", "run")
+    expected = deepcopy(borrowed)
+    if source == "instance":
+        monkeypatch.setattr(store, "load_latest_run", Mock(return_value=borrowed))
+    elif source == "class":
+        monkeypatch.setattr(SQLiteCheckpointStore, "load_state", lambda *_: borrowed)
+    elif source == "async":
+        monkeypatch.setattr(
+            store, "aload_state", AsyncMock(return_value=borrowed), raising=False
+        )
+    else:
+
+        def retain(state):
+            nonlocal borrowed
+            borrowed = state
+
+        monkeypatch.setattr(agent, "_validate_checkpoint_command_receipts", retain)
+    try:
+        restored = await _restore_history(
+            agent, resume=source != "instance", asynchronous=source == "async"
+        )
+        _mutate_restored_history(restored)
+        assert borrowed == expected
     finally:
         await agent.aclose()

@@ -424,6 +424,35 @@ the admission journal. Each full read visits the manifest pages once and
 reverses the resulting list in place to recover chronological order.
 Restoration still needs memory proportional to the full conversation.
 
+To measure the cost of nested objects, add `--nested` to either command. For
+example, this probe resumes a paused run with multipart content and model usage
+metadata on each message.
+
+```bash
+uv run python scripts/benchmark_checkpoint_poll.py --restore resume --nested
+```
+
+### Ownership of restored messages
+
+The SQLite reader decodes a fresh JSON payload for each occurrence, including
+occurrences that reference the same stored row. When the Agent continues or
+resumes a thread, it can give the decoded list and metadata directly to
+`ChatMessages`. The Agent still checks the shape of the conversation and
+`ChatMessages` still restores legacy IDs and rejects duplicate IDs. Changes
+made by the Agent or a hook stay local until a checkpoint is saved.
+
+This transfer requires an exclusive read. The built-in SQLite store opts in
+only when the original readers are in use. Wrapped readers, other stores and
+custom checkpoint validators can retain a snapshot, so their histories are
+copied before mutation. Ordinary hydration also copies by default. This keeps
+nested content, tool arguments and metadata independent of borrowed snapshots.
+
+When publishing a staged conversation after a successful save, the built-in
+`ChatMessages._to_state()` already creates an independent snapshot. The target
+can adopt that snapshot while the staged conversation remains isolated. The
+same rule applies to stream settlement and automatic compaction. Custom
+serializers still use defensive hydration.
+
 ### Measure SQLite admission memory
 
 Run each case in a fresh process so the previous request cannot change the

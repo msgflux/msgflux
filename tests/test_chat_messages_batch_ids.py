@@ -305,3 +305,22 @@ def test_extend_rescans_effectful_sequence_subclasses(base):
     assert messages[0]["item_id"] == "itm_changed"
     assert messages[1]["item_id"] != "itm_changed"
     _assert_unique_non_empty_ids(messages)
+
+
+@pytest.mark.parametrize("take_ownership", [False, True])
+def test_hydration_preserves_legacy_ids_and_rejects_duplicates(take_ownership):
+    state = {"items": [_message("old")], "metadata": {"nested": [1]}}
+    saved = deepcopy(state)
+    chat = ChatMessages()
+    chat._hydrate_state(state, take_ownership=take_ownership)
+    expected = ChatMessages()
+    expected._hydrate_state(saved)
+    assert chat[0]["item_id"] == expected[0]["item_id"]
+    chat.metadata["nested"].append(2)
+    if not take_ownership:
+        assert state == saved
+    duplicate = {
+        "items": [_message("first", item_id="a"), _message("second", item_id="a")]
+    }
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        chat._hydrate_state(duplicate, take_ownership=take_ownership)

@@ -103,7 +103,7 @@ class AgentCompactionMixin:
                 ),
             )
             self._checkpoint_save(candidate_messages, vars, status="running")
-            messages._hydrate_state(candidate_messages._to_state())
+            messages._replace_from(candidate_messages)
         except BaseException as error:
             emit_event(
                 EventType.COMPACTION_END,
@@ -206,7 +206,7 @@ class AgentCompactionMixin:
                 ),
             )
             await self._acheckpoint_save(candidate_messages, vars, status="running")
-            messages._hydrate_state(candidate_messages._to_state())
+            messages._replace_from(candidate_messages)
         except BaseException as error:
             emit_event(
                 EventType.COMPACTION_END,
