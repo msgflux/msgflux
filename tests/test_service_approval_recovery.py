@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx2
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.models.response import ModelResponse

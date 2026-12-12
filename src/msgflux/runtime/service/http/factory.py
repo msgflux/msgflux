@@ -16,13 +16,13 @@ def create_service_app(
     instance_id: str | None = None,
     on_shutdown: Callable[[], None] | None = None,
 ):
-    """Create the Litestar app; install msgflux[service] for server support."""
+    """Create the ASGI app; install msgflux[service] for server support."""
     try:
         from msgflux.runtime.service.http.app import (  # noqa: PLC0415
             create_service_app as create_app,
         )
     except ModuleNotFoundError as error:
-        if error.name and error.name.startswith("litestar"):
+        if error.name and error.name.startswith("opentelemetry.instrumentation"):
             raise ImportError(
                 "Install server support with: uv add 'msgflux[service]'"
             ) from error

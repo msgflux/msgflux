@@ -42,7 +42,7 @@ configure_msgtrace(enabled=True, exporter="console")
 
 ### AgentService HTTP And SSE
 
-Installing `msgflux[service]` also enables the native Litestar HTTP
+Installing `msgflux[service]` also enables the native ASGI HTTP
 instrumentation. It reuses the global OpenTelemetry providers, so the
 `MSGTRACE_*` variables above configure its trace exporter as well. Set them before
 starting the service process and restart an existing daemon to apply changes.

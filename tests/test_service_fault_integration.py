@@ -9,7 +9,7 @@ import httpx2
 import msgspec
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytest.importorskip("uvicorn")
 
 from msgflux.data.stores import SQLiteCheckpointStore

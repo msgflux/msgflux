@@ -7,7 +7,7 @@ import os
 import httpx2
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="Local coding workspace")
 
 from msgflux.accounts import Accounts

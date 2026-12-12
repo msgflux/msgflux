@@ -329,10 +329,16 @@ be hidden inside `CheckpointStore`.
 
 ## Delivery latency
 
-The Litestar adapter frames compact JSON bytes directly with fixed SSE event
+The native ASGI adapter frames compact JSON bytes directly with fixed SSE event
 names and CRLF delimiters. JSON encoding escapes line breaks in payloads.
-This keeps the existing HTTP middleware chain and avoids converting each
-payload to text and back to bytes.
+This avoids converting each payload to text and back to bytes.
+
+The HTTP stack applies OpenTelemetry, optional CORS, bearer authentication
+and optional compression in that order. CORS handles browser preflight before
+authentication. The router compiles request decoders when registering routes.
+Streaming responses race the writer against a disconnect listener. Closing
+either side cancels and joins the other task. The writer explicitly closes
+the records generator even if cancellation interrupts an ASGI send.
 
 The local daemon specifies TCP explicitly on its pre-bound socket so asyncio
 enables TCP_NODELAY for accepted connections. This avoids delayed writes
@@ -342,3 +348,20 @@ The HTTP watch endpoint sends the snapshot separately. Each subsequent write
 contains up to 32 complete SSE frames in publication order. The server takes
 only events already queued when it reads the first event. It never waits to
 fill a batch. Buffer limits still count individual events.
+
+### Measure the HTTP adapter
+
+Run the same script in separate processes for each adapter and event loop.
+For example, the following command uses the Python standard library loop.
+
+```bash
+MSGFLUX_EVENT_LOOP=asyncio uv run --extra service python scripts/benchmark_service_sse.py
+```
+
+The benchmark sends 50 warm-up requests and 500 measured requests over one
+loopback connection. Each response includes a fresh snapshot and 128 queued
+deltas from a synthetic event source. The client validates the frame count and
+CORS response, then reports a digest of all response bodies for comparison.
+Compare first-byte and completion times separately. RSS values cover the server
+process after garbage collection and are available on Linux with procfs. The
+benchmark excludes model inference, SQLite work and client memory.

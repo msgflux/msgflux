@@ -558,8 +558,8 @@ async def test_live_worker_tracks_the_default_tail_then_discards_it():
 
 @pytest.mark.asyncio
 async def test_http_route_checks_auth_and_limit_without_hydration():
-    pytest.importorskip("litestar")
-    from litestar.testing import AsyncTestClient
+    pytest.importorskip("opentelemetry.instrumentation.asgi")
+    from tests.service_asgi import asgi_client
 
     from msgflux.runtime.service.http.app import create_service_app
 
@@ -568,7 +568,7 @@ async def test_http_route_checks_auth_and_limit_without_hydration():
     headers = {"Authorization": "Bearer secret"}
     path = f"/v1/threads/thread/runs/{run_id}/tool-calls"
     try:
-        async with AsyncTestClient(app=app) as client:
+        async with asgi_client(app) as client:
             default = await client.get(path, headers=headers)
             assert default.status_code == 200
             assert default.json() == {

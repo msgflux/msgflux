@@ -6,7 +6,7 @@ import httpx2
 import msgspec
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 
 from msgflux.data.stores import InMemoryCheckpointStore
 from msgflux.models.response import ModelResponse

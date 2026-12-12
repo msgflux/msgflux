@@ -3,7 +3,7 @@
 import httpx2
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 
 from msgflux.runtime.service import AgentService, SQLiteServiceStore
 from msgflux.runtime.service.http import (

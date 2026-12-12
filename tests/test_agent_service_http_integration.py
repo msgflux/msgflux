@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 uvicorn = pytest.importorskip("uvicorn")
 
 from msgflux.chat_messages import ChatMessages

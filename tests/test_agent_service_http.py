@@ -4,12 +4,12 @@ import pytest
 import pytest_asyncio
 import httpx2
 
-pytest.importorskip("litestar")
-from litestar.testing import AsyncTestClient
+pytest.importorskip("opentelemetry.instrumentation.asgi")
+from tests.service_asgi import asgi_client
 from unittest.mock import AsyncMock, Mock
 
 from msgflux.models.response import ModelResponse
-from msgflux.core.dotdict import dotdict
+from tests.service_asgi import watch_chunks
 from msgflux.nn import Agent
 from msgflux.data.stores import InMemoryCheckpointStore
 from msgflux.runtime.service import (
@@ -31,13 +31,9 @@ async def watch_response():
     service.register("agent", lambda _thread: AgentSession(agent))
     thread = await service.open_thread("agent")
     app = create_service_app(service, token="secret")
-    route = next(route for route in app.routes if route.path.endswith("/watch"))
-    handler = route.route_handler_map["GET"][0]
-    response = await handler.fn(dotdict(headers={}), thread.thread_id)
     try:
-        yield service, thread, response
+        yield service, thread, app
     finally:
-        await response.background()
         await service.aclose()
         service.store.close()
 
@@ -46,27 +42,22 @@ async def watch_response():
 async def test_sse_response_cleanup_releases_watcher_suspended_after_snapshot(
     watch_response,
 ):
-    service, thread, response = watch_response
-    snapshot = await anext(response.iterator)
-    assert b"event: snapshot" in snapshot
-    assert await service.release_session(thread.thread_id) is True
-
-    # A disconnect while the snapshot chunk is being sent must close the
-    # suspended records generator through the actual response cleanup task.
-    await response.background()
+    service, thread, app = watch_response
+    async with watch_chunks(app, thread.thread_id) as read:
+        assert b"event: snapshot" in await read()
+        assert await service.release_session(thread.thread_id) is True
     assert await service.release_session(thread.thread_id) is False
 
 
 @pytest.mark.parametrize("name", ["snapshot", "event", "error"])
 def test_sse_json_frame_preserves_wire_format(name):
-    from litestar.response.sse import ServerSentEventMessage
 
     from msgflux.runtime.service.http.app import _sse_frame
     from msgflux.runtime.service.serialization import encode_json
 
     data = encode_json({"text": "olá 🌊\r\n\r\nevent: error\ndata: injected\x00"})
     frame = _sse_frame(name.encode(), data)
-    assert frame == ServerSentEventMessage(event=name, data=data.decode()).encode()
+    assert frame == b"event: " + name.encode() + b"\r\ndata: " + data + b"\r\n\r\n"
     assert frame.count(b"\r\n\r\n") == 1
 
 
@@ -78,26 +69,27 @@ async def test_watch_batches_only_ready_frames_in_order(watch_response):
     from msgflux.runtime.event_hub import get_event_hub
     from msgflux.runtime.events import ExecutionEvent
 
-    _, thread, response = watch_response
-    try:
-        assert b"event: snapshot" in await anext(response.iterator)
-        for i in range(33):
+    _, thread, app = watch_response
+    async with watch_chunks(app, thread.thread_id) as read:
+        try:
+            assert b"event: snapshot" in await read()
+            for i in range(33):
+                get_event_hub().publish(
+                    thread.thread_id,
+                    ExecutionEvent("message.delta", "now", {"delta": str(i)}, "run"),
+                )
+            async with asyncio.timeout(2):
+                chunks = [await read() for _ in range(2)]
+            assert [chunk.count(b"event: event") for chunk in chunks] == [32, 1]
+            assert [
+                json.loads(line[6:])["data"]["delta"]
+                for line in b"".join(chunks).splitlines()
+                if line.startswith(b"data: ")
+            ] == list(map(str, range(33)))
+        finally:
             get_event_hub().publish(
-                thread.thread_id,
-                ExecutionEvent("message.delta", "now", {"delta": str(i)}, "run"),
+                thread.thread_id, ExecutionEvent("run.end", "now", run_id="run")
             )
-        async with asyncio.timeout(2):
-            chunks = [await anext(response.iterator) for _ in range(2)]
-        assert [chunk.count(b"event: event") for chunk in chunks] == [32, 1]
-        assert [
-            json.loads(line[6:])["data"]["delta"]
-            for line in b"".join(chunks).splitlines()
-            if line.startswith(b"data: ")
-        ] == list(map(str, range(33)))
-    finally:
-        get_event_hub().publish(
-            thread.thread_id, ExecutionEvent("run.end", "now", run_id="run")
-        )
 
 
 def _service(factory=None):
@@ -142,7 +134,7 @@ async def test_routes_use_strict_json_and_service_scope_error_mapping():
     app = create_service_app(service, token="secret")
     headers = {"Authorization": "Bearer secret"}
 
-    async with AsyncTestClient(app=app) as client:
+    async with asgi_client(app) as client:
         assert (await client.get("/v1/agents", headers=headers)).json() == {
             "agents": ["agent"]
         }
@@ -251,11 +243,10 @@ async def test_runs_endpoint_only_returns_checkpoint_summaries():
             },
         )
 
-    app.on_startup.append(prepare_thread)
-    app.on_shutdown.append(service.aclose)
+    await prepare_thread()
     headers = {"Authorization": "Bearer secret"}
     try:
-        async with AsyncTestClient(app=app) as client:
+        async with asgi_client(app) as client:
             denied = await client.get(f"/v1/threads/{thread_id}/runs")
             assert denied.status_code == 401
             assert calls == []
@@ -271,6 +262,7 @@ async def test_runs_endpoint_only_returns_checkpoint_summaries():
             missing = await client.get("/v1/threads/missing/runs", headers=headers)
             assert missing.status_code == 404
     finally:
+        await service.aclose()
         service.store.close()
 
 
@@ -280,7 +272,7 @@ async def test_resume_body_rejects_network_quiescence_assertion():
     thread = await service.open_thread("agent", thread_id="resume-thread")
     app = create_service_app(service, token="secret")
 
-    async with AsyncTestClient(app=app) as client:
+    async with asgi_client(app) as client:
         response = await client.post(
             f"/v1/threads/{thread.thread_id}/runs/run-1/resume",
             headers={"Authorization": "Bearer secret"},
@@ -305,10 +297,9 @@ async def test_approval_routes_auth_validate_payload_and_forbid_unconfigured_rev
     async def prepare_thread():
         await service.open_thread("agent", thread_id=thread_id)
 
-    app.on_startup.append(prepare_thread)
-    app.on_shutdown.append(service.aclose)
+    await prepare_thread()
     try:
-        async with AsyncTestClient(app=app) as client:
+        async with asgi_client(app) as client:
             denied = await client.get(root)
             assert denied.status_code == 401
             assert calls == []
@@ -325,6 +316,7 @@ async def test_approval_routes_auth_validate_payload_and_forbid_unconfigured_rev
             assert forbidden.status_code == 403
             assert forbidden.json()["code"] == "forbidden"
     finally:
+        await service.aclose()
         service.store.close()
 
 
@@ -376,7 +368,7 @@ async def test_invalid_prompt_payloads_do_not_instantiate_agent():
     app = create_service_app(service, token="secret")
     headers = {"Authorization": "Bearer secret"}
     try:
-        async with AsyncTestClient(app=app) as client:
+        async with asgi_client(app) as client:
             for payload in (
                 {"prompt": "hello", "request_id": 123},
                 {"prompt": ["hello"], "request_id": "one"},
@@ -417,16 +409,18 @@ async def test_owned_app_shutdown_closes_session_once_and_borrows_journal():
     thread = await service.open_thread("agent")
     app = create_service_app(service, token="secret", close_service=True)
 
-    async def warm_session():
-        # AsyncTestClient runs lifespan in its portal loop. Start the service's
-        # live dependencies there so shutdown uses that same owning event loop.
+    try:
         lease = await service.acquire_session(thread.thread_id)
         await lease.aclose()
-
-    app.on_startup.append(warm_session)
-    try:
-        async with AsyncTestClient(app=app):
-            pass
+        receive = AsyncMock(
+            side_effect=[{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
+        )
+        send = AsyncMock()
+        await app({"type": "lifespan"}, receive, send)
+        assert [call.args[0]["type"] for call in send.await_args_list] == [
+            "lifespan.startup.complete",
+            "lifespan.shutdown.complete",
+        ]
         close.assert_awaited_once()
         with pytest.raises(RuntimeError, match="closed"):
             service.threads()
@@ -442,7 +436,7 @@ async def test_authenticated_health_identifies_instance_without_creating_agent()
     service, calls = _service()
     app = create_service_app(service, token="secret", instance_id="health-instance")
     try:
-        async with AsyncTestClient(app=app) as client:
+        async with asgi_client(app) as client:
             unauthorized = await client.get("/v1/health")
             assert unauthorized.status_code == 401
             response = await client.get(
@@ -469,7 +463,7 @@ async def test_http_uses_default_agent_for_new_threads_and_keeps_existing_bindin
     )
     headers = {"Authorization": "Bearer secret"}
     try:
-        async with AsyncTestClient(app=app) as client:
+        async with asgi_client(app) as client:
             health = await client.get("/v1/health", headers=headers)
             assert health.json() == {
                 "instance_id": "default-agent-instance",
@@ -544,7 +538,7 @@ async def test_shutdown_route_is_optional_authenticated_and_instance_bound():
     headers = {"Authorization": "Bearer secret"}
     try:
         disabled = create_service_app(service, token="secret", instance_id="one")
-        async with AsyncTestClient(app=disabled) as client:
+        async with asgi_client(disabled) as client:
             response = await client.post(
                 "/v1/shutdown", headers=headers, json={"expected_instance_id": "one"}
             )

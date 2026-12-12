@@ -135,7 +135,7 @@ def test_activity_cli_plain_and_json(capsys):
 
 @pytest.mark.asyncio
 async def test_http_activity_observes_pending_cancellation_until_cleanup_finishes():
-    pytest.importorskip("litestar")
+    pytest.importorskip("opentelemetry.instrumentation.asgi")
     from contextlib import aclosing
 
     from msgflux.runtime.service.http import AgentServiceClient

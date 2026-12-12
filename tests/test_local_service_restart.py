@@ -7,7 +7,7 @@ import sys
 
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytest.importorskip("uvicorn")
 pytestmark = pytest.mark.skipif(
     os.name != "posix", reason="POSIX daemon lifetime locks"

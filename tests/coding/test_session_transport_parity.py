@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 import httpx2
 import pytest
 
-pytest.importorskip("litestar")
+pytest.importorskip("opentelemetry.instrumentation.asgi")
 uvicorn = pytest.importorskip("uvicorn")
 
 from msgflux.coding import CodingSession
