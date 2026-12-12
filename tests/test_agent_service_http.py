@@ -57,6 +57,19 @@ async def test_sse_response_cleanup_releases_watcher_suspended_after_snapshot(
     assert await service.release_session(thread.thread_id) is False
 
 
+@pytest.mark.parametrize("name", ["snapshot", "event", "error"])
+def test_sse_json_frame_preserves_wire_format(name):
+    from litestar.response.sse import ServerSentEventMessage
+
+    from msgflux.runtime.service.http.app import _sse_frame
+    from msgflux.runtime.service.serialization import encode_json
+
+    data = encode_json({"text": "olá 🌊\r\n\r\nevent: error\ndata: injected\x00"})
+    frame = _sse_frame(name.encode(), data)
+    assert frame == ServerSentEventMessage(event=name, data=data.decode()).encode()
+    assert frame.count(b"\r\n\r\n") == 1
+
+
 @pytest.mark.asyncio
 async def test_watch_batches_only_ready_frames_in_order(watch_response):
     import asyncio
