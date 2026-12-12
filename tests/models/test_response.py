@@ -488,6 +488,30 @@ class TestModelStreamResponse:
             if item.get("type") == "message"
         ] == ["answer"]
 
+    @pytest.mark.asyncio
+    async def test_final_state_is_lazy_for_late_callbacks(self, monkeypatch):
+        from unittest.mock import Mock
+
+        stream = ModelStreamResponse(mode="async")
+        snapshot = Mock(wraps=stream.chat_accumulator.snapshot)
+        monkeypatch.setattr(stream.chat_accumulator, "snapshot", snapshot)
+        stream.add("done")
+        stream.finish()
+        assert [event.data async for event in stream.consume_events()] == ["done"]
+        stream._run_consumer_finalizers()
+        snapshot.assert_not_called()
+
+        states = []
+        stream.add_finalizer(states.append)
+        stream._add_consumer_finalizer(states.append)
+        assert len(states) == 2
+        assert states[0] == states[1]
+        assert states[0].items == [
+            {"type": "message", "role": "assistant", "content": "done"}
+        ]
+        with pytest.raises(AttributeError):
+            states[0].output = "changed"
+
     def test_model_stream_response_finalizer_added_after_finish_runs_once(self):
         stream = ModelStreamResponse(mode="sync")
         stream.set_response_type("text_generation")
