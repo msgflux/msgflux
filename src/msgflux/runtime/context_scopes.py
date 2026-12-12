@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
+
+import msgspec
+
+from msgflux.data.stores._json import encode_canonical_json, is_plain_json
 
 if TYPE_CHECKING:
     from msgflux.chat_messages import ChatMessages
@@ -43,6 +48,98 @@ class ScopeTransition:
     summary: str | None = None
 
 
+# Page boundaries participate in the v1 digest. Changing this constant
+# requires a new format while keeping existing return points readable.
+_ANCHOR_PAGE_ITEMS = 64
+
+
+def _anchor_pages(items, count):
+    for index in range(0, count, _ANCHOR_PAGE_ITEMS):
+        page = items[index : min(index + _ANCHOR_PAGE_ITEMS, count)]
+        if not is_plain_json(page):
+            raise ValueError("Context contains non-JSON items")
+        yield encode_canonical_json(page).decode()
+
+
+def _anchor_digest(pages):
+    digest = hashlib.sha256()
+    for page in pages:
+        data = page.encode()
+        digest.update(len(data).to_bytes(8, "big"))
+        digest.update(data)
+    return digest.hexdigest()
+
+
+def _suspended_parents(metadata):
+    if type(metadata) is not dict:
+        return
+    runtime = metadata.get(_RUNTIME_KEY)
+    if type(runtime) is not dict:
+        return
+    scopes = runtime.get(_SCOPE_KEY)
+    if type(scopes) is not dict or scopes.get("active") in (None, "root"):
+        return
+    branches = scopes.get("branches")
+    if type(branches) is dict:
+        for name, branch in branches.items():
+            if (
+                name != scopes["active"]
+                and type(branch) is dict
+                and not branch.get("closed")
+            ):
+                yield branch
+
+
+def _pack_parent(items, branch):
+    """Only reference a prefix proven equal to the frozen parent timeline."""
+    if "items_pages" not in branch:
+        return
+    pages = branch["items_pages"]
+    count = branch["items_count"]
+    if type(count) is not int or count < 0:
+        raise ValueError("Context parent length is corrupted")
+    if type(items) is not list or len(items) < count:
+        return
+    try:
+        if not all(
+            a == b for a, b in zip(pages, _anchor_pages(items, count), strict=True)
+        ):
+            return
+    except (ValueError, OverflowError, msgspec.EncodeError):
+        return
+    branch["prefix_sha256_v1"] = _anchor_digest(pages)
+    del branch["items_pages"]
+
+
+def _unpack_parent(items, branch):
+    """Restore a private return point before an Agent or hook can edit items."""
+    if "prefix_sha256_v1" not in branch:
+        return
+    count = branch.get("items_count")
+    if (
+        type(items) is not list
+        or type(count) is not int
+        or count < 0
+        or count > len(items)
+    ):
+        raise ValueError("Context parent prefix is truncated")
+    pages = list(_anchor_pages(items, count))
+    if _anchor_digest(pages) != branch["prefix_sha256_v1"]:
+        raise ValueError("Context parent prefix is corrupted")
+    branch["items_pages"] = pages
+    del branch["prefix_sha256_v1"]
+
+
+def pack_context_anchors(items, metadata):
+    for branch in _suspended_parents(metadata):
+        _pack_parent(items, branch)
+
+
+def unpack_context_anchors(items, metadata):
+    for branch in _suspended_parents(metadata):
+        _unpack_parent(items, branch)
+
+
 class ContextScopeConflictError(RuntimeError):
     """Raised when a scope transition uses stale durable context metadata."""
 
@@ -74,16 +171,7 @@ class ContextScopeController:
         scopes.setdefault("revision", 0)
         scopes.setdefault("active", "root")
         scopes.setdefault("stack", [])
-        scopes.setdefault(
-            "branches",
-            {
-                "root": {
-                    "parent": None,
-                    "name": "root",
-                    "items": deepcopy(messages._items),
-                }
-            },
-        )
+        scopes.setdefault("branches", {"root": {"parent": None, "name": "root"}})
         return scopes
 
     @classmethod
@@ -94,10 +182,12 @@ class ContextScopeController:
         scopes = cls._metadata(messages)
         active = scopes["active"]
         branch = scopes["branches"].get(active)
-        if not isinstance(branch, Mapping) or not isinstance(branch.get("items"), list):
+        if not isinstance(branch, Mapping) or branch.get("closed"):
             raise ValueError(f"Context branch `{active}` is corrupted")
-        # The checkpoint already contains the active branch timeline. Branch
-        # snapshots are metadata used only when a transition needs to swap views.
+        for frame in scopes["stack"]:
+            parent = scopes["branches"].get(frame["parent"])
+            if not isinstance(parent, dict) or not cls._has_anchor(parent):
+                raise ValueError("Context parent history is missing")
         if controller.run is not None:
             controller.run.branch_id = active
         return controller
@@ -121,10 +211,37 @@ class ContextScopeController:
                 f"found {scopes.get('revision', 0)}."
             )
 
-    @classmethod
-    def _sync_active(cls, messages: ChatMessages, scopes: dict[str, Any]) -> None:
-        active = scopes["active"]
-        scopes["branches"][active]["items"] = deepcopy(messages._items)
+    @staticmethod
+    def _has_anchor(branch):
+        return isinstance(branch.get("items"), list) or isinstance(
+            branch.get("items_pages"), list
+        )
+
+    @staticmethod
+    def _capture_anchor(branch, items):
+        try:
+            pages = list(_anchor_pages(items, len(items)))
+        except (ValueError, OverflowError, msgspec.EncodeError):
+            branch.pop("items_pages", None)
+            branch.pop("items_count", None)
+            branch["items"] = deepcopy(items)
+        else:
+            branch.pop("items", None)
+            branch.update(items_pages=pages, items_count=len(items))
+
+    @staticmethod
+    def _anchor_items(branch):
+        if "items_pages" not in branch:
+            return deepcopy(branch["items"])
+        items = []
+        for page in branch["items_pages"]:
+            decoded = msgspec.json.decode(page)
+            if type(decoded) is not list:
+                raise ValueError("The context anchor is corrupted")
+            items.extend(decoded)
+        if len(items) != branch.get("items_count"):
+            raise ValueError("The context anchor is truncated")
+        return items
 
     def open(
         self,
@@ -149,25 +266,56 @@ class ContextScopeController:
             )
         if summary:
             messages.add_assistant_response(content=summary)
-        self._sync_active(messages, scopes)
-        parent_items = deepcopy(messages._items)
+        self._capture_anchor(scopes["branches"][active], messages._items)
         scopes["stack"].append({"name": name, "branch_id": branch_id, "parent": active})
         scopes["branches"][branch_id] = {
             "parent": active,
             "name": name,
-            "items": parent_items,
-            "origin_item_id": parent_items[-1].get("item_id") if parent_items else None,
+            "origin_item_id": messages[-1].get("item_id") if messages else None,
         }
         scopes["active"] = branch_id
         scopes["revision"] += 1
-        messages.metadata[_RUNTIME_KEY][_SCOPE_KEY] = scopes
-        messages._items = parent_items
-        self._sync_active(messages, scopes)
         if self.run is not None:
             self.run.branch_id = branch_id
         return ScopeTransition(
             "open", name, branch_id, True, scopes["revision"], summary
         )
+
+    @staticmethod
+    def _return_events(messages, restored):
+        if not all(isinstance(item, dict) for item in restored):
+            raise ValueError("Context parent history is corrupted")
+        # A resumed or forked run may have started while the parent was
+        # suspended. Keep its lifecycle and input, even across nested returns.
+        parent_ids = {item.get("item_id") for item in restored}
+        events = []
+        new_input = False
+        for item in messages:
+            if item.get("item_id") in parent_ids:
+                continue
+            if item.get("type") == "turn":
+                events.append(item)
+                new_input = item.get("event") in {"start", "resume"}
+            elif new_input and item.get("role") == "user":
+                events.append(item)
+            else:
+                new_input = False
+        return events
+
+    @classmethod
+    def _return_items(cls, messages, parent_branch, exchange, close_summary):
+        from msgflux.chat_messages import ChatMessages  # noqa: PLC0415
+
+        restored = cls._anchor_items(parent_branch)
+        events = cls._return_events(messages, restored)
+        target = ChatMessages(
+            thread_id=messages.thread_id, namespace=messages.namespace
+        )
+        target._items = restored
+        target.extend([*events, *exchange])
+        if not exchange or exchange[-1].get("type") != "function_call_output":
+            target.add_assistant_response(content=close_summary)
+        return target._items
 
     def close(
         self,
@@ -177,6 +325,10 @@ class ContextScopeController:
         summary: str | None = None,
         expected_revision: int | None = None,
     ) -> ScopeTransition:
+        return self._close(messages, name, summary, expected_revision, ())
+
+    def _close(self, messages, name, summary, expected_revision, exchange):
+        """Restore the parent and carry only the settled closing exchange."""
         scopes = self._metadata(messages)
         self._check_revision(scopes, expected_revision)
         active = scopes["active"]
@@ -200,29 +352,27 @@ class ContextScopeController:
             raise ContextScopeConflictError(
                 f"Cannot close scope `{name}` while `{frame['name']}` is active"
             )
-        self._sync_active(messages, scopes)
         parent = frame["parent"]
-        parent_branch = scopes["branches"].get(parent)
-        if not isinstance(parent_branch, dict):
+        branches = scopes["branches"]
+        parent_branch = branches.get(parent)
+        if not isinstance(parent_branch, dict) or not self._has_anchor(parent_branch):
             raise ValueError(f"Parent context branch `{parent}` is missing")
+        close_summary = summary or f"Context scope `{frame['name']}` completed."
+        items = self._return_items(messages, parent_branch, exchange, close_summary)
+
+        # Publish only after the complete return path is ready. A marker is
+        # enough for retries. Descendants belong exclusively to the child.
         scopes["stack"].pop()
         scopes["active"] = parent
-        # Keep closed branches durable for inspection and recovery.
-        scopes["branches"][active]["closed"] = True
+        parent_branch.pop("items", None)
+        parent_branch.pop("items_pages", None)
+        parent_branch.pop("items_count", None)
+        branches[active] = {"parent": parent, "name": frame["name"], "closed": True}
+        for key in list(branches):
+            if key.startswith(active + "/"):
+                del branches[key]
         scopes["revision"] += 1
-        turn_events = [item for item in messages._items if item.get("type") == "turn"]
-        messages._items = deepcopy(parent_branch["items"])
-        # Branch views hide child conversation, not the shared run lifecycle.
-        # A later turn (including a fork's destination turn) may have started
-        # after this parent snapshot was recorded.
-        parent_ids = {item.get("item_id") for item in messages._items}
-        for item in turn_events:
-            if item.get("item_id") not in parent_ids:
-                messages.append(item)
-        close_summary = summary or f"Context scope `{frame['name']}` completed."
-        messages.add_assistant_response(content=close_summary)
-        self._sync_active(messages, scopes)
-        messages.metadata[_RUNTIME_KEY][_SCOPE_KEY] = scopes
+        messages._items = items
         if self.run is not None:
             self.run.branch_id = parent
         return ScopeTransition(
@@ -270,7 +420,13 @@ class ContextScopeController:
 
     @classmethod
     def durable_state(cls, messages: ChatMessages) -> Mapping[str, Any]:
-        return deepcopy(cls._metadata(messages))
+        state = deepcopy(cls._metadata(messages))
+        for branch in state["branches"].values():
+            if "items_pages" in branch:
+                branch["items"] = cls._anchor_items(branch)
+                del branch["items_pages"], branch["items_count"]
+        state["branches"][state["active"]]["items"] = deepcopy(messages._items)
+        return state
 
 
 __all__ = [

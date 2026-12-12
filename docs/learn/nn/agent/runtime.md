@@ -3329,12 +3329,28 @@ controller.apply_command(
 )
 ```
 
-Summaries are recorded as assistant messages in the parent branch. The original
-call and output remain paired in the canonical timeline; closed branches retain
-their full snapshot in `ChatMessages.metadata` for recovery and inspection.
-The metadata records lineage, active head, and scope revisions while the message
-events remain append-only. Checkpoints therefore restore the active branch without
-allocating a new `ExecutionScope`, thread, run, or budget.
+In this example the controller restores the parent and appends the summary
+as an assistant message. When a model uses the native tools, the parent keeps
+both tool calls and their matching outputs. The closing call can carry the
+summary in its arguments. ReAct retains the closing action and observation
+without copying the child’s reasoning. External input at the start of a new
+turn survives the return to the parent.
+
+Closing discards the child transcript and its nested scopes from the current
+conversation, including its metadata. A small marker supports repeated closes.
+Earlier checkpoints, journal entries and external side effects remain available
+under their normal retention policies.
+
+An open scope freezes its parent in immutable pages. If the live history
+still starts with those same items, the checkpoint stores their count and
+a digest alongside the existing timeline. A changed prefix or compaction
+requires the original snapshot. This preserves the exact return point even
+when a hook edits nested data during the investigation.
+
+!!! warning "Checkpoint compatibility"
+    This version reads older list-based scope snapshots. Older workers cannot
+    restore the new parent references. Upgrade all readers before creating
+    checkpoints with active scopes and finish those scopes before downgrading.
 
 ## Iterative runtime validation
 

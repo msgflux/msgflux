@@ -118,6 +118,8 @@ class AgentModelRuntimeMixin:
         self,
         messages: Union[ChatMessages, List[Mapping[str, Any]]],
         outcomes: Any,
+        *,
+        flow_response=None,
     ) -> None:
         if not isinstance(messages, ChatMessages):
             return
@@ -129,11 +131,47 @@ class AgentModelRuntimeMixin:
                 continue
             command = self._scope_command_value(getattr(outcome, "result", None))
             if command is not None:
-                commands.append(command)
+                commands.append((command, outcome))
         if len(commands) > 1:
             raise ValueError("Only one context scope transition may settle per batch")
-        if commands:
-            ContextScopeController().apply_command(messages, commands[0])
+        if not commands:
+            return
+        command, outcome = commands[0]
+        controller = ContextScopeController()
+        if command.get("action") != "close":
+            controller.apply_command(messages, command)
+            return
+
+        if flow_response is not None:
+            project = getattr(self.generation_schema, "_scope_close_history", None)
+            exchange = project(flow_response) if callable(project) else ()
+        else:
+            exchange = self._scope_close_exchange(messages, outcome)
+        controller._close(
+            messages, command.get("name"), command.get("summary"), None, exchange
+        )
+
+    @staticmethod
+    def _scope_close_exchange(messages, outcome):
+        # Approval may have suspended the run between the call and output.
+        # Match the settled intent, never a tool-shaped payload or nearby text.
+        output = None
+        for item in reversed(messages):
+            if (item.get("call_id") or item.get("id")) != outcome.intent_id:
+                continue
+            if item.get("type") == "function_call_output":
+                output = item
+            elif item.get("type") == "function_call":
+                if output is not None and item.get("name") == outcome.tool_name:
+                    # Leave provider state and private reasoning in the child.
+                    call_keys = ("type", "name", "arguments", "item_id")
+                    output_keys = ("type", "output", "status", "item_id")
+                    call = {key: item[key] for key in call_keys if key in item}
+                    result = {key: output[key] for key in output_keys if key in output}
+                    call["call_id"] = result["call_id"] = outcome.intent_id
+                    return call, result
+                break
+        raise ValueError("Context close requires a matching tool call and output")
 
     def _execute_model(
         self,
@@ -1062,7 +1100,9 @@ class AgentModelRuntimeMixin:
                     after_index=response_item_start,
                 )
                 self._propagate_flow_tool_control(control, prior_messages, messages)
-                self._apply_context_scope_outcomes(messages, outcomes)
+                self._apply_context_scope_outcomes(
+                    messages, outcomes, flow_response=raw_response
+                )
                 decision = self._resolve_continuation(
                     "after_tools", messages, vars, intents, outcomes
                 )
@@ -1153,7 +1193,9 @@ class AgentModelRuntimeMixin:
                     after_index=response_item_start,
                 )
                 self._propagate_flow_tool_control(control, prior_messages, messages)
-                self._apply_context_scope_outcomes(messages, outcomes)
+                self._apply_context_scope_outcomes(
+                    messages, outcomes, flow_response=raw_response
+                )
                 decision = await self._aresolve_continuation(
                     "after_tools", messages, vars, intents, outcomes
                 )
