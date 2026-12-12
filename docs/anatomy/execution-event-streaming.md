@@ -453,6 +453,44 @@ can adopt that snapshot while the staged conversation remains isolated. The
 same rule applies to stream settlement and automatic compaction. Custom
 serializers still use defensive hydration.
 
+### Passing validated SQLite rows to a worker
+
+A new prompt needs a valid checkpoint before admission. The worker then opens
+a fresh snapshot to continue the conversation. For completed or interrupted
+runs without command receipts, the built-in SQLite reader can pass the
+original JSON strings and occurrence IDs between these two reads. Admission
+still validates every item. The worker reads the latest state and checks the
+connection, namespace, thread, state digest, connection change count and
+SQLite data version inside its snapshot. A mismatch causes a regular read,
+even if the change was to an unrelated thread.
+
+Each service can hold one pending transfer. The estimated budget is 512 KiB
+for strings, tuples and list slots. It does not cap the memory required by
+SQLite or the running Agent. If the history exceeds the budget or lacks
+occurrence IDs, the reader drops the entire transfer and finishes validation.
+Busy slots, borrowed validation transactions and custom readers use the
+regular path. The worker consumes the rows once, decoding each occurrence
+independently. Failed admission, scheduling errors and worker termination
+also release unused rows. Idle sessions keep no transfer for the next prompt.
+
+Run each probe in a separate process. The first pair compares sequential
+prompts across preloaded sessions. The next two commands exercise contention
+for the slot and a history that exceeds the budget.
+
+```bash
+uv run python scripts/benchmark_service_history.py --baseline
+uv run python scripts/benchmark_service_history.py
+uv run python scripts/benchmark_service_history.py --batch 16
+uv run python scripts/benchmark_service_history.py --sessions 2 --turns 512 --payload-bytes 4096
+```
+
+The probe seeds the database in a child process and uses a local model reply.
+Compare payload query counts and batch completion times at the same batch
+size. An offered transfer may be discarded if a write intervenes. On Linux
+the probe also reports RSS after garbage collection with sessions loaded,
+idle, released and after closing both stores. Resident memory can stay high
+even with zero pending rows.
+
 ### Measure SQLite admission memory
 
 Run each case in a fresh process so the previous request cannot change the

@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from msgflux._private.checkpoint_handoff import HistoryHandoff
 from msgflux.models.response import ModelResponse
 from msgflux.models.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
@@ -193,11 +194,13 @@ def test_sqlite_admission_reconciles_commands_against_history(tmp_path, with_out
                 "runtime": {"extensions": {"command_receipts": [receipt]}},
             },
         )
+        transfer = HistoryHandoff()
         if with_output:
-            AgentService._validate_new_input(session, "t")
+            AgentService._validate_new_input(session, "t", transfer)
         else:
             with pytest.raises(ServiceRecoveryRequiredError, match="command outcome"):
-                AgentService._validate_new_input(session, "t")
+                AgentService._validate_new_input(session, "t", transfer)
+        assert not transfer.rows
     finally:
         store.close()
 
