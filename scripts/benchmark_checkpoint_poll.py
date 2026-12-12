@@ -17,16 +17,51 @@ from benchmark_event_memory import _rss_bytes, positive
 from msgflux.data.stores import CheckpointCursor, SQLiteCheckpointStore
 
 _RUN = ("benchmark", "thread", "run")
+_ITEMS_PER_TURN = 4
 
 
-def _seed(path, count, size, *, admission):
+def _turn_items(count, size, *, paused):
+    turns = count // _ITEMS_PER_TURN
+    for i in range(turns):
+        last = i == turns - 1
+        turn = {"type": "turn", "turn_id": _RUN[2] if last else f"r{i}", "index": i}
+        yield {**turn, "event": "start", "item_id": f"a{i}"}
+        yield {
+            "type": "message",
+            "role": "user",
+            "item_id": f"b{i}",
+            "content": f"prompt {i}:" + "x" * size,
+        }
+        yield {
+            "type": "message",
+            "role": "assistant",
+            "item_id": f"c{i}",
+            "content": f"answer {i}:" + "y" * size,
+        }
+        yield {
+            **turn,
+            "event": "pause" if paused and last else "complete",
+            "item_id": f"d{i}",
+        }
+
+
+def _seed(path, args):
     store = SQLiteCheckpointStore(path)
     try:
-        items = [
-            {"role": "user", "item_id": str(i), "content": f"{i}:" + "x" * size}
-            for i in range(count)
-        ]
-        status = "completed" if admission else "running"
+        if args.restore:
+            paused = args.restore == "resume"
+            items = list(_turn_items(args.items, args.payload_bytes, paused=paused))
+            status = "paused" if paused else "completed"
+        else:
+            items = [
+                {
+                    "role": "user",
+                    "item_id": str(i),
+                    "content": f"{i}:" + "x" * args.payload_bytes,
+                }
+                for i in range(args.items)
+            ]
+            status = "completed" if args.admission else "running"
         commit = store.commit_state(
             *_RUN, {"status": status, "messages": {"items": items}}
         )
@@ -35,23 +70,51 @@ def _seed(path, count, size, *, admission):
         store.close()
 
 
-def _reader(store, cursor, args):
+def _agent_reader(store, args):
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    from msgflux.chat_messages import ChatMessages  # noqa: PLC0415
+    from msgflux.nn import Agent  # noqa: PLC0415
+    from msgflux.runtime.context import ExecutionScope  # noqa: PLC0415
+    from msgflux.runtime.service import AgentService, AgentSession  # noqa: PLC0415
+
+    agent = Agent(
+        name=_RUN[0],
+        model=Mock(model_type="chat_completion"),
+        checkpoint_store=store,
+    )
     if args.admission:
-        from unittest.mock import Mock  # noqa: PLC0415
-
-        from msgflux.nn import Agent  # noqa: PLC0415
-        from msgflux.runtime.service import AgentService, AgentSession  # noqa: PLC0415
-
-        agent = Agent(
-            name=_RUN[0],
-            model=Mock(model_type="chat_completion"),
-            checkpoint_store=store,
-        )
         session = AgentSession(agent)
         if session.namespace != _RUN[0]:
             raise RuntimeError("Unexpected checkpoint namespace")
 
         return lambda: AgentService._validate_new_input(session, _RUN[1])
+
+    scope = ExecutionScope(namespace=_RUN[0], thread_id=_RUN[1], run_id=_RUN[2])
+
+    def restore():
+        if args.restore == "resume":
+            result = agent._try_resume_from_checkpoint(None, scope=scope)
+            messages = result["messages"]
+            if len(messages) != args.items + 1 or messages[-1]["event"] != "resume":
+                raise RuntimeError("Expected the last turn to resume")
+        else:
+            messages, _, _ = agent._continue_thread_from_checkpoint(
+                messages=ChatMessages(),
+                vars={},
+                model_preference=None,
+                thread_id=_RUN[1],
+                run_id="next",
+            )
+            if len(messages) != args.items or messages[-1]["event"] != "complete":
+                raise RuntimeError("Expected a complete previous conversation")
+
+    return restore
+
+
+def _reader(store, cursor, args):
+    if args.admission or args.restore:
+        return _agent_reader(store, args)
 
     def read():
         page = store.read_commits(*_RUN, after=None if args.snapshot else cursor)
@@ -79,6 +142,7 @@ def _measure(path, args):
             "--payload-bytes",
             str(args.payload_bytes),
             *(["--admission"] if args.admission else []),
+            *(["--restore", args.restore] if args.restore else []),
         ],
         text=True,
     ).strip()
@@ -121,6 +185,7 @@ def _measure(path, args):
         "reads": args.reads,
         "snapshot": args.snapshot,
         "admission": args.admission,
+        "restore": args.restore,
         "pragma_cache_size": cache_size,
         "p50_ms": median(durations),
         "p95_ms": sorted(durations)[math.ceil(0.95 * len(durations)) - 1],
@@ -144,11 +209,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--snapshot", action="store_true")
     mode.add_argument("--admission", action="store_true")
+    mode.add_argument(
+        "--restore",
+        choices=("continue", "resume"),
+        help="Restore four items per turn without running a model",
+    )
     args = parser.parse_args()
+    if args.restore and args.items % _ITEMS_PER_TURN:
+        parser.error("--restore requires --items to be a multiple of four")
     if args.seed:
-        sys.stdout.write(
-            _seed(args.seed, args.items, args.payload_bytes, admission=args.admission)
-        )
+        sys.stdout.write(_seed(args.seed, args))
         return
     with tempfile.TemporaryDirectory() as directory:
         result = _measure(Path(directory) / "checkpoint.db", args)
