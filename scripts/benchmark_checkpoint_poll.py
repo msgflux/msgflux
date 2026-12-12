@@ -19,19 +19,51 @@ from msgflux.data.stores import CheckpointCursor, SQLiteCheckpointStore
 _RUN = ("benchmark", "thread", "run")
 
 
-def _seed(path, count, size):
+def _seed(path, count, size, *, admission):
     store = SQLiteCheckpointStore(path)
     try:
         items = [
             {"role": "user", "item_id": str(i), "content": f"{i}:" + "x" * size}
             for i in range(count)
         ]
+        status = "completed" if admission else "running"
         commit = store.commit_state(
-            *_RUN, {"status": "running", "messages": {"items": items}}
+            *_RUN, {"status": status, "messages": {"items": items}}
         )
         return commit.state["_checkpoint"]["stream_id"]
     finally:
         store.close()
+
+
+def _reader(store, cursor, args):
+    if args.admission:
+        from unittest.mock import Mock  # noqa: PLC0415
+
+        from msgflux.nn import Agent  # noqa: PLC0415
+        from msgflux.runtime.service import AgentService, AgentSession  # noqa: PLC0415
+
+        agent = Agent(
+            name=_RUN[0],
+            model=Mock(model_type="chat_completion"),
+            checkpoint_store=store,
+        )
+        session = AgentSession(agent)
+        if session.namespace != _RUN[0]:
+            raise RuntimeError("Unexpected checkpoint namespace")
+
+        return lambda: AgentService._validate_new_input(session, _RUN[1])
+
+    def read():
+        page = store.read_commits(*_RUN, after=None if args.snapshot else cursor)
+        if page.cursor != cursor or page.events:
+            raise RuntimeError("Unexpected checkpoint position")
+        if args.snapshot:
+            if len(page.snapshot["messages"]["items"]) != args.items:
+                raise RuntimeError("Incomplete snapshot")
+        elif page.snapshot is not None:
+            raise RuntimeError("Unexpected snapshot")
+
+    return read
 
 
 def _measure(path, args):
@@ -46,23 +78,15 @@ def _measure(path, args):
             str(args.items),
             "--payload-bytes",
             str(args.payload_bytes),
+            *(["--admission"] if args.admission else []),
         ],
         text=True,
     ).strip()
     cursor = CheckpointCursor(*_RUN, stream_id, 1)
     store = SQLiteCheckpointStore(path)
 
-    def read():
-        page = store.read_commits(*_RUN, after=None if args.snapshot else cursor)
-        if page.cursor != cursor or page.events:
-            raise RuntimeError("Unexpected checkpoint position")
-        if args.snapshot:
-            if len(page.snapshot["messages"]["items"]) != args.items:
-                raise RuntimeError("Incomplete snapshot")
-        elif page.snapshot is not None:
-            raise RuntimeError("Unexpected snapshot")
-
     try:
+        read = _reader(store, cursor, args)
         conn = store._conn
         if args.cache_kib:
             conn.execute(f"PRAGMA cache_size=-{args.cache_kib}")
@@ -96,6 +120,7 @@ def _measure(path, args):
         "payload_bytes": args.payload_bytes,
         "reads": args.reads,
         "snapshot": args.snapshot,
+        "admission": args.admission,
         "pragma_cache_size": cache_size,
         "p50_ms": median(durations),
         "p95_ms": sorted(durations)[math.ceil(0.95 * len(durations)) - 1],
@@ -116,10 +141,14 @@ def main():
     parser.add_argument("--payload-bytes", type=positive, default=4096)
     parser.add_argument("--reads", type=positive, default=20)
     parser.add_argument("--cache-kib", type=positive)
-    parser.add_argument("--snapshot", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--snapshot", action="store_true")
+    mode.add_argument("--admission", action="store_true")
     args = parser.parse_args()
     if args.seed:
-        sys.stdout.write(_seed(args.seed, args.items, args.payload_bytes))
+        sys.stdout.write(
+            _seed(args.seed, args.items, args.payload_bytes, admission=args.admission)
+        )
         return
     with tempfile.TemporaryDirectory() as directory:
         result = _measure(Path(directory) / "checkpoint.db", args)
