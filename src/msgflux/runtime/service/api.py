@@ -15,6 +15,7 @@ from uuid import uuid4
 import msgspec
 from opentelemetry.trace import SpanContext
 
+from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
 from msgflux.accounts.store import AccountError, Accounts
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.exceptions import (
@@ -233,6 +234,7 @@ class _Worker(msgspec.Struct):
     task: asyncio.Task | None = None
     trace_trigger: SpanContext | None = None
     activity: RunActivityTracker = msgspec.field(default_factory=RunActivityTracker)
+    history: HistoryHandoff | None = None
 
 
 class AgentService:
@@ -279,6 +281,7 @@ class AgentService:
             validate=self._validate_session_identity,
         )
         self._producer_tasks: dict[asyncio.Task, _Worker] = {}
+        self._pending_history: HistoryHandoff | None = None
         self._workers: dict[tuple[str, str], _Worker] = {}
         self._maintenance_tasks: dict[str, asyncio.Task] = {}
         self._watchers = set()
@@ -1004,7 +1007,9 @@ class AgentService:
             raise ServiceRecoveryRequiredError(str(exc)) from exc
 
     @staticmethod
-    def _load_admission_checkpoint(session: AgentSession, thread_id: str):
+    def _load_admission_checkpoint(
+        session: AgentSession, thread_id: str, capture: HistoryHandoff | None = None
+    ):
         store = session.checkpoint_store
         if store is None:
             return None
@@ -1029,11 +1034,14 @@ class AgentService:
             session.namespace,
             thread_id,
             needs_messages=lambda run: bool(_checkpoint_command_receipts(run)),
+            capture=capture,
         )
 
     @staticmethod
-    def _validate_new_input(session: AgentSession, thread_id: str) -> None:
-        state = AgentService._load_admission_checkpoint(session, thread_id)
+    def _validate_new_input(
+        session: AgentSession, thread_id: str, capture: HistoryHandoff | None = None
+    ) -> None:
+        state = AgentService._load_admission_checkpoint(session, thread_id, capture)
         if state is None:
             return
         AgentService._validate_command_receipts(session, state)
@@ -1059,6 +1067,16 @@ class AgentService:
                     session, thread_id, prompt, request_id, account_name=account_name
                 )
 
+    def _reserve_history(self, session: AgentSession) -> HistoryHandoff | None:
+        # Admission is serialized by the service lock. A busy slot simply
+        # means another worker will perform its usual checkpoint read.
+        if self._pending_history is not None and self._pending_history.rows:
+            return None
+        store = session.checkpoint_store
+        if type(store) is SQLiteCheckpointStore and store._can_transfer_history():
+            return HistoryHandoff()
+        return None
+
     def _admit_prompt_locked(
         self,
         session: AgentSession,
@@ -1077,28 +1095,34 @@ class AgentService:
         self._require_open()
         self._notify_before_write()
         existing = self.store._get_receipt(thread_id, request_id)
-        if existing is None:
-            self._validate_new_input(session, thread_id)
-            session.bind_resources(thread_id, create=True)
-            state = session.workspace_policy_state
-            if state is not None and self.store.workspace_policy(thread_id) is None:
-                saved = self.store.update_workspace_policy(
-                    state.current, expected_revision=0
-                )
-                state.current = saved
-        record = self.store.admit(
-            thread_id,
-            request_id,
-            prompt,
-            session.namespace,
-            account_name=account_name
-            or self.store.thread(thread_id).account_name
-            or self.default_account,
-            check_account=account_name is not None,
-        )
-        if record.receipt.status == "accepted":
-            self._schedule(record, session)
-        return record.receipt
+        history = None
+        try:
+            if existing is None:
+                history = self._reserve_history(session)
+                self._validate_new_input(session, thread_id, history)
+                session.bind_resources(thread_id, create=True)
+                state = session.workspace_policy_state
+                if state is not None and self.store.workspace_policy(thread_id) is None:
+                    saved = self.store.update_workspace_policy(
+                        state.current, expected_revision=0
+                    )
+                    state.current = saved
+            record = self.store.admit(
+                thread_id,
+                request_id,
+                prompt,
+                session.namespace,
+                account_name=account_name
+                or self.store.thread(thread_id).account_name
+                or self.default_account,
+                check_account=account_name is not None,
+            )
+            if record.receipt.status == "accepted":
+                self._schedule(record, session, history=history)
+            return record.receipt
+        finally:
+            if history is not None and self._pending_history is not history:
+                history.clear()
 
     def _require_no_maintenance(self, thread_id):
         if thread_id in self._maintenance_tasks:
@@ -1112,7 +1136,13 @@ class AgentService:
 
         return await compact(self, thread_id, run_id)
 
-    def _schedule(self, record: AdmissionRecord, session: AgentSession) -> None:
+    def _schedule(
+        self,
+        record: AdmissionRecord,
+        session: AgentSession,
+        *,
+        history: HistoryHandoff | None = None,
+    ) -> None:
         self._require_no_maintenance(record.receipt.thread_id)
         key = (record.receipt.thread_id, record.receipt.request_id)
         if key in self._workers:
@@ -1134,9 +1164,13 @@ class AgentService:
         self._workers[key] = worker
         # Clients may be observing another thread or a nested Agent. Never adopt
         # their ContextVars, event sink, task handle, or execution lineage.
+        context = contextvars.Context()
+        if history is not None and history.rows:
+            worker.history = history
+            context.run(current_handoff.set, history)
         coroutine = self._produce(record, worker)
         try:
-            worker.task = asyncio.create_task(coroutine, context=contextvars.Context())
+            worker.task = asyncio.create_task(coroutine, context=context)
         except BaseException as error:
             if self._workers.get(key) is worker:
                 self._workers.pop(key, None)
@@ -1148,12 +1182,18 @@ class AgentService:
                     f"{cleanup_error}"
                 )
             raise
+        if worker.history is not None:
+            self._pending_history = worker.history
         self._producer_tasks[worker.task] = worker
         worker.task.add_done_callback(self._producer_finished)
 
     def _producer_finished(self, task: asyncio.Task) -> None:
         worker = self._producer_tasks.pop(task, None)
         if worker is not None:
+            if worker.history is not None:
+                worker.history.clear()
+                if self._pending_history is worker.history:
+                    self._pending_history = None
             self._cache.activity_finished(worker.receipt.thread_id)
         self._observe_worker_failure(task)
 

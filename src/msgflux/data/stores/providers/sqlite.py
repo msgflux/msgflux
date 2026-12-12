@@ -65,6 +65,7 @@ from msgflux._private.chat_items import (
     restore_item_occurrence,
     split_item_occurrence,
 )
+from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
 from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._json import decode_json_text, encode_json_text
 from msgflux.data.stores._manifest import (
@@ -1118,6 +1119,37 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         }
         return normalized
 
+    def _history_stamp(self, namespace, thread_id, state_text):
+        # Called inside the transaction that selected the state. total_changes
+        # covers this connection, data_version covers other connections.
+        return (
+            self._conn,
+            namespace,
+            thread_id,
+            _text_digest(state_text),
+            self._conn.total_changes,
+            self._conn.execute("PRAGMA data_version").fetchone()[0],
+        )
+
+    def _take_admitted_items(self, namespace, thread_id, state_text):
+        handoff = current_handoff.get()
+        if handoff is None or not handoff.rows:
+            return None
+        rows, stamp = handoff.rows, handoff.stamp
+        handoff.clear()
+        if not rows or stamp != self._history_stamp(namespace, thread_id, state_text):
+            return None
+
+        # The same text may occur more than once. Decode each occurrence into
+        # its own mutable item and release the raw rows as we go.
+        restored = []
+        while rows:
+            text, item_id = rows.pop()
+            item = self._deserialize(text)
+            item["item_id"] = item_id
+            restored.append(item)
+        return restored
+
     def _denormalize_state(
         self,
         namespace: str,
@@ -1125,6 +1157,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         state_text: str,
         *,
         needs_messages: Callable[[Mapping[str, Any]], bool] | None = None,
+        capture: HistoryHandoff | None = None,
     ) -> Dict[str, Any]:
         state = self._deserialize(state_text)
         self._validate_checkpoint_envelope(state.get("_checkpoint"))
@@ -1137,22 +1170,38 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         if not isinstance(message_state, Mapping):
             raise ValueError("Checkpoint manifest is missing its message state")
 
+        discard = needs_messages is not None and not needs_messages(state)
+        if not discard or state.get("status") not in {"completed", "interrupted"}:
+            capture = None
+
         # Following parent links validates each page once. Full reads already
         # need a list, so restore chronological order in place after decoding.
         entries = self._reverse_history_entries(
             namespace, thread_id, normalized_messages
         )
         items = self._iter_message_items(
-            namespace, thread_id, entries, batch_size=MANIFEST_PAGE_SIZE
+            namespace,
+            thread_id,
+            entries,
+            batch_size=MANIFEST_PAGE_SIZE,
+            capture=capture,
         )
-        if needs_messages is not None and not needs_messages(state):
+        if discard:
             for _ in items:
                 pass
+            if capture is not None and capture.rows:
+                capture.stamp = self._history_stamp(namespace, thread_id, state_text)
             return state
 
         messages = dict(message_state)
-        restored = list(items)
-        restored.reverse()
+        restored = (
+            self._take_admitted_items(namespace, thread_id, state_text)
+            if needs_messages is None
+            else None
+        )
+        if restored is None:
+            restored = list(items)
+            restored.reverse()
         messages["items"] = restored
         state["messages"] = messages
         return state
@@ -1195,6 +1244,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         item_entries: Iterable[Any],
         *,
         batch_size: int = _ITEM_BATCH_SIZE,
+        capture: HistoryHandoff | None = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yield restored items while validating payloads in bounded batches.
 
@@ -1217,6 +1267,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 payload = self._decode_item_payload(
                     namespace, thread_id, item_ref, item_text[item_ref]
                 )
+                if capture is not None:
+                    capture.add(item_text[item_ref], entry.get("item_id"))
+                    if not capture.remaining:
+                        capture = None
                 yield restore_item_occurrence(payload, entry)
             del item_text  # Release this batch before fetching the next.
 
@@ -1591,8 +1645,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         thread_id: str,
         *,
         needs_messages: Callable[[Mapping[str, Any]], bool],
+        capture: HistoryHandoff | None = None,
     ) -> Mapping[str, Any] | None:
         """Validate all items, retaining them only if the run metadata requires it."""
+        if self._conn.in_transaction:
+            capture = None
         with self._read_snapshot():
             row = self._conn.execute(
                 _SELECT_LATEST_STATE, (namespace, thread_id)
@@ -1600,7 +1657,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             if row is None:
                 return None
             return self._denormalize_state(
-                namespace, thread_id, row[0], needs_messages=needs_messages
+                namespace,
+                thread_id,
+                row[0],
+                needs_messages=needs_messages,
+                capture=capture,
             )
 
     @_locked
