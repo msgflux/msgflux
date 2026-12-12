@@ -94,6 +94,9 @@ class EnvironmentVariables(BaseSettings):
     # Tool retry delay
     tool_stop_after_delay: int = 0
 
+    # Loop backend for the local daemon and executor workers.
+    event_loop: str = "auto"
+
     # Num threads to async pool executor
     executor_num_threads: int = 2
 

@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from msgflux._private.event_loop import new_event_loop
 from msgflux.runtime.service.activity import (
     validate_tool_call_limit,
 )
@@ -652,14 +653,15 @@ def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> No
         serve_local_service,
     )
 
-    asyncio.run(
-        serve_local_service(
-            args.factory,
-            config=args.config,
-            runtime_dir=args.runtime_dir,
-            cwd=Path.cwd(),
+    with asyncio.Runner(loop_factory=new_event_loop) as runner:
+        runner.run(
+            serve_local_service(
+                args.factory,
+                config=args.config,
+                runtime_dir=args.runtime_dir,
+                cwd=Path.cwd(),
+            )
         )
-    )
 
 
 def main(argv: Sequence[str] | None = None, *, resource: str = "service") -> None:

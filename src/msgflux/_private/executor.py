@@ -6,25 +6,15 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from typing import Any, Callable, Tuple
 
-from msgflux.utils.inspect import get_async_call_target
-
-try:
-    import platform
-
-    import uvloop
-
-    if platform.python_implementation() != "PyPy":
-        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
-except ImportError:
-    pass
-
+from msgflux._private.event_loop import new_event_loop
 from msgflux.envs import envs
+from msgflux.utils.inspect import get_async_call_target
 
 
 class AsyncWorker:
     def __init__(self):
         """Initializes a worker with its own event loop in a separate thread."""
-        self.loop = asyncio.new_event_loop()
+        self.loop = new_event_loop()
         self.thread = threading.Thread(target=self.loop.run_forever, daemon=True)
         self._shutdown = False
         self.thread.start()
