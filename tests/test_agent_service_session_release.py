@@ -135,6 +135,52 @@ async def test_managed_release_reloads_new_agent_and_preserves_history(tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_uncontended_lease_close_does_not_yield_to_pending_work():
+    agent, _ = _agent("lease", lambda **_kwargs: _response())
+    service = AgentService(store=SQLiteServiceStore())
+    service.register("main", lambda _thread: AgentSession(agent))
+    try:
+        thread = await service.open_thread("main")
+        lease = await service.acquire_session(thread.thread_id)
+        scheduled = asyncio.Event()
+        asyncio.get_running_loop().call_soon(scheduled.set)
+        await lease.aclose()
+        assert not scheduled.is_set()
+        assert await service.release_session(thread.thread_id)
+    finally:
+        await service.aclose()
+        service.store.close()
+
+
+@pytest.mark.asyncio
+async def test_contended_close_survives_cancellation_and_releases_only_one_pin():
+    agent, _ = _agent("lease", lambda **_kwargs: _response())
+    service = AgentService(store=SQLiteServiceStore())
+    service.register("main", lambda _thread: AgentSession(agent))
+    try:
+        thread = await service.open_thread("main")
+        first = await service.acquire_session(thread.thread_id)
+        other = await service.acquire_session(thread.thread_id)
+        async with service._cache._lock:
+            close = asyncio.create_task(first.aclose())
+            await asyncio.sleep(0)
+            assert not close.done()
+            close.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await close
+        await asyncio.wait_for(first.aclose(), 2)
+        with pytest.raises(RuntimeError, match="lease is closed"):
+            _ = first.session
+        with pytest.raises(ServiceBusyError):
+            await service.release_session(thread.thread_id)
+        await other.aclose()
+        assert await service.release_session(thread.thread_id)
+    finally:
+        await service.aclose()
+        service.store.close()
+
+
+@pytest.mark.asyncio
 async def test_lease_pins_session_and_release_is_idempotent_after_detach():
     agent, _model = _agent("lease", lambda **_kwargs: _response())
     service = AgentService(store=SQLiteServiceStore())
