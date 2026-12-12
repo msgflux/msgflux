@@ -276,6 +276,26 @@ Every `ExecutionEvent` includes:
 | `run_id` | Current run identity |
 | `source_path` | Nested `type:name` identities from the observed root to the emitter |
 
+`ExecutionEvent`, `ThreadSnapshot`, `LiveRunSnapshot`, `RunningToolSnapshot`
+and `BackgroundTaskSnapshot` are frozen `msgspec.Struct` records. Their fields
+and JSON keys are unchanged. Use `msgspec.structs.replace` to copy a record
+with new field values and `msgspec.structs.asdict` for a shallow field mapping.
+These records no longer expose `__dict__`, so replace `vars(event)` with
+`msgspec.structs.asdict(event)`.
+
+```python
+import msgspec
+from msgflux.runtime import ExecutionEvent
+
+event = ExecutionEvent("run.start", "2026-01-01T00:00:00+00:00")
+tagged = msgspec.structs.replace(event, run_id="run-1")
+assert msgspec.structs.asdict(tagged)["run_id"] == "run-1"
+assert event.run_id is None
+```
+
+This creates a copy with a run ID. Nested values such as `data` remain shared
+between the records. Treat them as read-only when handling a live event.
+
 Consume events in iterator order. Live event ordinals are not persisted or
 exposed; a future durable event log would own a separate storage sequence.
 Timestamps are useful for diagnostics but should not be used to reorder events.

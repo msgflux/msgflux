@@ -3,11 +3,32 @@
 import asyncio
 import threading
 
+import msgspec
 import pytest
 
-from msgflux.runtime.event_hub import BackgroundTaskSnapshot, EventHub
+from msgflux.runtime.event_hub import BackgroundTaskSnapshot, EventHub, ThreadSnapshot
 from msgflux.runtime.events import EventType, ExecutionEvent
 from msgflux.exceptions import EventBufferOverflowError
+
+
+def test_execution_event_wire_shape_and_independent_defaults():
+    event = ExecutionEvent("run.start", "now")
+    assert event.data is not ExecutionEvent("run.start", "now").data
+    assert msgspec.json.decode(msgspec.json.encode(event)) == {
+        "type": "run.start",
+        "timestamp": "now",
+        "data": {},
+        "run_id": None,
+        "source_path": [],
+    }
+    with pytest.raises(AttributeError):
+        event.run_id = "another"
+    updated = msgspec.structs.replace(event, run_id="run", source_path=("agent:root",))
+    assert (
+        msgspec.json.decode(msgspec.json.encode(updated), type=ExecutionEvent)
+        == updated
+    )
+    assert event.run_id is None
 
 
 @pytest.mark.asyncio
@@ -109,6 +130,10 @@ async def test_watch_snapshot_combines_live_projection_and_future_events():
         load_messages=lambda: ["durable"],
     ) as watcher:
         snapshot = watcher.snapshot
+        assert (
+            msgspec.json.decode(msgspec.json.encode(snapshot), type=ThreadSnapshot)
+            == snapshot
+        )
         assert snapshot.messages == ["durable"]
         assert snapshot.active_run.streaming_message == "hel"
         assert snapshot.active_run.reasoning == "raw"

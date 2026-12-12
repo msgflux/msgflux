@@ -2,8 +2,9 @@
 
 import asyncio
 import threading
-from dataclasses import replace
+from msgspec.structs import replace
 
+import msgspec
 import pytest
 from msgflux.exceptions import EventBufferOverflowError
 from unittest.mock import AsyncMock, Mock
@@ -321,7 +322,7 @@ async def test_stream_events_yields_ordered_message_lifecycle():
     assert events[-3].data == {"content": "HELLO"}
     assert events[-2].data == {}
     assert events[-1].data == {"outcome": "completed"}
-    assert set(vars(events[0])) == {
+    assert set(msgspec.structs.asdict(events[0])) == {
         "type",
         "timestamp",
         "data",

@@ -6,8 +6,9 @@ import asyncio
 import contextvars
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
+
+import msgspec
 
 from msgflux.runtime.context import ExecutionScope, get_execution_scope
 from msgflux.runtime.event_buffer import _EventBuffer
@@ -56,19 +57,17 @@ class EventType:
     HANDLER_ERROR = "handler.error"
 
 
-@dataclass(frozen=True)
-class ExecutionEvent:
+class ExecutionEvent(msgspec.Struct, frozen=True):
     """One ordered event emitted by an execution."""
 
     type: str
     timestamp: str
-    data: Mapping[str, Any] = field(default_factory=dict)
+    data: Mapping[str, Any] = msgspec.field(default_factory=dict)
     run_id: str | None = None
     source_path: tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class _EventSource:
+class _EventSource(msgspec.Struct, frozen=True):
     name: str
     type: str
 
