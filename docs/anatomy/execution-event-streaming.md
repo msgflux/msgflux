@@ -365,3 +365,21 @@ CORS response, then reports a digest of all response bodies for comparison.
 Compare first-byte and completion times separately. RSS values cover the server
 process after garbage collection and are available on Linux with procfs. The
 benchmark excludes model inference, SQLite work and client memory.
+
+### Measure durable checkpoint observation
+
+Run these commands separately to compare an idle observer reconnecting with
+a cursor and an observer requesting a full snapshot.
+
+```bash
+uv run python scripts/benchmark_checkpoint_poll.py
+uv run python scripts/benchmark_checkpoint_poll.py --snapshot
+```
+
+A child process seeds 2,048 messages with 4 KiB payloads in a temporary SQLite
+database. The reader reports latency over 20 reads, RSS before and after GC on
+Linux, and SQL statement count and peak Python allocations in separate probes.
+Use `--cache-kib 512` to vary only the reader's SQLite page cache target.
+The diagnostic `PRAGMA shrink_memory` runs after timing. A change in RSS also
+depends on allocator behavior, so it cannot measure live SQLite pages directly.
+This benchmark covers `watch_commits` storage reads, separate from HTTP SSE.
