@@ -442,17 +442,20 @@ class SQLiteServiceStore:
         return tuple(self._workspace_policy(row) for row in rows)
 
     @staticmethod
-    def _record(row: sqlite3.Row) -> AdmissionRecord:
+    def _receipt(row: sqlite3.Row) -> AdmissionReceipt:
+        return AdmissionReceipt(
+            row["thread_id"],
+            row["request_id"],
+            row["run_id"],
+            row["status"],
+            row["error"],
+            revision=row["revision"],
+        )
+
+    @classmethod
+    def _record(cls, row: sqlite3.Row) -> AdmissionRecord:
         return AdmissionRecord(
-            AdmissionReceipt(
-                row["thread_id"],
-                row["request_id"],
-                row["run_id"],
-                row["status"],
-                row["error"],
-                1,
-                row["revision"],
-            ),
+            cls._receipt(row),
             row["namespace"],
             row["prompt"],
             row["owner_id"],
@@ -460,27 +463,45 @@ class SQLiteServiceStore:
             row["reasoning_effort"],
         )
 
-    def get(self, thread_id: str, request_id: str) -> AdmissionRecord | None:
-        with self._lock:
-            row = self._connection.execute(
-                """SELECT admission.* FROM service_admissions AS admission
+    def _admission_row(
+        self,
+        thread_id: str,
+        key: str,
+        *,
+        by_run: bool = False,
+        receipt_only: bool = False,
+    ) -> sqlite3.Row | None:
+        # Project receipts in SQL so status polling never materializes the prompt.
+        select = (
+            "SELECT a.thread_id, a.request_id, a.run_id, a.status, a.error, a.revision "
+            if receipt_only
+            else "SELECT a.* "
+        )
+        if by_run:
+            validate_identifier(thread_id, "thread_id")
+            validate_identifier(key, "run_id")
+            self.thread(thread_id)
+            query = "FROM service_admissions AS a WHERE a.thread_id=? AND a.run_id=?"
+        else:
+            query = """FROM service_admissions AS a
                 JOIN service_threads AS thread USING (thread_id)
-                WHERE admission.thread_id=? AND admission.request_id=?
-                AND thread.deleted_at IS NULL""",
-                (thread_id, request_id),
-            ).fetchone()
+                WHERE a.thread_id=? AND a.request_id=? AND thread.deleted_at IS NULL"""
+        with self._lock:
+            return self._connection.execute(select + query, (thread_id, key)).fetchone()
+
+    def _get_receipt(
+        self, thread_id: str, key: str, *, by_run: bool = False
+    ) -> AdmissionReceipt | None:
+        row = self._admission_row(thread_id, key, by_run=by_run, receipt_only=True)
+        return self._receipt(row) if row is not None else None
+
+    def get(self, thread_id: str, request_id: str) -> AdmissionRecord | None:
+        row = self._admission_row(thread_id, request_id)
         return self._record(row) if row is not None else None
 
     def get_for_run(self, thread_id: str, run_id: str) -> AdmissionRecord | None:
         """Find the journal entry for a checkpoint run identity."""
-        validate_identifier(thread_id, "thread_id")
-        validate_identifier(run_id, "run_id")
-        self.thread(thread_id)
-        with self._lock:
-            row = self._connection.execute(
-                "SELECT * FROM service_admissions WHERE thread_id=? AND run_id=?",
-                (thread_id, run_id),
-            ).fetchone()
+        row = self._admission_row(thread_id, run_id, by_run=True)
         return self._record(row) if row is not None else None
 
     def latest_admission(self, thread_id: str) -> AdmissionRecord | None:
@@ -695,7 +716,10 @@ class SQLiteServiceStore:
                 raise ServiceConflictError(
                     "The admission is no longer owned by this worker"
                 )
-            return self.get(receipt.thread_id, receipt.request_id).receipt
+            settled = self._get_receipt(receipt.thread_id, receipt.request_id)
+            if settled is None:
+                raise KeyError(receipt.request_id)
+            return settled
 
     def prepare_resume(self, record: AdmissionRecord) -> AdmissionRecord:
         """CAS after the trusted host has established old-worker quiescence."""
