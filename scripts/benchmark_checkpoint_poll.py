@@ -20,24 +20,36 @@ _RUN = ("benchmark", "thread", "run")
 _ITEMS_PER_TURN = 4
 
 
-def _turn_items(count, size, *, paused):
+def _message(role, index, size, *, nested):
+    user = role == "user"
+    prefix = "prompt" if user else "answer"
+    text = f"{prefix} {index}:" + ("x" if user else "y") * size
+    item = {
+        "type": "message",
+        "role": role,
+        "item_id": f"b{index}" if user else f"c{index}",
+        "content": text,
+    }
+    if nested:
+        item["content"] = [
+            {"type": "text", "text": text},
+            {"type": "text", "text": f"part{index}"},
+        ]
+        item["metadata"] = {
+            "model": {"name": "model", "usage": {"prompt": 42, "generated": 123}},
+            "flags": ["a", "b", "c"],
+        }
+    return item
+
+
+def _turn_items(count, size, *, paused, nested=False):
     turns = count // _ITEMS_PER_TURN
     for i in range(turns):
         last = i == turns - 1
         turn = {"type": "turn", "turn_id": _RUN[2] if last else f"r{i}", "index": i}
         yield {**turn, "event": "start", "item_id": f"a{i}"}
-        yield {
-            "type": "message",
-            "role": "user",
-            "item_id": f"b{i}",
-            "content": f"prompt {i}:" + "x" * size,
-        }
-        yield {
-            "type": "message",
-            "role": "assistant",
-            "item_id": f"c{i}",
-            "content": f"answer {i}:" + "y" * size,
-        }
+        yield _message("user", i, size, nested=nested)
+        yield _message("assistant", i, size, nested=nested)
         yield {
             **turn,
             "event": "pause" if paused and last else "complete",
@@ -50,7 +62,11 @@ def _seed(path, args):
     try:
         if args.restore:
             paused = args.restore == "resume"
-            items = list(_turn_items(args.items, args.payload_bytes, paused=paused))
+            items = list(
+                _turn_items(
+                    args.items, args.payload_bytes, paused=paused, nested=args.nested
+                )
+            )
             status = "paused" if paused else "completed"
         else:
             items = [
@@ -143,6 +159,7 @@ def _measure(path, args):
             str(args.payload_bytes),
             *(["--admission"] if args.admission else []),
             *(["--restore", args.restore] if args.restore else []),
+            *(["--nested"] if args.nested else []),
         ],
         text=True,
     ).strip()
@@ -186,6 +203,7 @@ def _measure(path, args):
         "snapshot": args.snapshot,
         "admission": args.admission,
         "restore": args.restore,
+        "nested": args.nested,
         "pragma_cache_size": cache_size,
         "p50_ms": median(durations),
         "p95_ms": sorted(durations)[math.ceil(0.95 * len(durations)) - 1],
@@ -214,7 +232,14 @@ def main():
         choices=("continue", "resume"),
         help="Restore four items per turn without running a model",
     )
+    parser.add_argument(
+        "--nested",
+        action="store_true",
+        help="Include multipart content and nested model metadata in restored messages",
+    )
     args = parser.parse_args()
+    if args.nested and not args.restore:
+        parser.error("--nested requires --restore")
     if args.restore and args.items % _ITEMS_PER_TURN:
         parser.error("--restore requires --items to be a multiple of four")
     if args.seed:
