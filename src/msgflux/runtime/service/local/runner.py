@@ -150,6 +150,11 @@ def _validated_cwd(cwd: Path | None) -> Path:
     return requested
 
 
+def _service_socket() -> socket.socket:
+    # asyncio only enables TCP_NODELAY when the socket protocol is explicit.
+    return socket.socket(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+
+
 async def _wait_until_started(server, server_task: asyncio.Task) -> None:
     while not server.started:
         if server_task.done():
@@ -311,7 +316,7 @@ async def serve_local_service(  # noqa: C901
                 on_shutdown=request_shutdown,
             )
 
-            listening_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listening_socket = _service_socket()
             listening_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             listening_socket.bind(("127.0.0.1", 0))
             listening_socket.listen(socket.SOMAXCONN)
@@ -353,7 +358,8 @@ async def serve_local_service(  # noqa: C901
                 instance_id,
                 msgflux.__file__,
             )
-            await server_task
+            # Let _stop_server close the listener and lifespan on cancellation.
+            await asyncio.shield(server_task)
         finally:
             try:
                 stop_task = asyncio.create_task(_stop_server(server, server_task))

@@ -3,7 +3,6 @@
 import asyncio
 import gc
 import os
-import socket
 import weakref
 from contextlib import aclosing, asynccontextmanager
 from msgspec.structs import replace
@@ -38,6 +37,8 @@ from msgflux.runtime.service.http import (
     AgentServiceHTTPError,
     create_service_app,
 )
+from msgflux.runtime.service.local.runner import _service_socket
+
 
 TOKEN = "socket-integration-token"
 
@@ -160,7 +161,7 @@ async def _server(
     journal = SQLiteServiceStore(journal_path)
     service = AgentService(store=journal)
     service.register("main", factory)
-    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener = _service_socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(128)
     listener.setblocking(False)

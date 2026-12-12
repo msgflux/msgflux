@@ -329,6 +329,15 @@ be hidden inside `CheckpointStore`.
 
 ## Delivery latency
 
+The Litestar adapter frames compact JSON bytes directly with fixed SSE event
+names and CRLF delimiters. JSON encoding escapes line breaks in payloads.
+This keeps the existing HTTP middleware chain and avoids converting each
+payload to text and back to bytes.
+
+The local daemon specifies TCP explicitly on its pre-bound socket so asyncio
+enables TCP_NODELAY for accepted connections. This avoids delayed writes
+when the snapshot and the first events arrive close together.
+
 The HTTP watch endpoint sends the snapshot separately. Each subsequent write
 contains up to 32 complete SSE frames in publication order. The server takes
 only events already queued when it reads the first event. It never waits to
