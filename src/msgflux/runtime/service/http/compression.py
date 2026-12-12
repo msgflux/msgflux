@@ -1,21 +1,11 @@
-"""Negotiated response compression using Litestar's compression interfaces."""
-
-from __future__ import annotations
+"""Negotiate compression and flush each SSE write within a single stream."""
 
 import sys
-from contextlib import contextmanager
+import zlib
 from importlib import import_module
-from io import BytesIO
-from typing import TYPE_CHECKING
 
-from litestar.config.compression import CompressionConfig
-from litestar.datastructures import MutableScopeHeaders
-from litestar.middleware.compression import CompressionMiddleware
-from litestar.middleware.compression.facade import CompressionFacade
-from litestar.middleware.compression.gzip_facade import GzipCompression
-
-if TYPE_CHECKING:
-    from litestar.types import Receive, Scope, Send
+_MINIMUM_SIZE = 500
+_COMPRESSION_LEVEL = 1
 
 
 def _zstd_module():
@@ -27,34 +17,6 @@ def _zstd_module():
         raise ImportError(
             "HTTP compression requires zstd support; install msgflux[service]."
         ) from exc
-
-
-class _ZstdCompression(CompressionFacade):
-    """Flush each write while keeping one zstd frame for the response."""
-
-    encoding = "zstd"
-
-    def __init__(
-        self,
-        buffer: BytesIO,
-        compression_encoding: str,
-        config: CompressionConfig,
-    ) -> None:
-        self.buffer = buffer
-        self.compression_encoding = compression_encoding
-        self._compressor = _zstd_module().ZstdCompressor(level=config.backend_config)
-
-    def write(self, body: bytes) -> None:
-        compressor = self._compressor
-        if compressor is None:
-            raise ValueError("Compression stream is closed")
-        self.buffer.write(compressor.compress(body, compressor.FLUSH_BLOCK))
-
-    def close(self) -> None:
-        compressor = self._compressor
-        if compressor is not None:
-            self._compressor = None
-            self.buffer.write(compressor.flush(compressor.FLUSH_FRAME))
 
 
 def _select_encoding(value: str) -> tuple[str | None, bool]:
@@ -92,74 +54,38 @@ def _select_encoding(value: str) -> tuple[str | None, bool]:
     raise ValueError("No acceptable response encoding")
 
 
-@contextmanager
-def _compression_sender(*, send, encoding, config, identity_allowed):
-    """Own the facade until send/cancellation finishes, then close the buffer.
-
-    Litestar's send-wrapper has no cancellation cleanup hook. Retain its
-    facade interface and header helpers while explicitly owning this lifetime.
-    """
-    buffer = BytesIO()
-    facade_type = GzipCompression if encoding == "gzip" else config.compression_facade
-    facade = facade_type(buffer=buffer, compression_encoding=encoding, config=config)
-    initial = None
-    started = False
-    passthrough = False
-
-    async def compressed_send(message):
-        nonlocal initial, started, passthrough
-        if message["type"] == "http.response.start":
-            initial = message
-            headers = MutableScopeHeaders(initial)
-            headers.extend_header_value("vary", "Accept-Encoding")
-            passthrough = "content-encoding" in headers
+def add_vary(headers, value):
+    for i, (key, prior) in enumerate(headers):
+        if key == b"vary":
+            headers[i] = (key, prior + b", " + value)
             return
-        if message["type"] != "http.response.body":
-            await send(message)
-            return
-        body = message.get("body", b"")
-        more = message.get("more_body", False)
-        if not started:
-            started = True
-            passthrough = passthrough or (
-                identity_allowed and not more and len(body) < config.minimum_size
+    headers.append((b"vary", value))
+
+
+def _compressor(encoding):
+    if encoding == "gzip":
+        codec = zlib.compressobj(_COMPRESSION_LEVEL, wbits=31)
+
+        def compress(body, more):
+            return codec.compress(body) + codec.flush(
+                zlib.Z_SYNC_FLUSH if more else zlib.Z_FINISH
             )
-        if passthrough:
-            if initial is not None:
-                await send(initial)
-                initial = None
-            await send(message)
-            return
-        facade.write(body)
-        if not more:
-            facade.close()
-        encoded = buffer.getvalue()
-        buffer.seek(0)
-        buffer.truncate()
-        if initial is not None:
-            headers = MutableScopeHeaders(initial)
-            headers["content-encoding"] = encoding
-            if more:
-                del headers["content-length"]
-            else:
-                headers["content-length"] = str(len(encoded))
-            await send(initial)
-            initial = None
-        await send({**message, "body": encoded})
 
-    try:
-        yield compressed_send
-    finally:
-        try:
-            facade.close()
-        finally:
-            buffer.close()
+    else:
+        codec = _zstd_module().ZstdCompressor(level=_COMPRESSION_LEVEL)
+
+        def compress(body, more):
+            return codec.compress(
+                body, codec.FLUSH_BLOCK if more else codec.FLUSH_FRAME
+            )
+
+    return compress
 
 
-class _NegotiatedCompressionMiddleware(CompressionMiddleware):
-    """Negotiate encodings and scope framework facades to each response."""
+def compression_middleware(app):
+    _zstd_module()
 
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+    async def compressed(scope, receive, send):
         value = ",".join(
             value.decode("latin-1")
             for name, value in scope.get("headers", ())
@@ -180,35 +106,45 @@ class _NegotiatedCompressionMiddleware(CompressionMiddleware):
             )
             await send({"type": "http.response.body", "body": b""})
             return
-        if encoding is not None:
-            with _compression_sender(
-                send=send,
-                encoding=encoding,
-                config=self.config,
-                identity_allowed=identity_allowed,
-            ) as wrapped:
-                await self.app(scope, receive, wrapped)
-            return
 
-        async def send_identity(message):
+        compress = None
+
+        async def wrapped(message):
+            nonlocal compress, pending
             if message["type"] == "http.response.start":
-                MutableScopeHeaders(message).extend_header_value(
-                    "vary", "Accept-Encoding"
+                headers = message["headers"]
+                add_vary(headers, b"Accept-Encoding")
+                fields = dict(headers)
+                size = int(fields.get(b"content-length", _MINIMUM_SIZE))
+                if (
+                    encoding
+                    and message["status"] != 204
+                    and b"content-encoding" not in fields
+                    and (size >= _MINIMUM_SIZE or not identity_allowed)
+                ):
+                    compress = _compressor(encoding)
+                    headers[:] = [
+                        pair for pair in headers if pair[0] != b"content-length"
+                    ]
+                    headers.append((b"content-encoding", encoding.encode()))
+                    if b"content-length" in fields:
+                        # Delay headers only for finite JSON bodies.
+                        pending = message
+                        return
+            elif message["type"] == "http.response.body" and compress:
+                body = compress(
+                    message.get("body", b""), message.get("more_body", False)
                 )
+                if pending is not None:
+                    pending["headers"].append(
+                        (b"content-length", str(len(body)).encode())
+                    )
+                    await send(pending)
+                    pending = None
+                message = {**message, "body": body}
             await send(message)
 
-        await self.app(scope, receive, send_identity)
+        pending = None
+        await app(scope, receive, wrapped)
 
-
-def service_compression_config(*, enabled: bool) -> CompressionConfig | None:
-    """Build the framework policy unless the host disables compression."""
-    if not enabled:
-        return None
-    _zstd_module()
-    return CompressionConfig(
-        backend="zstd",
-        compression_facade=_ZstdCompression,
-        middleware_class=_NegotiatedCompressionMiddleware,
-        backend_config=1,
-        gzip_compress_level=1,
-    )
+    return compressed

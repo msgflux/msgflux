@@ -1,7 +1,7 @@
 """HTTP instrumentation using the host's existing OpenTelemetry providers."""
 
-from litestar.plugins.opentelemetry import OpenTelemetryConfig, OpenTelemetryPlugin
 from opentelemetry import metrics, trace
+from opentelemetry.instrumentation.asgi import OpenTelemetryMiddleware
 
 _IDENTITY_FIELDS = ("agent_id", "thread_id", "run_id", "request_id")
 
@@ -11,44 +11,38 @@ def _span_details(scope):
     return scope.get("method", "HTTP"), {}
 
 
-def service_telemetry_plugin(instance_id: str) -> OpenTelemetryPlugin:
+def telemetry_middleware(app, instance_id: str):
     def request_hook(span, _scope):
         if span.is_recording():
             span.set_attribute("msgflux.service.instance_id", instance_id)
 
-    return OpenTelemetryPlugin(
-        OpenTelemetryConfig(
-            tracer_provider=trace.get_tracer_provider(),
-            meter_provider=metrics.get_meter_provider(),
-            scope_span_details_extractor=_span_details,
-            server_request_hook_handler=request_hook,
-            exclude_spans=["receive", "send"],
-            scopes=("http",),
-            http_capture_headers_server_request=[],
-            http_capture_headers_server_response=[],
-            http_capture_headers_sanitize_fields=[
-                "authorization",
-                "proxy-authorization",
-                "cookie",
-                "set-cookie",
-                ".*api.*key.*",
-                ".*token.*",
-            ],
-        )
+    return OpenTelemetryMiddleware(
+        app,
+        tracer_provider=trace.get_tracer_provider(),
+        meter_provider=metrics.get_meter_provider(),
+        default_span_details=_span_details,
+        server_request_hook=request_hook,
+        exclude_spans=["receive", "send"],
+        http_capture_headers_server_request=[],
+        http_capture_headers_server_response=[],
+        http_capture_headers_sanitize_fields=[
+            "authorization",
+            "proxy-authorization",
+            "cookie",
+            "set-cookie",
+            ".*api.*key.*",
+            ".*token.*",
+        ],
     )
 
 
-async def annotate_http_response(message, scope) -> None:
+def annotate_http_route(method, template, params) -> None:
     """Use the resolved route and IDs after routing, including on auth errors."""
-    if message["type"] != "http.response.start":
-        return
     span = trace.get_current_span()
-    if not span.is_recording():
-        return
-    if template := scope.get("path_template"):
-        span.update_name(f"{scope['method']} {template}")
+    if span.is_recording():
+        span.update_name(f"{method} {template}")
         span.set_attribute("http.route", template)
-    _annotate_identities(span, scope.get("path_params", {}))
+        _annotate_identities(span, params)
 
 
 def annotate_http_result(value) -> None:

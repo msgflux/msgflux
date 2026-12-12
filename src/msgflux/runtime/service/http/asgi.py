@@ -1,0 +1,231 @@
+"""ASGI primitives for the fixed AgentService JSON and event-stream protocol."""
+
+import asyncio
+import inspect
+from collections.abc import AsyncGenerator, Callable
+from contextlib import aclosing
+from typing import get_type_hints
+from urllib.parse import parse_qs
+
+import msgspec
+
+from msgflux.runtime.service.http.records import ErrorResponse
+from msgflux.runtime.service.http.serialization import encode_json
+
+_MAX_BODY_BYTES = 10_000_000
+_MAX_QUERY_FIELDS = 64
+_SSE_HEADERS = (
+    (b"content-type", b"text/event-stream"),
+    (b"cache-control", b"no-cache"),
+    (b"x-accel-buffering", b"no"),
+)
+
+
+class Response(msgspec.Struct, frozen=True):
+    content: bytes
+    status_code: int = 200
+    on_sent: Callable[[], None] | None = None
+    allow: bytes | None = None
+
+    async def send(self, _receive, send):
+        headers = []
+        if self.status_code != 204:
+            headers = [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(self.content)).encode()),
+            ]
+        if self.allow:
+            headers.append((b"allow", self.allow))
+        if self.status_code == 401:
+            headers.append((b"www-authenticate", b"Bearer"))
+        await send(
+            {
+                "type": "http.response.start",
+                "status": self.status_code,
+                "headers": headers,
+            }
+        )
+        await send({"type": "http.response.body", "body": self.content})
+        if self.on_sent is not None:
+            self.on_sent()
+
+
+def error(code: str, message: str, status_code: int) -> Response:
+    return Response(encode_json(ErrorResponse(code, message)), status_code)
+
+
+async def _disconnected(receive):
+    while (await receive())["type"] != "http.disconnect":
+        pass
+
+
+class EventStream(msgspec.Struct, frozen=True):
+    iterator: AsyncGenerator[bytes, None]
+
+    async def _write(self, send):
+        async with aclosing(self.iterator):
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 200,
+                    "headers": list(_SSE_HEADERS),
+                }
+            )
+            async for chunk in self.iterator:
+                await send(
+                    {"type": "http.response.body", "body": chunk, "more_body": True}
+                )
+                del chunk
+            await send({"type": "http.response.body", "body": b""})
+
+    async def send(self, receive, send):
+        # Idle watchers need a receive task even if no more events are published.
+        # A cancellation inside send must still close the suspended iterator.
+        writer = asyncio.create_task(self._write(send))
+        listener = asyncio.create_task(_disconnected(receive))
+        try:
+            done, _ = await asyncio.wait(
+                (writer, listener), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()
+        finally:
+            writer.cancel()
+            listener.cancel()
+            await asyncio.gather(writer, listener, return_exceptions=True)
+
+
+class _TooLargeError(Exception):
+    pass
+
+
+async def _body(receive, headers):
+    length = headers.get(b"content-length", b"0")
+    if not length.isdigit():
+        raise ValueError("Invalid Content-Length")
+    if int(length) > _MAX_BODY_BYTES:
+        raise _TooLargeError
+    chunks = bytearray()
+    while True:
+        message = await receive()
+        if message["type"] == "http.disconnect":
+            return None
+        chunk = message.get("body", b"")
+        if len(chunks) + len(chunk) > _MAX_BODY_BYTES:
+            raise _TooLargeError
+        if not chunks and not message.get("more_body"):
+            return chunk
+        chunks.extend(chunk)
+        if not message.get("more_body"):
+            return chunks
+
+
+class _Route:
+    """Compile typed body and keyword-only query arguments once at registration."""
+
+    def __init__(self, template, handler):
+        self.template = template
+        self.handler = handler
+        hints = get_type_hints(handler)
+        self.decoder = msgspec.json.Decoder(hints["data"]) if "data" in hints else None
+        self.include_headers = "headers" in hints
+        self.query = {
+            name: hints[name]
+            for name, param in inspect.signature(handler).parameters.items()
+            if param.kind == inspect.Parameter.KEYWORD_ONLY
+        }
+
+    async def call(self, scope, receive, params):
+        try:
+            if self.decoder is not None:
+                raw = await _body(receive, dict(scope["headers"]))
+                if raw is None:
+                    return None
+                params["data"] = self.decoder.decode(raw)
+            if self.include_headers:
+                params["headers"] = dict(scope["headers"])
+            if self.query and scope.get("query_string"):
+                values = parse_qs(
+                    scope["query_string"].decode(),
+                    keep_blank_values=True,
+                    errors="strict",
+                    max_num_fields=_MAX_QUERY_FIELDS,
+                )
+                for name, kind in self.query.items():
+                    if name in values:
+                        (value,) = values[name]
+                        params[name] = msgspec.convert(value, type=kind, strict=False)
+        except _TooLargeError:
+            return error("http_error", "The HTTP request is unsupported", 413)
+        except ValueError:
+            return error("invalid_request", "The request is invalid", 422)
+        return await self.handler(**params)
+
+
+class Router:
+    """Match literal segments first and never decode the ASGI path a second time."""
+
+    def __init__(self):
+        self.children = {}
+        self.parameter = None
+        self.methods = {}
+
+    def route(self, method, template):
+        def register(handler):
+            node = self
+            for segment in template.split("/")[1:]:
+                part = segment
+                if part.startswith("{"):
+                    name = part[1:-1]
+                    if node.parameter not in (None, name):
+                        raise ValueError(f"Conflicting path parameters in {template}")
+                    node.parameter = name
+                    part = None
+                if part not in node.children:
+                    node.children[part] = Router()
+                node = node.children[part]
+            if method in node.methods:
+                raise ValueError(f"Duplicate route {method} {template}")
+            node.methods[method] = _Route(template, handler)
+            return handler
+
+        return register
+
+    def match(self, scope):
+        path = scope["path"]
+        root = scope.get("root_path", "").rstrip("/")
+        if root and path.startswith(root + "/"):
+            path = path[len(root) :]
+        params = {}
+        node = self
+        for part in path.removesuffix("/").split("/")[1:]:
+            if part in node.children:
+                node = node.children[part]
+            elif node.parameter and part:
+                params[node.parameter] = part
+                node = node.children[None]
+            else:
+                return None, {}, ()
+        return node.methods.get(scope["method"]), params, node.methods.keys()
+
+
+async def lifespan(receive, send, close):
+    if (await receive())["type"] != "lifespan.startup":
+        raise RuntimeError("Expected ASGI lifespan.startup")
+    try:
+        await send({"type": "lifespan.startup.complete"})
+        if (await receive())["type"] != "lifespan.shutdown":
+            raise RuntimeError("Expected ASGI lifespan.shutdown")
+    finally:
+        if close is not None:
+            try:
+                await close()
+            except Exception:
+                await send(
+                    {
+                        "type": "lifespan.shutdown.failed",
+                        "message": "Service cleanup failed",
+                    }
+                )
+                raise
+    await send({"type": "lifespan.shutdown.complete"})
