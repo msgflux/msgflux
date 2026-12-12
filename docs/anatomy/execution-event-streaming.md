@@ -329,10 +329,16 @@ be hidden inside `CheckpointStore`.
 
 ## Delivery latency
 
-The Litestar adapter frames compact JSON bytes directly with fixed SSE event
+The native ASGI adapter frames compact JSON bytes directly with fixed SSE event
 names and CRLF delimiters. JSON encoding escapes line breaks in payloads.
-This keeps the existing HTTP middleware chain and avoids converting each
-payload to text and back to bytes.
+This avoids converting each payload to text and back to bytes.
+
+The HTTP stack applies OpenTelemetry, optional CORS, bearer authentication
+and optional compression in that order. CORS handles browser preflight before
+authentication. The router compiles request decoders when registering routes.
+Streaming responses race the writer against a disconnect listener. Closing
+either side cancels and joins the other task. The writer explicitly closes
+the records generator even if cancellation interrupts an ASGI send.
 
 The local daemon specifies TCP explicitly on its pre-bound socket so asyncio
 enables TCP_NODELAY for accepted connections. This avoids delayed writes

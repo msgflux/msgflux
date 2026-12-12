@@ -11,9 +11,12 @@ Install the optional server dependencies:
 uv add "msgflux[service]"
 ```
 
-In a repository checkout, use `uv run --extra service ...`. Litestar and Uvicorn
-belong to this extra; importing the client does not require Litestar. Request and
-response contracts use `msgspec.Struct` with strict JSON decoding.
+In a repository checkout, use `uv run --extra service ...`. The service extra
+includes Uvicorn, compression codecs and OpenTelemetry ASGI instrumentation.
+The client can be imported independently. Request and response contracts use
+`msgspec.Struct` with strict JSON decoding. Requests with bodies accept at most
+10,000,000 bytes, including when sent in chunks. The service rejects repeated
+values for scalar query parameters and limits parsed queries to 64 fields.
 
 For a shared local process, [local discovery/startup](service-local.md) provides
 on-demand connection and a foreground command without creating another runtime
@@ -203,6 +206,40 @@ Detached and call-as-response tools remain unsupported by approval policies.
 
 This adapter runs in a single process around one service. Local daemon discovery/startup is available through the [local process API](service-local.md).
 Coordination across independent server workers remains a separate integration. Do not run multiple Uvicorn workers against one in-memory service.
+
+## Wrap The ASGI Application
+
+`create_service_app()` returns an ASGI callable. Hosts migrating from the
+Litestar adapter should replace framework-specific route access, startup
+hooks and middleware registration with ASGI wrappers. Only the service
+endpoints listed below are exposed. There is no generated schema UI.
+
+```python
+from msgflux.runtime.service.http import create_service_app
+
+
+def with_service_header(app):
+    async def wrapped(scope, receive, send):
+        async def send_with_header(message):
+            if message["type"] == "http.response.start":
+                headers = [*message["headers"], (b"x-service", b"agent")]
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await app(scope, receive, send_with_header)
+
+    return wrapped
+
+
+app = with_service_header(create_service_app(service, token=token))
+```
+
+Pass this wrapped application to Uvicorn in the server example. The wrapper
+adds a response header without buffering the SSE stream. It forwards lifespan
+messages unchanged. Outer middleware runs before bearer authentication, so
+avoid reading request bodies or logging credentials. The host owns the service
+by default. With `close_service=True`, ASGI shutdown calls `service.aclose()`.
+The host still owns the journal.
 
 ## Review Tool Approvals
 
@@ -899,7 +936,7 @@ identity probe.
 
 ## HTTP Telemetry
 
-The service extra includes Litestar's OpenTelemetry plugin. HTTP instrumentation
+The service extra includes OpenTelemetry ASGI instrumentation. HTTP instrumentation
 uses the host's global tracer and meter providers, including the tracer already
 configured by `msgtrace-sdk`. It does not create another exporter or shut down
 shared providers when an app closes.
@@ -1019,8 +1056,7 @@ app = create_service_app(service, token=token)
 
 This sends HTTP metrics to the collector using one host-owned provider. The host
 must shut it down after all apps using it have stopped. No collector or new
-provider is started by the HTTP adapter. The plugin follows the current
-[Litestar OpenTelemetry integration](https://docs.litestar.dev/latest/usage/metrics/opentelemetry.html).
+provider is started by the HTTP adapter. The ASGI middleware uses the same providers for every route.
 
 ## Account Model Discovery
 
