@@ -25,6 +25,13 @@ from msgflux.nn import Agent
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 
 
+def _deepcopy_history(value, *, owner=None):
+    # The synthetic inputs are plain trees. Keep ownership eligibility the
+    # same for both strategies while changing only the copy operation.
+    del owner
+    return deepcopy(value)
+
+
 def _measure(method, rounds):
     elapsed = []
     for _ in range(rounds):
@@ -92,7 +99,7 @@ async def _service(root, messages, pairs):
         await turn("warmup")
         # Only change the copy helper between completed requests. Reverse the
         # order each pair so both paths see a similar growing history.
-        methods = {"deepcopy": deepcopy, "guarded": chat_module.copy_history}
+        methods = {"deepcopy": _deepcopy_history, "guarded": chat_module.copy_history}
         timings = {name: [] for name in methods}
         for i in range(pairs):
             order = list(methods)
