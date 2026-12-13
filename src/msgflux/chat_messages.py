@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mapping
 
 from msgflux._private.chat_items import legacy_item_id, new_item_id
+from msgflux._private.history_copy import copy_history
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
 from msgflux.models.tool_transport import history_adapter, pending_tool_calls
@@ -171,7 +171,7 @@ class ChatMessages:
             thread_id=self.thread_id,
             namespace=self.namespace,
         )
-        copied.metadata = deepcopy(self.metadata)
+        copied.metadata = copy_history(self.metadata)
         return copied
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ChatMessages:
@@ -385,7 +385,7 @@ class ChatMessages:
         """Return the newest append-only compaction operation, if present."""
         for item in reversed(self._items):
             if self._is_compaction_operation(item):
-                return deepcopy(item)
+                return copy_history(item)
         return None
 
     def through_item(self, item_id: str) -> ChatMessages:
@@ -396,7 +396,7 @@ class ChatMessages:
             thread_id=self.thread_id,
             namespace=self.namespace,
         )
-        copied.metadata = deepcopy(self.metadata)
+        copied.metadata = copy_history(self.metadata)
         return copied
 
     def add_compaction(
@@ -453,7 +453,7 @@ class ChatMessages:
         if previous is not None and isinstance(previous.get("item_id"), str):
             operation["parent_compaction_id"] = previous["item_id"]
         self.append(operation)
-        return deepcopy(self._items[-1])
+        return copy_history(self._items[-1])
 
     def materialize_context(
         self,
@@ -469,8 +469,11 @@ class ChatMessages:
         )
         # A materialized provider view may contain wire items whose identifiers
         # are meaningful to the provider. Do not normalize or replace them here.
-        materialized._items = self._safe_copy(items)
-        materialized.metadata = deepcopy(self.metadata)
+        # _materialized_items already detaches both the selected view and suffix.
+        materialized._items = (
+            items if type(self) is ChatMessages else self._safe_copy(items)
+        )
+        materialized.metadata = copy_history(self.metadata)
         return materialized
 
     def _materialized_items(
@@ -561,7 +564,7 @@ class ChatMessages:
                 thread_id=self.thread_id,
                 namespace=self.namespace,
             )
-            forked.metadata = deepcopy(self.metadata)
+            forked.metadata = copy_history(self.metadata)
             return forked
 
         turns = self.turns
@@ -578,7 +581,7 @@ class ChatMessages:
             thread_id=self.thread_id,
             namespace=self.namespace,
         )
-        forked.metadata = deepcopy(self.metadata)
+        forked.metadata = copy_history(self.metadata)
         return forked
 
     def to_examples(self) -> List[Example]:
@@ -859,7 +862,7 @@ class ChatMessages:
         return sorted(names)
 
     def to_items(self) -> List[dict[str, Any]]:
-        return deepcopy(self._items)
+        return copy_history(self._items)
 
     def to_chatml(  # noqa: C901
         self,
@@ -1021,7 +1024,7 @@ class ChatMessages:
 
             role = item.get("role")
             if role in {"user", "assistant", "system", "developer", "tool"}:
-                converted = deepcopy(item)
+                converted = copy_history(item)
                 if pending_reasoning and role == "assistant":
                     self._apply_reasoning_items_to_chatml(
                         converted,
@@ -1077,7 +1080,7 @@ class ChatMessages:
                 ):
                     result.append(
                         {
-                            key: deepcopy(value)
+                            key: copy_history(value)
                             for key, value in item.items()
                             if key not in {"item_id", "metadata"}
                         }
@@ -1172,7 +1175,7 @@ class ChatMessages:
                             "type": "message",
                             "role": role,
                             "content": (
-                                deepcopy(item.get("content"))
+                                copy_history(item.get("content"))
                                 if has_native_state
                                 else self._normalize_message_content_for_responses(
                                     item.get("content")
@@ -1184,7 +1187,7 @@ class ChatMessages:
                         native_state["phase"] = item.get("phase")
                     result.append(native_state)
                 else:
-                    result.append(deepcopy(item))
+                    result.append(copy_history(item))
                 continue
 
             role = item.get("role")
@@ -1234,7 +1237,7 @@ class ChatMessages:
                 continue
 
             if item_type:
-                converted = deepcopy(item)
+                converted = copy_history(item)
                 converted.pop("item_id", None)
                 converted.pop("metadata", None)
                 result.append(converted)
@@ -1417,14 +1420,14 @@ class ChatMessages:
                 if converted_audio is not None:
                     normalized.append(converted_audio)
                 else:
-                    normalized.append(deepcopy(dict(part)))
+                    normalized.append(copy_history(dict(part)))
                 continue
 
             if part_type in {"input_text", "input_image", "input_file", "input_audio"}:
-                normalized.append(deepcopy(dict(part)))
+                normalized.append(copy_history(dict(part)))
                 continue
 
-            normalized.append(deepcopy(dict(part)))
+            normalized.append(copy_history(dict(part)))
 
         return normalized
 
@@ -1443,7 +1446,7 @@ class ChatMessages:
                 "input_file",
                 "input_audio",
             }:
-                return [deepcopy(dict(output))]
+                return [copy_history(dict(output))]
             if output_type == "text":
                 return [{"type": "input_text", "text": output.get("text", "")}]
             if output_type == "image_url":
@@ -1481,7 +1484,7 @@ class ChatMessages:
                         "input_file",
                         "input_audio",
                     }:
-                        converted_list.append(deepcopy(dict(part)))
+                        converted_list.append(copy_history(dict(part)))
                         continue
                     if part_type == "text":
                         converted_list.append(
@@ -1526,7 +1529,7 @@ class ChatMessages:
     ) -> dict[str, Any] | None:
         part_type = part.get("type")
         if part_type in {"text", "image_url", "video_url", "file", "audio_url"}:
-            return deepcopy(dict(part))
+            return copy_history(dict(part))
         if part_type in ("output_text", "input_text"):
             return {"type": "text", "text": part.get("text", "")}
         if part_type == "input_image":
@@ -1587,7 +1590,7 @@ class ChatMessages:
     def _normalize_item(  # noqa: C901
         self, item: Mapping[str, Any]
     ) -> List[dict[str, Any]]:
-        normalized = deepcopy(dict(item))
+        normalized = copy_history(dict(item))
         item_type = normalized.get("type")
 
         if item_type == "model_configuration":
@@ -1772,7 +1775,7 @@ class ChatMessages:
                 turn["status"] = status_by_event[event]
                 turn["ended_at"] = item.get("timestamp")
                 turn["end_item_index"] = item_index
-        return deepcopy(turns)
+        return copy_history(turns)
 
     @staticmethod
     def _is_assistant_trajectory_item(item: Mapping[str, Any]) -> bool:
@@ -1942,7 +1945,7 @@ class ChatMessages:
         video_block_kwargs: Mapping[str, Any],
     ) -> dict[str, Any] | None:
         if isinstance(media_source, Mapping):
-            return deepcopy(dict(media_source))
+            return copy_history(dict(media_source))
 
         if isinstance(media_source, MediaType):
             return media_source()
@@ -1970,7 +1973,7 @@ class ChatMessages:
         video_block_kwargs: Mapping[str, Any],
     ) -> dict[str, Any] | None:
         if isinstance(media_source, Mapping):
-            return deepcopy(dict(media_source))
+            return copy_history(dict(media_source))
 
         if isinstance(media_source, MediaType):
             return await media_source.acall()
@@ -2022,6 +2025,6 @@ class ChatMessages:
     @staticmethod
     def _safe_copy(value: Any) -> Any:
         try:
-            return deepcopy(value)
+            return copy_history(value)
         except Exception:
             return str(value)
