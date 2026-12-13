@@ -3708,17 +3708,17 @@ most one boundary parent, and decodes only the suffix payloads. It validates
 those pages and payloads, rather than untouched cold payloads. `load_state()`
 continues to validate the complete history. With `limit=0`, recovery reads only
 control state and validates no history page or payload; the base alone does not
-prove archive integrity. Append and full load still perform their full
-validation. Inline legacy manifests require
-reading their inline list, and control metadata may itself be large.
+prove archive integrity. Inline legacy manifests require reading their inline
+list, and control metadata may itself be large.
 
 Incremental append writes new payloads and changed manifest pages while reusing
-complete prefix pages. It still strictly decodes prior payloads and checks item
-identities before publication. Changed-head cleanup also traverses retained
-roots. Consequently, this API reduces repeated writes but does not promise
-constant commit latency or bounded memory for the current Agent. State,
-revision, event and page cleanup publish atomically; a failed append leaves the
-previous checkpoint intact.
+complete prefix pages. It validates the prefix and checks item identities
+before publication. After a full scan, SQLite can reuse that validation for a
+consecutive append to the same segmented checkpoint. An intervening database
+write, reopening the store or an ID outside the known free range requires
+another scan. The Agent still checks the live messages on each save, and
+cleanup can traverse retained roots. Commit time and memory can therefore
+grow with history. A failed append leaves the previous checkpoint intact.
 
 ### Automatic Agent checkpoint writes
 

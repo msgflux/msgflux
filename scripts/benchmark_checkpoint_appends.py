@@ -104,6 +104,10 @@ def _measure(path, args):
     try:
         with execution_context(scope=scope), agent_run_context(run):
             save()
+            advance(-1)
+            start = perf_counter_ns()
+            save()
+            first_ms = (perf_counter_ns() - start) / 1e6
             for i in range(args.rounds):
                 advance(i)
                 start = perf_counter_ns()
@@ -117,7 +121,7 @@ def _measure(path, args):
                 peak = tracemalloc.get_traced_memory()[1]
             finally:
                 tracemalloc.stop()
-        if len(storage_times) != (0 if args.edit else args.rounds + 1):
+        if len(storage_times) != (0 if args.edit else args.rounds + 2):
             raise RuntimeError("Unexpected number of appends")
     finally:
         del store.append_state
@@ -130,13 +134,19 @@ def _measure(path, args):
             raise RuntimeError("Reopened history differs from the live conversation")
     finally:
         store.close()
-    metrics = {**vars(args), "total_ms": median(elapsed), "python_peak_bytes": peak}
+    metrics = {
+        **vars(args),
+        "first_ms": first_ms,
+        "total_ms": median(elapsed),
+        "python_peak_bytes": peak,
+    }
     if text_bytes is not None:
         metrics["text_bytes"] = text_bytes
     if storage_times:
-        metrics["store_ms"] = median(storage_times[:-1])
+        metrics["first_store_ms"] = storage_times[0]
+        metrics["store_ms"] = median(storage_times[1:-1])
         metrics["agent_ms"] = median(
-            t - s for t, s in zip(elapsed, storage_times[:-1], strict=True)
+            t - s for t, s in zip(elapsed, storage_times[1:-1], strict=True)
         )
     return metrics
 
