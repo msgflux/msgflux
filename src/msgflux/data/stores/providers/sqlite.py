@@ -173,12 +173,41 @@ def _text_digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
 
 
+class _CheckpointConnection(sqlite3.Connection):
+    """Track writes that bypass both SQLite change counters."""
+
+    opened_writable_blob = False
+
+    def blobopen(self, *args, **kwargs):
+        blob = super().blobopen(*args, **kwargs)
+        if not kwargs.get("readonly", False):
+            # A handle can outlive this call. The store itself never opens
+            # writable blobs, so disable reuse for this connection thereafter.
+            self.opened_writable_blob = True
+        return blob
+
+
 class _CommittedHistory(msgspec.Struct, frozen=True):
     """Proof for one segmented history. Never retain the timeline itself."""
 
     base: CheckpointBase
     manifest: dict[str, Any]
     digest: str
+    changes: int
+    data_version: int
+
+
+# Limit retention even if a caller uses arbitrary text as an occurrence ID.
+_MAX_VERIFIED_ID_LENGTH = 128
+
+
+class _VerifiedArchive(msgspec.Struct, frozen=True):
+    """One fully validated segmented base, with no payloads or ID collection."""
+
+    base: CheckpointBase
+    lower: str
+    upper: str | None
+    schema_version: int
     changes: int
     data_version: int
 
@@ -211,6 +240,7 @@ class _AppendJob:
 
 class _PublishedAppend(NamedTuple):
     tail: CheckpointTail
+    archive: _VerifiedArchive | None
     cache_entry: tuple[tuple[str, str, str], str, CheckpointBase]
 
 
@@ -641,7 +671,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             except BaseException as error:
                 self._rollback_preserving_error(error)
                 raise
-            self._remember_base(*published.cache_entry)
+            self._remember_append(published)
             return published.tail
 
     def _submit_append(self, job: _AppendJob) -> Future:
@@ -713,7 +743,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     self._rollback_preserving_error(error)
                     raise
                 for _job, result in published:
-                    self._remember_base(*result.cache_entry)
+                    self._remember_append(result)
         except BaseException as error:
             # The writer must survive any failure, or queued callers would hang.
             for job in jobs:
@@ -722,6 +752,92 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return
         for job, result in published:
             job.future.set_result(result.tail)
+
+    def _conn_can_reuse_history(self) -> bool:
+        return (
+            type(self._conn) is _CheckpointConnection
+            and not self._conn.opened_writable_blob
+        )
+
+    def _schema_version(self) -> int:
+        # Local DDL need not increment either data change counter.
+        return self._conn.execute("PRAGMA schema_version").fetchone()[0]
+
+    def _remember_append(self, published: _PublishedAppend) -> None:
+        # Publish only after COMMIT, including for grouped writers.
+        self._remember_base(*published.cache_entry)
+        self._verified_archive = published.archive
+
+    def _validate_append_prefix(
+        self,
+        previous: dict[str, Any],
+        base: CheckpointBase,
+        incoming_ids: list[str],
+        *,
+        segmented: bool,
+    ) -> tuple[dict[str, Any], list[str], tuple[str, str | None] | None]:
+        # A trigger could mutate a previously verified row during publication.
+        track_archive = (
+            segmented
+            and type(self) is SQLiteCheckpointStore
+            and self._conn_can_reuse_history()
+            and all(type(key) is str for key in incoming_ids)
+            # A temp database can hold triggers on main or shadow its tables.
+            and all(
+                row[1] == "main" for row in self._conn.execute("PRAGMA database_list")
+            )
+            and self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' LIMIT 1"
+            ).fetchone()
+            is None
+        )
+        # BEGIN IMMEDIATE pins the database while we compare both connection
+        # counters. The caller already validated the envelope and exact base.
+        # The delta already has unique IDs. Membership in a known empty
+        # interval proves that none of them overlap the stored prefix.
+        archive = self._verified_archive
+        if (
+            track_archive
+            and archive is not None
+            and archive.base == base
+            and archive.schema_version == self._schema_version()
+            and archive.changes == self._conn.total_changes
+            and archive.data_version == self._data_version()
+            and all(
+                archive.lower < key and (archive.upper is None or key < archive.upper)
+                for key in incoming_ids
+            )
+        ):
+            window = (max(incoming_ids, default=archive.lower), archive.upper)
+            return {"_checkpoint": previous["_checkpoint"]}, [], window
+
+        old_item_ids: List[str] = []
+        prior = self._commit_envelope_from_state(
+            base.namespace,
+            base.thread_id,
+            previous,
+            collect_item_ids=old_item_ids,
+        )
+        if len(old_item_ids) != base.item_count:
+            raise ValueError("Checkpoint manifest occurrence count is corrupted")
+        old_id_set = set(old_item_ids)
+        if len(old_id_set) != len(old_item_ids):
+            raise ValueError("Checkpoint archive contains duplicate item IDs")
+        for item_id in incoming_ids:
+            if item_id in old_id_set:
+                raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
+
+        if not track_archive:
+            return prior, old_item_ids, None
+        # A previous process may have generated IDs above the current
+        # process's entire counter range. Keep the next occupied ID as
+        # an exclusive upper bound, without retaining the full ID set.
+        if incoming_ids:
+            lower = max(incoming_ids)
+            upper = min((key for key in old_item_ids if key > lower), default=None)
+        else:
+            lower, upper = max(old_item_ids, default=""), None
+        return prior, [], (lower, upper)
 
     def _append_in_transaction(  # noqa: C901 - validation, staging and CAS
         self, cur: Any, job: _AppendJob
@@ -769,24 +885,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         # A caller mutating its inputs cannot desynchronize the ack/payloads.
         new_items = control_state["messages"]["items"]
 
-        # Strictly validate every prior payload exactly once and retain only
-        # occurrence identities, never the previous timeline.
-        old_item_ids: List[str] = []
-        prior = self._commit_envelope_from_state(
-            namespace,
-            thread_id,
-            previous,
-            collect_item_ids=old_item_ids,
-        )
-        if len(old_item_ids) != old_base.item_count:
-            raise ValueError("Checkpoint manifest occurrence count is corrupted")
         incoming_ids = [item["item_id"] for item in new_items]
-        old_id_set = set(old_item_ids)
-        if len(old_id_set) != len(old_item_ids):
-            raise ValueError("Checkpoint archive contains duplicate item IDs")
-        for item_id in incoming_ids:
-            if item_id in old_id_set:
-                raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
+        prior, old_item_ids, window = self._validate_append_prefix(
+            previous, old_base, incoming_ids, segmented=manifest is not None
+        )
 
         effective_head = (
             job.head_item_id
@@ -923,8 +1025,20 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 ),
             ),
         )
+        # Sample before releasing the write lock. A commit on another
+        # connection immediately after ours must invalidate this receipt.
+        archive = None
+        if window and all(len(key) <= _MAX_VERIFIED_ID_LENGTH for key in window if key):
+            archive = _VerifiedArchive(
+                new_base,
+                *window,
+                self._schema_version(),
+                self._conn.total_changes,
+                self._data_version(),
+            )
         return _PublishedAppend(
             CheckpointTail(new_base, old_base.item_count, committed),
+            archive,
             (run_key, payload, new_base),
         )
 
@@ -1022,6 +1136,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self._base_cache: Dict[tuple[str, str, str], tuple[bytes, CheckpointBase]] = {}
         self._head_cache: Dict[str, Dict[str, Any]] = {}
         self._last_history: _CommittedHistory | None = None
+        self._verified_archive: _VerifiedArchive | None = None
         self._group_commit = bool(group_commit)
         self._writer_guard = Lock()
         self._writer_queue: SimpleQueue = SimpleQueue()
@@ -1029,7 +1144,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self._writer_closed = False
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         prepare_sqlite_file(path)
-        self._conn = sqlite3.connect(path, check_same_thread=False)
+        self._conn = sqlite3.connect(
+            path, check_same_thread=False, factory=_CheckpointConnection
+        )
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(f"PRAGMA synchronous={mode}")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -1110,6 +1227,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             and previous.base.thread_id == thread_id
             and count <= len(items)
             and previous.digest == prefix
+            and self._conn_can_reuse_history()
             and previous.changes == self._conn.total_changes
             and previous.data_version == self._data_version()
         ):
@@ -1234,7 +1352,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return None
         rows, stamp = handoff.rows, handoff.stamp
         handoff.clear()
-        if not rows or stamp != self._history_stamp(namespace, thread_id, state_text):
+        if (
+            not rows
+            or not self._conn_can_reuse_history()
+            or stamp != self._history_stamp(namespace, thread_id, state_text)
+        ):
             return None
 
         # The same text may occur more than once. Decode each occurrence into

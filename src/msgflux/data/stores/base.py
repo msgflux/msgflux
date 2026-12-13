@@ -93,9 +93,10 @@ class CheckpointStore(ABC):
     ) -> CheckpointTail:
         """Strictly validate a base and atomically append to that same run.
 
-        Only new payloads and changed pages are written. Prior payloads still
-        undergo full integrity validation. The result contains only the appended
-        items and complete control metadata; use load_state for full export.
+        Only new payloads and changed pages are written. A store may reuse
+        prior validation while it can establish that the archive is unchanged.
+        The result contains the appended items and complete control metadata.
+        Use load_state for full export.
         """
         raise NotImplementedError(
             "This checkpoint provider has no incremental write support"
