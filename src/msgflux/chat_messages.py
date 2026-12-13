@@ -133,9 +133,9 @@ class ChatMessages:
             if not isinstance(item, Mapping):
                 raise TypeError(f"`item` must be Mapping, given `{type(item)}`")
             normalized_items = self._normalize_item(item)
-            if batch_ids and used_ids is None:
-                used_ids = self._item_id_set()
-            self._assign_item_ids(normalized_items, existing_ids=used_ids)
+            assigned = self._assign_item_ids(normalized_items, existing_ids=used_ids)
+            if batch_ids:
+                used_ids = assigned
             self._items.extend(normalized_items)
 
     def _item_id_set(self, *, exclude_index: int | None = None) -> set[str]:
@@ -151,19 +151,28 @@ class ChatMessages:
 
     def _assign_item_ids(
         self,
-        items: Iterable[dict[str, Any]],
+        items: list[dict[str, Any]],
         *,
-        existing_ids: set[Any] | None = None,
-    ) -> None:
-        # `existing_ids` is an optional accumulator: batch callers scan the
-        # timeline once and reuse the set for every item in the batch.
-        used_ids = self._item_id_set() if existing_ids is None else existing_ids
-        for item in items:
+        existing_ids: set[str] | None = None,
+    ) -> set[str] | None:
+        # Only caller-supplied IDs need collision checks. Generated IDs have
+        # always come straight from the process counter. A later explicit ID
+        # must also see generated IDs from this same normalization.
+        used_ids = existing_ids
+        for index, item in enumerate(items):
             item_id = item.get("item_id")
-            if not isinstance(item_id, str) or not item_id or item_id in used_ids:
-                item_id = new_item_id()
-                item["item_id"] = item_id
-            used_ids.add(item_id)
+            if isinstance(item_id, str) and item_id:
+                if used_ids is None:
+                    used_ids = self._item_id_set()
+                    if index:
+                        used_ids.update(earlier["item_id"] for earlier in items[:index])
+                if item_id not in used_ids:
+                    used_ids.add(item_id)
+                    continue
+            item["item_id"] = new_item_id()
+            if used_ids is not None:
+                used_ids.add(item["item_id"])
+        return used_ids
 
     def copy(self) -> ChatMessages:
         copied = ChatMessages(

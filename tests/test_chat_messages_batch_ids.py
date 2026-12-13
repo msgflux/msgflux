@@ -244,6 +244,17 @@ class _CountingItems(list):
         return super().__iter__()
 
 
+def test_generated_occurrences_do_not_scan_prior_ids():
+    messages = ChatMessages()
+    prior = _CountingItems([_message("seed", item_id="itm_seed")])
+    messages._items = prior
+    messages.add_assistant("answer")
+    messages.add_tool("tool", "output")
+    messages.extend([_message("missing"), _message("invalid", item_id="")])
+    assert prior.iteration_count == 0
+    _assert_unique_non_empty_ids(messages)
+
+
 def test_extend_scans_existing_items_once_per_stable_sequence_batch():
     messages = ChatMessages()
     messages._items = _CountingItems(
@@ -251,7 +262,9 @@ def test_extend_scans_existing_items_once_per_stable_sequence_batch():
         for index in range(50)
     )
 
-    messages.extend([_message(f"new-{index}") for index in range(25)])
+    messages.extend(
+        [_message(f"new-{index}", item_id=f"x{index}") for index in range(25)]
+    )
 
     assert messages._items.iteration_count == 1
     assert len(messages) == 75
@@ -324,3 +337,20 @@ def test_hydration_preserves_legacy_ids_and_rejects_duplicates(take_ownership):
     }
     with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
         chat._hydrate_state(duplicate, take_ownership=take_ownership)
+
+
+def test_explicit_id_sees_generated_id_in_same_normalization(monkeypatch):
+    ids = iter(["first", "second"])
+    monkeypatch.setattr("msgflux.chat_messages.new_item_id", lambda: next(ids))
+    messages = ChatMessages()
+    messages.add_response_items(
+        [
+            {
+                "role": "assistant",
+                "reasoning_content": "why",
+                "content": "result",
+                "item_id": "first",
+            }
+        ]
+    )
+    assert _item_ids(messages) == ["first", "second"]
