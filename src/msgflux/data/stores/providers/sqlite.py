@@ -50,6 +50,7 @@ from threading import Lock, RLock, Thread, current_thread
 from typing import (
     Any,
     Callable,
+    Container,
     Dict,
     Iterable,
     Iterator,
@@ -1333,6 +1334,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             raise KeyError(segment_ref)
         return bytes(row[0])
 
+    @staticmethod
+    def _item_batches(entries, batch_size):
+        iterator = iter(entries)
+        while batch := list(islice(iterator, batch_size)):
+            yield batch
+
     def _iter_message_items(
         self,
         namespace: str,
@@ -1350,11 +1357,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         so malformed JSON, wrong payload shapes and corruption fail identically
         to the unbatched path. No full old timeline is accumulated.
         """
-        entry_iterator = iter(item_entries)
-        while True:
-            batch = list(islice(entry_iterator, batch_size))
-            if not batch:
-                return
+        for batch in self._item_batches(item_entries, batch_size):
             refs = self._batch_item_refs(namespace, thread_id, batch)
             item_text = self._fetch_item_texts(namespace, thread_id, refs)
             self._ensure_batch_refs_present(namespace, thread_id, batch, item_text)
@@ -1398,20 +1401,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         thread_id: str,
         refs: List[str],
     ) -> Dict[str, str]:
+        return dict(self._item_rows(namespace, thread_id, refs))
+
+    def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
         placeholders = ",".join("?" for _ in refs)
-        rows = self._conn.execute(
+        return self._conn.execute(
             "SELECT item_ref, item FROM checkpoint_message_items "  # noqa: S608 - only `?` placeholders
             f"WHERE namespace=? AND thread_id=? AND item_ref IN ({placeholders})",
             (namespace, thread_id, *refs),
-        ).fetchall()
-        return {row[0]: row[1] for row in rows}
+        )
 
     @staticmethod
     def _ensure_batch_refs_present(
         namespace: str,
         thread_id: str,
         batch: List[Any],
-        item_text: Mapping[str, str],
+        item_text: Container[str],
     ) -> None:
         for entry in batch:
             item_ref = entry["item_ref"]
@@ -1435,6 +1440,29 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 f"{namespace}/{thread_id}/{item_ref!r}"
             )
         return payload
+
+    def _validated_occurrences(self, namespace, thread_id, entries):
+        """Verify each stored payload and yield occurrence IDs in manifest order.
+
+        A revision needs IDs, not reconstructed messages. Consume indexed rows
+        one at a time, keeping only their references until the batch is complete.
+        Legacy occurrences without IDs need the payload to derive an ID.
+        """
+        for batch in self._item_batches(entries, _ITEM_BATCH_SIZE):
+            refs = self._batch_item_refs(namespace, thread_id, batch)
+            if any(
+                type(item.get("item_id")) is not str or not item["item_id"]
+                for item in batch
+            ):
+                yield from self._iter_message_items(namespace, thread_id, batch)
+                continue
+            found = set()
+            for ref, text in self._item_rows(namespace, thread_id, refs):
+                self._decode_item_payload(namespace, thread_id, ref, text)
+                found.add(ref)
+                del text
+            self._ensure_batch_refs_present(namespace, thread_id, batch, found)
+            yield from batch
 
     def _load_commit_envelope(
         self,
@@ -1474,7 +1502,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             if not isinstance(normalized_messages.get("state"), Mapping):
                 raise ValueError("Checkpoint manifest is missing its message state")
             for index, item in enumerate(
-                self._iter_message_items(namespace, thread_id, item_entries)
+                self._validated_occurrences(namespace, thread_id, item_entries)
             ):
                 if collect_item_ids is not None:
                     item_id = item.get("item_id")

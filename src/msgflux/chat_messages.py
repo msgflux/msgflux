@@ -1253,7 +1253,12 @@ class ChatMessages:
         return self._items[index]["turn_id"] if index is not None else None
 
     def _to_state(self) -> Mapping[str, Any]:
-        items = self._safe_copy(self._items)
+        return self._state_with_items(self._safe_copy(self._items))
+
+    _snapshot_implementation = _to_state
+
+    def _state_with_items(self, items):
+        """Detach control metadata while leaving item ownership to the caller."""
         metadata = self._safe_copy(self.metadata)
         pack_context_anchors(items, metadata)
         return {

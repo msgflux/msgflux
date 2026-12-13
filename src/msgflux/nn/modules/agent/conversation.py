@@ -33,6 +33,7 @@ from msgflux._private.model_metadata import (
 )
 from msgflux._private.response_metadata import attach_response_metadata
 from msgflux.chat_messages import ChatMessages
+from msgflux.data.stores._json import is_plain_json
 from msgflux.exceptions import (
     AbortRequestedError,
     TaskInterruptRequestedError,
@@ -1377,6 +1378,61 @@ class AgentConversationMixin:
                     f"{type(cleanup_error).__name__}: {cleanup_error}"
                 )
 
+    def _prepare_checkpoint_write(
+        self,
+        messages: ChatMessages,
+        store,
+        run,
+        tracker,
+        *,
+        revision,
+        namespace: str,
+        thread_id: str,
+        run_id: str,
+        status: str,
+        task_result: Any,
+    ):
+        """Plan against the observed revision before any write or await.
+
+        Only the built-in serializers may lend live items to the synchronous
+        fingerprint check. A custom builder can retain the state it produces.
+        """
+        build = self._build_checkpoint_state
+        borrow = (
+            tracker is not None
+            and type(messages) is ChatMessages
+            and type(messages._items) is list
+            and getattr(messages._to_state, "__func__", None)
+            is ChatMessages._snapshot_implementation
+            and getattr(build, "__func__", None)
+            is AgentConversationMixin._checkpoint_builder
+            and is_plain_json(messages.metadata)
+        )
+        if borrow:
+            state = build(
+                messages, status=status, task_result=task_result, _borrow_items=True
+            )
+        else:
+            state = build(messages, status=status, task_result=task_result)
+        if tracker is None:
+            return state, None
+        plan = plan_append(
+            store,
+            run,
+            state,
+            tracker,
+            namespace=namespace,
+            thread_id=thread_id,
+            run_id=run_id,
+            expected_revision=revision,
+            borrowed_items=borrow,
+        )
+        if plan is not None:
+            return None, plan
+        if borrow:
+            state["messages"] = messages._to_state()
+        return state, None
+
     def _checkpoint_save(
         self,
         messages: Union[ChatMessages, List[Mapping[str, Any]], None],
@@ -1403,24 +1459,22 @@ class AgentConversationMixin:
             run = get_agent_run()
             if run is not None:
                 expected_tracker, expected_revision = tracker_snapshot(run)
-            # Bind the body to the revision observed before constructing it.
-            # A newer commit during preparation must conflict, never be adopted.
-            state = self._build_checkpoint_state(
-                messages, status=status, task_result=task_result
-            )
-            if run is not None and getattr(
+            atomic = run is not None and getattr(
                 checkpoint_store, "supports_atomic_commit", False
-            ):
-                plan = plan_append(
-                    checkpoint_store,
-                    run,
-                    state,
-                    expected_tracker,
-                    namespace=namespace,
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    expected_revision=expected_revision,
-                )
+            )
+            state, plan = self._prepare_checkpoint_write(
+                messages,
+                checkpoint_store,
+                run,
+                expected_tracker if atomic else None,
+                revision=expected_revision,
+                namespace=namespace,
+                thread_id=thread_id,
+                run_id=run_id,
+                status=status,
+                task_result=task_result,
+            )
+            if atomic:
                 if plan is not None:
                     tail = checkpoint_store.append_state(
                         namespace,
@@ -1491,24 +1545,22 @@ class AgentConversationMixin:
             run = get_agent_run()
             if run is not None:
                 expected_tracker, expected_revision = tracker_snapshot(run)
-            # Bind the body to the revision observed before constructing it.
-            # A newer commit during preparation must conflict, never be adopted.
-            state = self._build_checkpoint_state(
-                messages, status=status, task_result=task_result
-            )
-            if run is not None and getattr(
+            atomic = run is not None and getattr(
                 checkpoint_store, "supports_atomic_commit", False
-            ):
-                plan = plan_append(
-                    checkpoint_store,
-                    run,
-                    state,
-                    expected_tracker,
-                    namespace=namespace,
-                    thread_id=thread_id,
-                    run_id=run_id,
-                    expected_revision=expected_revision,
-                )
+            )
+            state, plan = self._prepare_checkpoint_write(
+                messages,
+                checkpoint_store,
+                run,
+                expected_tracker if atomic else None,
+                revision=expected_revision,
+                namespace=namespace,
+                thread_id=thread_id,
+                run_id=run_id,
+                status=status,
+                task_result=task_result,
+            )
+            if atomic:
                 if plan is not None:
                     tail = await self._aappend_checkpoint_state(
                         checkpoint_store,
@@ -1659,6 +1711,7 @@ class AgentConversationMixin:
         *,
         status: str,
         task_result: Any = _TASK_RESULT_UNSET,
+        _borrow_items: bool = False,
     ) -> Mapping[str, Any]:
         run = get_agent_run()
         context = (_CURRENT_AGENT_CONTEXT.get() or {}).get(id(self), {})
@@ -1707,7 +1760,11 @@ class AgentConversationMixin:
                 else None
             ),
             "status": status,
-            "messages": messages._to_state(),
+            "messages": (
+                messages._state_with_items(messages._items)
+                if _borrow_items
+                else messages._to_state()
+            ),
             "runtime": runtime_state,
             "scope": scope.to_dict(),
             "model_preference": context.get("model_preference"),
@@ -1726,6 +1783,8 @@ class AgentConversationMixin:
             if lossless:
                 state["task_result"] = {"value": value}
         return state
+
+    _checkpoint_builder = _build_checkpoint_state
 
     def _checkpoint_save_on_error(self, inputs: Mapping[str, Any]) -> None:
         if self._get_effective_checkpoint_store() is None:

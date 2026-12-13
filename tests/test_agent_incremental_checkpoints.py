@@ -591,3 +591,95 @@ def test_interleaved_runs_keep_independent_trackers(checkpoint_store):
     second_state = checkpoint_store.load_state(NS, THREAD, "second")
     assert second_state["_checkpoint"]["revision"] == 2
     assert second_state["messages"]["items"][-1]["content"] == "second delta"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_append_detaches_only_new_messages_before_dispatch(
+    checkpoint_store, monkeypatch, asynchronous
+):
+    import msgflux.chat_messages as chat
+
+    manual = _ManualRun(checkpoint_store, asynchronous=asynchronous)
+    history = manual.messages
+    history[1]["metadata"] = {"inner": ["before"]}
+    history.metadata["tags"] = ["seed"]
+    manual.save()
+    history.add_assistant("answer")
+    history[-1]["metadata"] = {"inner": ["delta"]}
+    expected = history._to_state()
+    copied = []
+    original = chat.copy_history
+
+    def record(value):
+        if value is history._items:
+            copied.append(value)
+        return original(value)
+
+    dispatch = checkpoint_store.append_state
+
+    def edit_during_write(*args, **kwargs):
+        history[1]["metadata"]["inner"].append("later")
+        history[-1]["metadata"]["inner"].append("later")
+        history.metadata["tags"].append("later")
+        return dispatch(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(chat, "copy_history", record)
+        patch.setattr(checkpoint_store, "append_state", edit_during_write)
+        manual.save()
+    assert not copied
+    assert manual.appends[-1]["delta"] == 1
+    assert manual.state()["messages"] == expected
+    # A later save detects both nested edits and performs a full replacement.
+    manual.save()
+    assert len(manual.appends) == 1
+    assert manual.state()["messages"] == history._to_state()
+
+
+@pytest.mark.parametrize("custom", ["serializer", "builder"])
+def test_custom_snapshot_hooks_keep_detached_history(checkpoint_store, custom):
+    manual = _ManualRun(checkpoint_store)
+    manual.save()
+    captured = []
+    if custom == "serializer":
+        serialize = manual.messages._to_state
+
+        def capture():
+            state = serialize()
+            captured.append(state)
+            return state
+
+        manual.messages._to_state = capture
+    else:
+        build = manual.agent._build_checkpoint_state
+
+        def capture_build(messages, *, status, task_result):
+            state = build(messages, status=status, task_result=task_result)
+            captured.append(state["messages"])
+            return state
+
+        manual.agent._build_checkpoint_state = capture_build
+
+    manual.messages.add_assistant("answer")
+    manual.save()
+    assert len(captured) == 1
+    manual.messages[1]["content"] = "edited"
+    manual.messages[-1]["content"] = "edited"
+    assert captured[0] == manual.state()["messages"]
+
+
+def test_scope_reference_survives_incremental_append(checkpoint_store):
+    from msgflux.runtime import ContextScopeController
+
+    manual = _ManualRun(checkpoint_store)
+    ctl = ContextScopeController()
+    ctl.open(manual.messages, "research")
+    manual.save()
+    manual.messages.add_assistant("temporary work")
+    manual.save()
+    assert manual.appends[-1]["delta"] == 1
+    restored = ChatMessages()
+    restored._hydrate_state(manual.state()["messages"])
+    ctl.restore(restored).close(restored, summary="result")
+    assert "temporary work" not in str(restored._to_state())
+    assert restored[-1]["content"] == "result"
