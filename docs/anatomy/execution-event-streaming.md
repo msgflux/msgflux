@@ -498,7 +498,29 @@ history against its tracker without copying the committed prefix. It detaches
 the new items before hashing them. Only that detached suffix and the control
 updates reach the writer. A prefix edit falls back to a complete snapshot.
 Custom serializers and checkpoint builders continue to receive independent
-snapshots. Validation still reads the entire prefix on each save.
+snapshots.
+
+For an exclusively owned `ChatMessages` timeline, the first incremental save
+hashes the committed prefix and the detached suffix. The timeline remembers
+one SHA-256 state and the number of items covered. On subsequent appends with
+that count, the Agent copies the hash state and feeds it only the new items.
+Every save compares the resulting prefix digest to the acknowledged run
+tracker. The memo describes the local timeline. It cannot acknowledge a write
+or advance the store revision.
+
+Indexing, iteration and raw list access expose mutable items. A caller can
+retain a nested reference across saves, so exposure disables reuse for that
+timeline even if the first save detects no edits. Insertion, replacement,
+scope switches and custom copy hooks also take the full validation path.
+Built-in synchronous readers can inspect items privately when they retain no
+mutable references. Response metadata added to an already hashed item clears
+the saved state. A fresh transfer from a store that guarantees exclusive
+ownership starts with an empty memo.
+
+Adding an item without an explicit occurrence ID uses the process counter
+directly. When a batch supplies an explicit ID, the first such item triggers
+the existing collision check, including IDs generated earlier in that batch.
+The checkpoint writer still validates occurrence identity independently.
 
 SQLite verifies prior payloads with indexed queries in bounded batches.
 For a revision check, the cursor decodes each distinct payload in a batch
