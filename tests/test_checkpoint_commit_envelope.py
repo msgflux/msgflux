@@ -512,3 +512,37 @@ def test_sqlite_independent_connections_use_the_durable_envelope(tmp_path):
     finally:
         first.close()
         second.close()
+
+
+def test_sqlite_prior_validation_streams_unique_payloads_in_manifest_order(
+    tmp_path, monkeypatch
+):
+    store = SQLiteCheckpointStore(tmp_path / "prior.db")
+    try:
+        state = _state(count=4)
+        items = state["messages"]["items"]
+        items[2]["content"] = items[0]["content"]
+        _first_commit(store, state=state)
+        original = store._item_rows
+        decode = store._decode_item_payload
+        decoded = []
+
+        def rows(*args):
+            for ref, text in reversed(list(original(*args))):
+                yield ref, text
+                assert decoded[-1] == ref
+
+        def observe(namespace, thread_id, ref, text):
+            decoded.append(ref)
+            return decode(namespace, thread_id, ref, text)
+
+        monkeypatch.setattr(store, "_item_rows", rows)
+        monkeypatch.setattr(store, "_decode_item_payload", observe)
+        ids = []
+        store._commit_envelope_from_state(
+            NAMESPACE, THREAD, _stored_state(store), collect_item_ids=ids
+        )
+        assert len(decoded) == len(set(decoded)) == 3
+        assert ids == [item["item_id"] for item in items]
+    finally:
+        store.close()
