@@ -161,6 +161,38 @@ and API mode, then for a portable `messages` view. If neither is available, it
 raises an actionable error instead of dropping the compacted prefix. The
 canonical append-only timeline remains unchanged by materialization.
 
+### Building model requests
+
+`to_chatml()` and `to_responses_input()` use the same view selection as
+`materialize_context()`. When the timeline owns its items and uses built-in
+conversion methods, the encoders detach the selected compaction view as a
+unit and process the remaining items in order. They skip turn markers and
+earlier compaction operations. Provider wire items within the selected view
+keep their original order.
+
+For ordinary text messages the encoders build the output containers directly
+and reuse immutable strings. Other occurrences, including tool calls and
+multimodal inputs, are copied individually. This avoids keeping a second
+complete history alongside the growing request. The final request still
+occupies memory proportional to its contents.
+
+A codec can execute user code during conversion and edit a later message.
+Custom codecs, overridden materializers and histories that have exposed
+mutable references therefore keep the eager snapshot path. Explicit
+`materialize_context()` calls still return an independent timeline.
+Observer pages continue to use their supplied items.
+
+To compare peak Python allocations and median conversion times offline, run
+
+```bash
+uv run python scripts/benchmark_chat_history.py --turns 4096 --payload-bytes 1024 --rounds 9
+```
+
+The `chatml` and `responses` measurements cover conversion of the same
+synthetic history. The separate `materialize` measurement includes the cost
+of constructing an independent timeline. These probes exclude network
+requests, model inference and total process RSS.
+
 ## Hook And Event Boundaries
 
 Before creating a view, the Agent first requires an installed extension with
