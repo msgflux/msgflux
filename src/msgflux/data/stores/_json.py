@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any
+from typing import Any, Iterable
 
 import msgspec
 
@@ -95,7 +95,7 @@ def _plain_json_value(value: Any, active: set[int]) -> bool:
         active.remove(identity)
 
 
-def fingerprint_items(items: list[Any], prefix_count: int) -> tuple[str, str]:
+def fingerprint_items(items: Iterable[Any], prefix_count: int) -> tuple[str, str]:
     """Return the existing length-framed prefix and full checkpoint hashes.
 
     Sample a single SHA-256 stream at the prefix boundary. Each item is

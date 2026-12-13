@@ -1,7 +1,7 @@
 """Ephemeral planning for automatic Agent checkpoint appends.
 
 The tracker built here is run-local, immutable and intentionally small: it holds
-the committed base, the item count, one digest over the already-copied canonical
+the committed base, the item count, one digest over the canonical
 checkpoint items and the control/message key sets. It never keeps a second
 copy of the conversation history and is never written into durable state.
 
@@ -14,10 +14,12 @@ corruption errors with an implicit full retry.
 
 from __future__ import annotations
 
+from itertools import chain, islice
 from typing import Any, Mapping
 
 import msgspec
 
+from msgflux._private.history_copy import copy_history
 from msgflux.data.stores._json import fingerprint_items
 from msgflux.data.stores.base import AsyncCheckpointStore
 from msgflux.data.stores.incremental import (
@@ -206,6 +208,7 @@ def plan_append(
     thread_id: str,
     run_id: str,
     expected_revision: int | None = None,
+    borrowed_items: bool = False,
 ) -> AppendPlan | None:
     """Return an append plan only when the whole prior history is unchanged.
 
@@ -220,10 +223,10 @@ def plan_append(
     if not _eligible(store, tracker, revision, namespace, thread_id, run_id):
         return None
     try:
-        resolved = _matching_state(tracker, state)
+        resolved = _matching_state(tracker, state, borrowed_items=borrowed_items)
         if resolved is None:
             return None
-        messages, items, digest = resolved
+        messages, suffix, digest = resolved
         if not _updates_are_json_native(state, messages, run.extension_state):
             return None
         updates = {
@@ -235,8 +238,8 @@ def plan_append(
         control_keys, message_keys = _keysets(state, messages)
         return AppendPlan(
             base=tracker.base,
-            count=len(items),
-            items=list(items[tracker.count :]),
+            count=tracker.count + len(suffix),
+            items=suffix,
             state_updates=updates,
             message_updates=message_updates,
             digest=digest,
@@ -277,7 +280,7 @@ def _eligible(
 
 
 def _matching_state(
-    tracker: CheckpointTracker, state: Mapping[str, Any]
+    tracker: CheckpointTracker, state: Mapping[str, Any], *, borrowed_items: bool
 ) -> tuple[Mapping[str, Any], list[Any], str] | None:
     resolved = _messages_and_items(state)
     if resolved is None:
@@ -288,22 +291,29 @@ def _matching_state(
     control_keys, message_keys = _keysets(state, messages)
     if control_keys != tracker.control_keys or message_keys != tracker.message_keys:
         return None
+    suffix = items[tracker.count :]
+    if borrowed_items and suffix:
+        # Hash the same detached delta the writer receives. Never invoke
+        # opaque copy hooks during speculative qualification.
+        if not is_plain_json(suffix):
+            return None
+        suffix = copy_history(suffix)
     try:
-        prefix_digest, digest = fingerprint_items(items, tracker.count)
+        prefix_digest, digest = fingerprint_items(
+            chain(islice(items, tracker.count), suffix), tracker.count
+        )
     except _QUALIFICATION_ERRORS:
         return None
     if prefix_digest != tracker.digest:
         return None
     # Fingerprinting first qualifies exact native containers, so these lookups
     # cannot invoke an opaque Mapping subclass's callbacks during planning.
-    for item in items[tracker.count :]:
-        if type(item) is not dict:
-            return None
-        item_id = item.get("item_id")
+    for item in suffix:
+        item_id = item.get("item_id") if type(item) is dict else None
         if not isinstance(item_id, str) or not item_id:
             # The full path assigns legacy occurrence ids; append requires them.
             return None
-    return messages, items, digest
+    return messages, suffix, digest
 
 
 def accept_append(plan: AppendPlan, tail: CheckpointTail) -> CheckpointTracker | None:
