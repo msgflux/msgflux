@@ -1008,7 +1008,11 @@ class AgentService:
 
     @staticmethod
     def _load_admission_checkpoint(
-        session: AgentSession, thread_id: str, capture: HistoryHandoff | None = None
+        session: AgentSession,
+        thread_id: str,
+        capture: HistoryHandoff | None = None,
+        *,
+        proof=None,
     ):
         store = session.checkpoint_store
         if store is None:
@@ -1035,13 +1039,20 @@ class AgentService:
             thread_id,
             needs_messages=lambda run: bool(_checkpoint_command_receipts(run)),
             capture=capture,
+            proof=proof,
         )
 
     @staticmethod
     def _validate_new_input(
-        session: AgentSession, thread_id: str, capture: HistoryHandoff | None = None
+        session: AgentSession,
+        thread_id: str,
+        capture: HistoryHandoff | None = None,
+        *,
+        proof=None,
     ) -> None:
-        state = AgentService._load_admission_checkpoint(session, thread_id, capture)
+        state = AgentService._load_admission_checkpoint(
+            session, thread_id, capture, proof=proof
+        )
         if state is None:
             return
         AgentService._validate_command_receipts(session, state)
@@ -1049,6 +1060,27 @@ class AgentService:
             raise ServiceRecoveryRequiredError(
                 "The latest run requires explicit recovery"
             )
+
+    async def _prevalidate_history(self, session, thread_id, request_id=None):
+        """Walk large archives before admission rechecks them under the lock."""
+        store = session.checkpoint_store
+        if (
+            type(store) is not SQLiteCheckpointStore
+            or not store._can_transfer_history()
+            or thread_id in self._maintenance_tasks
+            or (
+                request_id is not None
+                and self.store._get_receipt(thread_id, request_id)
+            )
+        ):
+            return None
+        from msgflux.nn.modules.agent.conversation import (  # noqa: PLC0415
+            _checkpoint_command_receipts,
+        )
+
+        return await store._aload_checkpoint(
+            session.namespace, thread_id, prevalidate=_checkpoint_command_receipts
+        )
 
     async def prompt(
         self,
@@ -1062,9 +1094,15 @@ class AgentService:
         if account_name is not None:
             account_name = self._validate_account_name(account_name)
         async with self._use_session(thread_id) as session:
+            proof = await self._prevalidate_history(session, thread_id, request_id)
             async with self._lock:
                 return self._admit_prompt_locked(
-                    session, thread_id, prompt, request_id, account_name=account_name
+                    session,
+                    thread_id,
+                    prompt,
+                    request_id,
+                    account_name=account_name,
+                    proof=proof,
                 )
 
     def _reserve_history(self, session: AgentSession) -> HistoryHandoff | None:
@@ -1084,6 +1122,7 @@ class AgentService:
         prompt: str,
         request_id: str,
         *,
+        proof=None,
         account_name: str | None = None,
     ) -> AdmissionReceipt:
         """Admit and schedule one prompt while the caller holds ``self._lock``.
@@ -1099,7 +1138,7 @@ class AgentService:
         try:
             if existing is None:
                 history = self._reserve_history(session)
-                self._validate_new_input(session, thread_id, history)
+                self._validate_new_input(session, thread_id, history, proof=proof)
                 session.bind_resources(thread_id, create=True)
                 state = session.workspace_policy_state
                 if state is not None and self.store.workspace_policy(thread_id) is None:
@@ -1620,6 +1659,7 @@ class AgentService:
         # Only the idle path needs a live Agent. Loading it may await, so it runs
         # outside the lock and re-checks activity before admitting.
         async with self._use_session(thread_id) as session:
+            proof = await self._prevalidate_history(session, thread_id)
             async with self._lock:
                 self._require_open()
                 self._require_no_maintenance(thread_id)
@@ -1627,7 +1667,7 @@ class AgentService:
                 if worker is not None:
                     return self._steer_running_locked(worker, content)
                 receipt = self._admit_prompt_locked(
-                    session, thread_id, content, uuid4().hex
+                    session, thread_id, content, uuid4().hex, proof=proof
                 )
                 return ThreadSteerResult(
                     thread_id=thread_id,

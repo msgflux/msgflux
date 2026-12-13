@@ -33,6 +33,7 @@ from msgflux._private.model_metadata import (
 )
 from msgflux._private.response_metadata import attach_response_metadata
 from msgflux.chat_messages import ChatMessages, _history_for_read
+from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores._json import is_plain_json
 from msgflux.exceptions import (
     AbortRequestedError,
@@ -145,13 +146,11 @@ async def _aselect_checkpoint_state(
     allow_latest: bool = True,
     allow_current: bool = True,
 ) -> Mapping[str, Any] | None:
-    current = None
-    if run_id is not None:
-        current = (
-            await store.aload_state(namespace, thread_id, run_id)
-            if hasattr(store, "aload_state")
-            else store.load_state(namespace, thread_id, run_id)
-        )
+    current = (
+        await _aload_checkpoint(store, namespace, thread_id, run_id)
+        if run_id is not None
+        else None
+    )
     selection, selected_run_id = _checkpoint_selection(
         namespace=namespace,
         thread_id=thread_id,
@@ -165,14 +164,20 @@ async def _aselect_checkpoint_state(
     if selection == "fresh":
         return None
     if selection == "source":
-        state = (
-            await store.aload_state(namespace, thread_id, selected_run_id)
-            if hasattr(store, "aload_state")
-            else store.load_state(namespace, thread_id, selected_run_id)
-        )
+        state = await _aload_checkpoint(store, namespace, thread_id, selected_run_id)
         if state is None:
             raise _missing_origin_checkpoint(namespace, thread_id, selected_run_id)
         return state
+    return await _aload_checkpoint(store, namespace, thread_id)
+
+
+async def _aload_checkpoint(store, namespace, thread_id, run_id=None):
+    if type(store) is SQLiteCheckpointStore and store._can_transfer_history():
+        return await store._aload_checkpoint(namespace, thread_id, run_id)
+    if run_id is not None:
+        if hasattr(store, "aload_state"):
+            return await store.aload_state(namespace, thread_id, run_id)
+        return store.load_state(namespace, thread_id, run_id)
     return (
         await store.aload_latest_run(namespace, thread_id)
         if hasattr(store, "aload_latest_run")
@@ -227,6 +232,21 @@ def _can_transfer_history(store, agent) -> bool:
         is AgentConversationMixin._validate_checkpoint_workspace
         and getattr(agent._restore_agent_run, "__func__", None)
         is AgentConversationMixin._restore_agent_run
+    )
+
+
+def _native_snapshot(messages, build):
+    """Only native serializers can guarantee a private timeline snapshot."""
+    return (
+        type(messages) is ChatMessages
+        and type(messages._owned_items) is list
+        and getattr(messages._to_state, "__func__", None)
+        is ChatMessages._snapshot_implementation
+        and getattr(messages._state_with_items, "__func__", None)
+        is ChatMessages._state_builder
+        and getattr(build, "__func__", None)
+        is AgentConversationMixin._checkpoint_builder
+        and is_plain_json(messages.metadata)
     )
 
 
@@ -1399,18 +1419,7 @@ class AgentConversationMixin:
         fingerprint check. A custom builder can retain the state it produces.
         """
         build = self._build_checkpoint_state
-        borrow = (
-            tracker is not None
-            and type(messages) is ChatMessages
-            and type(messages._owned_items) is list
-            and getattr(messages._to_state, "__func__", None)
-            is ChatMessages._snapshot_implementation
-            and getattr(messages._state_with_items, "__func__", None)
-            is ChatMessages._state_builder
-            and getattr(build, "__func__", None)
-            is AgentConversationMixin._checkpoint_builder
-            and is_plain_json(messages.metadata)
-        )
+        borrow = tracker is not None and _native_snapshot(messages, build)
         if borrow:
             state = build(
                 messages, status=status, task_result=task_result, _borrow_items=True
@@ -1435,6 +1444,8 @@ class AgentConversationMixin:
         if borrow:
             state["messages"] = messages._to_state()
         return state, None
+
+    _checkpoint_planner = _prepare_checkpoint_write
 
     def _checkpoint_save(
         self,
@@ -1585,6 +1596,7 @@ class AgentConversationMixin:
                         thread_id,
                         run_id,
                         state,
+                        messages=messages,
                         expected_revision=expected_revision,
                         run=run,
                         event=event,
@@ -1646,6 +1658,7 @@ class AgentConversationMixin:
         run_id: str,
         state: Mapping[str, Any],
         *,
+        messages: ChatMessages,
         expected_revision: int,
         run: AgentRun,
         event: Mapping[str, Any],
@@ -1659,6 +1672,21 @@ class AgentConversationMixin:
         }
         if hasattr(checkpoint_store, "acommit_state"):
             return await checkpoint_store.acommit_state(
+                namespace, thread_id, run_id, state, **params
+            )
+        if (
+            type(checkpoint_store) is SQLiteCheckpointStore
+            and checkpoint_store.supports_agent_incremental
+            and _native_snapshot(messages, self._build_checkpoint_state)
+            and getattr(self._prepare_checkpoint_write, "__func__", None)
+            is AgentConversationMixin._checkpoint_planner
+            and not checkpoint_store._lock._is_owned()
+        ):
+            # The built-in builder detached the timeline and extensions before
+            # this await. Never pass live AgentRun extensions to the writer.
+            params["extension_state"] = state["runtime"]["extensions"]
+            state = {**state, "model_preference": deepcopy(state["model_preference"])}
+            return await checkpoint_store._acommit_snapshot(
                 namespace, thread_id, run_id, state, **params
             )
         return checkpoint_store.commit_state(
@@ -1949,18 +1977,9 @@ class AgentConversationMixin:
             messages=messages_kwarg,
             thread_id=scope.thread_id if scope is not None else None,
         )
-        if hasattr(checkpoint_store, "aload_state"):
-            state = await checkpoint_store.aload_state(
-                self.get_module_name(),
-                effective_thread_id,
-                run_id,
-            )
-        else:
-            state = checkpoint_store.load_state(
-                self.get_module_name(),
-                effective_thread_id,
-                run_id,
-            )
+        state = await _aload_checkpoint(
+            checkpoint_store, self.get_module_name(), effective_thread_id, run_id
+        )
 
         return self._resume_checkpoint_state(
             state, effective_thread_id, run_id, scope, owned=owned

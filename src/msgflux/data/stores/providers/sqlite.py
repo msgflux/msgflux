@@ -36,13 +36,14 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import hashlib
 import sqlite3
 import time
 from concurrent.futures import Future
 from contextlib import contextmanager
 from copy import deepcopy
-from functools import wraps
+from functools import partial, wraps
 from itertools import islice
 from pathlib import Path
 from queue import Empty, SimpleQueue
@@ -167,6 +168,7 @@ _ITEM_BATCH_SIZE = 500
 _BASE_CACHE_SIZE = 1024
 _HEAD_CACHE_SIZE = 256
 _MAX_APPEND_BATCH = 64
+_READ_RETRY_SECONDS = 0.001
 
 
 def _text_digest(text: str) -> bytes:
@@ -1378,12 +1380,26 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         needs_messages: Callable[[Mapping[str, Any]], bool] | None = None,
         capture: HistoryHandoff | None = None,
     ) -> Dict[str, Any]:
+        steps = self._restore_steps(
+            namespace,
+            thread_id,
+            state_text,
+            needs_messages=needs_messages,
+            capture=capture,
+        )
+        return next(state for state in steps if state is not None)
+
+    def _restore_steps(
+        self, namespace, thread_id, state_text, *, needs_messages=None, capture=None
+    ) -> Iterator[dict[str, Any] | None]:
+        """Yield after each decoded page, then return the reconstructed state."""
         state = self._deserialize(state_text)
         self._validate_checkpoint_envelope(state.get("_checkpoint"))
 
         normalized_messages = state.pop("_messages", None)
         if not isinstance(normalized_messages, Mapping):
-            return state
+            yield state
+            return
 
         message_state = normalized_messages.get("state")
         if not isinstance(message_state, Mapping):
@@ -1405,25 +1421,93 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             batch_size=MANIFEST_PAGE_SIZE,
             capture=capture,
         )
-        if discard:
-            for _ in items:
-                pass
-            if capture is not None and capture.rows:
-                capture.stamp = self._history_stamp(namespace, thread_id, state_text)
-            return state
-
-        messages = dict(message_state)
         restored = (
             self._take_admitted_items(namespace, thread_id, state_text)
             if needs_messages is None
             else None
         )
         if restored is None:
-            restored = list(items)
+            restored = []
+            for index, item in enumerate(items, 1):
+                if not discard:
+                    restored.append(item)
+                if index % MANIFEST_PAGE_SIZE == 0:
+                    yield None
             restored.reverse()
-        messages["items"] = restored
-        state["messages"] = messages
-        return state
+        if not discard:
+            state["messages"] = {**message_state, "items": restored}
+        elif capture is not None and capture.rows:
+            capture.stamp = self._history_stamp(namespace, thread_id, state_text)
+        yield state
+
+    def _needs_prevalidation(self, text, needs_messages):
+        state = self._deserialize(text)
+        messages = state.get("_messages")
+        manifest = messages.get("manifest") if isinstance(messages, Mapping) else None
+        count = manifest.get("count") if isinstance(manifest, Mapping) else None
+        # Leave short histories on the bounded one-shot handoff path.
+        return (
+            type(count) is int
+            and not HistoryHandoff.could_fit(count)
+            and not needs_messages(state)
+        )
+
+    def _read_stamp(self, namespace, thread_id, text):
+        return (self._history_stamp(namespace, thread_id, text), self._schema_version())
+
+    async def _aload_checkpoint(
+        self, namespace, thread_id, run_id=None, *, prevalidate=None
+    ):
+        """Release SQLite and the loop between pages, retrying changed snapshots."""
+        query, args = (
+            (_SELECT_LATEST_STATE, (namespace, thread_id))
+            if run_id is None
+            else (_SELECT_STATE, (namespace, thread_id, run_id))
+        )
+        steps = stamp = None
+        borrowed = self._lock._is_owned()
+        while True:
+            # A full commit may be running on an executor thread.
+            if not self._lock.acquire(blocking=False):
+                await asyncio.sleep(_READ_RETRY_SECONDS)
+                continue
+            try:
+                can_yield = (
+                    not borrowed
+                    and not self._conn.in_transaction
+                    and self._conn_can_reuse_history()
+                )
+                with self._read_snapshot():
+                    row = self._conn.execute(query, args).fetchone()
+                    if row is None:
+                        return None
+                    current = (
+                        self._read_stamp(namespace, thread_id, row[0])
+                        if can_yield
+                        else None
+                    )
+                    if current is None or (steps is not None and current != stamp):
+                        # Discard the partial timeline before one uninterrupted read.
+                        if steps is not None:
+                            steps.close()
+                        if prevalidate is not None:
+                            return None
+                        return self._denormalize_state(namespace, thread_id, row[0])
+                    if steps is None:
+                        stamp = current
+                        if prevalidate is not None and not self._needs_prevalidation(
+                            row[0], prevalidate
+                        ):
+                            return None
+                        steps = self._restore_steps(
+                            namespace, thread_id, row[0], needs_messages=prevalidate
+                        )
+                    result = next(steps)
+                    if result is not None:
+                        return stamp if prevalidate is not None else result
+            finally:
+                self._lock.release()
+            await asyncio.sleep(0)
 
     def _stored_manifest_entries(
         self,
@@ -1892,16 +1976,26 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         *,
         needs_messages: Callable[[Mapping[str, Any]], bool],
         capture: HistoryHandoff | None = None,
+        proof=None,
     ) -> Mapping[str, Any] | None:
         """Validate all items, retaining them only if the run metadata requires it."""
         if self._conn.in_transaction:
-            capture = None
+            capture = proof = None
         with self._read_snapshot():
             row = self._conn.execute(
                 _SELECT_LATEST_STATE, (namespace, thread_id)
             ).fetchone()
             if row is None:
                 return None
+            if (
+                proof is not None
+                and self._conn_can_reuse_history()
+                and self._read_stamp(namespace, thread_id, row[0]) == proof
+            ):
+                state = self._deserialize(row[0])
+                if not needs_messages(state):
+                    state.pop("_messages", None)
+                    return state
             return self._denormalize_state(
                 namespace,
                 thread_id,
@@ -1948,7 +2042,28 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         ).fetchall()
         return [self._deserialize(r[0]) for r in rows if r[0]]
 
-    @_locked
+    async def _acommit_snapshot(self, *args, **kwargs) -> CheckpointCommit:
+        """Join a detached Agent snapshot before allowing cancellation to escape."""
+        # Once dispatched, COMMIT can succeed even after task cancellation.
+        # Keep the caller alive until it can apply the revision and inbox ACKs.
+        task = asyncio.current_task()
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(
+            None,
+            contextvars.copy_context().run,
+            partial(self._commit_snapshot, *args, copy_state=False, **kwargs),
+        )
+        cancelled = None
+        while not work.done():
+            try:
+                await asyncio.wait((work,))
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        result = work.result()
+        if cancelled is not None and task is not None:
+            task.cancel(*cancelled.args)
+        return result
+
     def commit_state(
         self,
         namespace: str,
@@ -1961,6 +2076,34 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         branch_id: str | None = None,
         head_item_id: str | None = None,
         extension_state: Mapping[str, Any] | None = None,
+    ) -> CheckpointCommit:
+        return self._commit_snapshot(
+            namespace,
+            thread_id,
+            run_id,
+            state,
+            expected_revision=expected_revision,
+            event=event,
+            branch_id=branch_id,
+            head_item_id=head_item_id,
+            extension_state=extension_state,
+            copy_state=True,
+        )
+
+    @_locked
+    def _commit_snapshot(
+        self,
+        namespace,
+        thread_id,
+        run_id,
+        state,
+        *,
+        expected_revision,
+        event,
+        branch_id,
+        head_item_id,
+        extension_state,
+        copy_state: bool,
     ) -> CheckpointCommit:
         now = time.time()
         cur = self._conn.cursor()
@@ -1976,6 +2119,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 expected_revision=expected_revision,
                 branch_id=branch_id,
                 head_item_id=head_item_id,
+                copy_state=copy_state,
                 extension_state=extension_state,
             )
             prefix, digest = (
