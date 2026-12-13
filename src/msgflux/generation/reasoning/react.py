@@ -278,6 +278,12 @@ class ReAct(Struct, ToolFlowControl):
         return state
 
     @classmethod
+    def _scope_close_history(cls, raw_response):
+        # The trailing history item may also contain earlier private steps.
+        # Rebuild only the settled closing action and observation.
+        return cls.build_history({**raw_response, "thought": None}, [])
+
+    @classmethod
     def build_history(
         cls,
         raw_response: Mapping[str, Any],

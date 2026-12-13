@@ -128,6 +128,14 @@ async def test_nested_scope_summaries_do_not_break_react_history(asynchronous):
         assert "Research summary" in contents
         assert _react_steps(messages)
         branches = messages.metadata["runtime"]["context_scopes"]["branches"]
-        assert "Source summary" in str(branches["research"]["items"])
+        assert "Source summary" not in str(messages._to_state())
+        assert "research/source" not in branches
+        steps = _react_steps(requests[4])
+        assert [step["actions"][0]["name"] for step in steps] == [
+            "open_context_scope",
+            "close_context_scope",
+        ]
+        assert steps[-1]["thought"] is None
+        assert steps[-1]["observations"][0]["result"]["summary"] == "Research summary"
     finally:
         await agent.aclose()

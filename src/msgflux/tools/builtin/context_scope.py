@@ -26,7 +26,10 @@ def close_context_scope(
     name: str = "",
     summary: str = "",
 ) -> dict[str, Any]:
-    """Close the active context branch and return to its parent."""
+    """Return to the parent and discard the active branch transcript.
+
+    Include the findings the parent needs in ``summary``.
+    """
     return {
         "type": "context_scope_transition",
         "action": "close",

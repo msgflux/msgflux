@@ -16,6 +16,7 @@ from msgflux.runtime.context import (
     get_thread_context,
     thread_context,
 )
+from msgflux.runtime.context_scopes import pack_context_anchors, unpack_context_anchors
 from msgflux.utils.msgspec import msgspec_dumps
 from msgflux.utils.time import utc_now_isoformat
 
@@ -1249,9 +1250,12 @@ class ChatMessages:
         return self._items[index]["turn_id"] if index is not None else None
 
     def _to_state(self) -> Mapping[str, Any]:
+        items = self._safe_copy(self._items)
+        metadata = self._safe_copy(self.metadata)
+        pack_context_anchors(items, metadata)
         return {
-            "items": self._safe_copy(self._items),
-            "metadata": self._safe_copy(self.metadata),
+            "items": items,
+            "metadata": metadata,
             "thread_id": self.thread_id,
             "namespace": self.namespace,
         }
@@ -1279,6 +1283,19 @@ class ChatMessages:
         if not isinstance(state, Mapping):
             return
 
+        items = state.get("items")
+        restored_items = items
+        if isinstance(items, list) and not take_ownership:
+            restored_items = self._safe_copy(items)
+        metadata = state.get("metadata")
+        if take_ownership and type(metadata) is dict:
+            restored_metadata = metadata
+        elif isinstance(metadata, Mapping):
+            restored_metadata = self._safe_copy(dict(metadata))
+        else:
+            restored_metadata = {}
+        unpack_context_anchors(restored_items, restored_metadata)
+
         persisted_thread_id = state.get("thread_id")
         if isinstance(persisted_thread_id, str) and persisted_thread_id:
             self.thread_id = persisted_thread_id
@@ -1287,19 +1304,10 @@ class ChatMessages:
         if isinstance(persisted_namespace, str) and persisted_namespace:
             self.namespace = persisted_namespace
 
-        items = state.get("items")
         if isinstance(items, list):
-            restored_items = items if take_ownership else self._safe_copy(items)
             self._restore_item_ids(restored_items)
             self._items = restored_items
-
-        metadata = state.get("metadata")
-        if take_ownership and type(metadata) is dict:
-            self.metadata = metadata
-        elif isinstance(metadata, Mapping):
-            self.metadata = self._safe_copy(dict(metadata))
-        else:
-            self.metadata = {}
+        self.metadata = restored_metadata
 
     def _restore_item_ids(self, items: list[dict[str, Any]]) -> None:
         """Assign deterministic legacy IDs and reject duplicated occurrences."""

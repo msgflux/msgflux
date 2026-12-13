@@ -95,7 +95,9 @@ async def test_resume_closes_scope_without_resetting_budget(asynchronous, flow):
     assert "Research result" in str(state["items"])
     branches = state["metadata"]["runtime"]["context_scopes"]["branches"]
     assert branches["research"]["closed"] is True
-    assert "close_context_scope" in str(branches["research"]["items"])
+    assert "items" not in branches["research"]
+    assert "items_pages" not in branches["root"]
+    assert "close_context_scope" in str(state["items"])
 
 
 @pytest.mark.asyncio
@@ -204,9 +206,9 @@ async def test_scope_close_keeps_destination_turn(
     assert "excluded future" not in str(target["messages"]["items"])
     assert "Future request" not in str(target["messages"]["items"])
     assert "Research summary" in str(target["messages"]["items"])
-    assert "private investigation" in str(
-        target["messages"]["metadata"]["runtime"]["context_scopes"]["branches"]
-    )
+    assert "private investigation" not in str(target["messages"]["metadata"])
+    assert "excluded future" not in str(target["messages"]["metadata"])
+    assert "close_context_scope" in str(target["messages"]["items"])
     assert store.load_state("scopes", "source", "original") == source
     assert store.load_state("scopes", "source", fork_source) == fork_source_state
     if mode != "continue":
