@@ -22,6 +22,11 @@ class HistoryHandoff(msgspec.Struct):
     def __repr__(self) -> str:
         return f"HistoryHandoff(rows={len(self.rows)})"
 
+    @staticmethod
+    def could_fit(count: int) -> bool:
+        # Even two empty strings occupy space in every captured row.
+        return count * (2 * sys.getsizeof("") + _ENTRY_OVERHEAD) < _HANDOFF_BYTES
+
     def add(self, text: str, item_id: str | None) -> None:
         if not self.remaining:
             return

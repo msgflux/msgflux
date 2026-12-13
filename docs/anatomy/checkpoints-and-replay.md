@@ -292,6 +292,40 @@ the connection. `aappend_state` awaits that writer instead of
 holding an executor thread, so dozens of subagents do not exhaust the default
 thread pool while they wait for the connection.
 
+An async Agent using the built-in SQLite reader restores a timeline in
+batches of up to 128 occurrences. At each boundary the reader ends its own
+transaction and releases the connection lock before yielding to the event
+loop. It checks the state digest, schema version and local and external change
+counters inside the next snapshot. A mismatch discards the partial result
+and starts one uninterrupted read. A caller-owned transaction stays intact.
+
+For a segmented history whose entry count alone exceeds the 512 KiB handoff
+budget, the service can validate pages before taking the admission lock.
+It rechecks the same snapshot identity under the lock before trusting the
+validation. The proof contains no message bodies. Restoration still fetches
+the items. A run requiring command receipt reconciliation takes the normal
+validation path.
+
+The native async Agent can submit a detached full snapshot to an executor.
+The writer takes ownership of this snapshot and still checks the revision
+inside the SQLite transaction. Cancellation waits for the write outcome so
+the Agent can acknowledge a successful commit before cancellation propagates.
+Public synchronous commits retain their defensive copy.
+
+To probe event loop responsiveness offline, run
+
+```bash
+uv run python scripts/benchmark_checkpoint_loop.py --sessions 16 --turns 1000 --rounds 20
+```
+
+The first session continues a seeded history. The remaining sessions start
+with short prompts. Each has its own SQLite checkpoint database. They share
+a service journal and use local model replies. The probe reports batch time,
+RSS before and after a final garbage collection, and percentiles of the
+worst delay of a 1 ms timer in each measured batch.
+Page size limits the number of items per step. Large individual items, a
+changed snapshot or many runnable sessions can still cause long pauses.
+
 Every `Agent(agent_dir=...)` in a process that uses the same directory shares
 one `SQLiteAgentBackend`: one checkpoint connection and therefore one writer.
 Subagents inherit their parent's store through the execution context.
