@@ -506,9 +506,29 @@ and releases its text before reading the next row. Occurrence IDs remain in
 manifest order. Legacy entries without IDs use the normal restoration path
 to derive their IDs. Full history reads still restore each occurrence.
 
+After validating a segmented archive, the built-in SQLite store can reuse that
+work for the next append. It remembers one committed base and an open interval
+between two item IDs known to contain no existing ID. The upper bound can be
+absent. Each bound is limited to 128 characters. A new process can generate
+IDs below those in an older run, so both bounds matter. The store checks
+uniqueness within the delta and moves the lower bound to its greatest ID.
+
+Inside `BEGIN IMMEDIATE`, the store checks the exact base, local
+`total_changes`, `schema_version` and external `data_version`. It samples the
+next values before commit and publishes them only after commit. Triggers,
+additional databases on the connection, changed counters, a different base or
+IDs outside the interval require a fresh scan. Opening a writable blob on the
+private connection disables reuse because these writes bypass the counters.
+The store assumes writes go through SQLite and its normal locking
+and change tracking. This check cannot detect out-of-band file corruption.
+Full loads always read and validate the history.
+
 The offline probe below seeds one run, adds a message before each save and
-checks the conversation after reopening the database. It times only the save
-and measures peak Python allocations on a separate iteration. The first two
+checks the conversation after reopening the database. It reports the first
+save after seeding separately (`first_ms`, `first_store_ms`), then medians
+over the following rounds (`total_ms`, `store_ms`, `agent_ms`). The store
+breakdown is available for appends. The probe times only the save and
+measures peak Python allocations on a separate iteration. The first two
 cases keep the same total filler text while increasing the number of turns.
 The third forces a full replacement by editing the first user message.
 

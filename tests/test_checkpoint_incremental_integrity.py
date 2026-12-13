@@ -629,3 +629,140 @@ def test_sqlite_preserves_full_synchronization_by_default(tmp_path, mode, expect
         assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == expected
     finally:
         store.close()
+
+
+def _append_ids(store, base, *ids):
+    items = [{**_new_item(), "item_id": key} for key in ids]
+    return store.append_state(NS, THREAD, RUN, items, base=base).base
+
+
+@pytest.mark.parametrize("group_commit", [True, False])
+def test_sqlite_reuses_only_proven_disjoint_archives(tmp_path, group_commit):
+    from unittest.mock import patch
+
+    store = SQLiteCheckpointStore(str(tmp_path / "proof.db"), group_commit=group_commit)
+    try:
+        base = store.commit_state(NS, THREAD, RUN, _state(), expected_revision=0).base
+        with patch.object(store, "_item_rows", wraps=store._item_rows) as rows:
+            base = _append_ids(store, base, "x2", "x1")
+            assert rows.called
+            rows.reset_mock()
+            base = _append_ids(store, base)
+            base = _append_ids(store, base, "x4", "x3")
+            rows.assert_not_called()
+            # A smaller but unique ID is allowed after a strict scan.
+            base = _append_ids(store, base, "x0")
+            assert rows.called
+            rows.reset_mock()
+            base = _append_ids(store, base, "x01")
+            rows.assert_not_called()
+            for duplicate in ("itm_0", "x0", "x1", "x2", "x4"):
+                with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+                    _append_ids(store, base, "x5", duplicate)
+            rows.reset_mock()
+            base = _append_ids(store, base, "x5")
+            assert rows.called
+            rows.reset_mock()
+            items = store.load_state(NS, THREAD, RUN)["messages"]["items"]
+            assert rows.called
+            assert [item["item_id"] for item in items[-7:]] == [
+                "x2",
+                "x1",
+                "x4",
+                "x3",
+                "x0",
+                "x01",
+                "x5",
+            ]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("writer", ["local", "external", "blob"])
+def test_sqlite_verified_append_detects_changed_cold_payload(tmp_path, writer):
+    path = str(tmp_path / "corruption.db")
+    store = SQLiteCheckpointStore(path)
+    try:
+        base = store.commit_state(NS, THREAD, RUN, _state(), expected_revision=0).base
+        base = _append_ids(store, base, "x1")
+        if writer == "blob":
+            with store._conn.blobopen("checkpoint_message_items", "item", 1) as blob:
+                blob.write(b"!")
+            store._conn.commit()
+        elif writer == "external":
+            other = SQLiteCheckpointStore(path)
+            try:
+                _corrupt_first_payload(other)
+            finally:
+                other.close()
+        else:
+            _corrupt_first_payload(store)
+        with pytest.raises(ValueError):
+            _append_ids(store, base, "x2")
+        assert store.load_tail(NS, THREAD, RUN, limit=0).base == base
+        with pytest.raises(ValueError):
+            store.load_state(NS, THREAD, RUN)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("temporary", ["", "TEMP"])
+def test_sqlite_trigger_disables_archive_reuse(tmp_path, temporary):
+    store = SQLiteCheckpointStore(str(tmp_path / "triggers.db"))
+    try:
+        base = store.commit_state(NS, THREAD, RUN, _state(), expected_revision=0).base
+        base = _append_ids(store, base, "x1")
+        store._conn.execute(
+            f"CREATE {temporary} TRIGGER damage "  # noqa: S608 - fixed test literals
+            "AFTER INSERT ON checkpoint_commits "
+            "BEGIN UPDATE checkpoint_message_items SET item='bad' WHERE rowid=1; END"
+        )
+        base = _append_ids(store, base, "x2")
+        store._conn.execute("DROP TRIGGER damage")
+        with pytest.raises(ValueError):
+            _append_ids(store, base, "x3")
+    finally:
+        store.close()
+
+
+def test_sqlite_rolled_back_append_cannot_publish_archive_proof(tmp_path, monkeypatch):
+    store = SQLiteCheckpointStore(str(tmp_path / "rollback.db"))
+    try:
+        base = store.commit_state(NS, THREAD, RUN, _state(), expected_revision=0).base
+        base = _append_ids(store, base, "x1")
+        receipt = store._verified_archive
+        publish = store._append_in_transaction
+
+        def fail_after_write(*args):
+            publish(*args)
+            raise RuntimeError("rollback probe")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_append_in_transaction", fail_after_write)
+            with pytest.raises(RuntimeError, match="rollback probe"):
+                _append_ids(store, base, "x2")
+        assert store._verified_archive is receipt
+        assert _append_ids(store, base, "x2").revision == base.revision + 1
+    finally:
+        store.close()
+
+
+def test_sqlite_verified_archive_rechecks_after_ddl_and_limits_id_size(tmp_path):
+    from unittest.mock import patch
+
+    store = SQLiteCheckpointStore(str(tmp_path / "ddl.db"))
+    try:
+        base = store.commit_state(NS, THREAD, RUN, _state(), expected_revision=0).base
+        base = _append_ids(store, base, "x1")
+        store._conn.execute("CREATE TABLE unrelated(value TEXT)")
+        with patch.object(store, "_item_rows", wraps=store._item_rows) as rows:
+            base = _append_ids(store, base, "x2")
+            assert rows.called
+            rows.reset_mock()
+            base = _append_ids(store, base, "y" * 4096)
+            rows.assert_not_called()
+            assert store._verified_archive is None
+            _append_ids(store, base, "z")
+            assert rows.called
+    finally:
+        store.close()
