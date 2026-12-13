@@ -628,3 +628,88 @@ def test_publish_custom_serialized_history_copies_borrowed_snapshot():
     original[0]["content"] = "edited"
     assert snapshot["metadata"]["tags"] == ["t"]
     assert snapshot["items"][0]["content"] == "original"
+
+
+def test_plain_snapshots_copy_containers_without_deepcopy(monkeypatch):
+    from msgflux._private import history_copy
+
+    def unexpected(_value):
+        raise AssertionError("Ordinary history should not need deepcopy")
+
+    monkeypatch.setattr(history_copy, "deepcopy", unexpected)
+    messages = ChatMessages()
+    messages.add_user("input")
+    messages[0]["content"] = [{"type": "text", "text": "text"}]
+    messages[0]["metadata"] = {
+        "blob": b"raw",
+        "numbers": [True, None, 2**100, float("inf")],
+    }
+    messages.metadata = {"tags": ["a"]}
+    state = messages._to_state()
+    assert state["items"] == list(messages)
+    assert state["metadata"] == messages.metadata
+    assert state["items"][0]["metadata"]["blob"] is messages[0]["metadata"]["blob"]
+    assert messages.to_chatml() == [{"role": "user", "content": "text"}]
+    assert messages.to_responses_input()[0]["role"] == "user"
+    restored = ChatMessages()
+    restored._hydrate_state(state)
+    for view in (messages.copy(), restored, messages.materialize_context()):
+        view[0]["content"][0]["text"] = "changed"
+        view[0]["metadata"]["numbers"].append(3)
+        view.metadata["tags"].clear()
+    assert state["items"][0]["content"][0]["text"] == "text"
+    assert len(state["items"][0]["metadata"]["numbers"]) == 4
+    assert state["metadata"]["tags"] == ["a"]
+    assert state["items"] == list(messages)
+    assert state["metadata"] == messages.metadata
+
+
+def test_snapshot_preserves_cycles_aliases_and_custom_copy_hooks():
+    copied = []
+
+    class Payload(dict):
+        def __deepcopy__(self, memo):
+            copied.append(True)
+            return Payload(flag=True)
+
+    messages = ChatMessages()
+    messages.add_user("a")
+    messages.add_user("b")
+    shared = []
+    shared.append(shared)
+    messages[0]["metadata"] = {"loop": shared}
+    messages[1]["metadata"] = {"other": shared}
+    messages.metadata = {"native": Payload(), "tuple": (1,), "keys": {1: "one"}}
+    state = messages._to_state()
+    clone = state["items"][0]["metadata"]["loop"]
+    assert clone is not shared
+    assert clone[0] is clone
+    assert clone is state["items"][1]["metadata"]["other"]
+    assert copied == [True]
+    assert type(state["metadata"]["native"]) is Payload
+    assert state["metadata"]["native"]["flag"] is True
+    assert state["metadata"]["tuple"] == (1,)
+    assert state["metadata"]["keys"] == {1: "one"}
+
+
+def test_materialized_compaction_and_suffix_are_independent():
+    messages = ChatMessages()
+    boundary = _completed_turn(messages, "question", "answer")
+    messages.add_compaction(
+        compacted_through_item_id=boundary,
+        views=[
+            {
+                "format": "messages",
+                "items": [
+                    {"role": "system", "content": [{"type": "text", "text": "summary"}]}
+                ],
+            }
+        ],
+    )
+    messages.add_user("later")
+    messages[-1]["metadata"] = {"tags": ["suffix"]}
+    before = messages.to_items()
+    view = messages.materialize_context()
+    view[0]["content"][0]["text"] = "edited"
+    view[-1]["metadata"]["tags"].clear()
+    assert messages.to_items() == before
