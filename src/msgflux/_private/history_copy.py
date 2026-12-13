@@ -6,6 +6,18 @@ from typing import Any
 import msgspec
 
 
+class HistoryPrefix(msgspec.Struct):
+    """One resumable digest while all occurrences remain privately owned."""
+
+    exclusive: bool = True
+    saved: tuple[int, Any] | None = None
+
+    def expose(self) -> None:
+        # A reference can be retained across arbitrarily many checkpoints.
+        self.exclusive = False
+        self.saved = None
+
+
 def _history_scalar(value: Any) -> bool:
     kind = type(value)
     return (
@@ -44,7 +56,7 @@ def _is_history_tree(value: Any, seen: set[int]) -> bool:
     return True
 
 
-def copy_history(value: Any) -> Any:
+def copy_history(value: Any, *, owner: HistoryPrefix | None = None) -> Any:
     """Copy ordinary history containers in C without a serialization buffer."""
     if type(value) is not list and type(value) is not dict:
         return value if _history_scalar(value) else deepcopy(value)
@@ -53,4 +65,7 @@ def copy_history(value: Any) -> Any:
             return msgspec.to_builtins(value, builtin_types=(bytes,))
     except RecursionError:
         pass
+    if owner is not None:
+        # User-defined copy hooks can return containers the caller still owns.
+        owner.expose()
     return deepcopy(value)

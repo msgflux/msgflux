@@ -6,7 +6,7 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mapping
 
 from msgflux._private.chat_items import legacy_item_id, new_item_id
-from msgflux._private.history_copy import copy_history
+from msgflux._private.history_copy import HistoryPrefix, copy_history
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
 from msgflux.models.tool_transport import history_adapter, pending_tool_calls
@@ -22,6 +22,11 @@ from msgflux.utils.time import utc_now_isoformat
 
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
+
+
+def _history_for_read(messages):
+    """Borrow for synchronous, non-retaining reads by built-in code only."""
+    return messages._owned_items if type(messages) is ChatMessages else messages
 
 
 class ChatMessages:
@@ -40,7 +45,8 @@ class ChatMessages:
         thread_id: str | None = None,
         namespace: str | None = None,
     ):
-        self._items: List[dict[str, Any]] = []
+        self._prefix = HistoryPrefix()
+        self._owned_items: List[dict[str, Any]] = []
         self._runtime_lock = RLock()
         self._stream_owner: str | None = None
         self.metadata: dict[str, Any] = {}
@@ -53,8 +59,19 @@ class ChatMessages:
         if items is not None:
             self.extend(items)
 
+    @property
+    def _items(self) -> List[dict[str, Any]]:
+        """Mutable access, including legacy internal callers and scope changes."""
+        self._prefix.expose()
+        return self._owned_items
+
+    @_items.setter
+    def _items(self, items: List[dict[str, Any]]) -> None:
+        self._prefix.expose()
+        self._owned_items = items
+
     def __len__(self) -> int:
-        return len(self._items)
+        return len(self._owned_items)
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         return iter(self._items)
@@ -76,13 +93,13 @@ class ChatMessages:
             self._items[index : index + 1] = normalized_items
 
     def __bool__(self) -> bool:
-        return bool(self._items)
+        return bool(self._owned_items)
 
     def __repr__(self) -> str:
-        preview = self._items[-3:]
+        preview = self._owned_items[-3:]
         return (
             "ChatMessages("
-            f"size={len(self._items)}, "
+            f"size={len(self._owned_items)}, "
             f"turns={self._turn_count()}, "
             f"thread_id={self.thread_id!r}, "
             f"namespace={self.namespace!r}, "
@@ -94,7 +111,7 @@ class ChatMessages:
             raise TypeError(f"`item` must be Mapping, given `{type(item)}`")
         normalized_items = self._normalize_item(item)
         self._assign_item_ids(normalized_items)
-        self._items.extend(normalized_items)
+        self._owned_items.extend(normalized_items)
 
     def insert(self, index: int, item: Mapping[str, Any]) -> None:
         if not isinstance(item, Mapping):
@@ -122,7 +139,7 @@ class ChatMessages:
 
     def extend(self, items: Iterable[Mapping[str, Any]]) -> None:
         if isinstance(items, ChatMessages):
-            items = items._items
+            items = items._owned_items
         # Only plain sequences use the single-snapshot fast path. Arbitrary
         # iterators may mutate the timeline or existing item ids between items;
         # rescanning per item there preserves baseline collision and partial
@@ -136,12 +153,12 @@ class ChatMessages:
             assigned = self._assign_item_ids(normalized_items, existing_ids=used_ids)
             if batch_ids:
                 used_ids = assigned
-            self._items.extend(normalized_items)
+            self._owned_items.extend(normalized_items)
 
     def _item_id_set(self, *, exclude_index: int | None = None) -> set[str]:
         """Collect the occurrence ids currently in the timeline in one pass."""
         item_ids: set[str] = set()
-        for item_index, item in enumerate(self._items):
+        for item_index, item in enumerate(self._owned_items):
             if item_index == exclude_index:
                 continue
             item_id = item.get("item_id")
@@ -176,7 +193,7 @@ class ChatMessages:
 
     def copy(self) -> ChatMessages:
         copied = ChatMessages(
-            self._items,
+            self._owned_items,
             thread_id=self.thread_id,
             namespace=self.namespace,
         )
@@ -339,11 +356,11 @@ class ChatMessages:
         )
 
     def _turn_count(self) -> int:
-        return sum(1 for item in self._items if self._is_turn_start(item))
+        return sum(1 for item in self._owned_items if self._is_turn_start(item))
 
     def _last_turn_start(self) -> int | None:
-        for index in range(len(self._items) - 1, -1, -1):
-            if self._is_turn_start(self._items[index]):
+        for index in range(len(self._owned_items) - 1, -1, -1):
+            if self._is_turn_start(self._owned_items[index]):
                 return index
         return None
 
@@ -353,7 +370,7 @@ class ChatMessages:
         index = self._last_turn_start()
         if index is None:
             return None
-        if "index" not in self._items[index]:
+        if "index" not in self._owned_items[index]:
             return self._derive_turns()[-1]
         return self._derive_turns(start=index)[0]
 
@@ -370,7 +387,7 @@ class ChatMessages:
         start_item_index = active_turn.get("start_item_index")
         if not isinstance(start_item_index, int):
             return 0
-        return len(self._items) - start_item_index
+        return len(self._owned_items) - start_item_index
 
     def latest_completed_turn_boundary(self) -> Mapping[str, Any] | None:
         """Return the latest completed turn that can safely end a compacted prefix."""
@@ -380,7 +397,7 @@ class ChatMessages:
             end_item_index = turn.get("end_item_index")
             if not isinstance(end_item_index, int):
                 continue
-            boundary = self._items[end_item_index]
+            boundary = self._owned_items[end_item_index]
             item_id = boundary.get("item_id")
             if isinstance(item_id, str) and item_id:
                 return {
@@ -392,7 +409,7 @@ class ChatMessages:
 
     def latest_compaction(self) -> Mapping[str, Any] | None:
         """Return the newest append-only compaction operation, if present."""
-        for item in reversed(self._items):
+        for item in reversed(self._owned_items):
             if self._is_compaction_operation(item):
                 return copy_history(item)
         return None
@@ -401,7 +418,7 @@ class ChatMessages:
         """Copy the canonical timeline through one inclusive item boundary."""
         index = self._item_index(item_id)
         copied = ChatMessages(
-            self._items[: index + 1],
+            self._owned_items[: index + 1],
             thread_id=self.thread_id,
             namespace=self.namespace,
         )
@@ -423,7 +440,7 @@ class ChatMessages:
         ):
             raise ValueError("`compacted_through_item_id` must be a non-empty string")
         boundary_index = self._item_index(compacted_through_item_id)
-        boundary = self._items[boundary_index]
+        boundary = self._owned_items[boundary_index]
         if boundary.get("type") != "turn" or boundary.get("event") != "complete":
             raise ValueError("Compaction must end at a completed turn boundary")
 
@@ -462,7 +479,7 @@ class ChatMessages:
         if previous is not None and isinstance(previous.get("item_id"), str):
             operation["parent_compaction_id"] = previous["item_id"]
         self.append(operation)
-        return copy_history(self._items[-1])
+        return copy_history(self._owned_items[-1])
 
     def materialize_context(
         self,
@@ -493,13 +510,13 @@ class ChatMessages:
     ) -> List[dict[str, Any]]:
         operations = [
             item
-            for item in self._items
+            for item in self._owned_items
             if item.get("type") == "compaction" and isinstance(item.get("views"), list)
         ]
         if not operations:
             return [
                 self._safe_copy(item)
-                for item in self._items
+                for item in self._owned_items
                 if not self._is_compaction_operation(item)
             ]
 
@@ -515,7 +532,7 @@ class ChatMessages:
         boundary_index = self._item_index(boundary_id)
         suffix = [
             self._safe_copy(item)
-            for item in self._items[boundary_index + 1 :]
+            for item in self._owned_items[boundary_index + 1 :]
             if not self._is_compaction_operation(item)
         ]
         return [
@@ -554,7 +571,7 @@ class ChatMessages:
         )
 
     def _item_index(self, item_id: str) -> int:
-        for index, item in enumerate(self._items):
+        for index, item in enumerate(self._owned_items):
             if item.get("item_id") == item_id:
                 return index
         raise ValueError(f"Unknown ChatMessages item_id `{item_id}`")
@@ -583,10 +600,10 @@ class ChatMessages:
         selected_turn = turns[upto_turn]
         end_item_index = selected_turn.get("end_item_index")
         if not isinstance(end_item_index, int):
-            end_item_index = len(self._items) - 1
+            end_item_index = len(self._owned_items) - 1
 
         forked = ChatMessages(
-            self._items[: end_item_index + 1],
+            self._owned_items[: end_item_index + 1],
             thread_id=self.thread_id,
             namespace=self.namespace,
         )
@@ -602,7 +619,7 @@ class ChatMessages:
                 continue
             start = int(turn["start_item_index"]) + 1
             end = int(turn["end_item_index"])
-            trajectory = self._items[start:end]
+            trajectory = self._owned_items[start:end]
             example_trajectory = [
                 {
                     key: self._safe_copy(value)
@@ -772,10 +789,11 @@ class ChatMessages:
         *,
         reason: str | None = None,
     ) -> int:
-        pending_calls = pending_tool_calls(self._items)
+        pending_calls = pending_tool_calls(self._owned_items)
         for call_id, item in pending_calls.items():
             adapter = history_adapter(item)
             if adapter is not None:
+                self._prefix.expose()
                 self.append(
                     adapter.interrupted(
                         item,
@@ -871,7 +889,7 @@ class ChatMessages:
         return sorted(names)
 
     def to_items(self) -> List[dict[str, Any]]:
-        return copy_history(self._items)
+        return copy_history(self._owned_items)
 
     def to_chatml(  # noqa: C901
         self,
@@ -1259,10 +1277,10 @@ class ChatMessages:
     def _last_turn_id(self) -> str | None:
         """Return the id of the latest started turn without deriving all turns."""
         index = self._last_turn_start()
-        return self._items[index]["turn_id"] if index is not None else None
+        return self._owned_items[index]["turn_id"] if index is not None else None
 
     def _to_state(self) -> Mapping[str, Any]:
-        return self._state_with_items(self._safe_copy(self._items))
+        return self._state_with_items(self._safe_copy(self._owned_items))
 
     _snapshot_implementation = _to_state
 
@@ -1276,6 +1294,8 @@ class ChatMessages:
             "thread_id": self.thread_id,
             "namespace": self.namespace,
         }
+
+    _state_builder = _state_with_items
 
     def _replace_from(self, source: ChatMessages) -> None:
         """Publish a staged conversation without copying its snapshot twice."""
@@ -1323,7 +1343,12 @@ class ChatMessages:
 
         if isinstance(items, list):
             self._restore_item_ids(restored_items)
-            self._items = restored_items
+            # A transferred store snapshot has no live borrowers. A custom
+            # copy operation, in contrast, may have preserved caller aliases.
+            self._prefix = HistoryPrefix(
+                exclusive=take_ownership and type(restored_items) is list
+            )
+            self._owned_items = restored_items
         self.metadata = restored_metadata
 
     def _restore_item_ids(self, items: list[dict[str, Any]]) -> None:
@@ -1604,7 +1629,7 @@ class ChatMessages:
     def _normalize_item(  # noqa: C901
         self, item: Mapping[str, Any]
     ) -> List[dict[str, Any]]:
-        normalized = copy_history(dict(item))
+        normalized = copy_history(dict(item), owner=self._prefix)
         item_type = normalized.get("type")
 
         if item_type == "model_configuration":
@@ -1753,8 +1778,8 @@ class ChatMessages:
             "fail": "failed",
             "interrupt": "interrupted",
         }
-        for item_index in range(start, len(self._items)):
-            item = self._items[item_index]
+        for item_index in range(start, len(self._owned_items)):
+            item = self._owned_items[item_index]
             if item.get("type") != "turn":
                 continue
             turn_id = item.get("turn_id")

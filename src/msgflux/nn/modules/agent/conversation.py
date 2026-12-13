@@ -32,7 +32,7 @@ from msgflux._private.model_metadata import (
     model_configuration_from_history,
 )
 from msgflux._private.response_metadata import attach_response_metadata
-from msgflux.chat_messages import ChatMessages
+from msgflux.chat_messages import ChatMessages, _history_for_read
 from msgflux.data.stores._json import is_plain_json
 from msgflux.exceptions import (
     AbortRequestedError,
@@ -296,7 +296,7 @@ class AgentConversationMixin:
         if callable(supports) and not supports():
             return None
 
-        updated = reasoning_effort_from_history(messages)
+        updated = reasoning_effort_from_history(_history_for_read(messages))
         if updated is not None:
             return updated
         params = getattr(model, "sampling_run_params", None)
@@ -737,10 +737,11 @@ class AgentConversationMixin:
         messages: Union[ChatMessages, List[Mapping[str, Any]]],
     ) -> Union[ChatMessages, List[Mapping[str, Any]]]:
         """Render stored task context only in the model-facing projection."""
+        items = _history_for_read(messages)
         has_context = any(
             isinstance(item.get("metadata"), Mapping)
             and item["metadata"].get("task_context")
-            for item in messages
+            for item in items
         )
         if not has_context:
             return messages
@@ -1010,7 +1011,7 @@ class AgentConversationMixin:
         ]
         messages.extend(trajectory_items)
 
-        existing_call_ids = set(pending_tool_calls(messages))
+        existing_call_ids = set(pending_tool_calls(_history_for_read(messages)))
         get_tool_intents = getattr(model_response, "get_tool_intents", None)
         if callable(get_tool_intents):
             missing_calls = []
@@ -1051,7 +1052,7 @@ class AgentConversationMixin:
             return
 
         call_item_types = {"function_call", *native_item_types()}
-        open_call_ids = set(pending_tool_calls(messages))
+        open_call_ids = set(pending_tool_calls(_history_for_read(messages)))
         normalized = ChatMessages(tool_response_messages).to_items()
         messages.extend(
             item
@@ -1401,9 +1402,11 @@ class AgentConversationMixin:
         borrow = (
             tracker is not None
             and type(messages) is ChatMessages
-            and type(messages._items) is list
+            and type(messages._owned_items) is list
             and getattr(messages._to_state, "__func__", None)
             is ChatMessages._snapshot_implementation
+            and getattr(messages._state_with_items, "__func__", None)
+            is ChatMessages._state_builder
             and getattr(build, "__func__", None)
             is AgentConversationMixin._checkpoint_builder
             and is_plain_json(messages.metadata)
@@ -1425,7 +1428,7 @@ class AgentConversationMixin:
             thread_id=thread_id,
             run_id=run_id,
             expected_revision=revision,
-            borrowed_items=borrow,
+            owner=messages._prefix if borrow else None,
         )
         if plan is not None:
             return None, plan
@@ -1717,7 +1720,9 @@ class AgentConversationMixin:
         context = (_CURRENT_AGENT_CONTEXT.get() or {}).get(id(self), {})
         scope = context.get("scope") or get_execution_context()["scope"]
         if run is not None:
-            run.head_item_id = messages[-1].get("item_id") if messages else None
+            run.head_item_id = (
+                _history_for_read(messages)[-1].get("item_id") if messages else None
+            )
         from msgflux.runtime.workspace.references import (  # noqa: PLC0415
             encode_workspace_reference,
         )
@@ -1739,7 +1744,7 @@ class AgentConversationMixin:
             if receipts:
                 run.set_extension(
                     "command_receipts",
-                    mark_tool_outputs_recorded(receipts, messages._items),
+                    mark_tool_outputs_recorded(receipts, messages._owned_items),
                 )
                 runtime_state = run.durable_state()
         if workspace_reference is not None:
@@ -1751,7 +1756,7 @@ class AgentConversationMixin:
                     "schema_version": 1,
                     "extensions": {"workspace_reference": workspace_reference},
                 }
-        model_configuration = model_configuration_from_history(messages._items)
+        model_configuration = model_configuration_from_history(messages._owned_items)
         state = {
             "schema_version": 1,
             "model_configuration": (
@@ -1761,7 +1766,7 @@ class AgentConversationMixin:
             ),
             "status": status,
             "messages": (
-                messages._state_with_items(messages._items)
+                messages._state_with_items(messages._owned_items)
                 if _borrow_items
                 else messages._to_state()
             ),

@@ -14,6 +14,8 @@ from typing import Any, Iterable
 
 import msgspec
 
+from msgflux._private.history_copy import HistoryPrefix
+
 _PAYLOAD_ENCODER = msgspec.json.Encoder()
 _SORTED_PAYLOAD_ENCODER = msgspec.json.Encoder(order="sorted")
 
@@ -95,6 +97,14 @@ def _plain_json_value(value: Any, active: set[int]) -> bool:
         active.remove(identity)
 
 
+def _hash_item(digest, item):
+    if not is_plain_json(item):
+        raise ValueError("Automatic checkpoint hashing requires plain JSON items")
+    encoded = encode_canonical_json(item)
+    digest.update(len(encoded).to_bytes(8, "big"))
+    digest.update(encoded)
+
+
 def fingerprint_items(items: Iterable[Any], prefix_count: int) -> tuple[str, str]:
     """Return the existing length-framed prefix and full checkpoint hashes.
 
@@ -104,11 +114,28 @@ def fingerprint_items(items: Iterable[Any], prefix_count: int) -> tuple[str, str
     digest = hashlib.sha256()
     prefix = digest.hexdigest()
     for index, item in enumerate(items, 1):
-        if not is_plain_json(item):
-            raise ValueError("Automatic checkpoint hashing requires plain JSON items")
-        encoded = encode_canonical_json(item)
-        digest.update(len(encoded).to_bytes(8, "big"))
-        digest.update(encoded)
+        _hash_item(digest, item)
         if index == prefix_count:
             prefix = digest.hexdigest()
+    return prefix, digest.hexdigest()
+
+
+def fingerprint_append(
+    items: list[Any], count: int, suffix: list[Any], owner: HistoryPrefix
+) -> tuple[str, str]:
+    """Hash the same length-framed stream as fingerprint_items, resuming if safe."""
+    saved = owner.saved
+    if saved is not None and saved[0] == count:
+        digest = saved[1].copy()
+    else:
+        digest = hashlib.sha256()
+        for index in range(count):
+            _hash_item(digest, items[index])
+    prefix = digest.hexdigest()
+    for item in suffix:
+        _hash_item(digest, item)
+    # This is a memo of the live history, independent of store publication.
+    # The planner still compares its prefix against the acknowledged tracker.
+    if owner.exclusive:
+        owner.saved = (count + len(suffix), digest)
     return prefix, digest.hexdigest()
