@@ -419,3 +419,36 @@ class AnthropicThinkingCodec(OpenAICompatibleReasoningCodec):
             ):
                 blocks.append(deepcopy(dict(data)))
         return {"thinking_blocks": blocks} if blocks else {}
+
+
+# These stateless implementations consume only the reasoning items provided.
+# Capture the implementations so an overridden callback still gets an eager
+# snapshot even if it is installed on a built-in class.
+_REPLAY_METHODS = {
+    cls: (cls.encode_chat_message, cls.encode_responses_item)
+    for cls in (
+        ReasoningCodec,
+        OpenAICompatibleReasoningCodec,
+        OllamaReasoningCodec,
+        OpenAIReasoningCodec,
+        OpenAIResponsesReasoningCodec,
+        TextResponsesReasoningCodec,
+        GeminiInteractionsReasoningCodec,
+        OpenRouterResponsesReasoningCodec,
+        OpenRouterReasoningCodec,
+        AnthropicThinkingCodec,
+    )
+}
+
+
+def _can_stream_replay(codec: ReasoningCodec | None) -> bool:
+    if codec is None:
+        return True
+    cls = type(codec)
+    methods = _REPLAY_METHODS.get(cls)
+    return (
+        methods is not None
+        and not vars(codec)
+        and cls.encode_chat_message is methods[0]
+        and cls.encode_responses_item is methods[1]
+    )
