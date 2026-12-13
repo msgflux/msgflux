@@ -683,3 +683,104 @@ def test_scope_reference_survives_incremental_append(checkpoint_store):
     ctl.restore(restored).close(restored, summary="result")
     assert "temporary work" not in str(restored._to_state())
     assert restored[-1]["content"] == "result"
+
+
+@pytest.mark.parametrize("asynchronous", [True, False])
+@pytest.mark.parametrize("restore", [True, False])
+def test_owned_prefix_hashes_only_delta(
+    checkpoint_store, monkeypatch, asynchronous, restore
+):
+    from msgflux._private.response_metadata import attach_response_metadata
+    from msgflux.data.stores import _json
+
+    manual = _ManualRun(checkpoint_store, asynchronous=asynchronous)
+    history = manual.messages
+    history.add_user([{"type": "text", "text": "earlier"}])
+    if restore:
+        history._hydrate_state(history._to_state(), take_ownership=True)
+    manual.save()
+    history.add_assistant("first")
+    manual.save()
+    seen = []
+    encode = _json.encode_canonical_json
+
+    def record(item):
+        seen.append(item["item_id"])
+        return encode(item)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_json, "encode_canonical_json", record)
+        history.add_assistant("second")
+        attach_response_metadata(
+            history, {"usage": {"output_tokens": 4}}, after_index=len(history) - 1
+        )
+        manual.save()
+        manual.save()
+    items = history.to_items()
+    assert seen == [items[-1]["item_id"]]
+    assert manual.run._checkpoint_tracker.digest == _json.fingerprint_items(items, 0)[1]
+    assert manual.state()["messages"]["items"] == items
+    # Annotating an already-hashed item changes the stored prefix.
+    attach_response_metadata(history, {"usage": {"output_tokens": 5}}, after_index=0)
+    count = len(manual.appends)
+    manual.save()
+    assert len(manual.appends) == count
+    assert manual.state()["messages"]["items"] == history.to_items()
+
+
+@pytest.mark.parametrize("access", ["index", "slice", "iterator", "raw", "opaque"])
+def test_delayed_alias_edit_after_multiple_appends(checkpoint_store, access):
+    manual = _ManualRun(checkpoint_store)
+    history = manual.messages
+    content = [{"type": "text", "text": "before"}]
+
+    class Borrowed:
+        def __deepcopy__(self, memo):
+            return content
+
+    history.append(
+        {"role": "user", "content": Borrowed() if access == "opaque" else content}
+    )
+    manual.save()
+    history.add_assistant("first")
+    manual.save()
+    if access == "index":
+        alias = history[2]
+    elif access == "slice":
+        alias = history[2:3][0]
+    elif access == "iterator":
+        alias = list(history)[2]
+    elif access == "raw":
+        alias = history._items[2]
+    else:
+        alias = {"content": content}
+    for i in range(3):
+        history.add_assistant(f"delta {i}")
+        manual.save()
+    count = len(manual.appends)
+    alias["content"][0]["text"] = "after"
+    manual.save()
+    assert len(manual.appends) == count
+    assert manual.state()["messages"]["items"][2]["content"][0]["text"] == "after"
+
+
+@pytest.mark.parametrize("operation", ["replace", "insert", "reorder", "truncate"])
+def test_changed_owned_prefix_forces_snapshot(checkpoint_store, operation):
+    manual = _ManualRun(checkpoint_store)
+    manual.save()
+    history = manual.messages
+    history.add_assistant("first")
+    manual.save()
+    item = {"role": "user", "content": "changed"}
+    if operation == "replace":
+        history[1] = item
+    elif operation == "insert":
+        history.insert(1, item)
+    elif operation == "reorder":
+        history._items[1:] = reversed(history._items[1:])
+    else:
+        history._items.pop()
+    history.add_assistant("second")
+    manual.save()
+    assert len(manual.appends) == 1
+    assert manual.state()["messages"]["items"] == history.to_items()

@@ -3729,8 +3729,12 @@ commit. Later checkpoints can append only the new occurrences while preserving
 the full canonical history.
 
 Before selecting an append, the Agent checks the run identity, revision and
-store routing, then fingerprints the complete previously committed item prefix.
-An edit, reorder, insertion or truncation in that prefix uses a full commit.
+store routing, then checks the fingerprint of the previously committed items.
+When `ChatMessages` owns all its items, consecutive saves can continue the
+hash from the last checked position. Reading an item by index or iterating
+the timeline returns mutable references. Subsequent saves then recheck the
+entire prefix so that a hook can safely edit an earlier message. An edit,
+reorder, insertion or truncation in that prefix uses a full commit.
 Removing control fields also requires a full commit because incremental
 updates merge fields. Unsupported snapshot values or providers without the
 capability retain the full path. This includes full-commit overrides installed
@@ -3745,11 +3749,9 @@ streaming finalization, hooks, tool results and turn indexes continue to see the
 complete history. A failed append propagates its persistence error rather than
 silently retrying as a full overwrite in the same checkpoint operation.
 
-This changes write selection, not the model context or restore contract. State
-construction and prefix hashing still examine the full history, strict commits
-validate prior payloads, and changed-head cleanup walks retained references.
-Long-running tasks can therefore still consume increasing memory and CPU even
-when payload and page INSERT attempts remain small.
+The live conversation still contains the full history. Model input preparation,
+full commits, checks after mutable access and cleanup of retained references
+can still cost more as the history grows.
 
 Automatic compaction currently cuts at completed-turn boundaries. A single
 active task cannot compact its own growing tool trajectory until that turn is

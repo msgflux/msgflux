@@ -305,3 +305,20 @@ async def test_async_store_configuration_uses_native_async_loaders(run_id):
             "configuration-agent", "thread", run_id
         )
         store.aload_latest_run.assert_not_awaited()
+
+
+def test_reasoning_projection_preserves_private_checkpoint_history(monkeypatch):
+    model, _, _ = _provider(monkeypatch)
+    history = ChatMessages()
+    history.append({"type": "model_configuration", "reasoning_effort": "high"})
+    history.add_user("question")
+    history.add_assistant("response")
+    history.append({"type": "model_configuration", "reasoning_effort": "low"})
+    history.add_user("follow-up")
+    before = history.to_items()
+    params = model._build_generation_params(history, None, None, None)
+    assert params["_effective_reasoning_effort"] == "low"
+    assert params["reasoning_effort"] == "high"
+    assert history._prefix.exclusive
+    params["input"][-1]["content"] = "edited externally"
+    assert history.to_items() == before

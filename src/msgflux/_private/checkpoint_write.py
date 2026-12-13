@@ -19,8 +19,8 @@ from typing import Any, Mapping
 
 import msgspec
 
-from msgflux._private.history_copy import copy_history
-from msgflux.data.stores._json import fingerprint_items
+from msgflux._private.history_copy import HistoryPrefix, copy_history
+from msgflux.data.stores._json import fingerprint_append, fingerprint_items
 from msgflux.data.stores.base import AsyncCheckpointStore
 from msgflux.data.stores.incremental import (
     CheckpointBase,
@@ -208,7 +208,7 @@ def plan_append(
     thread_id: str,
     run_id: str,
     expected_revision: int | None = None,
-    borrowed_items: bool = False,
+    owner: HistoryPrefix | None = None,
 ) -> AppendPlan | None:
     """Return an append plan only when the whole prior history is unchanged.
 
@@ -223,7 +223,7 @@ def plan_append(
     if not _eligible(store, tracker, revision, namespace, thread_id, run_id):
         return None
     try:
-        resolved = _matching_state(tracker, state, borrowed_items=borrowed_items)
+        resolved = _matching_state(tracker, state, owner=owner)
         if resolved is None:
             return None
         messages, suffix, digest = resolved
@@ -280,7 +280,10 @@ def _eligible(
 
 
 def _matching_state(
-    tracker: CheckpointTracker, state: Mapping[str, Any], *, borrowed_items: bool
+    tracker: CheckpointTracker,
+    state: Mapping[str, Any],
+    *,
+    owner: HistoryPrefix | None,
 ) -> tuple[Mapping[str, Any], list[Any], str] | None:
     resolved = _messages_and_items(state)
     if resolved is None:
@@ -292,27 +295,35 @@ def _matching_state(
     if control_keys != tracker.control_keys or message_keys != tracker.message_keys:
         return None
     suffix = items[tracker.count :]
-    if borrowed_items and suffix:
+    if owner is not None and suffix:
         # Hash the same detached delta the writer receives. Never invoke
         # opaque copy hooks during speculative qualification.
         if not is_plain_json(suffix):
             return None
         suffix = copy_history(suffix)
     try:
-        prefix_digest, digest = fingerprint_items(
-            chain(islice(items, tracker.count), suffix), tracker.count
-        )
+        if owner is not None and owner.exclusive:
+            prefix_digest, digest = fingerprint_append(
+                items, tracker.count, suffix, owner
+            )
+        else:
+            prefix_digest, digest = fingerprint_items(
+                chain(islice(items, tracker.count), suffix), tracker.count
+            )
     except _QUALIFICATION_ERRORS:
         return None
     if prefix_digest != tracker.digest:
         return None
     # Fingerprinting first qualifies exact native containers, so these lookups
     # cannot invoke an opaque Mapping subclass's callbacks during planning.
-    for item in suffix:
-        item_id = item.get("item_id") if type(item) is dict else None
-        if not isinstance(item_id, str) or not item_id:
-            # The full path assigns legacy occurrence ids; append requires them.
-            return None
+    if any(
+        type(item) is not dict
+        or not isinstance(item.get("item_id"), str)
+        or not item["item_id"]
+        for item in suffix
+    ):
+        # The full path assigns legacy occurrence ids; append requires them.
+        return None
     return messages, suffix, digest
 
 

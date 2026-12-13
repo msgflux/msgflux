@@ -47,7 +47,12 @@ def attach_response_metadata(
     if usage is None and model is None:
         return
 
-    for item in reversed(messages._items[after_index:]):
+    # The normal response path edits only the uncommitted suffix. Older
+    # responses may be annotated later, which requires rebuilding the digest.
+    items = messages._owned_items
+    start = slice(after_index, None).indices(len(items))[0]
+    for index in range(len(items) - 1, start - 1, -1):
+        item = items[index]
         if not (
             item.get("role") == "assistant"
             or item.get("type")
@@ -59,6 +64,9 @@ def attach_response_metadata(
             }
         ):
             continue
+        saved = messages._prefix.saved
+        if saved is not None and index < saved[0]:
+            messages._prefix.saved = None
         item_metadata = item.setdefault("metadata", {})
         if not isinstance(item_metadata, dict):
             item_metadata = {}

@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 import msgspec
 
 import msgflux.nn.functional as F
-from msgflux.chat_messages import ChatMessages
+from msgflux.chat_messages import ChatMessages, _history_for_read
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import AbortRequestedError
 from msgflux.generation.control_flow import ToolFlowControl
@@ -350,7 +350,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         if isinstance(messages, (str, bytes)):
             return None
         initial = None
-        for item in messages:
+        for item in _history_for_read(messages):
             if not isinstance(item, Mapping):
                 continue
             if item.get("role") == "assistant" or item.get("type") in {
@@ -2697,7 +2697,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         extra_body: Optional[Dict[str, Any]] = None,
         extra_body_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        updated_effort = reasoning_effort_from_history(messages)
+        updated_effort = reasoning_effort_from_history(_history_for_read(messages))
         params = self.api_adapter.build_generation_params(
             self,
             messages,
