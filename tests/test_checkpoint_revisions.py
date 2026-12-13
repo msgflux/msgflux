@@ -272,3 +272,28 @@ def test_event_copy_failure_does_not_create_in_memory_run():
         store.commit_state("a", "t", "r", {}, event={"value": Uncopyable()})
     assert store.load_state("a", "t", "r") is None
     assert store.load_events("a", "t", "r") == []
+
+
+def test_snapshot_commit_detaches_nested_messages_and_runtime(checkpoint_store):
+    state = {
+        "status": "completed",
+        "messages": {
+            "items": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "item_id": "u",
+                    "content": [{"type": "text", "text": "original"}],
+                }
+            ]
+        },
+        "runtime": {"budget": {"remaining": [3]}},
+    }
+    ack = checkpoint_store.commit_state(
+        "agent", "thread", "run", state, expected_revision=0
+    )
+    state["messages"]["items"][0]["content"][0]["text"] = "changed"
+    state["runtime"]["budget"]["remaining"].clear()
+    for snapshot in [ack.state, checkpoint_store.load_state("agent", "thread", "run")]:
+        assert snapshot["messages"]["items"][0]["content"][0]["text"] == "original"
+        assert snapshot["runtime"]["budget"]["remaining"] == [3]

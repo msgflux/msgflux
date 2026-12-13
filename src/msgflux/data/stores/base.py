@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import Any, List, Literal, Mapping
 from uuid import uuid4
 
+from msgflux._private.history_copy import copy_history
 from msgflux._private.model_metadata import (
     last_model_configuration,
     last_model_metadata,
@@ -211,7 +212,7 @@ class CheckpointStore(ABC):
                     f"Checkpoint revision conflict: expected {expected_revision}, "
                     f"found {revision}."
                 )
-        committed = deepcopy(dict(state)) if copy_state else dict(state)
+        committed = copy_history(dict(state)) if copy_state else dict(state)
         runtime = committed.get("runtime", {})
         if not isinstance(runtime, Mapping):
             raise ValueError("Checkpoint runtime must be a mapping")
