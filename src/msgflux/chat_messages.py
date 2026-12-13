@@ -9,6 +9,7 @@ from msgflux._private.chat_items import legacy_item_id, new_item_id
 from msgflux._private.history_copy import HistoryPrefix, copy_history
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
+from msgflux.models.reasoning import _can_stream_replay
 from msgflux.models.tool_transport import history_adapter, pending_tool_calls
 from msgflux.runtime.context import (
     _CURRENT_NAMESPACE,
@@ -502,43 +503,93 @@ class ChatMessages:
         materialized.metadata = copy_history(self.metadata)
         return materialized
 
+    def _context_view(self, provider, api_mode):
+        """Locate the newest complete view and first subsequent occurrence."""
+        operation = next(
+            (
+                item
+                for item in reversed(self._owned_items)
+                if self._is_compaction_operation(item)
+            ),
+            None,
+        )
+        if operation is None:
+            return None, 0
+        selected = self._select_compaction_view(
+            operation, provider=provider, api_mode=api_mode
+        )
+        boundary_id = operation.get("compacted_through_item_id")
+        if not isinstance(boundary_id, str):
+            raise ValueError("Compaction operation has no valid boundary")
+        return selected["items"], self._item_index(boundary_id) + 1
+
     def _materialized_items(
         self,
         *,
         provider: str | None,
         api_mode: str | None,
     ) -> List[dict[str, Any]]:
-        operations = [
-            item
-            for item in self._owned_items
-            if item.get("type") == "compaction" and isinstance(item.get("views"), list)
-        ]
-        if not operations:
-            return [
-                self._safe_copy(item)
-                for item in self._owned_items
-                if not self._is_compaction_operation(item)
-            ]
-
-        operation = operations[-1]
-        selected_view = self._select_compaction_view(
-            operation,
-            provider=provider,
-            api_mode=api_mode,
-        )
-        boundary_id = operation.get("compacted_through_item_id")
-        if not isinstance(boundary_id, str):
-            raise ValueError("Compaction operation has no valid boundary")
-        boundary_index = self._item_index(boundary_id)
+        view, start = self._context_view(provider, api_mode)
+        items = self._owned_items
         suffix = [
             self._safe_copy(item)
-            for item in self._owned_items[boundary_index + 1 :]
+            for item in (items[start:] if start else items)
             if not self._is_compaction_operation(item)
         ]
-        return [
-            *self._safe_copy(selected_view["items"]),
-            *suffix,
-        ]
+        if view is None:
+            return suffix
+        return [*self._safe_copy(view), *suffix]
+
+    _materializer = _materialized_items
+
+    def _projection_items(self, provider, api_mode, reasoning_codec):
+        """Convert private history one occurrence at a time for model requests."""
+        if (
+            type(self) is not ChatMessages
+            or not self._prefix.exclusive
+            or not _can_stream_replay(reasoning_codec)
+            or getattr(self._materialized_items, "__func__", None)
+            is not ChatMessages._materializer
+        ):
+            # Preserve snapshot and copy-hook ordering for mutable borrowers,
+            # opaque values and overrides.
+            yield from self._materialized_items(provider=provider, api_mode=api_mode)
+            return
+
+        view, start = self._context_view(provider, api_mode)
+        items = self._owned_items
+        stop = len(items)
+        if view is not None:
+            # Preserve opaque wire items and aliases within a selected view.
+            yield from self._safe_copy(view)
+        for index in range(start, stop):
+            item = items[index]
+            kind = item.get("type")
+            if kind == "turn" or self._is_compaction_operation(item):
+                continue
+            if kind == "message" and self._can_project_text(item):
+                yield item
+            else:
+                yield self._safe_copy(item)
+
+    @staticmethod
+    def _can_project_text(item):
+        # Both encoders build fresh output containers for these parts and
+        # separately detach matching provider state. Only strings escape.
+        if type(item.get("role")) is not str or (
+            "phase" in item and type(item["phase"]) is not str
+        ):
+            return False
+        content = item.get("content")
+        return type(content) is str or (
+            type(content) is list
+            and all(
+                type(part) is dict
+                and part.get("type") in ("text", "input_text", "output_text")
+                and type(part.get("text")) is str
+                for part in content
+            )
+        )
 
     @staticmethod
     def _is_compaction_operation(item: Mapping[str, Any]) -> bool:
@@ -905,7 +956,7 @@ class ChatMessages:
         pending_reasoning: list[Mapping[str, Any]] = []
         pending_tool_commentary = False
         items = (
-            self._materialized_items(provider=provider, api_mode=api_mode)
+            self._projection_items(provider, api_mode, reasoning_codec)
             if _observer_items is None
             else _observer_items
         )
@@ -1094,9 +1145,7 @@ class ChatMessages:
         reasoning_updates: bool = False,
     ) -> List[dict[str, Any]]:
         result: List[dict[str, Any]] = []
-        for stored_item in self._materialized_items(
-            provider=provider, api_mode=api_mode
-        ):
+        for stored_item in self._projection_items(provider, api_mode, reasoning_codec):
             item = stored_item
             adapter = history_adapter(item)
             if adapter is not None:

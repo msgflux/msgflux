@@ -1,5 +1,7 @@
 from copy import deepcopy
 
+import pytest
+
 from msgflux.chat_messages import ChatMessages
 from msgflux.models.reasoning import OpenRouterReasoningCodec
 from msgflux.runtime import AbortSignal
@@ -713,3 +715,131 @@ def test_materialized_compaction_and_suffix_are_independent():
     view[0]["content"][0]["text"] = "edited"
     view[-1]["metadata"]["tags"].clear()
     assert messages.to_items() == before
+
+
+@pytest.mark.parametrize("method", ["to_chatml", "to_responses_input"])
+def test_projection_avoids_copying_turns_and_plain_messages(monkeypatch, method):
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+
+    chat = ChatMessages()
+    chat.begin_turn()
+    chat.add_reasoning("internal")
+    chat.add_user([{"type": "text", "text": "first"}, {"type": "text", "text": "last"}])
+    chat.add_assistant("answer")
+    chat.end_turn()
+    before = chat.to_items()
+    copy = chat._safe_copy
+    copied = []
+
+    def record(value):
+        if isinstance(value, dict):
+            copied.append(value.get("type"))
+        return copy(value)
+
+    monkeypatch.setattr(chat, "_safe_copy", record)
+    params = {"provider": "openai", "reasoning_codec": OpenAIResponsesReasoningCodec()}
+    output = getattr(chat, method)(**params)
+    assert "turn" not in copied
+    assert "message" not in copied
+    assert chat._prefix.exclusive
+    assert output == getattr(chat, method)(**params)
+    user = next(item for item in output if item.get("role") == "user")
+    user["content"][0]["text"] = "edited externally"
+    assert chat.to_items() == before
+
+
+@pytest.mark.parametrize("method", ["to_chatml", "to_responses_input"])
+def test_projection_matches_eager_snapshot_with_compaction_and_tools(method):
+    chat = ChatMessages()
+    boundary = _completed_turn(chat, "old", "obsolete")
+    chat.add_compaction(
+        compacted_through_item_id=boundary,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    chat.begin_turn()
+    chat.add_user([{"type": "input_text", "text": "question"}])
+    chat.append(
+        {
+            "type": "function_call",
+            "call_id": "a",
+            "name": "lookup",
+            "arguments": {"nested": [1]},
+        }
+    )
+    chat.add_tool("a", {"value": [1, 2]})
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "answer",
+            "provider_state": {
+                "provider": "openai",
+                "data": {"custom": {"nested": [1]}},
+            },
+        }
+    )
+    before = chat.to_items()
+    project = getattr(chat, method)
+    output = project(provider="openai")
+    assert chat._prefix.exclusive
+    assert output[0]["content"] == "summary"
+    assert "obsolete" not in str(output)
+    # Index access deliberately selects the eager reference implementation.
+    assert chat[0]["type"] == "turn"
+    assert output == project(provider="openai")
+    output[-1]["custom"]["nested"].append(2)
+    if method == "to_chatml":
+        output[2]["tool_calls"][0]["function"]["arguments"]["nested"].clear()
+    else:
+        output[2]["arguments"]["nested"].clear()
+    assert chat.to_items() == before
+
+
+@pytest.mark.parametrize("method", ["to_chatml", "to_responses_input"])
+@pytest.mark.parametrize("override", ["subclass", "instance", "class"])
+def test_reasoning_callback_cannot_rewrite_current_request(
+    monkeypatch, method, override
+):
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+
+    chat = ChatMessages()
+    chat.add_reasoning("thought")
+    chat.add_assistant("answer")
+    chat.add_user("original")
+
+    def edit(*args, **kwargs):
+        chat[-1]["content"] = "later"
+        return {}
+
+    callback = (
+        "encode_chat_message" if method == "to_chatml" else "encode_responses_item"
+    )
+    if override == "subclass":
+
+        class CustomCodec(OpenAIResponsesReasoningCodec):
+            pass
+
+        monkeypatch.setattr(CustomCodec, callback, edit)
+        codec = CustomCodec()
+    else:
+        codec = OpenAIResponsesReasoningCodec()
+        monkeypatch.setattr(
+            codec if override == "instance" else type(codec), callback, edit
+        )
+    result = getattr(chat, method)(provider="openai", reasoning_codec=codec)
+    assert result[-1]["content"] == "original"
+    assert chat[-1]["content"] == "later"
+
+
+def test_custom_materialization_and_observer_history_keep_their_own_sources():
+    class CustomHistory(ChatMessages):
+        def _materialized_items(self, **kwargs):
+            return [{"type": "message", "role": "assistant", "content": "custom"}]
+
+    chat = CustomHistory([{"role": "user", "content": "source"}])
+    assert chat.to_chatml()[-1]["content"] == "custom"
+    assert chat.to_responses_input()[-1]["content"] == "custom"
+    observer = [{"type": "message", "role": "assistant", "content": "page"}]
+    assert chat.to_chatml(_observer_items=observer)[-1]["content"] == "page"
