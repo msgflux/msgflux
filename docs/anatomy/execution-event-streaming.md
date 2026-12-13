@@ -491,6 +491,42 @@ the probe also reports RSS after garbage collection with sessions loaded,
 idle, released and after closing both stores. Resident memory can stay high
 even with zero pending rows.
 
+### Measuring repeated saves in one run
+
+After the first full checkpoint, the built-in Agent can check the live
+history against its tracker without copying the committed prefix. It detaches
+the new items before hashing them. Only that detached suffix and the control
+updates reach the writer. A prefix edit falls back to a complete snapshot.
+Custom serializers and checkpoint builders continue to receive independent
+snapshots. Validation still reads the entire prefix on each save.
+
+SQLite verifies prior payloads with indexed queries in bounded batches.
+For a revision check, the cursor decodes each distinct payload in a batch
+and releases its text before reading the next row. Occurrence IDs remain in
+manifest order. Legacy entries without IDs use the normal restoration path
+to derive their IDs. Full history reads still restore each occurrence.
+
+The offline probe below seeds one run, adds a message before each save and
+checks the conversation after reopening the database. It times only the save
+and measures peak Python allocations on a separate iteration. The first two
+cases keep the same total filler text while increasing the number of turns.
+The third forces a full replacement by editing the first user message.
+
+```bash
+uv run python scripts/benchmark_checkpoint_appends.py --turns 512 --payload-bytes 40960
+uv run python scripts/benchmark_checkpoint_appends.py --turns 4096 --payload-bytes 5120
+uv run python scripts/benchmark_checkpoint_appends.py --turns 512 --edit
+```
+
+For a fixed text token count, pass a local Qwen3 tokenizer file. The optional
+probe checks each synthetic text part before timing. It excludes chat templates,
+special tokens, metadata and the messages added during the measured run.
+This measures storage costs independently of inference and model context limits.
+
+```bash
+uv run --with tokenizers python scripts/benchmark_checkpoint_appends.py --turns 1000 --text-tokens 10000000 --tokenizer-json /path/to/tokenizer.json
+```
+
 ### Reusing SQLite pages across runs
 
 A continued conversation starts a new run with its own stream and revision.
