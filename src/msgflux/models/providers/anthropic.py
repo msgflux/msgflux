@@ -64,9 +64,21 @@ class _BaseAnthropic(ProviderEnvBase):
     base_url: str = "https://api.anthropic.com"
 
 
-class _TextDelta(msgspec.Struct, omit_defaults=True):
+class _FunctionDelta(msgspec.Struct):
+    name: str | None
+    arguments: str
+
+
+class _ToolCallDelta(msgspec.Struct):
+    index: int
+    id: str | None
+    type: str
+    function: _FunctionDelta
+
+
+class _StreamDelta(msgspec.Struct, omit_defaults=True):
     content: str | None
-    tool_calls: None
+    tool_calls: list[_ToolCallDelta] | None
     audio: None
     annotations: None
     thinking: str | None = None
@@ -77,21 +89,27 @@ class _TextDelta(msgspec.Struct, omit_defaults=True):
         return getattr(self, key)
 
 
-class _TextChoice(msgspec.Struct):
+class _StreamChoice(msgspec.Struct):
     finish_reason: None
     logprobs: None
-    delta: _TextDelta
+    delta: _StreamDelta
 
 
-class _TextChunk(msgspec.Struct):
-    """Compact internal Chat Completions envelope for plain Anthropic deltas."""
+class _StreamChunk(msgspec.Struct):
+    """Internal envelope for text, thinking and client tool fragments."""
 
-    choices: list[_TextChoice]
+    choices: list[_StreamChoice]
 
     @classmethod
-    def create(cls, *, content=None, thinking=None):
-        delta = _TextDelta(content, None, None, None, thinking)
-        return cls([_TextChoice(None, None, delta)])
+    def create(cls, *, content=None, thinking=None, tool_calls=None):
+        delta = _StreamDelta(content, tool_calls, None, None, thinking)
+        return cls([_StreamChoice(None, None, delta)])
+
+    @classmethod
+    def tool(cls, index: int, block: Mapping[str, Any], arguments: str):
+        function = _FunctionDelta(block.get("name"), arguments)
+        call = _ToolCallDelta(index, block.get("id"), "function", function)
+        return cls.create(tool_calls=[call])
 
 
 class _NativeHistory(msgspec.Struct, frozen=True):
@@ -1145,7 +1163,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 if block_state and block_state["type"] == "thinking":
                     block_state["buffer"].append(thinking)
                 if thinking:
-                    chunks.append(_TextChunk.create(thinking=thinking))
+                    chunks.append(_StreamChunk.create(thinking=thinking))
                 else:
                     chunks.append(
                         self._delta_chunk(
@@ -1164,7 +1182,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 text = delta.get("text") or ""
                 if block_state and block_state["type"] == "text":
                     block_state["buffer"].append(text)
-                chunks.append(_TextChunk.create(content=text))
+                chunks.append(_StreamChunk.create(content=text))
             elif delta_type == "input_json_delta":
                 block_state = blocks.get(index)
                 if not isinstance(block_state, dict):
@@ -1178,25 +1196,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                     # server_tool_use arguments are replayed on Anthropic's
                     # server and never execute as client functions.
                     return chunks
-                tool_use = block_state.get("block") or {}
-                chunks.append(
-                    self._delta_chunk(
-                        delta={
-                            **self._blank_delta(),
-                            "tool_calls": [
-                                {
-                                    "index": index,
-                                    "id": tool_use.get("id"),
-                                    "type": "function",
-                                    "function": {
-                                        "name": tool_use.get("name"),
-                                        "arguments": partial,
-                                    },
-                                }
-                            ],
-                        }
-                    )
-                )
+                chunks.append(_StreamChunk.tool(index, block_state["block"], partial))
             return chunks
         if event_type == "content_block_stop":
             index = data.get("index")
@@ -1214,27 +1214,9 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             elif block_state.get("type") == "tool_use" and not block_state.get(
                 "has_input_delta"
             ):
-                tool_use = block_state.get("block") or {}
-                chunks.append(
-                    self._delta_chunk(
-                        delta={
-                            **self._blank_delta(),
-                            "tool_calls": [
-                                {
-                                    "index": index,
-                                    "id": tool_use.get("id"),
-                                    "type": "function",
-                                    "function": {
-                                        "name": tool_use.get("name"),
-                                        "arguments": json.dumps(
-                                            tool_use.get("input") or {}
-                                        ),
-                                    },
-                                }
-                            ],
-                        }
-                    )
-                )
+                tool_use = block_state["block"]
+                arguments = json.dumps(tool_use.get("input") or {})
+                chunks.append(_StreamChunk.tool(index, tool_use, arguments))
             elif block_state.get("type") == "server_tool_use":
                 native_block = block_state.get("native_block")
                 if isinstance(native_block, dict):

@@ -360,8 +360,11 @@ still use it.
 
 ### Anthropic Messages
 
-The native adapter sends each text or thinking delta to the shared loop
-immediately using a private msgspec struct. The adapter also keeps the
+The native adapter sends text, thinking and client tool deltas to the
+shared loop immediately using private msgspec structs. Each tool fragment
+carries its block index, call ID, function name and partial JSON. The
+adapter uses the same structure for calls whose input arrives entirely
+in the opening block. The adapter also keeps the
 fragments needed for replay. It joins them in batches of 256 so each new
 delta avoids copying the preceding text. Thinking blocks include the
 signature at block completion. Native text is assembled only when server
