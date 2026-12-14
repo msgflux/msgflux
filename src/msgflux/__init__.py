@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     from msgflux.envs import set_envs
     from msgflux.exceptions import TaskError
     from msgflux.models import Model
+    from msgflux.models.decision.primitives import Box, Choice, Locate, Noul, Score
     from msgflux.models.gateway import ModelGateway
     from msgflux.nn.extensions import (
         AgentExtension,
@@ -76,10 +77,12 @@ __all__ = [
     "AgentControlMessage",
     "AgentNotification",
     "AbortSignal",
+    "Box",
     "ChatMessages",
     "ChatBlock",
     "ChatML",
     "CheckpointStore",
+    "Choice",
     "Example",
     "ExecutionScope",
     "AgentWorkspace",
@@ -92,13 +95,16 @@ __all__ = [
     "InMemoryAgentInboxStore",
     "Inline",
     "InputField",
+    "Locate",
     "Message",
     "Model",
     "ModelGateway",
+    "Noul",
     "OutputField",
     "Parser",
     "Registry",
     "Retriever",
+    "Score",
     "SQLiteCheckpointStore",
     "SQLiteAgentInboxStore",
     "ThreadSnapshot",
@@ -145,6 +151,11 @@ _LAZY_IMPORTS = {
     "ChatBlock": ("msgflux.utils.chat", "ChatBlock"),
     "ChatML": ("msgflux.utils.chat", "ChatML"),
     "CheckpointStore": ("msgflux.data.stores", "CheckpointStore"),
+    "Box": ("msgflux.models.decision.primitives", "Box"),
+    "Choice": ("msgflux.models.decision.primitives", "Choice"),
+    "Locate": ("msgflux.models.decision.primitives", "Locate"),
+    "Noul": ("msgflux.models.decision.primitives", "Noul"),
+    "Score": ("msgflux.models.decision.primitives", "Score"),
     "Example": ("msgflux.core.examples", "Example"),
     "ExecutionScope": ("msgflux.runtime", "ExecutionScope"),
     "AgentWorkspace": ("msgflux.runtime", "AgentWorkspace"),
