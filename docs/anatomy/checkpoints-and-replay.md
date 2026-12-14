@@ -307,6 +307,20 @@ cursor. Its payload stays on disk until the next page is requested. This
 trades more indexed queries on long turns for bounded read-ahead when tool
 results are large. Full reads and prompt admission still check all payloads.
 
+When scrolling a segmented history, each SQLite store remembers up to
+32 cursor positions for 60 seconds after their last use. Positions expire
+on access. Each records the validated segment reference and cumulative
+count for a requested or returned cursor. It retains no messages or decoded
+pages. A hit restarts the normal manifest reader at that segment, where the
+reader checks the digest, parent link and cursor again.
+
+Positions are scoped to the connection, namespace, thread, run state digest
+and SQLite change counters, including the schema version. Writes can thus
+make even an unrelated position miss. A first jump to an unknown position
+walks from the head. Caller-owned transactions, connections exposed to
+writable blobs and identifiers longer than 128 characters bypass reuse.
+The cursor remains the ordinary item ID across requests and restarts.
+
 When admission only needs the run metadata, SQLite validates each distinct
 message payload once per page as rows arrive. It checks every reference
 without rebuilding the timeline. The optional handoff retains encoded rows

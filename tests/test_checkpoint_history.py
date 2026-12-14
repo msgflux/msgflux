@@ -117,3 +117,125 @@ def test_sqlite_history_page_reads_only_requested_occurrences(
         assert oldest.items == () and oldest.at_item_id is None
     finally:
         store.close()
+
+
+@pytest.fixture
+def segmented_history(tmp_path, monkeypatch):
+    store = SQLiteCheckpointStore(tmp_path / "seek.db")
+    try:
+        items = [
+            {"item_id": str(i), "role": "user", "content": f"message {i}"}
+            for i in range(1024)
+        ]
+        store.commit_state("agent", "thread", "run", {"messages": {"items": items}})
+        reads = []
+        read = store._read_manifest_segment
+
+        def observe(namespace, thread_id, ref):
+            reads.append(ref)
+            return read(namespace, thread_id, ref)
+
+        monkeypatch.setattr(store, "_read_manifest_segment", observe)
+        yield store, items, reads
+    finally:
+        store.close()
+
+
+def test_seek_rechecks_boundary_segment_and_stops_at_oldest(segmented_history):
+    store, items, reads = segmented_history
+    cursor = None
+    for end in range(len(items), 0, -128):
+        reads.clear()
+        page = store.load_history_page("agent", "thread", limit=128, at_item_id=cursor)
+        assert page.items == tuple(items[end - 128 : end])
+        # At an exact boundary the cursor, returned items and lookahead
+        # occupy three segments. The walker also verifies the last parent.
+        assert len(reads) <= 4
+        cursor = page.at_item_id
+    assert cursor is None
+
+
+def test_seek_positions_expire_and_are_bounded(segmented_history, monkeypatch):
+    from msgflux.data.stores import _history_seek
+
+    store, items, reads = segmented_history
+    now = 100
+    monkeypatch.setattr(_history_seek, "monotonic", lambda: now)
+
+    def seek(index):
+        reads.clear()
+        page = store.load_history_page(
+            "agent", "thread", limit=2, at_item_id=str(index)
+        )
+        assert page.items == tuple(items[index - 2 : index])
+        return len(reads)
+
+    assert seek(60) == 8
+    assert seek(60) == 1
+    assert seek(58) == 1
+    now += _history_seek._POSITION_TTL_SECONDS
+    assert seek(60) == 8
+    for index in range(100, 100 + _history_seek._MAX_POSITIONS):
+        seek(index)
+    assert seek(60) == 8
+
+
+@pytest.mark.parametrize("external", [True, False])
+def test_seek_never_skips_corrupted_prefix(segmented_history, external):
+    store, _, reads = segmented_history
+    store.load_history_page("agent", "thread", limit=1, at_item_id="60")
+    head = reads[0]
+    writer = SQLiteCheckpointStore(store.path) if external else store
+    try:
+        with writer._conn:
+            writer._conn.execute(
+                "UPDATE checkpoint_manifest_segments SET data=? WHERE segment_ref=?",
+                (b"damaged", head),
+            )
+        with pytest.raises(ValueError, match="digest mismatch"):
+            store.load_history_page("agent", "thread", limit=1, at_item_id="60")
+    finally:
+        if external:
+            writer.close()
+
+
+def test_seek_bypasses_borrowed_transaction_and_schema_changes(segmented_history):
+    store, _, reads = segmented_history
+
+    def seek(cursor):
+        reads.clear()
+        store.load_history_page("agent", "thread", limit=1, at_item_id=cursor)
+        return len(reads)
+
+    assert seek("60") == 8
+    store._conn.execute("BEGIN")
+    try:
+        assert seek("60") == 8
+        assert seek("80") == 8
+        assert store._conn.in_transaction
+    finally:
+        store._conn.rollback()
+    assert seek("80") == 8
+    assert seek("80") == 1
+    store._conn.execute("CREATE TABLE other(value TEXT)")
+    assert seek("80") == 8
+
+
+def test_seek_does_not_reuse_cursor_across_threads(segmented_history):
+    store, items, reads = segmented_history
+    store.commit_state("agent", "other", "run", {"messages": {"items": items}})
+    store.load_history_page("agent", "thread", limit=2, at_item_id="60")
+    reads.clear()
+    page = store.load_history_page("agent", "other", limit=2, at_item_id="60")
+    assert len(reads) == 8
+    assert page.items == tuple(items[58:60])
+
+
+def test_seek_bypasses_writable_blob_connections(segmented_history):
+    store, _, reads = segmented_history
+    store.load_history_page("agent", "thread", limit=1, at_item_id="60")
+    with store._conn.blobopen("checkpoint_manifest_segments", "data", 1):
+        pass
+    reads.clear()
+    store.load_history_page("agent", "thread", limit=1, at_item_id="60")
+    assert len(reads) == 8
