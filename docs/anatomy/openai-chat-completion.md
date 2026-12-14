@@ -302,8 +302,10 @@ message list for each call. It retains no additional history between calls.
 
 The shared HTTP transport scans `input` or `messages` from newest to oldest,
 stopping once content, output or text parts of at least 512 characters each
-account for 262,144 characters. This catches large tool results even after
-many shorter turns. For eligible requests it snapshots the JSON
+account for 262,144 characters. For Anthropic blocks the scan also counts
+tool result strings and their immediate text parts, thinking text and
+signatures, and redacted thinking data. This catches large tool results
+even after many shorter turns. For eligible requests it snapshots the JSON
 structure and keeps references to immutable long strings. It escapes these
 strings in slices to calculate `Content-Length` and again while sending blocks
 of up to 64 KiB. The snapshot still grows with the number of items and the

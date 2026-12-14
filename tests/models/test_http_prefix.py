@@ -383,3 +383,28 @@ async def test_provider_dispatch_keeps_owned_text(
     finally:
         model.close()
         await model.aclose()
+
+
+def test_native_tool_result_reuses_prefix_and_rechecks_signature(cache):
+    transport = HTTPTransport()
+    thinking = {"type": "thinking", "thinking": "plan", "signature": "sig-1"}
+    result = {"type": "tool_result", "tool_use_id": "a", "content": "ação🌍\n" * 50_000}
+    messages = [
+        {"role": "assistant", "content": [thinking]},
+        {"role": "user", "content": [result]},
+    ]
+    options = _options(
+        {"messages": messages, "cache_control": {"type": "ephemeral"}},
+        "anthropic",
+        _ANTHROPIC,
+    )
+    with execution_context(thread_id="native"):
+        send(transport, options)
+        (key,) = cache.entries
+        first = cache.get(key)
+        messages.append({"role": "assistant", "content": "next"})
+        send(transport, options)
+        assert cache.get(key) is first
+        thinking["signature"] = "sig-2"
+        send(transport, options)
+        assert cache.get(key) is not first

@@ -33,15 +33,40 @@ _TEXT_HEADS = {
 _MAX_LITERAL = max(map(len, (*_ROLES, *_TEXT_HEADS)))
 
 
+def _shared_length(value: Any) -> int:
+    return len(value) if type(value) is str and len(value) >= _INLINE_CHARS else 0
+
+
+def _tool_result_length(content: Any, limit: int) -> int:
+    if type(content) is not list:
+        return _shared_length(content)
+    # Only inspect the immediate text parts of a tool result.
+    total = 0
+    for child in content:
+        if type(child) is dict:
+            total += _shared_length(child.get("text"))
+            if total >= limit:
+                break
+    return total
+
+
 def _part_text_length(parts: list, limit: int) -> int:
     total = 0
     for part in parts:
-        if type(part) is dict:
-            text = part.get("text")
-            if type(text) is str and len(text) >= _INLINE_CHARS:
-                total += len(text)
-                if total >= limit:
-                    break
+        if type(part) is not dict:
+            continue
+        total += _shared_length(part.get("text"))
+        kind = part.get("type")
+        if type(kind) is str:
+            if kind == "tool_result":
+                total += _tool_result_length(part.get("content"), limit - total)
+            elif kind == "thinking":
+                total += _shared_length(part.get("thinking"))
+                total += _shared_length(part.get("signature"))
+            elif kind == "redacted_thinking":
+                total += _shared_length(part.get("data"))
+        if total >= limit:
+            break
     return total
 
 
@@ -60,11 +85,10 @@ def _large_history(payload: Any) -> bool:
         content = item.get("content")
         if content is None:
             content = item.get("output")
-        if type(content) is str:
-            if len(content) >= _INLINE_CHARS:
-                remaining -= len(content)
-        elif type(content) is list:
+        if type(content) is list:
             remaining -= _part_text_length(content, remaining)
+        else:
+            remaining -= _shared_length(content)
         if remaining <= 0:
             return True
     return False
