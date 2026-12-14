@@ -1107,17 +1107,12 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             call_id = getattr(tool_call, "id", None)
             name = getattr(function, "name", None)
             arguments = getattr(function, "arguments", None) or ""
-            aggregator.process(
+            aggregator._process_stream_delta(
+                stream_response.chat_accumulator,
                 tool_call.index,
                 call_id,
                 name,
                 arguments,
-            )
-            stream_response.chat_accumulator.add_tool_call_delta(
-                tool_call.index,
-                call_id=call_id,
-                name=name,
-                arguments=arguments,
             )
 
     @staticmethod
@@ -2334,12 +2329,12 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             arguments = self._response_value(item, "arguments", "") or ""
             if call_id or name or arguments:
                 state["request_timer"].mark_first_output()
-            aggregator.process(index, call_id, name, arguments)
-            stream_response.chat_accumulator.add_tool_call_delta(
+            aggregator._process_stream_delta(
+                stream_response.chat_accumulator,
                 index,
-                call_id=call_id,
-                name=name,
-                arguments=arguments,
+                call_id,
+                name,
+                arguments,
                 provider=self.provider,
                 api_mode=self.api_mode,
                 provider_state=self._serialize_openai_value(item),
@@ -2361,10 +2356,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             delta = self._response_value(event, "delta", "") or ""
             if delta:
                 state["request_timer"].mark_first_output()
-            aggregator.process(index, None, None, delta)
-            stream_response.chat_accumulator.add_tool_call_delta(
-                index,
-                arguments=delta,
+            aggregator._process_stream_delta(
+                stream_response.chat_accumulator, index, None, None, delta
             )
             state["tool_arguments_seen"].add(index)
             return

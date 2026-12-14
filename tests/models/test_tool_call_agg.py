@@ -139,3 +139,16 @@ class TestToolCallAggregatorBasics:
 
         with pytest.raises(ValueError, match="call_123"):
             agg.render_outcomes([])
+
+
+def test_standalone_aggregator_keeps_published_calls_live():
+    agg = ToolCallAggregator()
+    for part in ['{"a":"', "first", " part"]:
+        agg.process(0, "call", "lookup", part)
+    call = agg.tool_calls[0]
+    assert type(call["arguments"]) is str
+    agg.process(0, "", "", '"}')
+    assert call["arguments"] == '{"a":"first part"}'
+    agg.finalize(0, None, None, '{"a":"final"}')
+    assert call["arguments"] == '{"a":"final"}'
+    assert agg.get_calls() == [("call", "lookup", {"a": "final"})]

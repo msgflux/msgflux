@@ -469,6 +469,18 @@ At completion, failure, or interruption, the Agent appends one accumulator
 snapshot and then the matching turn event. It does not persist every token and
 does not rebuild the same response from a second aggregate string.
 
+While a call streams, the history and tool aggregator share one argument
+buffer per output index. The history lock protects appends and snapshot
+reads. Individual fragments are joined in batches of 256. A snapshot
+consolidates the received prefix into an immutable string that subsequent
+reads can reuse. Later deltas leave previous snapshots unchanged. A final
+Responses argument string replaces the partial value when authoritative.
+
+The model publishes ordinary strings through `ToolCallAggregator.tool_calls`.
+If a caller reads that mapping before completion, later deltas update the
+published dictionaries eagerly so retained references stay current. The
+history continues buffering independently in that case.
+
 Reasoning items can carry portable `text` and `summary` plus opaque
 `provider_state`. Opaque state is round-tripped unchanged only to the provider
 that produced it. It may contain encrypted reasoning, reasoning details,
