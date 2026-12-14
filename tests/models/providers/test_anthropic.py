@@ -1363,3 +1363,129 @@ def test_anthropic_async_stream_preserves_server_tool_blocks(
         },
         result_block,
     ]
+
+
+@pytest.mark.parametrize("system_prompt", [None, "", "explicit"])
+def test_direct_history_matches_chatml_snapshot(system_prompt):
+    from msgflux.models.providers.anthropic import (
+        AnthropicChatCompletion,
+        _NativeHistory,
+    )
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+    history = ChatMessages()
+    history.add_system("first")
+    history.add_user("question")
+    history.add_system("second")
+    history.add_assistant("")
+    for call_id in ("a", "b"):
+        history.append(
+            {
+                "type": "function_call",
+                "id": call_id,
+                "name": "lookup",
+                "arguments": '{"nested":[42]}',
+            }
+        )
+    history.add_tool("a", "ok")
+    history.append({"type": "function_call_output", "call_id": "b", "output": None})
+    history.add_assistant("done")
+    before = history.to_items()
+    params = model._build_generation_params(history, system_prompt, "prefill", None)
+    assert isinstance(params["messages"], _NativeHistory)
+    body = model._to_anthropic_body(params)
+    assert model._to_anthropic_body(params) == body
+    assert body["system"] == ("first" if system_prompt is None else system_prompt)
+    assert body["messages"][-1] == {"role": "assistant", "content": "prefill"}
+    assert [block["id"] for block in body["messages"][2]["content"]] == ["a", "b"]
+    assert body["messages"][4]["content"][0]["content"] == "null"
+    assert history._prefix.exclusive
+    assert history[0]["role"] == "system"
+    fallback = model._build_generation_params(history, system_prompt, "prefill", None)
+    assert isinstance(fallback["messages"], list)
+    assert model._to_anthropic_body(fallback) == body
+    body["messages"][2]["content"][0]["input"]["nested"].clear()
+    assert history.to_items() == before
+
+
+@pytest.mark.parametrize("arguments", ["[1]", "{"])
+def test_direct_history_preserves_tool_argument_error_boundary(arguments):
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+    history = ChatMessages(
+        [
+            {
+                "type": "function_call",
+                "call_id": "a",
+                "name": "lookup",
+                "arguments": arguments,
+            }
+        ]
+    )
+    params = model._build_generation_params(history, None, None, None)
+    with pytest.raises(ValueError, match="Anthropic tool-call arguments"):
+        model._to_anthropic_body(params)
+    streamed = model(history, stream=True)
+    assert isinstance(streamed.error, ValueError)
+    assert "Anthropic tool-call arguments" in str(streamed.error)
+
+
+def test_direct_history_keeps_response_cache_and_custom_projection(monkeypatch):
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+
+    history = ChatMessages([{"role": "user", "content": "canonical"}])
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5", enable_cache=True)
+    params = model._build_generation_params(history, "instructions", None, None)
+    assert params["messages"] == [
+        {"role": "system", "content": "instructions"},
+        {"role": "user", "content": "canonical"},
+    ]
+    model.enable_cache = False
+    custom = [{"role": "user", "content": "custom"}]
+    monkeypatch.setattr(history, "to_chatml", lambda **kwargs: custom)
+    params = model._build_generation_params(history, None, None, None)
+    assert model._to_anthropic_body(params)["messages"] == custom
+
+
+def test_compaction_and_multimodal_history_keep_general_projection():
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+    history = ChatMessages()
+    history.begin_turn()
+    history.add_user("old")
+    history.add_assistant("answer")
+    history.end_turn()
+    model._build_generation_params(history, None, None, None)
+    history.add_compaction(
+        compacted_through_item_id=history.latest_completed_turn_boundary()["item_id"],
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    history.add_user(
+        [
+            {"type": "text", "text": "describe"},
+            {
+                "type": "image_url",
+                "image_url": {"url": "https://example.org/image.png"},
+            },
+        ]
+    )
+    params = model._build_generation_params(history, None, None, None)
+    assert isinstance(params["messages"], list)
+    body = model._to_anthropic_body(params)
+    assert body["system"] == "summary"
+    assert body["messages"] == [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "describe"},
+                {
+                    "type": "image",
+                    "source": {"type": "url", "url": "https://example.org/image.png"},
+                },
+            ],
+        }
+    ]

@@ -2724,18 +2724,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                 params["reasoning_effort"] = updated_effort
         return params
 
-    def _build_chat_completions_generation_params(
-        self,
-        messages: Union[str, List[Dict[str, Any]], ChatMessages],
-        system_prompt: Optional[str],
-        prefilling: Optional[str],
-        tool_catalog: "Optional[Union[ToolCatalog, ToolCatalogView]]",
-        *,
-        logprobs: Optional[bool] = None,
-        top_logprobs: Optional[int] = None,
-        extra_body: Optional[Dict[str, Any]] = None,
-        extra_body_kwargs: Optional[Dict[str, Any]] = None,
-    ) -> Dict[str, Any]:
+    def _project_chat_history(self, messages, system_prompt):
         if isinstance(messages, ChatMessages):
             messages = messages.to_chatml(
                 provider=self.provider,
@@ -2748,6 +2737,21 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             messages = deepcopy(messages)
         if isinstance(system_prompt, str):
             messages.insert(0, ChatBlock.system(system_prompt))
+        return messages
+
+    def _build_chat_completions_generation_params(
+        self,
+        messages: Union[str, List[Dict[str, Any]], ChatMessages],
+        system_prompt: Optional[str],
+        prefilling: Optional[str],
+        tool_catalog: "Optional[Union[ToolCatalog, ToolCatalogView]]",
+        *,
+        logprobs: Optional[bool] = None,
+        top_logprobs: Optional[int] = None,
+        extra_body: Optional[Dict[str, Any]] = None,
+        extra_body_kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        messages = self._project_chat_history(messages, system_prompt)
 
         tool_choice = self._catalog_choice_value(tool_catalog)
         if isinstance(tool_choice, str):

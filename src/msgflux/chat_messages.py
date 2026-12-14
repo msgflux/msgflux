@@ -585,15 +585,18 @@ class ChatMessages:
         prefix.simple_through = stop
         return islice(items, stop)
 
+    def _can_borrow_projection(self, reasoning_codec):
+        return (
+            type(self) is ChatMessages
+            and self._prefix.exclusive
+            and _can_stream_replay(reasoning_codec)
+            and getattr(self._materialized_items, "__func__", None)
+            is ChatMessages._materializer
+        )
+
     def _projection_items(self, provider, api_mode, reasoning_codec):
         """Select a conversion path before exposing any private item."""
-        if (
-            type(self) is not ChatMessages
-            or not self._prefix.exclusive
-            or not _can_stream_replay(reasoning_codec)
-            or getattr(self._materialized_items, "__func__", None)
-            is not ChatMessages._materializer
-        ):
+        if not self._can_borrow_projection(reasoning_codec):
             # Preserve snapshot and copy-hook ordering for mutable borrowers,
             # opaque values and overrides.
             return False, self._materialized_items(provider=provider, api_mode=api_mode)
@@ -1185,6 +1188,8 @@ class ChatMessages:
             if converted_reasoning is not None:
                 messages.append(converted_reasoning)
         return messages
+
+    _chatml_projector = to_chatml
 
     def to_responses_input(  # noqa: C901
         self,

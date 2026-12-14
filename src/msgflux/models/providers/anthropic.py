@@ -7,6 +7,8 @@ from contextlib import aclosing, closing
 from copy import deepcopy
 from typing import Any, Dict, Iterator, Mapping, Optional
 
+import msgspec
+
 from msgflux.chat_messages import ChatMessages
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import ModelProviderHTTPError
@@ -58,6 +60,16 @@ class _BaseAnthropic(ProviderEnvBase):
     api_key_env: str = "ANTHROPIC_API_KEY"
     base_url_env: str = "ANTHROPIC_BASE_URL"
     base_url: str = "https://api.anthropic.com"
+
+
+class _NativeHistory(msgspec.Struct, frozen=True):
+    """Already projected for Messages. Never placed on the wire as a wrapper."""
+
+    system: str | None
+    messages: list[dict[str, Any]]
+
+    def __repr__(self):
+        return f"_NativeHistory(messages={len(self.messages)})"
 
 
 class AnthropicCredentialResolver(ModelCredentialResolver):
@@ -219,6 +231,67 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             return False
         override = self.model_capabilities.hosted_tool_search
         return True if override is None else override
+
+    def _project_chat_history(self, messages, system_prompt):
+        # Cache keys include the ChatML representation. Respect custom
+        # materializers, codecs and provider conversions on the general path.
+        if (
+            type(self) is AnthropicChatCompletion
+            and not self.enable_cache
+            and type(messages) is ChatMessages
+            and getattr(messages.to_chatml, "__func__", None)
+            is ChatMessages._chatml_projector
+            and messages._can_borrow_projection(self.reasoning_codec)
+        ):
+            items = messages._simple_projection()
+            if items is not None:
+                try:
+                    return self._project_native(items, system_prompt)
+                except (ValueError, RecursionError):
+                    # Preserve the existing error timing, including failed streams.
+                    pass
+        return super()._project_chat_history(messages, system_prompt)
+
+    @classmethod
+    def _project_native(cls, items, system_prompt):
+        system = system_prompt if isinstance(system_prompt, str) else None
+        messages = []
+        pending = None
+        for item in items:
+            kind = item["type"]
+            if kind == "turn":
+                continue
+            if kind == "function_call":
+                if pending is None:
+                    pending = []
+                    messages.append({"role": "assistant", "content": pending})
+                pending.append(
+                    cls._tool_use(
+                        item.get("call_id") or item.get("id"),
+                        item.get("name"),
+                        item.get("arguments"),
+                    )
+                )
+                continue
+            pending = None
+            if kind == "function_call_output":
+                output = item.get("output")
+                messages.append(
+                    cls._tool_result(
+                        item.get("call_id"), "null" if output is None else output
+                    )
+                )
+                continue
+            role, text = item["role"], item["content"]
+            if role == "system":
+                if system is None:
+                    system = text
+            elif role == "assistant":
+                blocks = [{"type": "text", "text": text}] if text else []
+                messages.append({"role": "assistant", "content": blocks})
+            else:
+                messages.append({"role": "user", "content": text})
+        return _NativeHistory(system, messages)
 
     def _build_anthropic_generation_params(
         self,
@@ -426,9 +499,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
         return blocks
 
     @classmethod
-    def _convert_assistant_message(  # noqa: C901
-        cls, message: Mapping[str, Any]
-    ) -> Dict[str, Any]:
+    def _convert_assistant_message(cls, message: Mapping[str, Any]) -> Dict[str, Any]:
         content: list[Dict[str, Any]] = []
         thinking_blocks = message.get("thinking_blocks")
         if isinstance(thinking_blocks, list):
@@ -451,34 +522,59 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 content.append({"type": "text", "text": text})
         for call in message.get("tool_calls") or []:
             function = call.get("function") or {}
-            raw_arguments = function.get("arguments")
-            if isinstance(raw_arguments, Mapping):
-                arguments = dict(raw_arguments)
-            else:
-                try:
-                    arguments = json.loads(raw_arguments or "{}")
-                except (TypeError, ValueError):
-                    raise ValueError(
-                        "Anthropic tool-call arguments must be a complete JSON object"
-                    ) from None
-                if not isinstance(arguments, dict):
-                    raise ValueError(
-                        "Anthropic tool-call arguments must be a JSON object"
-                    )
             content.append(
-                {
-                    "type": "tool_use",
-                    "id": call.get("id"),
-                    "name": function.get("name"),
-                    "input": arguments,
-                }
+                cls._tool_use(
+                    call.get("id"), function.get("name"), function.get("arguments")
+                )
             )
         return {"role": "assistant", "content": content}
 
+    @staticmethod
+    def _tool_use(call_id, name, raw_arguments):
+        if type(raw_arguments) is not str and isinstance(raw_arguments, Mapping):
+            arguments = dict(raw_arguments)
+        else:
+            try:
+                arguments = json.loads(raw_arguments or "{}")
+            except (TypeError, ValueError):
+                raise ValueError(
+                    "Anthropic tool-call arguments must be a complete JSON object"
+                ) from None
+            if not isinstance(arguments, dict):
+                raise ValueError("Anthropic tool-call arguments must be a JSON object")
+        return {"type": "tool_use", "id": call_id, "name": name, "input": arguments}
+
+    @staticmethod
+    def _tool_result(call_id, content):
+        return {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": call_id,
+                    "content": content or "",
+                }
+            ],
+        }
+
     @classmethod
     def _convert_messages(
-        cls, messages: list[Dict[str, Any]], *, prefilling: Optional[str]
+        cls,
+        messages: list[Dict[str, Any]] | _NativeHistory,
+        *,
+        prefilling: Optional[str],
     ) -> tuple[Any, list[Dict[str, Any]]]:
+        if isinstance(messages, _NativeHistory):
+            system = messages.system
+            converted = messages.messages.copy() if prefilling else messages.messages
+        else:
+            system, converted = cls._convert_chatml(messages)
+        if prefilling:
+            converted.append({"role": "assistant", "content": prefilling})
+        return system, converted
+
+    @classmethod
+    def _convert_chatml(cls, messages):
         system: Any = None
         converted: list[Dict[str, Any]] = []
         for message in messages:
@@ -492,16 +588,9 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 continue
             if role == "tool":
                 converted.append(
-                    {
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "tool_result",
-                                "tool_use_id": message.get("tool_call_id"),
-                                "content": message.get("content") or "",
-                            }
-                        ],
-                    }
+                    cls._tool_result(
+                        message.get("tool_call_id"), message.get("content")
+                    )
                 )
                 continue
             converted.append(
@@ -510,8 +599,6 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                     "content": cls._convert_user_content(message.get("content")),
                 }
             )
-        if prefilling:
-            converted.append({"role": "assistant", "content": prefilling})
         return system, converted
 
     def _to_anthropic_body(self, params: Dict[str, Any]) -> Dict[str, Any]:
