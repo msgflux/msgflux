@@ -171,7 +171,7 @@ requests keep their existing behavior.
 Compression changes bytes on the wire and leaves token counts unchanged.
 The transport keeps JSON when compression would increase the size or when
 the compressed request would violate the [OpenAI size and ratio limits](https://developers.openai.com/api/docs/guides/production-best-practices).
-Provider limits on the original input still apply. The transport retains
+Provider limits on the original input still apply. Outside the prefix cache, the transport retains
 up to 1 MiB of compressed blocks for replay. Larger uploads repeat the
 compression pass to send a known `Content-Length` with bounded buffering.
 This trades CPU time for lower upload bandwidth.
@@ -186,6 +186,38 @@ os.environ["MSGFLUX_REQUEST_COMPRESSION"] = "0"
 
 This disables automatic request compression for both providers. Response
 streaming and the Agent Service's HTTP response compression remain unchanged.
+
+#### Reusing compressed history between turns
+
+For a conversation with an active `thread_id`, the built-in transport can
+reuse a compressed prefix for five minutes after its last validated use.
+Each request verifies the SHA-256 digest of the corresponding JSON bytes.
+Editing earlier messages, compacting history or switching context can
+therefore cause a rebuild. Each request still sends the complete history.
+
+The cache is local to the process and partitions entries by transport,
+codec, namespace, thread, principal and account. It retains compressed
+conversation data and, for gzip, a compressor snapshot. Treat this as
+sensitive data. An idle timer removes expired entries even without traffic.
+The least recently used entries can expire earlier under a shared 16 MiB
+budget. This budget estimates retained cache storage, including compressor
+state. Active uploads and temporary allocations consume additional memory.
+
+Entries above 5 MiB fall back to ordinary compression. A new suffix above
+32 KiB triggers a rebuild. Gzip resumes from the saved state. Zstandard
+appends the short suffix as a raw block inside the same frame.
+
+To keep request compression while disabling prefix retention, set this
+before the first request in your process.
+
+```python
+import os
+
+os.environ["MSGFLUX_REQUEST_PREFIX_CACHE"] = "0"
+```
+
+This setting bypasses reads and writes. Existing entries keep their original
+expiration deadline. Requests without a thread ID skip the cache automatically.
 
 ### 1.2 **API Mode**
 
