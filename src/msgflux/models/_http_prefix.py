@@ -7,12 +7,14 @@ import os
 from collections import OrderedDict
 from contextvars import Context
 from itertools import islice
+from sys import getsizeof
 from threading import Lock, Timer
 from time import monotonic
 from typing import Any
 
 import msgspec
 
+from msgflux._private.history_copy import HistoryText, remember_history_text
 from msgflux._private.http_compression import new_compressor
 from msgflux.models._http_json import _BLOCK_BYTES, JSONBody
 from msgflux.runtime.context import get_execution_scope
@@ -20,6 +22,7 @@ from msgflux.runtime.context import get_execution_scope
 _TTL_SECONDS = 300
 _BUDGET = 16 * 1024 * 1024
 _MAX_PREFIX = 5 * 1024 * 1024
+_MAX_TEXT_TABLE = 256 * 1024
 _MAX_SUFFIX = 32 * 1024
 # Allow for zlib's default window, hash tables and pending buffer.
 _GZIP_STATE = 320 * 1024
@@ -34,6 +37,7 @@ class Prefix(msgspec.Struct, frozen=True, repr_omit_defaults=True):
     state: Any
     weight: int
     part_count: int
+    text: HistoryText | None = None
 
     def __repr__(self):
         return f"Prefix(length={self.length}, weight={self.weight})"
@@ -118,8 +122,13 @@ def prefix_key(transport, encoding):
     return transport, encoding, hashlib.sha256(msgspec.json.encode(identity)).digest()
 
 
-def _fingerprint_values(parts):
-    for part in parts:
+def _fingerprint_values(parts, owned):
+    for index, part in enumerate(parts):
+        # None is a distinct MessagePack token. A different object, even if
+        # equal in value, must be encoded and will cause a conservative miss.
+        if owned is not None and owned[index] is part:
+            yield None
+            continue
         text = type(part) is str
         if len(part) <= _HASH_CHARS and (not text or part.isascii()):
             yield part
@@ -133,13 +142,13 @@ def _fingerprint_values(parts):
             yield chunk.encode() if text else chunk
 
 
-def _fingerprint(parts):
+def _fingerprint(parts, owned=None):
     """Hash a type- and boundary-preserving snapshot without re-escaping JSON."""
     digest = hashlib.sha256()
     buffer = bytearray()
     append = msgspec.msgpack.Encoder().encode_into
     abort = get_execution_scope().abort_signal
-    for value in _fingerprint_values(parts):
+    for value in _fingerprint_values(parts, owned):
         append(value, buffer, -1)
         if len(buffer) >= _BLOCK_BYTES:
             digest.update(buffer)
@@ -147,6 +156,8 @@ def _fingerprint(parts):
             yield
             if abort is not None:
                 abort.raise_if_aborted()
+    if abort is not None:
+        abort.raise_if_aborted()
     digest.update(buffer)
     return digest.digest()
 
@@ -161,7 +172,10 @@ def _resume(source, prefix):
             return None
         suffix.extend(block)
         yield
-    digest = yield from _fingerprint(islice(source.parts, prefix.part_count))
+    owned = prefix.text.resolve() if prefix.text is not None else None
+    if prefix.text is not None and owned is None:
+        return None
+    digest = yield from _fingerprint(islice(source.parts, prefix.part_count), owned)
     if digest != prefix.digest:
         return None
     if prefix.state is not None:
@@ -182,6 +196,18 @@ def prepare_prefix(source, key, encoding):
             return result
 
     return (yield from _build(source, encoding))
+
+
+def _text_slots(parts, weight):
+    # The reference tuple has the same size as the snapshot's part tuple.
+    cost = getsizeof(parts)
+    if cost <= _MAX_TEXT_TABLE and weight + cost <= _MAX_PREFIX:
+        text = yield from remember_history_text(parts)
+        if text is not None:
+            slots = text.resolve()
+            if slots is not None:
+                return text, slots, weight + cost
+    return None, None, weight
 
 
 def _build(source, encoding):
@@ -223,8 +249,9 @@ def _build(source, encoding):
         weight += _GZIP_STATE
     if weight > _MAX_PREFIX:
         return None
-    digest = yield from _fingerprint(parts)
-    prefix = Prefix(digest, length, tuple(blocks), state, weight, len(parts))
+    text, owned, weight = yield from _text_slots(parts, weight)
+    digest = yield from _fingerprint(parts, owned)
+    prefix = Prefix(digest, length, tuple(blocks), state, weight, len(parts), text)
     return prefix, len(suffix), codec.compress(suffix) + codec.flush()
 
 

@@ -194,10 +194,20 @@ reuse a compressed prefix for five minutes after its last validated use.
 Before reuse, the transport verifies a SHA-256 digest of the immutable
 JSON parts. It hashes a typed MessagePack representation so it can check
 the original text without escaping it as JSON again. The provider still
-receives JSON. Verification scans the prefix and stores only its digest
-and part count alongside the compressed data.
-Editing earlier messages, compacting history or switching context can
-therefore cause a rebuild. Each request still sends the complete history.
+receives JSON. Each request still sends the complete history.
+
+When `ChatMessages` privately owns its timeline, the transport can check
+unchanged long strings by object identity at their original positions.
+The digest covers markers for these strings and the remaining request
+parts, including provider transformations. This skips reading the same
+text bytes on later turns. Verification still visits each part. Editing
+earlier messages, compacting history or switching context can trigger a
+rebuild. Plain lists and histories exposed for mutation use full hashing.
+
+The timeline can keep one table of references to strings it already owns.
+The table is limited to 256 KiB and counts toward the cache budget.
+Weak references let either the conversation or the cached entry release
+these references independently.
 
 The cache is local to the process and partitions entries by transport,
 codec, namespace, thread, principal and account. It retains compressed

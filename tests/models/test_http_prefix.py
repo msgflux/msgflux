@@ -3,10 +3,13 @@
 import asyncio
 import zlib
 from concurrent.futures import ThreadPoolExecutor
+from weakref import ref
 
 import httpx2
 import pytest
 
+from msgflux._private.history_copy import request_history
+from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import AbortRequestedError
 from msgflux.models import _http_json, _http_prefix as prefixes
 from msgflux.models.http_transport import HTTPTransport
@@ -249,3 +252,127 @@ async def test_abort_during_cached_prefix_validation(cache, request_options):
         asyncio.get_running_loop().call_soon(signal.abort)
         with pytest.raises(AbortRequestedError):
             await transport._arequest_kwargs(**request_options)
+
+
+def test_owned_text_is_verified_by_identity(cache, request_options):
+    transport = HTTPTransport()
+    messages = ChatMessages(request_options["json"]["messages"])
+    history = request_options["json"]["messages"]
+    text = history[0]["content"]
+    extra = "instruction" * 200
+    history.insert(0, {"role": "system", "content": extra})
+    with execution_context(thread_id="owned"), request_history(messages):
+        send(transport, request_options)
+        (key,) = cache.entries
+        first = cache.get(key)
+        slots = first.text.resolve()
+        assert any(part is text for part in slots)
+        assert all(part is not extra for part in slots)
+        history.append({"role": "assistant", "content": "tail"})
+        send(transport, request_options)
+        assert cache.get(key) is first
+        history[0]["content"] = "changed" * 200
+        send(transport, request_options)
+        second = cache.get(key)
+        assert second is not first
+        history[1]["content"] = "t" + text[1:]
+        send(transport, request_options)
+        assert cache.get(key) is not second
+
+
+def test_exposure_and_collection_release_owned_text(cache, request_options):
+    transport = HTTPTransport()
+    messages = ChatMessages(request_options["json"]["messages"])
+    with execution_context(thread_id="owned"), request_history(messages):
+        send(transport, request_options)
+        (key,) = cache.entries
+        prefix = cache.get(key)
+        assert prefix.text.resolve() is not None
+        messages[0]["content"] = "changed"
+        assert prefix.text.resolve() is None
+        send(transport, request_options)
+        assert cache.get(key).text is None
+
+    messages = ChatMessages(request_options["json"]["messages"])
+    with execution_context(thread_id="other"), request_history(messages):
+        send(transport, request_options)
+        prefix = next(reversed(cache.entries.values()))[1]
+        assert prefix.text.resolve() is not None
+        owner = ref(messages)
+        del messages
+        assert owner() is None
+        assert prefix.text.resolve() is None
+
+
+def test_eviction_drops_slots_while_owner_lives(cache, request_options, monkeypatch):
+    messages = ChatMessages(request_options["json"]["messages"])
+    with execution_context(thread_id="owned"), request_history(messages):
+        send(HTTPTransport(), request_options)
+    assert len(messages._prefix.text) == 1
+    (key,) = cache.entries
+    monkeypatch.setattr(prefixes, "monotonic", lambda: float("inf"))
+    assert cache.get(key) is None
+    assert not messages._prefix.text
+
+
+@pytest.mark.parametrize("streaming", [True, False])
+@pytest.mark.parametrize("asynchronous", [True, False])
+@pytest.mark.asyncio
+async def test_provider_dispatch_keeps_owned_text(
+    cache, request_options, monkeypatch, asynchronous, streaming
+):
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+    from msgflux.models.providers.openai import OpenAIChatCompletion
+
+    provider = request_options["provider"]
+    monkeypatch.setenv(f"{provider.upper()}_API_KEY", "test-key")
+    monkeypatch.delenv(f"{provider.upper()}_BASE_URL", raising=False)
+    if provider == "openai":
+        model = OpenAIChatCompletion(model_id="gpt-5")
+        transport = model.chat_transport.http
+    else:
+        model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+        transport = model.http_transport
+    history = ChatMessages(request_options["json"]["messages"])
+
+    class RequestSentError(Exception):
+        pass
+
+    def reply(request):
+        assert request.headers["Content-Encoding"] in ("gzip", "zstd")
+        raise RequestSentError
+
+    try:
+        with (
+            execution_context(thread_id="owned"),
+            httpx2.Client(transport=httpx2.MockTransport(reply)) as sync,
+        ):
+            async with httpx2.AsyncClient(
+                transport=httpx2.MockTransport(reply)
+            ) as client:
+                monkeypatch.setattr(transport, "_get_client", lambda: sync)
+                monkeypatch.setattr(transport, "_get_async_client", lambda: client)
+                for turn in range(2):
+                    if streaming:
+                        result = (
+                            await model.acall(history, stream=True)
+                            if asynchronous
+                            else model(history, stream=True)
+                        )
+                        assert isinstance(result.error, RequestSentError)
+                    elif asynchronous:
+                        with pytest.raises(RequestSentError):
+                            await model.acall(history)
+                    else:
+                        with pytest.raises(RequestSentError):
+                            model(history)
+                    (key,) = cache.entries
+                    if not turn:
+                        first = cache.get(key)
+                        assert first.text.resolve() is not None
+                        history.append({"role": "assistant", "content": "new"})
+                    else:
+                        assert cache.get(key) is first
+    finally:
+        model.close()
+        await model.aclose()
