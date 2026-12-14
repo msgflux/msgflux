@@ -14,6 +14,7 @@ from typing import Any
 import httpx2
 
 from msgflux.exceptions import ModelProviderHTTPError
+from msgflux.models._http_json import AsyncJSONBody, prepare_json
 from msgflux.models.model_credentials import ResolvedModelCredentials
 from msgflux.telemetry.model import trace_model_request
 
@@ -106,7 +107,7 @@ class HTTPTransport:
                 response = await client.request(
                     method,
                     self._url(owner, endpoint, credentials),
-                    **self._request_kwargs(
+                    **await self._arequest_kwargs(
                         headers=merge_headers(headers or {}, credentials.headers),
                         json=json,
                         data=data,
@@ -224,7 +225,7 @@ class HTTPTransport:
                 async with self._get_async_client().stream(
                     method,
                     self._url(owner, endpoint, attempt_credentials),
-                    **self._request_kwargs(
+                    **await self._arequest_kwargs(
                         headers=merge_headers(
                             headers or {}, attempt_credentials.headers
                         ),
@@ -276,14 +277,48 @@ class HTTPTransport:
             self._async_client = None
             self._async_client_loop = None
 
+    def _request_kwargs(self, **kwargs: Any) -> dict[str, Any]:
+        options = self._request_parts(owned=self._owns_client, **kwargs)
+        if "content" in options:
+            options["headers"]["Content-Length"] = str(options["content"].size)
+        return options
+
+    async def _arequest_kwargs(self, **kwargs: Any) -> dict[str, Any]:
+        options = self._request_parts(owned=self._owns_async_client, **kwargs)
+        if "content" in options:
+            body = options["content"]
+            options["headers"]["Content-Length"] = str(await body.asize())
+            options["content"] = AsyncJSONBody(body)
+        return options
+
     @staticmethod
-    def _request_kwargs(
+    def _request_parts(
         *,
+        owned: bool,
         headers: dict[str, str],
         json: Any,
         data: Any,
         files: Any,
     ) -> dict[str, Any]:
+        if (
+            owned
+            and json is not None
+            and data is None
+            and files is None
+            and not any(
+                key.casefold()
+                in {"content-length", "transfer-encoding", "content-encoding"}
+                for key in headers
+            )
+        ):
+            body = prepare_json(json)
+            if body is not None:
+                return {
+                    "headers": merge_headers(
+                        {"Content-Type": "application/json"}, headers
+                    ),
+                    "content": body,
+                }
         kwargs: dict[str, Any] = {"headers": headers}
         if json is not None:
             kwargs["json"] = json

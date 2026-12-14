@@ -131,6 +131,24 @@ response = model(
 )
 ```
 
+#### Inspecting a large request
+
+The built-in HTTP transport can send large text histories in blocks with
+a known `Content-Length`. This works independently of response streaming.
+When working directly with an HTTPX2 response from the transport, use the
+header to inspect the upload size without buffering the request.
+
+```python
+def request_size(response):
+    return int(response.request.headers["content-length"])
+```
+
+For a streamed upload, accessing `response.request.content` directly can
+raise `RequestNotRead`. If you need the actual bytes, call
+`response.request.read()` in synchronous code or
+`await response.request.aread()` in asynchronous code. Both materialize
+the complete request. Injected clients keep their existing JSON handling.
+
 ### 1.2 **API Mode**
 
 `api_mode` names the wire protocol, independently of the provider. Most compatible
