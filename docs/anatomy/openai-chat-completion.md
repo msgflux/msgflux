@@ -267,6 +267,27 @@ generation_schema
 Those are conflicting instructions in this provider path, so the provider fails
 fast instead of sending an ambiguous request.
 
+## Projecting history for native APIs
+
+The shared runtime projects history before preparing an HTTP body.
+OpenAI Responses translates system roles to developer roles in their
+original positions. Plain dictionaries use a direct lookup. Other mappings
+remain supported, and the canonical messages keep their original roles.
+
+The native Anthropic provider can build Messages blocks directly from
+privately owned text, turn markers and standard function calls with string
+arguments and outputs. It reuses the incremental checks in
+[ChatMessages](compaction-and-context-views.md#building-model-requests).
+Consecutive calls share an assistant message. Both conversion paths use
+the same tool argument parser and tool result builder. An explicit system
+prompt takes precedence over the first system message in history.
+
+Reasoning, provider state, multimodal parts, compacted views and exposed
+histories follow the general ChatML conversion path. Custom projections
+and models using the response cache also keep that path so their overrides
+and cache keys stay intact. The direct path still builds the complete native
+message list for each call. It retains no additional history between calls.
+
 ## Uploading large histories
 
 The shared HTTP transport scans `input` or `messages` from newest to oldest,
