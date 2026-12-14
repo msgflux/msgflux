@@ -59,8 +59,8 @@ def test_one_shot_reuse_preserves_order_and_mutation_isolation(history, monkeypa
     transfer = _capture(history)
     assert len(transfer.rows) == 140
     assert "original" not in repr(transfer)
-    fetch = Mock(wraps=history._fetch_item_texts)
-    monkeypatch.setattr(history, "_fetch_item_texts", fetch)
+    fetch = Mock(wraps=history._item_rows)
+    monkeypatch.setattr(history, "_item_rows", fetch)
     restored = _read(history, transfer)
     assert restored == expected
     fetch.assert_not_called()
@@ -116,8 +116,8 @@ def test_no_transfer_across_threads_or_connections(history, tmp_path, monkeypatc
         for reader, thread in ((history, "other"), (second, "t")):
             transfer = _capture(history)
             with monkeypatch.context() as patch:
-                fetch = Mock(wraps=reader._fetch_item_texts)
-                patch.setattr(reader, "_fetch_item_texts", fetch)
+                fetch = Mock(wraps=reader._item_rows)
+                patch.setattr(reader, "_item_rows", fetch)
                 _read(reader, transfer, thread)
                 assert fetch.called
                 assert not transfer.rows
@@ -224,7 +224,7 @@ def test_external_commit_during_validation_invalidates_snapshot(
     history, tmp_path, monkeypatch
 ):
     writer = SQLiteCheckpointStore(tmp_path / "checkpoints.db")
-    fetch = history._fetch_item_texts
+    fetch = history._item_rows
     deleted = False
 
     def interleave(*args):
@@ -237,7 +237,7 @@ def test_external_commit_during_validation_invalidates_snapshot(
         return rows
 
     try:
-        monkeypatch.setattr(history, "_fetch_item_texts", interleave)
+        monkeypatch.setattr(history, "_item_rows", interleave)
         transfer = _capture(history)
         assert deleted and len(transfer.rows) == 140
         with pytest.raises(ValueError, match="missing or corrupted"):
@@ -284,8 +284,8 @@ async def test_worker_releases_rows_before_model_call(history, monkeypatch):
     service.register("main", lambda _: AgentSession(agent, checkpoint_store=history))
     calls = []
     reply = agent.generator.aforward
-    fetch = Mock(wraps=history._fetch_item_texts)
-    monkeypatch.setattr(history, "_fetch_item_texts", fetch)
+    fetch = Mock(wraps=history._item_rows)
+    monkeypatch.setattr(history, "_item_rows", fetch)
 
     async def inspect_worker(*args, **kwargs):
         pending = current_handoff.get()
@@ -301,3 +301,78 @@ async def test_worker_releases_rows_before_model_call(history, monkeypatch):
     finally:
         await service.aclose()
         service.store.close()
+
+
+@pytest.mark.parametrize("codec", ["json", "msgpack"])
+def test_admission_validates_distinct_rows_as_fetched_and_orders_handoff(
+    tmp_path, monkeypatch, codec
+):
+    store = SQLiteCheckpointStore(tmp_path / "ordered.db", item_codec=codec)
+    try:
+        items = [
+            {"role": "user", "content": [{"text": str(i % 3)}], "item_id": str(i)}
+            for i in range(9)
+        ]
+        store.commit_state(
+            "service-test",
+            "t",
+            "previous",
+            {"status": "completed", "messages": {"items": items}},
+        )
+        fetch = store._item_rows
+        decode = Mock(wraps=store._decode_item_payload)
+
+        def rows(namespace, thread_id, refs):
+            # Return a different order from the manifest and require validation
+            # before the next row, even when a payload has several occurrences.
+            found = dict(fetch(namespace, thread_id, refs))
+            for ref in reversed(refs):
+                yield ref, found[ref]
+                assert decode.call_args.args[2] == ref
+
+        monkeypatch.setattr(store, "_item_rows", rows)
+        monkeypatch.setattr(store, "_decode_item_payload", decode)
+        transfer = _capture(store)
+        assert decode.call_count == 3
+        assert len(transfer.rows) == len(items)
+        restored = _read(store, transfer)["messages"]["items"]
+        assert restored == items
+        restored[0]["content"][0]["text"] = "changed"
+        assert restored[3] == items[3]
+    finally:
+        store.close()
+
+
+def test_handoff_overflow_clears_previous_pages_and_still_checks_later_rows(
+    history, monkeypatch
+):
+    items = [{"role": "user", "content": str(i), "item_id": str(i)} for i in range(132)]
+    # The reader visits the newest 128 first, then the four oldest.
+    for i in range(3):
+        items[i]["content"] += "x" * (_HANDOFF_BYTES // 2)
+    history.commit_state(
+        "service-test",
+        "t",
+        "large",
+        {"status": "completed", "messages": {"items": items}},
+    )
+    fetch = history._item_rows
+    transfer = HistoryHandoff()
+
+    def rows(namespace, thread_id, refs):
+        if len(refs) == 4:
+            assert len(transfer.rows) == 128
+            found = dict(fetch(namespace, thread_id, refs))
+            for ref in refs[1:]:
+                yield ref, found[ref]
+            assert not transfer.rows and not transfer.remaining
+            yield refs[0], b"invalid"
+        else:
+            yield from fetch(namespace, thread_id, refs)
+
+    monkeypatch.setattr(history, "_item_rows", rows)
+    with pytest.raises(ValueError):
+        AgentService._validate_new_input(
+            AgentSession(_agent(), checkpoint_store=history), "t", transfer
+        )
+    assert transfer.stamp is None
