@@ -1065,6 +1065,23 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             metadata.logprobs = logprobs
         return metadata
 
+    def _merge_stream_choice_metadata(self, metadata, chunk, choice, delta):
+        # Usage, speed and finish reason are already handled by the stream.
+        # Only annotations and logprobs are copied from the choice metadata.
+        build = self._build_completion_metadata
+        if (
+            getattr(build, "__func__", None)
+            is OpenAICompatibleChatCompletion._build_completion_metadata
+            and not getattr(delta, "annotations", None)
+            and getattr(choice, "logprobs", None) is None
+        ):
+            return
+        extra = build(chunk, choice, delta)
+        annotations = getattr(extra, "annotations", None)
+        if annotations:
+            metadata.annotations = annotations
+        self._merge_logprobs_metadata(metadata, getattr(extra, "logprobs", None))
+
     @staticmethod
     def _merge_logprobs_metadata(metadata: dotdict, logprobs) -> None:
         if logprobs is None:
@@ -1937,18 +1954,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                     if fr is not None:
                         finish_reason = fr
 
-                    chunk_metadata = self._build_completion_metadata(
-                        chunk,
-                        choice,
-                        delta,
-                    )
-                    annotations = getattr(chunk_metadata, "annotations", None)
-                    if annotations:
-                        metadata.annotations = annotations
-                    self._merge_logprobs_metadata(
-                        metadata,
-                        getattr(chunk_metadata, "logprobs", None),
-                    )
+                    self._merge_stream_choice_metadata(metadata, chunk, choice, delta)
 
                     reasoning_chunk = self._extract_reasoning(delta)
                     reasoning_state = self._extract_reasoning_state(delta)
@@ -2072,18 +2078,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                     if fr is not None:
                         finish_reason = fr
 
-                    chunk_metadata = self._build_completion_metadata(
-                        chunk,
-                        choice,
-                        delta,
-                    )
-                    annotations = getattr(chunk_metadata, "annotations", None)
-                    if annotations:
-                        metadata.annotations = annotations
-                    self._merge_logprobs_metadata(
-                        metadata,
-                        getattr(chunk_metadata, "logprobs", None),
-                    )
+                    self._merge_stream_choice_metadata(metadata, chunk, choice, delta)
 
                     reasoning_chunk = self._extract_reasoning(delta)
                     reasoning_state = self._extract_reasoning_state(delta)

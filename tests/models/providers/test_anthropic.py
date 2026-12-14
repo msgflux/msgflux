@@ -1641,3 +1641,102 @@ def test_thinking_codec_preserves_string_subclass_copy_hooks():
     )
     assert extracted["signature"] == signature
     assert extracted["signature"] is not signature
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_native_stream_batches_preserve_deltas_and_server_replay(asynchronous):
+    from msgflux.models.providers.anthropic import (
+        AnthropicChatCompletion,
+        _DELTA_BATCH_SIZE,
+    )
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+    parts = [f"á🌍{i}" for i in range(_DELTA_BATCH_SIZE * 2 + 1)]
+    full = "".join(parts)
+    server = {
+        "type": "server_tool_use",
+        "id": "srv",
+        "name": "tool_search_tool_bm25",
+        "input": {},
+    }
+
+    def events():
+        for index, (block, field, chunks) in enumerate(
+            [
+                ({"type": "thinking", "thinking": ""}, "thinking", parts),
+                ({"type": "text", "text": ""}, "text", parts),
+                (server, "partial_json", ['{"query":"', *parts, '"}']),
+            ]
+        ):
+            yield "content_block_start", {"index": index, "content_block": block}
+            kind = "input_json_delta" if field == "partial_json" else f"{field}_delta"
+            for chunk in chunks:
+                yield (
+                    "content_block_delta",
+                    {"index": index, "delta": {"type": kind, field: chunk}},
+                )
+            if field == "thinking":
+                yield (
+                    "content_block_delta",
+                    {
+                        "index": index,
+                        "delta": {"type": "signature_delta", "signature": "sig"},
+                    },
+                )
+            yield "content_block_stop", {"index": index}
+        yield "message_delta", {"delta": {"stop_reason": "end_turn"}}
+
+    if asynchronous:
+
+        async def source():
+            for event in events():
+                yield event
+
+        chunks = [chunk async for chunk in model._expand_astream_events(source())]
+    else:
+        chunks = list(model._expand_stream_events(events()))
+    deltas = [chunk.choices[0].delta for chunk in chunks]
+    assert [delta.thinking for delta in deltas[: len(parts)]] == parts
+    assert deltas[len(parts)].thinking_block == {
+        "type": "thinking",
+        "thinking": full,
+        "signature": "sig",
+    }
+    assert [delta.content for delta in deltas[len(parts) + 1 : -2]] == parts
+    expected = {**server, "input": {"query": full}}
+    assert chunks[-2].history_items[0].provider_state.data == expected
+    assert chunks[-1].native_assistant.anthropic_content_blocks == [
+        {"type": "text", "text": full},
+        expected,
+    ]
+    assert chunks[-1].choices[0].finish_reason == "stop"
+
+
+@pytest.mark.parametrize("fragments", [[""], ['{"key":', '"value"}', ""]])
+def test_native_tool_stream_forwards_fragments_and_only_falls_back_for_empty_input(
+    fragments,
+):
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+    block = {"type": "tool_use", "name": "lookup", "id": "a", "input": {}}
+    events = [("content_block_start", {"index": 0, "content_block": block})]
+    for partial in fragments:
+        events.append(
+            (
+                "content_block_delta",
+                {
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": partial},
+                },
+            )
+        )
+    events.append(("content_block_stop", {"index": 0}))
+    calls = [
+        chunk.choices[0].delta.tool_calls[0]
+        for chunk in model._expand_stream_events(iter(events))
+    ]
+    assert [call.function.arguments for call in calls] == (
+        fragments if any(fragments) else ["", "{}"]
+    )
