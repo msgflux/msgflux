@@ -6,6 +6,7 @@ import hashlib
 import os
 from collections import OrderedDict
 from contextvars import Context
+from itertools import islice
 from threading import Lock, Timer
 from time import monotonic
 from typing import Any
@@ -13,7 +14,7 @@ from typing import Any
 import msgspec
 
 from msgflux._private.http_compression import new_compressor
-from msgflux.models._http_json import JSONBody
+from msgflux.models._http_json import _BLOCK_BYTES, JSONBody
 from msgflux.runtime.context import get_execution_scope
 
 _TTL_SECONDS = 300
@@ -23,6 +24,7 @@ _MAX_SUFFIX = 32 * 1024
 # Allow for zlib's default window, hash tables and pending buffer.
 _GZIP_STATE = 320 * 1024
 _ENTRY_OVERHEAD = 1024
+_HASH_CHARS = _BLOCK_BYTES // 4  # UTF-8 can require four bytes per character.
 
 
 class Prefix(msgspec.Struct, frozen=True, repr_omit_defaults=True):
@@ -31,6 +33,7 @@ class Prefix(msgspec.Struct, frozen=True, repr_omit_defaults=True):
     blocks: tuple[bytes, ...]
     state: Any
     weight: int
+    part_count: int
 
     def __repr__(self):
         return f"Prefix(length={self.length}, weight={self.weight})"
@@ -115,23 +118,51 @@ def prefix_key(transport, encoding):
     return transport, encoding, hashlib.sha256(msgspec.json.encode(identity)).digest()
 
 
-def _resume(source, prefix):
-    remaining = prefix.length
+def _fingerprint_values(parts):
+    for part in parts:
+        text = type(part) is str
+        if len(part) <= _HASH_CHARS and (not text or part.isascii()):
+            yield part
+            continue
+        # An integer marker cannot be confused with a MessagePack str/bin.
+        # Its sign tags the type and its length fixes the number of chunks.
+        yield len(part) if text else ~len(part)
+        for start in range(0, len(part), _HASH_CHARS):
+            chunk = part[start : start + _HASH_CHARS]
+            # Avoid populating the original string's persistent UTF-8 cache.
+            yield chunk.encode() if text else chunk
+
+
+def _fingerprint(parts):
+    """Hash a type- and boundary-preserving snapshot without re-escaping JSON."""
     digest = hashlib.sha256()
+    buffer = bytearray()
+    append = msgspec.msgpack.Encoder().encode_into
+    abort = get_execution_scope().abort_signal
+    for value in _fingerprint_values(parts):
+        append(value, buffer, -1)
+        if len(buffer) >= _BLOCK_BYTES:
+            digest.update(buffer)
+            buffer.clear()
+            yield
+            if abort is not None:
+                abort.raise_if_aborted()
+    digest.update(buffer)
+    return digest.digest()
+
+
+def _resume(source, prefix):
+    if len(source.parts) < prefix.part_count:
+        return None
+    # Reject oversized appends before scanning the previous history.
     suffix = bytearray()
-    for block in source:
-        take = 0
-        if remaining:
-            take = min(len(block), remaining)
-            digest.update(block[:take])
-            remaining -= take
-            if not remaining and digest.digest() != prefix.digest:
-                return None
-        if len(suffix) + len(block) - take > _MAX_SUFFIX:
+    for block in JSONBody(source.parts[prefix.part_count :]):
+        if len(suffix) + len(block) > _MAX_SUFFIX:
             return None
-        suffix.extend(block[take:])
+        suffix.extend(block)
         yield
-    if remaining:
+    digest = yield from _fingerprint(islice(source.parts, prefix.part_count))
+    if digest != prefix.digest:
         return None
     if prefix.state is not None:
         codec = prefix.state.copy()
@@ -159,11 +190,10 @@ def _build(source, encoding):
     if not isinstance(suffix, bytes) or len(suffix) > _MAX_SUFFIX:
         return None
     codec = new_compressor(encoding)
-    digest = hashlib.sha256()
+    parts = source.parts[:-1]
     blocks = []
     length = size = 0
-    for block in JSONBody(source.parts[:-1]):
-        digest.update(block)
+    for block in JSONBody(parts):
         length += len(block)
         out = codec.compress(block)
         if out:
@@ -193,7 +223,8 @@ def _build(source, encoding):
         weight += _GZIP_STATE
     if weight > _MAX_PREFIX:
         return None
-    prefix = Prefix(digest.digest(), length, tuple(blocks), state, weight)
+    digest = yield from _fingerprint(parts)
+    prefix = Prefix(digest, length, tuple(blocks), state, weight, len(parts))
     return prefix, len(suffix), codec.compress(suffix) + codec.flush()
 
 

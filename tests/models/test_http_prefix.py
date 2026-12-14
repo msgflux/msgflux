@@ -7,8 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx2
 import pytest
 
-from msgflux.models import _http_prefix as prefixes
+from msgflux.exceptions import AbortRequestedError
+from msgflux.models import _http_json, _http_prefix as prefixes
 from msgflux.models.http_transport import HTTPTransport
+from msgflux.runtime.abort import AbortSignal
 from msgflux.runtime.context import execution_context
 from tests.models.test_http_compression import _ANTHROPIC, _OPENAI, _options, _zstd
 
@@ -97,7 +99,7 @@ def test_weighted_recency_and_deadline(cache, monkeypatch):
     clock = 0
     monkeypatch.setattr(prefixes, "monotonic", lambda: clock)
     cache.budget = 100
-    entry = prefixes.Prefix(b"", 0, (), None, 50)
+    entry = prefixes.Prefix(b"", 0, (), None, 50, 0)
     cache.put("a", entry)
     timer = cache.timer
     clock = 60
@@ -115,7 +117,7 @@ def test_weighted_recency_and_deadline(cache, monkeypatch):
 
 def test_idle_sweep_without_new_request(cache):
     cache.ttl = 0.03
-    cache.put("a", prefixes.Prefix(b"", 0, (), None, 50))
+    cache.put("a", prefixes.Prefix(b"", 0, (), None, 50, 0))
     timer = cache.timer
     if timer:
         timer.join(timeout=2)
@@ -164,3 +166,86 @@ def test_concurrent_suffixes(cache, request_options):
     with ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(worker, range(12)))
     assert len(cache.entries) == 1
+
+
+def test_hit_skips_json_escaping_for_unchanged_text(
+    cache, request_options, monkeypatch
+):
+    transport = HTTPTransport()
+    history = request_options["json"]["messages"]
+    with execution_context(thread_id="skip"):
+        send(transport, request_options)
+
+        def unexpected_escape(text):
+            pytest.fail("attempted to serialize the unchanged long string")
+
+        monkeypatch.setattr(_http_json, "_quoted_parts", unexpected_escape)
+        history.append({"content": "short new message"})
+        send(transport, request_options)
+
+
+def test_unicode_prefix_edits_and_chunk_boundaries(cache, request_options):
+    transport = HTTPTransport()
+    history = request_options["json"]["messages"]
+    text = "🌐" * prefixes._HASH_CHARS
+    history.append({"content": text + "á\n" + text})
+    with execution_context(thread_id="unicode"):
+        send(transport, request_options)
+        (key,) = cache.entries
+        first = cache.get(key)
+        history.append({"content": "a new suffix"})
+        send(transport, request_options)
+        assert cache.get(key) is first
+        history[1]["content"] = text + "é\n" + text
+        send(transport, request_options)
+        assert cache.get(key) is not first
+
+
+def test_fingerprint_distinguishes_boundaries_and_types():
+    def digest(parts):
+        iterator = prefixes._fingerprint(parts)
+        with pytest.raises(StopIteration) as end:
+            next(iterator)
+        return end.value.value
+
+    text = "x" * (prefixes._HASH_CHARS + 1)
+    cases = [
+        ("ab", "c"),
+        ("a", "bc"),
+        (b"ab", "c"),
+        ("ab", b"c"),
+        (text,),
+        (text.encode(),),
+        (text[:-1], "x"),
+        ("á",),
+        ("á".encode(),),
+    ]
+    assert len({digest(parts) for parts in cases}) == len(cases)
+
+
+def test_oversized_append_skips_validation(cache, request_options, monkeypatch):
+    transport = HTTPTransport()
+    with execution_context(thread_id="large"):
+        send(transport, request_options)
+        (key,) = cache.entries
+        request_options["json"]["messages"].append(
+            {"content": "x" * (prefixes._MAX_SUFFIX + 1)}
+        )
+        source = _http_json.prepare_json(request_options["json"])
+
+        def fail(parts):
+            pytest.fail("oversized suffix should bypass prefix hashing")
+
+        monkeypatch.setattr(prefixes, "_fingerprint", fail)
+        assert not list(prefixes._resume(source, cache.get(key)))
+
+
+@pytest.mark.asyncio
+async def test_abort_during_cached_prefix_validation(cache, request_options):
+    signal = AbortSignal()
+    transport = HTTPTransport()
+    with execution_context(thread_id="abort", abort_signal=signal):
+        send(transport, request_options)
+        asyncio.get_running_loop().call_soon(signal.abort)
+        with pytest.raises(AbortRequestedError):
+            await transport._arequest_kwargs(**request_options)
