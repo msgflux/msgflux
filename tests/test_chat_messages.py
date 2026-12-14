@@ -843,3 +843,149 @@ def test_custom_materialization_and_observer_history_keep_their_own_sources():
     assert chat.to_responses_input()[-1]["content"] == "custom"
     observer = [{"type": "message", "role": "assistant", "content": "page"}]
     assert chat.to_chatml(_observer_items=observer)[-1]["content"] == "page"
+
+
+def test_simple_projection_validates_only_appends_across_formats(monkeypatch):
+    chat = ChatMessages()
+    _completed_turn(chat, "question", "answer")
+    checked = []
+    validate = chat._simple_occurrence
+
+    def record(item):
+        checked.append(item["item_id"])
+        return validate(item)
+
+    monkeypatch.setattr(chat, "_simple_occurrence", record)
+    first = chat.to_responses_input()
+    assert len(checked) == len(chat)
+    first[0]["content"] = "external"
+    assert chat.to_chatml()[0]["content"] == "question"
+    checked.clear()
+    chat.add_user("next")
+    assert chat.to_responses_input()[-1]["content"] == "next"
+    assert checked == [chat.to_items()[-1]["item_id"]]
+    chat.to_chatml()
+    assert len(checked) == 1
+
+
+@pytest.mark.parametrize("method", ["to_chatml", "to_responses_input"])
+def test_simple_projection_matches_eager_tools_and_turns(method):
+    chat = ChatMessages()
+    _completed_turn(chat, "old", "done")
+    chat.add_user("next")
+    for cid in ("a", "b"):
+        chat.append(
+            {
+                "type": "function_call",
+                "name": "lookup",
+                "call_id": cid,
+                "arguments": "{}",
+                "status": "completed",
+            }
+        )
+    chat.add_tool("a", "first")
+    chat.append(
+        {
+            "type": "function_call_output",
+            "call_id": "b",
+            "output": "second",
+            "status": "interrupted",
+        }
+    )
+    chat.add_assistant("end")
+    project = getattr(chat, method)
+    output = project()
+    assert chat._prefix.simple_through == len(chat)
+    before = deepcopy(output)
+    if method == "to_chatml":
+        output[3]["tool_calls"][0]["function"]["name"] = "changed"
+        with_ids = project(include_message_ids=True)
+    else:
+        output[3]["name"] = "changed"
+    assert project() == before
+    assert chat[0]["type"] == "turn"
+    assert project() == before
+    if method == "to_chatml":
+        assert project(include_message_ids=True) == with_ids
+
+
+@pytest.mark.parametrize("method", ["to_chatml", "to_responses_input"])
+def test_simple_projection_rechecks_compaction_and_steering(method):
+    chat = ChatMessages()
+    boundary = _completed_turn(chat, "old", "done")
+    project = getattr(chat, method)
+    assert project()[0]["content"] == "old"
+    chat.add_compaction(
+        compacted_through_item_id=boundary,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    chat.add_user("next")
+    assert [x["content"] for x in project()] == ["summary", "next"]
+    assert chat._prefix.simple_through is None
+    chat = ChatMessages([{"role": "user", "content": "first"}])
+    project = getattr(chat, method)
+    project()
+    chat.insert(0, {"role": "system", "content": "steer"})
+    assert [x["content"] for x in project()] == ["steer", "first"]
+    chat[1]["content"] = "edited"
+    assert project()[1]["content"] == "edited"
+
+
+@pytest.mark.parametrize("method", ["to_chatml", "to_responses_input"])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "answer",
+            "provider_state": {
+                "provider": "openai",
+                "data": {"custom": {"nested": [1]}},
+            },
+        },
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "answer",
+            "phase": "commentary",
+            "visibility": "commentary",
+        },
+        {
+            "type": "function_call",
+            "call_id": "a",
+            "name": "lookup",
+            "arguments": {"nested": [1]},
+        },
+        {"type": "function_call_output", "call_id": "a", "output": {"nested": [1]}},
+        {
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "text", "text": "next"}],
+        },
+    ],
+)
+def test_simple_projection_falls_back_after_complex_append(method, extra):
+    chat = ChatMessages([{"role": "user", "content": "first"}])
+    project = getattr(chat, method)
+    project()
+    chat.append(extra)
+    kwargs = {"provider": "openai"}
+    if method == "to_chatml":
+        kwargs["include_commentary"] = True
+    output = project(**kwargs)
+    assert chat._prefix.simple_through is None
+    assert chat[0]["content"] == "first"
+    assert project(**kwargs) == output
+
+
+def test_simple_projection_resets_after_owned_replacement():
+    chat = ChatMessages([{"role": "user", "content": "first"}])
+    chat.to_chatml()
+    replacement = ChatMessages()
+    replacement.add_user([{"type": "text", "text": "replacement"}])
+    chat._replace_from(replacement)
+    assert chat.to_chatml() == [{"role": "user", "content": "replacement"}]
+    assert chat._prefix.simple_through is None
