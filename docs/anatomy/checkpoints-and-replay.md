@@ -299,6 +299,14 @@ loop. It checks the state digest, schema version and local and external change
 counters inside the next snapshot. A mismatch discards the partial result
 and starts one uninterrupted read. A caller-owned transaction stays intact.
 
+Both checkpoint stores verify each manifest segment's content hash before
+decoding it. For ordinary entries containing only `item_id` and `item_ref`,
+a typed msgspec JSON decoder checks the page shape, entry bounds and
+identifiers. The reader accepts this result only if encoding it reproduces
+the exact segment bytes. Otherwise the original JSON parser checks for
+duplicate keys and preserves extension fields. Parent references and chain
+counts remain subject to the same checks on both paths.
+
 For a snapshot limited to recent turns, SQLite walks the manifest from
 newest to oldest within a single read transaction. It skips entries through
 the requested cursor and fetches each included payload by its indexed
