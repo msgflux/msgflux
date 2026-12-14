@@ -1,9 +1,36 @@
 """Copy mutable history snapshots without changing Python object semantics."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from typing import Any
+from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import msgspec
+
+_HISTORY_BATCH = 256
+_REQUEST_HISTORY = ContextVar("msgflux_request_history", default=None)
+
+
+@contextmanager
+def request_history(messages):
+    """Detached model calls inherit a weak reference, never the conversation."""
+    token = _REQUEST_HISTORY.set(ref(messages) if messages is not None else None)
+    del messages
+    try:
+        yield
+    finally:
+        _REQUEST_HISTORY.reset(token)
+
+
+class HistoryText(msgspec.Struct, frozen=True, weakref=True, eq=False):
+    """A cache key with no strong references to the timeline or its strings."""
+
+    table: ReferenceType
+
+    def resolve(self):
+        table = self.table()
+        return table.get(self) if table is not None else None
 
 
 class HistoryPrefix(msgspec.Struct):
@@ -11,11 +38,13 @@ class HistoryPrefix(msgspec.Struct):
 
     exclusive: bool = True
     saved: tuple[int, Any] | None = None
+    text: WeakKeyDictionary | None = None
 
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
         self.exclusive = False
         self.saved = None
+        self.text = None
 
 
 def _history_scalar(value: Any) -> bool:
@@ -69,3 +98,49 @@ def copy_history(value: Any, *, owner: HistoryPrefix | None = None) -> Any:
         # User-defined copy hooks can return containers the caller still owns.
         owner.expose()
     return deepcopy(value)
+
+
+def _find_text(value, wanted, found):
+    # Only descend into plain owned containers. Avoid user-defined hooks.
+    if type(value) is str:
+        if id(value) in wanted:
+            found[id(value)] = value
+    elif type(value) is list:
+        for child in value:
+            _find_text(child, wanted, found)
+    elif type(value) is dict:
+        for child in value.values():
+            _find_text(child, wanted, found)
+
+
+def remember_history_text(parts):
+    """Keep one bounded tuple of strings already owned by the active timeline."""
+    current = _REQUEST_HISTORY.get()
+    messages = current() if current is not None else None
+    if messages is None or not messages._prefix.exclusive:
+        return None
+    owner = messages._prefix
+    wanted = {id(part) for part in parts if type(part) is str}
+    if not wanted:
+        return None
+    found = {}
+    try:
+        for index, item in enumerate(messages._owned_items, 1):
+            _find_text(item, wanted, found)
+            if len(found) == len(wanted):
+                break
+            if index % _HISTORY_BATCH == 0:
+                yield
+    except (RecursionError, RuntimeError):
+        return None
+    if not found or owner is not messages._prefix or not owner.exclusive:
+        return None
+    # IDs only index live objects. Verification always compares the objects.
+    slots = tuple(found.get(id(part)) for part in parts)
+    # Neither side can prolong the other's lifetime. Exposure drops the table,
+    # and cache eviction drops its weak key, releasing the tuple even at idle.
+    table = WeakKeyDictionary()
+    key = HistoryText(ref(table))
+    table[key] = slots
+    owner.text = table
+    return key

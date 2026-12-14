@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
 import msgspec
 
 import msgflux.nn.functional as F
+from msgflux._private.history_copy import request_history
 from msgflux.chat_messages import ChatMessages, _history_for_read
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import AbortRequestedError
@@ -3156,26 +3157,27 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         if tool_catalog is not None:
             generation_params["tool_catalog"] = tool_catalog
 
-        if stream is True:
-            self._prepare_stream_kwargs(generation_params)
-            stream_response = ModelStreamResponse(mode="sync")
-            request_timer = ModelRequestTimer()
-            F.detached(
-                self._stream_generate,
-                **generation_params,
-                stream=stream,
-                stream_response=stream_response,
-                _request_timer=request_timer,
-                stream_options={"include_usage": True},
-            )
-            F.wait_for_event(stream_response.first_chunk_event)
-            return stream_response
-        else:
-            response = self._generate(
-                **generation_params,
-                generation_schema=generation_schema,
-            )
-            return response
+        with request_history(messages if type(messages) is ChatMessages else None):
+            if stream is True:
+                self._prepare_stream_kwargs(generation_params)
+                stream_response = ModelStreamResponse(mode="sync")
+                request_timer = ModelRequestTimer()
+                F.detached(
+                    self._stream_generate,
+                    **generation_params,
+                    stream=stream,
+                    stream_response=stream_response,
+                    _request_timer=request_timer,
+                    stream_options={"include_usage": True},
+                )
+                F.wait_for_event(stream_response.first_chunk_event)
+                return stream_response
+            else:
+                response = self._generate(
+                    **generation_params,
+                    generation_schema=generation_schema,
+                )
+                return response
 
     async def acall(
         self,
@@ -3243,23 +3245,24 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         if tool_catalog is not None:
             generation_params["tool_catalog"] = tool_catalog
 
-        if stream is True:
-            self._prepare_stream_kwargs(generation_params)
-            stream_response = ModelStreamResponse(mode="async")
-            request_timer = ModelRequestTimer()
-            await F.adetached(
-                self._astream_generate,
-                **generation_params,
-                stream=stream,
-                stream_response=stream_response,
-                _request_timer=request_timer,
-                stream_options={"include_usage": True},
-            )
-            await F.await_for_event(stream_response.first_chunk_event)
-            return stream_response
-        else:
-            response = await self._agenerate(
-                **generation_params,
-                generation_schema=generation_schema,
-            )
-            return response
+        with request_history(messages if type(messages) is ChatMessages else None):
+            if stream is True:
+                self._prepare_stream_kwargs(generation_params)
+                stream_response = ModelStreamResponse(mode="async")
+                request_timer = ModelRequestTimer()
+                await F.adetached(
+                    self._astream_generate,
+                    **generation_params,
+                    stream=stream,
+                    stream_response=stream_response,
+                    _request_timer=request_timer,
+                    stream_options={"include_usage": True},
+                )
+                await F.await_for_event(stream_response.first_chunk_event)
+                return stream_response
+            else:
+                response = await self._agenerate(
+                    **generation_params,
+                    generation_schema=generation_schema,
+                )
+                return response
