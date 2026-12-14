@@ -267,6 +267,40 @@ generation_schema
 Those are conflicting instructions in this provider path, so the provider fails
 fast instead of sending an ambiguous request.
 
+## Uploading large histories
+
+The shared HTTP transport scans `input` or `messages` from newest to oldest,
+stopping once content, output or text parts of at least 512 characters each
+account for 262,144 characters. This catches large tool results even after
+many shorter turns. For eligible requests it snapshots the JSON
+structure and keeps references to immutable long strings. It escapes these
+strings in slices to calculate `Content-Length` and again while sending blocks
+of up to 64 KiB. The snapshot still grows with the number of items and the
+amount of inline data. A large tool result can span many blocks.
+
+The async transport lets other tasks run during sizing and upload. Each HTTP
+attempt snapshots the request before yielding during sizing. A steering message accepted
+during an upload goes to the run inbox. It can enter a subsequent model call
+at an Agent delivery boundary. Retries rebuild the body from the original model
+call parameters. Steering leaves those parameters unchanged.
+
+Injected clients, multipart requests, explicit body framing and unsupported
+JSON shapes keep the usual HTTPX encoding. To inspect the original request on
+a response from a streamed upload, use `response.request.read()` or
+`await response.request.aread()`. This explicitly materializes the body.
+
+Run the following offline comparison to check header and body equivalence
+and measure median time and peak Python allocations for 2,000 synthetic messages.
+
+```bash
+uv run python scripts/benchmark_http_json.py --items 2000 --chars 27000 --rounds 7
+```
+
+The benchmark consumes every block and excludes network time, model inference
+and history projection. Use `--items 1 --chars 54000000` to isolate a single
+long string or `--items 5000 --chars 80` to check the short-message fallback.
+Add `--short-tail 100` to simulate a long history followed by short prompts.
+
 ## Streaming
 
 The streaming path is intentionally simpler than the structured-output path.

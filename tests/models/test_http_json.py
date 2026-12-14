@@ -1,0 +1,225 @@
+import asyncio
+
+import httpx2
+import pytest
+
+from msgflux.exceptions import AbortRequestedError
+from msgflux.models._http_json import AsyncJSONBody, prepare_json
+from msgflux.models.http_transport import HTTPTransport
+from msgflux.runtime.abort import AbortSignal
+from msgflux.runtime.context import execution_context
+from tests.models.test_http_transport import _Owner
+
+
+def _payload():
+    return {"messages": [{"role": "user", "content": "abc" * 100_000}]}
+
+
+@pytest.mark.parametrize("field", ["input", "messages"])
+def test_body_matches_httpx_and_detaches_mutable_containers(field):
+    text = "".join(map(chr, range(128))) + 'João\n😄中"\\'
+    part = {"type": "input_text", "text": text * 3000}
+    payload = {
+        field: [{"content": [part]}, {"output": text * 5}],
+        "temperature": 1e-7,
+        "nested": [1e20, -0.0, True, False, None, 2**100, {"á": "ç"}],
+        "key" * 300: ["a" * 300] * 500,
+    }
+    expected = httpx2.Request("POST", "https://example.org", json=payload)
+    body = prepare_json(payload)
+    assert body is not None
+    part["text"] = "edited"
+    payload["nested"].clear()
+    payload.clear()
+    request = httpx2.Request(
+        "POST",
+        "https://example.org",
+        content=body,
+        headers={"Content-Type": "application/json", "Content-Length": str(body.size)},
+    )
+    assert request.headers == expected.headers
+    assert all(0 < len(chunk) <= 65536 for chunk in request.stream)
+    assert request.read() == expected.content
+    assert b"".join(body) == expected.content
+    assert "João" not in repr(body)
+
+
+@pytest.mark.parametrize(
+    "invalid", [float("nan"), float("inf"), "\ud800", object(), (1,), {1: 2}]
+)
+def test_non_native_or_invalid_body_stays_with_httpx(invalid):
+    assert prepare_json({**_payload(), "other": invalid}) is None
+
+
+def test_decline_cycles_and_short_items():
+    payload = _payload()
+    payload["cycle"] = payload
+    assert prepare_json(payload) is None
+    assert prepare_json({"input": [{"content": "x" * 80}] * 5000}) is None
+    assert prepare_json({"messages": [{"content": "small"}]}) is None
+
+
+@pytest.mark.asyncio
+async def test_keep_custom_clients_multipart_and_explicit_framing():
+    payload = _payload()
+    kwargs = {"headers": {}, "json": payload, "data": None, "files": None}
+    custom = HTTPTransport(client=object(), async_client=object())
+    assert custom._request_kwargs(**kwargs)["json"] is payload
+    assert (await custom._arequest_kwargs(**kwargs))["json"] is payload
+    for extra in (
+        {"files": {}},
+        {"data": {}},
+        {"headers": {"CONTENT-Length": "12"}},
+        {"headers": {"Transfer-Encoding": "chunked"}},
+        {"headers": {"content-encoding": "gzip"}},
+    ):
+        assert HTTPTransport()._request_kwargs(**(kwargs | extra))["json"] is payload
+
+
+def test_abort_between_blocks():
+    body = prepare_json(_payload())
+    signal = AbortSignal()
+    with execution_context(abort_signal=signal):
+        blocks = iter(body)
+        assert next(blocks)
+        signal.abort()
+        with pytest.raises(AbortRequestedError):
+            next(blocks)
+    assert sum(map(len, body)) == body.size
+
+
+@pytest.mark.asyncio
+async def test_async_upload_can_be_cancelled_and_replayed():
+    body = prepare_json(_payload())
+    stream = AsyncJSONBody(body)
+    seen = []
+
+    async def consume():
+        async for block in stream:
+            seen.append(block)
+            asyncio.get_running_loop().call_soon(task.cancel)
+
+    task = asyncio.create_task(consume())
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(seen) == 1
+    assert b"".join([part async for part in stream]) == b"".join(body)
+
+
+class _RetrySink(httpx2.BaseTransport, httpx2.AsyncBaseTransport):
+    def __init__(self, expected):
+        self.expected = expected
+        self.calls = 0
+
+    def _reply(self, request, blocks):
+        self.calls += 1
+        assert len(blocks) > 1
+        assert b"".join(blocks) == self.expected
+        assert request.headers["authorization"] == f"Bearer token-{self.calls}"
+        assert request.headers["content-type"] == "application/custom+json"
+        assert request.headers["content-length"] == str(len(self.expected))
+        assert "transfer-encoding" not in request.headers
+        if self.calls == 1:
+            return httpx2.Response(503, headers={"retry-after": "0"})
+        return httpx2.Response(200, content=b"data: ok\n\n")
+
+    def handle_request(self, request):
+        return self._reply(request, list(request.stream))
+
+    async def handle_async_request(self, request):
+        return self._reply(request, [chunk async for chunk in request.stream])
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.asyncio
+async def test_transport_sends_complete_body_on_retry(
+    monkeypatch, asynchronous, streaming
+):
+    payload = _payload()
+    sink = _RetrySink(
+        httpx2.Request("POST", "https://example.org", json=payload).content
+    )
+    transport = HTTPTransport(max_retries=1)
+    headers = {"Content-Type": "application/custom+json"}
+    args = (_Owner(), "/responses")
+    kwargs = {"json": payload, "headers": headers}
+    if asynchronous:
+        async with httpx2.AsyncClient(transport=sink) as client:
+            monkeypatch.setattr(transport, "_get_async_client", lambda: client)
+            if streaming:
+                events = transport.astream(
+                    *args, **kwargs, iterate=lambda r: r.aiter_lines()
+                )
+                assert [line async for line in events] == ["data: ok", ""]
+            else:
+                response = await transport.arequest(*args, **kwargs)
+                assert await response.request.aread() == sink.expected
+    else:
+        with httpx2.Client(transport=sink) as client:
+            monkeypatch.setattr(transport, "_get_client", lambda: client)
+            if streaming:
+                events = transport.stream(
+                    *args, **kwargs, iterate=lambda r: r.iter_lines()
+                )
+                assert list(events) == ["data: ok", ""]
+            else:
+                response = transport.request(*args, **kwargs)
+                assert response.request.read() == sink.expected
+    assert sink.calls == 2
+    assert headers == {"Content-Type": "application/custom+json"}
+
+
+@pytest.mark.asyncio
+async def test_async_length_yields_only_after_snapshot_and_honors_abort():
+    payload = {"input": [{"output": "x" * 2_000_000}]}
+    body = prepare_json(payload)
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    asyncio.get_running_loop().call_soon(payload["input"].clear)
+    assert await body.asize() == len(expected)
+    assert not payload["input"]
+    assert b"".join(body) == expected
+    signal = AbortSignal()
+    with execution_context(abort_signal=signal):
+        asyncio.get_running_loop().call_soon(signal.abort)
+        with pytest.raises(AbortRequestedError):
+            await body.asize()
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"type": "function_call_output", "output": "ação😄" * 60_000},
+        {"role": "tool", "content": "abc" * 100_000},
+        {"content": [{"type": "input_text", "text": "a" * 300_000}]},
+    ],
+)
+def test_large_old_item_survives_many_short_followups(first):
+    payload = {"input": [first] + [{"content": "ok"} for _ in range(300)]}
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    body = prepare_json(payload)
+    assert body is not None
+    first.clear()
+    assert body.size == len(expected)
+    assert b"".join(body) == expected
+
+
+def test_many_small_text_parts_do_not_trigger_a_second_snapshot():
+    part = {"text": "x" * 100}
+    assert prepare_json({"input": [{"content": [part] * 5000}]}) is None
+
+
+def test_detect_large_history_across_mixed_items_and_text_parts():
+    text = "ã" * (128 * 1024)
+    parts = [None, {}, {"text": 1}, {"text": text[:-1]}, {"text": "small"}]
+    short = [{"content": [{"text": "ok"}]}] * 750
+    items = [*short, {"content": None, "output": text}, {"content": parts}, *short]
+    payload = {"input": items}
+    assert prepare_json(payload) is None
+    parts[3]["text"] = text
+    body = prepare_json(payload)
+    assert body is not None
+    assert (
+        b"".join(body)
+        == httpx2.Request("POST", "https://example.org", json=payload).content
+    )
