@@ -3,6 +3,7 @@
 from inspect import cleandoc
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Callable,
     Dict,
@@ -12,6 +13,7 @@ from typing import (
     Type,
     Union,
     cast,
+    get_type_hints,
 )
 
 import msgspec
@@ -27,6 +29,7 @@ from msgflux.dsl.signature import (
 )
 from msgflux.generation.templates import PromptSpec
 from msgflux.models import Model
+from msgflux.models.decision.adapter import questions_from_generation_schema
 from msgflux.models.gateway import ModelGateway
 from msgflux.models.types import ChatCompletionModel
 from msgflux.nn.hooks.events import (
@@ -79,6 +82,30 @@ def _merge_signature_examples(
     return merged
 
 
+def _output_struct_from_signature_annotations(
+    signature: Type[Signature],
+    output_descriptions: Optional[Dict[str, str]],
+) -> Type[msgspec.Struct]:
+    """Build the Outputs struct from live class annotations.
+
+    Class-based signatures keep their exact annotation objects here, so
+    Decision primitive annotations (``Noul``, ``Choice[...]``, ``Score[...]``,
+    ``Box``, ``Locate``) and their criteria survive into ``generation_schema``
+    without a lossy string round-trip.
+    """
+    type_hints = get_type_hints(signature, include_extras=True)
+    struct_fields = []
+    for name in signature._outputs:
+        annotation = type_hints.get(name, str)
+        if output_descriptions and name in output_descriptions:
+            annotation = Annotated[
+                annotation,
+                msgspec.Meta(description=output_descriptions[name]),
+            ]
+        struct_fields.append((name, annotation))
+    return msgspec.defstruct("Outputs", struct_fields)
+
+
 class AgentConfigurationMixin:
     """Agent configuration setters, signatures, and system-prompt rendering."""
 
@@ -129,6 +156,13 @@ class AgentConfigurationMixin:
         )
         self.tool_library.set_lifecycle_owner(self)
         self.tool_library.set_agent_inbox(self.agent_inbox)
+        if (tools or mcp_servers) and (
+            getattr(self.model, "model_type", None) == "decision"
+        ):
+            raise NotImplementedError(
+                "Decision models cannot call tools directly; they return typed "
+                "decisions. Use a chat_completion model for tool execution."
+            )
 
     def _set_generation_schema(
         self, generation_schema: Optional[msgspec.Struct] = None
@@ -149,15 +183,23 @@ class AgentConfigurationMixin:
         if isinstance(model, str):
             model = Model.chat_completion(model)
         if isinstance(model, Generator):
+            underlying = getattr(model, "model", None)
+            if getattr(
+                underlying, "model_type", None
+            ) == "decision" and self.config.get("stream", False):
+                raise ValueError("`stream=True` is not supported by Decision models")
             self.generator = model
         else:
-            if (
-                not hasattr(model, "model_type")
-                or model.model_type != "chat_completion"
-            ):
+            if not hasattr(model, "model_type") or model.model_type not in {
+                "chat_completion",
+                "decision",
+            }:
                 raise TypeError(
-                    f"`model` must be a `chat_completion` model, given `{type(model)}`"
+                    "`model` must be a `chat_completion` or `decision` model, "
+                    f"given `{type(model)}`"
                 )
+            if model.model_type == "decision" and self.config.get("stream", False):
+                raise ValueError("`stream=True` is not supported by Decision models")
             self.generator = Generator(model)
 
     @property
@@ -346,7 +388,7 @@ class AgentConfigurationMixin:
             return cast(Optional[ToolFilter], message.get(self.tool_filter))
         return None
 
-    def _set_signature(
+    def _set_signature(  # noqa: C901
         self,
         *,
         signature: Optional[Union[str, Signature]] = None,
@@ -399,9 +441,14 @@ class AgentConfigurationMixin:
             self.templates["task"] = task_template
 
             # generation schema
-            signature_output_struct = StructFactory.from_signature(
-                output_str_signature, "Outputs", output_descriptions
-            )
+            if isinstance(signature, str):
+                signature_output_struct = StructFactory.from_signature(
+                    output_str_signature, "Outputs", output_descriptions
+                )
+            else:
+                signature_output_struct = _output_struct_from_signature_annotations(
+                    signature, output_descriptions
+                )
             fused_output_struct = None
             if generation_schema is not None:
                 signature_as_type = cast(Type[msgspec.Struct], signature_output_struct)
@@ -419,11 +466,18 @@ class AgentConfigurationMixin:
                     (generation_schema,),
                     {"__annotations__": merged_annotations},
                 )
-            self._set_generation_schema(fused_output_struct or signature_output_struct)
+            active_output_struct = fused_output_struct or signature_output_struct
+            self._set_generation_schema(active_output_struct)
+            if getattr(self.model, "model_type", None) == "decision":
+                questions_from_generation_schema(active_output_struct)
 
-            expected_output = SignatureFactory.get_expected_output_from_signature(
-                inputs_info, outputs_info
-            )
+            if getattr(self.model, "model_type", None) == "decision":
+                # Decision questions carry their instructions per output field.
+                expected_output = ""
+            else:
+                expected_output = SignatureFactory.get_expected_output_from_signature(
+                    inputs_info, outputs_info
+                )
             prompt_parts = (system_prompt, signature_instructions, expected_output)
             self._set_system_prompt(
                 "\n\n".join(part for part in prompt_parts if part) or None
