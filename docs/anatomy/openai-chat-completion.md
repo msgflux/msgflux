@@ -285,7 +285,9 @@ prompt takes precedence over the first system message in history.
 With the built-in Anthropic codec, assistant reasoning can also take this
 path. A separate validation cursor tracks eligible appends without changing
 the checks for ChatML or Responses. The codec copies matching thinking and
-redacted thinking blocks in order, including signatures. They precede the
+redacted thinking blocks in order, including signatures. Blocks with only
+plain string keys and values need one new dictionary. Nested data and
+custom types still use a deep copy. The blocks precede the
 next assistant text or tool call, or form a separate assistant message
 before a user message or at the end of history. Prompt caching uses the
 same message prefix and top-level `cache_control` as the ChatML path.
