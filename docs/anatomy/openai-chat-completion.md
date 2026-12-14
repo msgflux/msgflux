@@ -278,6 +278,14 @@ strings in slices to calculate `Content-Length` and again while sending blocks
 of up to 64 KiB. The snapshot still grows with the number of items and the
 amount of inline data. A large tool result can span many blocks.
 
+The snapshot builder reuses fixed JSON prefixes for standard role/content
+messages and text blocks when the keys appear in wire order. It encodes
+small, flat objects with short ASCII string keys and values directly into
+the current buffer using msgspec. This also covers common tool calls and
+results. Long strings remain shared, and nested or extended records retain
+the general encoder's ordering, depth and type checks. Only protocol
+literals are precomputed. The builder keeps no per-conversation cache.
+
 The async transport lets other tasks run during sizing and upload. Each HTTP
 attempt snapshots the request before yielding during sizing. A steering message accepted
 during an upload goes to the run inbox. It can enter a subsequent model call

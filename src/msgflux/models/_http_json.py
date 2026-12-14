@@ -17,6 +17,20 @@ _SLICE_CHARS = _BLOCK_BYTES // 6  # A control character can expand to six bytes.
 _INLINE_CHARS = 512
 _MAX_DEPTH = 64
 _MIN_TEXT_CHARS = 256 * 1024
+_MAX_INLINE_FIELDS = 8
+_ROLES = ("user", "assistant", "system", "developer")
+# Only protocol literals are shared. Never cache caller-provided values.
+_CHAT_HEADS = {
+    role: b'{"role":' + msgspec.json.encode(role) + b',"content":' for role in _ROLES
+}
+_RESPONSE_HEADS = {
+    role: b'{"type":"message",' + head[1:] for role, head in _CHAT_HEADS.items()
+}
+_TEXT_HEADS = {
+    kind: b'{"type":' + msgspec.json.encode(kind) + b',"text":'
+    for kind in ("text", "input_text", "output_text")
+}
+_MAX_LITERAL = max(map(len, (*_ROLES, *_TEXT_HEADS)))
 
 
 def _part_text_length(parts: list, limit: int) -> int:
@@ -79,10 +93,63 @@ class _UnsupportedError(Exception):
     pass
 
 
+def _message_head(value):
+    """Match exact key order without hashing arbitrary long request strings."""
+    if len(value) == 2:
+        first, last = value
+        if type(first) is not str or type(last) is not str:
+            return None
+        if first == "role" and last == "content":
+            heads = _CHAT_HEADS
+        elif first == "type" and last == "text":
+            heads = _TEXT_HEADS
+        else:
+            return None
+    elif len(value) == 3:
+        kind, first, last = value
+        if (
+            type(kind) is not str
+            or type(first) is not str
+            or type(last) is not str
+            or kind != "type"
+            or first != "role"
+            or last != "content"
+            or type(value[kind]) is not str
+            or value[kind] != "message"
+        ):
+            return None
+        heads = _RESPONSE_HEADS
+    else:
+        return None
+    tag = value[first]
+    if type(tag) is str and len(tag) <= _MAX_LITERAL:
+        return heads.get(tag)
+    return None
+
+
+def _inline_object(value):
+    # Keep long strings shareable and avoid populating persistent UTF-8
+    # caches on Unicode text. All other shapes use the recursive builder.
+    if len(value) > _MAX_INLINE_FIELDS:
+        return False
+    for key, child in value.items():
+        if (
+            type(key) is not str
+            or type(child) is not str
+            or len(key) >= _INLINE_CHARS
+            or len(child) >= _INLINE_CHARS
+            or not key.isascii()
+            or not child.isascii()
+        ):
+            return False
+    return True
+
+
 class _Builder:
     def __init__(self) -> None:
         self.parts: list[bytes | str] = []
         self.buffer = bytearray()
+        self.encoder = msgspec.json.Encoder()
 
     def flush(self) -> None:
         self.parts.append(bytes(self.buffer))
@@ -97,6 +164,16 @@ class _Builder:
 
     def _object(self, value: dict, depth: int) -> None:
         buf = self.buffer
+        if depth < _MAX_DEPTH:
+            head = _message_head(value)
+            if head is not None:
+                buf.extend(head)
+                self.append(value["text" if "text" in value else "content"], depth + 1)
+                buf.extend(b"}")
+                return
+            if _inline_object(value):
+                self.encoder.encode_into(value, buf, -1)
+                return
         buf.extend(b"{")
         for i, (key, child) in enumerate(value.items()):
             if type(key) is not str:

@@ -223,3 +223,99 @@ def test_detect_large_history_across_mixed_items_and_text_parts():
         b"".join(body)
         == httpx2.Request("POST", "https://example.org", json=payload).content
     )
+
+
+@pytest.mark.parametrize("role", ["user", "assistant", "system", "developer", "other"])
+def test_snapshot_preserves_message_order_and_nested_text(role):
+    text = 'ação\n😄"\\' * 50_000
+    block = {"type": "text", "text": text}
+    history = [
+        {"role": role, "content": [block]},
+        {"type": "message", "role": role, "content": text},
+        {
+            "type": "message",
+            "role": role,
+            "content": [
+                {"type": "input_text", "text": text},
+                {"type": "output_text", "text": text},
+            ],
+        },
+        {"role": role, "content": "ok"},
+        {"content": "reordered", "role": role},
+        {"role": role, "type": "message", "content": text},
+        {"type": "custom", "role": role, "content": text},
+        {"role": role, "content": text, "phase": "commentary"},
+    ]
+    payload = {"input": history}
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    body = prepare_json(payload)
+    assert any(part is text for part in body.parts)
+    block.clear()
+    history.clear()
+    assert b"".join(body) == expected
+
+
+def test_snapshot_inline_tools_preserve_escaping_and_long_values():
+    control = "".join(map(chr, range(128)))
+    large = "x" * 512
+    tool = {
+        "type": "function_call",
+        "call_id": "a",
+        "name": control,
+        "arguments": '{"x":"a"}',
+    }
+    payload = _payload()
+    payload["messages"].extend(
+        [
+            tool,
+            {"type": "function_call_output", "call_id": "a", "output": "ok"},
+            {"role": "tool", "tool_call_id": "a", "content": "result"},
+            {"data": "a" * 511},
+            {"data": large},
+            {"data": "á"},
+            {large: "key"},
+            {str(i): control for i in range(9)},
+            {},
+        ]
+    )
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    body = prepare_json(payload)
+    tool.clear()
+    assert sum(part is large for part in body.parts) == 2
+    assert b"".join(body) == expected
+
+
+def test_snapshot_does_not_bypass_depth_or_native_type_checks(monkeypatch):
+    from msgflux.models import _http_json
+
+    class CustomString(str):
+        pass
+
+    for item in (
+        {CustomString("role"): "user", "content": "hello"},
+        {"type": "message", "role": CustomString("user"), "content": "hello"},
+        {"type": "text", "text": CustomString("hello")},
+        {"id": "x", "name": CustomString("lookup")},
+        {"role": "user", "content": float("nan")},
+    ):
+        assert prepare_json({**_payload(), "other": item}) is None
+    monkeypatch.setattr(_http_json, "_MAX_DEPTH", 3)
+    for item in ({"role": "assistant", "content": "x"}, {"name": "lookup"}):
+        assert prepare_json({**_payload(), "other": [[item]]}) is None
+
+
+def test_many_inline_tool_objects_across_upload_blocks():
+    payload = _payload()
+    payload["messages"].extend(
+        {
+            "type": "function_call",
+            "call_id": str(i),
+            "name": "f",
+            "arguments": "\0" * 511,
+        }
+        for i in range(100)
+    )
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    body = prepare_json(payload)
+    assert all(0 < len(block) <= 65536 for block in body)
+    assert b"".join(body) == expected
