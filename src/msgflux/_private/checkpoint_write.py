@@ -307,8 +307,12 @@ def _matching_state(
                 items, tracker.count, suffix, owner
             )
         else:
+            # Exposed histories need a full rehash on every append attempt.
+            # Allow CPython to reuse the text conversion on subsequent scans.
             prefix_digest, digest = fingerprint_items(
-                chain(islice(items, tracker.count), suffix), tracker.count
+                chain(islice(items, tracker.count), suffix),
+                tracker.count,
+                transient=False,
             )
     except _QUALIFICATION_ERRORS:
         return None

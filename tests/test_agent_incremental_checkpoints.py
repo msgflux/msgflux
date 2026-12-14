@@ -728,6 +728,44 @@ def test_owned_prefix_hashes_only_delta(
     assert manual.state()["messages"]["items"] == history.to_items()
 
 
+@pytest.mark.parametrize("asynchronous", [True, False])
+def test_utf8_hashing_follows_history_ownership(tmp_path, monkeypatch, asynchronous):
+    from msgflux.data.stores import _json
+
+    store = SQLiteCheckpointStore(tmp_path / "unicode.db")
+    try:
+        manual = _ManualRun(store, asynchronous=asynchronous)
+        history = manual.messages
+        text = "ação" * 2048
+        history.add_user([{"type": "text", "text": text}])
+        manual.save()
+        observed = []
+        encode = _json.encode_canonical_json
+
+        def record(item):
+            if item.get("role") == "user" and isinstance(item.get("content"), list):
+                observed.append(item["content"][0]["text"] is text)
+            return encode(item)
+
+        monkeypatch.setattr(_json, "encode_canonical_json", record)
+        history.add_assistant("first")
+        manual.save()
+        assert observed == [False]
+        alias = history[2]["content"][0]
+        assert alias["text"] is text
+        for i in range(2):
+            history.add_assistant(str(i))
+            manual.save()
+        assert observed == [False, True, True]
+        assert len(manual.appends) == 3
+        alias["text"] = "edit"
+        manual.save()
+        assert len(manual.appends) == 3
+        assert manual.state()["messages"]["items"] == history.to_items()
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize("access", ["index", "slice", "iterator", "raw", "opaque"])
 def test_delayed_alias_edit_after_multiple_appends(checkpoint_store, access):
     manual = _ManualRun(checkpoint_store)

@@ -337,11 +337,32 @@ The SQLite writer keeps per-save CPU and I/O low:
   back to the stdlib `json` with `default=str`, so stored values keep their
   previous semantics. Existing databases stay readable: refs are never
   recomputed on read.
+- Content addresses hash the sorted JSON bytes directly. When hashing
+  or storing an item, the encoder can use temporary non-ASCII string values
+  of at least 512 characters. This limits UTF-8 caches attached to the
+  original Python strings. The temporary text budget is 262,144 characters
+  per encoding. Larger values continue through the ordinary encoder.
+  Containers are copied only along paths to replaced strings. This applies
+  to initial encoding and to append hashing while the Agent owns the history.
+  Once mutable references escape, the Agent must rehash the entire prefix
+  on each append attempt. These repeated checks let CPython cache UTF-8
+  on the original strings to avoid converting the same text on every save.
+  The canonical JSON, content addresses and on-disk format stay the same.
 - A new item row is inserted without reading it back; only a conflicting ref
   is re-read and compared.
 - No index duplicates a primary key, and `checkpoint_commits` is a
   `WITHOUT ROWID` table in new databases. That cuts the WAL written per save
   by about 17%.
+
+To measure the effect of encoding on the original message strings, run
+
+```bash
+uv run python scripts/benchmark_checkpoint_writes.py --turns 1000 --payload-bytes 27000 --unicode --runs 5
+```
+
+On CPython, `initial_text_growth_bytes` measures how much the initial strings
+grew during the first commit, including cached UTF-8 representations. The
+later `python_peak_bytes` measurement covers a separate warmed commit.
 
 Item payloads are not compressed. With WAL and `synchronous=NORMAL` a save
 costs mostly CPU, not disk, and compressing would add CPU to every save.

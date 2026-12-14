@@ -16,7 +16,7 @@ import msgspec
 
 from msgflux.data.stores._json import (
     encode_canonical_json,
-    encode_json_text,
+    encode_item_bytes,
     is_plain_json,
 )
 from msgflux.data.stores._manifest import (
@@ -143,10 +143,7 @@ def canonical_control_bytes(normalized: Mapping[str, Any]) -> bytes:
 
 def item_payload_ref(payload: Any) -> str:
     """Content address of one item payload (canonical sorted JSON)."""
-    text = encode_json_text(payload, sort_keys=True)
-    return (
-        "item_" + hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:32]
-    )
+    return "item_" + hashlib.sha256(encode_item_bytes(payload)).hexdigest()[:32]
 
 
 def validate_append_items(items: list[Mapping[str, Any]]) -> None:

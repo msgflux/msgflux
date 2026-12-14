@@ -17,7 +17,7 @@ from msgflux._private.checkpoint_write import tracker_from_commit
 from msgflux.data.stores import SQLiteCheckpointStore
 
 
-def _measure(store, args):
+def _history(args):
     # Generate the history outside the measurement. Every run adds one turn.
     source = _turn_items(
         (args.turns + args.runs + 2) * _ITEMS_PER_TURN,
@@ -26,6 +26,26 @@ def _measure(store, args):
         nested=True,
     )
     items = [next(source) for _ in range(args.turns * _ITEMS_PER_TURN)]
+    if args.unicode:
+        # Replace two ASCII bytes with a two-byte character, leaving the
+        # encoded length of each message unchanged.
+        for item in items:
+            if item["type"] == "message":
+                part = item["content"][0]
+                part["text"] = part["text"][:-2] + "á"
+    return source, items
+
+
+def _text_bytes(items):
+    return sum(
+        sys.getsizeof(item["content"][0]["text"])
+        for item in items
+        if item["type"] == "message"
+    )
+
+
+def _measure(store, args):
+    source, items = _history(args)
     state = {"status": "completed", "messages": {"items": items}}
 
     def commit(index):
@@ -40,7 +60,9 @@ def _measure(store, args):
         if args.edit:
             items[1]["content"][0]["text"] = str(len(items))
 
+    initial = _text_bytes(items)
     commit(0)
+    growth = _text_bytes(items) - initial
     samples = []
     for index in range(1, args.runs + 1):
         advance()
@@ -78,6 +100,7 @@ def _measure(store, args):
         **vars(args),
         "commit_and_tracker_p50_ms": median(samples),
         "python_peak_bytes": peak,
+        "initial_text_growth_bytes": growth,
         "final_items": len(items),
         "payload_insert_attempts": attempts,
     }
@@ -87,6 +110,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--turns", type=positive, default=128)
     parser.add_argument("--payload-bytes", type=positive, default=1024)
+    parser.add_argument(
+        "--unicode", action="store_true", help="Include accents in the initial history"
+    )
     parser.add_argument("--runs", type=positive, default=10)
     parser.add_argument(
         "--edit", action="store_true", help="Also change the first user message"
