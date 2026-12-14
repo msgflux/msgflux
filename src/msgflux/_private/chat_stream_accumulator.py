@@ -6,19 +6,21 @@ import threading
 from copy import deepcopy
 from typing import Any, Mapping
 
-
-class _TextParts(list[str]):
-    """Keep deltas private and materialize strings at the snapshot boundary."""
-
-    def __deepcopy__(self, memo):
-        return "".join(self)
+from msgflux._private.stream_text import StreamText, append_text
 
 
 def _append_text(item, key, delta):
-    value = item.get(key, "")
-    if not isinstance(value, _TextParts):
-        value = item[key] = _TextParts([value])
-    value.append(delta)
+    item[key] = append_text(item.get(key, ""), delta)
+
+
+class _ToolArguments(StreamText, kw_only=True):
+    """Serialize reads by the tool aggregator with appends and checkpoints."""
+
+    lock: Any
+
+    def value(self) -> str:
+        with self.lock:
+            return super().value()
 
 
 class ChatStreamAccumulator:
@@ -43,7 +45,7 @@ class ChatStreamAccumulator:
             if self._items and self._items[-1].get("type") == "message":
                 current = self._items[-1]
                 if current.get("role") == role and isinstance(
-                    current.get("content"), (str, _TextParts)
+                    current.get("content"), (str, StreamText)
                 ):
                     _append_text(current, "content", delta)
                     return
@@ -213,6 +215,30 @@ class ChatStreamAccumulator:
         provider_state: Any = None,
         replace_arguments: bool = False,
     ) -> None:
+        self._append_tool_call(
+            index,
+            call_id,
+            name,
+            arguments,
+            provider,
+            api_mode,
+            provider_state,
+            replace_arguments=replace_arguments,
+        )
+
+    def _append_tool_call(
+        self,
+        index,
+        call_id,
+        name,
+        arguments,
+        provider=None,
+        api_mode=None,
+        provider_state=None,
+        *,
+        replace_arguments=False,
+    ) -> str | StreamText:
+        """Share the pending value only with the model's private aggregator."""
         with self._lock:
             item = self._tool_calls.get(index)
             if item is None:
@@ -229,15 +255,22 @@ class ChatStreamAccumulator:
             if name:
                 item["name"] = name
             if arguments is not None:
-                item["arguments"] = (
-                    arguments if replace_arguments else item["arguments"] + arguments
-                )
+                if replace_arguments or not item["arguments"]:
+                    item["arguments"] = arguments
+                elif arguments:
+                    value = item["arguments"]
+                    if not isinstance(value, _ToolArguments):
+                        value = item["arguments"] = _ToolArguments(
+                            [value], lock=self._lock
+                        )
+                    value.append(arguments)
             if provider_state is not None:
                 item["provider_state"] = {
                     "provider": provider,
                     **({"api_mode": api_mode} if api_mode is not None else {}),
                     "data": deepcopy(provider_state),
                 }
+            return item["arguments"]
 
     def add_item(self, item: Mapping[str, Any]) -> None:
         with self._lock:

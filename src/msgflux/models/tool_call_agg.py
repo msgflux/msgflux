@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from typing import Any, Dict, List, Literal, Optional, Union
 
+from msgflux._private.stream_text import StreamText, append_text
 from msgflux.models.tool_transport import render_native_output, transport_adapter
 from msgflux.tools.runtime import ToolIntent, ToolOutcome
 from msgflux.utils.chat import ChatBlock
@@ -25,8 +26,61 @@ class ToolCallAggregator:
             raise ValueError(f"Unsupported tool-call API mode: `{api_mode}`")
         self.reasoning = reasoning
         self.api_mode = api_mode
-        self.tool_calls = OrderedDict()
+        self._tool_calls = OrderedDict()
+        self._exposed = False
         self.native_calls = {}
+
+    @property
+    def tool_calls(self):
+        """Publish strings once, then keep any retained call dictionaries live."""
+        if not self._exposed:
+            for call in self._tool_calls.values():
+                arguments = call["arguments"]
+                if isinstance(arguments, StreamText):
+                    call["arguments"] = arguments.value()
+            self._exposed = True
+        return self._tool_calls
+
+    @tool_calls.setter
+    def tool_calls(self, calls):
+        self._tool_calls = calls
+        self._exposed = True
+
+    def _process_stream_delta(
+        self,
+        history,
+        index,
+        call_id,
+        name,
+        arguments,
+        *,
+        provider=None,
+        api_mode=None,
+        provider_state=None,
+    ):
+        """Let the locked history own the only copy until publication."""
+        value = history._append_tool_call(
+            index, call_id, name, arguments, provider, api_mode, provider_state
+        )
+        if self._exposed:
+            self.process(index, call_id, name, arguments)
+        else:
+            self._record(index, call_id, name, value)
+
+    def _record(self, index, call_id, name, arguments):
+        call = self._tool_calls.get(index)
+        if call is None:
+            self._tool_calls[index] = {
+                "id": call_id or None,
+                "name": name,
+                "arguments": arguments,
+            }
+        else:
+            if not call["id"] and call_id:
+                call["id"] = call_id
+            if not call["name"] and name:
+                call["name"] = name
+            call["arguments"] = arguments
 
     def process_native(self, index: int, item: dict, adapter, name: str):
         call_id = item.get("call_id")
@@ -51,22 +105,15 @@ class ToolCallAggregator:
             tool_id: Call id
             name: Tool name
         """
-        # If call_index exists, add arguments
-        if call_index in self.tool_calls:
-            current_call = self.tool_calls[call_index]
-            current_call["arguments"] += arguments
-            # If name and id are not filled in, update
-            if not current_call["id"] and tool_id:
-                current_call["id"] = tool_id
-            if not current_call["name"] and name:
-                current_call["name"] = name
-        else:
-            # Init a new function call
-            self.tool_calls[call_index] = {
-                "id": tool_id or None,  # Can be filled in later
-                "name": name,
-                "arguments": arguments,
-            }
+        current = self._tool_calls.get(call_index)
+        if current is not None:
+            previous = current["arguments"]
+            arguments = (
+                previous + arguments
+                if self._exposed
+                else append_text(previous, arguments)
+            )
+        self._record(call_index, tool_id, name, arguments)
 
     def finalize(
         self,
@@ -82,9 +129,7 @@ class ToolCallAggregator:
         final intent aligned with the provider snapshot without inventing or
         repairing JSON.
         """
-        if call_index in self.tool_calls:
-            self.tool_calls[call_index]["arguments"] = ""
-        self.process(call_index, tool_id, name, arguments)
+        self._record(call_index, tool_id, name, arguments)
 
     def get_calls(self) -> List[tuple[str, str, Any]]:
         """Returns the function name and arguments in a dict format."""

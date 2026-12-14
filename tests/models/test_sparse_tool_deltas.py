@@ -76,3 +76,91 @@ async def test_model_closes_provider_stream_before_reporting_parse_failure(
         assert closed == [True]
     finally:
         await model.aclose()
+
+
+def test_interleaved_tool_deltas_share_only_immutable_snapshot_values():
+    from msgflux._private.stream_text import _DELTA_BATCH_SIZE
+
+    response = ModelStreamResponse()
+    history = response.chat_accumulator
+    aggregator = ToolCallAggregator()
+    parts = [f"á🌍{i}" for i in range(_DELTA_BATCH_SIZE * 2 + 1)]
+    for index in (3, 1):
+        aggregator._process_stream_delta(history, index, None, "lookup", '{"key":"')
+    for i, part in enumerate(parts):
+        for index in (3, 1):
+            aggregator._process_stream_delta(history, index, str(index), None, part)
+        if i == _DELTA_BATCH_SIZE:
+            partial = history.snapshot()
+            assert partial[0]["arguments"] == '{"key":"' + "".join(parts[: i + 1])
+            assert history.snapshot()[0]["arguments"] is partial[0]["arguments"]
+    for index in (3, 1):
+        aggregator._process_stream_delta(history, index, None, None, '"}')
+    final = history.snapshot()
+    assert partial[0]["arguments"] != final[0]["arguments"]
+    assert [item["call_id"] for item in final] == ["3", "1"]
+    assert list(aggregator.tool_calls) == [3, 1]
+    for item, call in zip(final, aggregator.tool_calls.values(), strict=True):
+        assert type(call["arguments"]) is str
+        assert call["arguments"] is item["arguments"]
+    assert aggregator.get_calls() == [
+        (str(i), "lookup", {"key": "".join(parts)}) for i in (3, 1)
+    ]
+    final[0]["arguments"] = "modified"
+    assert history.snapshot()[0]["arguments"] != "modified"
+
+
+def test_retained_tool_call_dictionary_tracks_new_deltas_without_changing_snapshots():
+    history = ModelStreamResponse().chat_accumulator
+    aggregator = ToolCallAggregator()
+    for part in ['{"value":', "1"]:
+        aggregator._process_stream_delta(history, 0, "id", "lookup", part)
+    call = aggregator.tool_calls[0]
+    before = history.snapshot()
+    aggregator._process_stream_delta(history, 0, None, None, "2}")
+    assert call["arguments"] == '{"value":12}'
+    assert before[0]["arguments"] == '{"value":1'
+    assert history.snapshot()[0]["arguments"] == call["arguments"]
+    assert aggregator.get_calls() == [("id", "lookup", {"value": 12})]
+
+
+def test_authoritative_replacement_detaches_pending_tool_arguments():
+    history = ModelStreamResponse().chat_accumulator
+    aggregator = ToolCallAggregator(api_mode="responses")
+    for part in ['{"value":', "123"]:
+        aggregator._process_stream_delta(history, 2, "id", "lookup", part)
+    previous = history.snapshot()
+    final = '{"value":42}'
+    history.add_tool_call_delta(2, arguments=final, replace_arguments=True)
+    aggregator.finalize(2, "id", "lookup", final)
+    assert previous[0]["arguments"] == '{"value":123'
+    assert history.snapshot()[0]["arguments"] == final
+    assert aggregator.get_calls() == [("id", "lookup", {"value": 42})]
+
+
+def test_snapshot_during_stream_keeps_a_coherent_prefix():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    history = ModelStreamResponse().chat_accumulator
+    aggregator = ToolCallAggregator()
+    barrier = Barrier(2, timeout=10)
+
+    def append():
+        for step in range(16):
+            barrier.wait()
+            for _ in range(257):
+                aggregator._process_stream_delta(history, 0, "id", "lookup", "x")
+            barrier.wait()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        producer = pool.submit(append)
+        for step in range(16):
+            barrier.wait()
+            snapshot = history.snapshot()
+            text = snapshot[0]["arguments"] if snapshot else ""
+            assert step * 257 <= len(text) <= (step + 1) * 257
+            assert text == "x" * len(text)
+            barrier.wait()
+        producer.result()
+    assert aggregator.tool_calls[0]["arguments"] == "x" * (16 * 257)
