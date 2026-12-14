@@ -299,6 +299,14 @@ loop. It checks the state digest, schema version and local and external change
 counters inside the next snapshot. A mismatch discards the partial result
 and starts one uninterrupted read. A caller-owned transaction stays intact.
 
+When admission only needs the run metadata, SQLite validates each distinct
+message payload once per page as rows arrive. It checks every reference
+without rebuilding the timeline. The optional handoff retains encoded rows
+within its remaining 512 KiB budget, restores manifest order and charges each
+occurrence, including duplicates. Exceeding the budget drops the entire
+handoff and validation continues through the remaining rows. A full read
+still decodes each occurrence independently.
+
 For a segmented history whose entry count alone exceeds the 512 KiB handoff
 budget, the service can validate pages before taking the admission lock.
 It rechecks the same snapshot identity under the lock before trusting the

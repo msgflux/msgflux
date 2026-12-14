@@ -72,8 +72,8 @@ async def test_admission_checks_proof_before_skipping_second_scan(store, monkeyp
     try:
         proof = await service._prevalidate_history(session, "t")
         assert proof is not None
-        fetch = Mock(wraps=store._fetch_item_texts)
-        monkeypatch.setattr(store, "_fetch_item_texts", fetch)
+        fetch = Mock(wraps=store._item_rows)
+        monkeypatch.setattr(store, "_item_rows", fetch)
         service._validate_new_input(session, "t", proof=proof)
         fetch.assert_not_called()
         with store._conn:
@@ -94,7 +94,7 @@ async def test_admission_does_not_hold_service_lock_during_page_walk(
     service = AgentService(store=SQLiteServiceStore())
     service.register("main", lambda _: AgentSession(_agent(), checkpoint_store=store))
     first = asyncio.Event()
-    fetch = store._fetch_item_texts
+    fetch = store._item_rows
 
     def signal(*args):
         first.set()
@@ -102,7 +102,7 @@ async def test_admission_does_not_hold_service_lock_during_page_walk(
 
     try:
         await service.open_thread("main", thread_id="t")
-        monkeypatch.setattr(store, "_fetch_item_texts", signal)
+        monkeypatch.setattr(store, "_item_rows", signal)
         admission = asyncio.create_task(service.prompt("t", "hello", request_id="new"))
         await asyncio.wait_for(first.wait(), 3)
         assert not service._lock.locked()

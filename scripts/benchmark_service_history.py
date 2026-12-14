@@ -51,7 +51,7 @@ def _rss():
 
 async def _measure(path, args):
     checkpoints = SQLiteCheckpointStore(path)
-    fetch = checkpoints._fetch_item_texts
+    fetch = checkpoints._item_rows
     payload_reads = 0
 
     def count_reads(*args, **kwargs):
@@ -59,7 +59,7 @@ async def _measure(path, args):
         payload_reads += 1
         return fetch(*args, **kwargs)
 
-    checkpoints._fetch_item_texts = count_reads
+    checkpoints._item_rows = count_reads
     journal = SQLiteServiceStore(path.with_name("journal.db"))
     service = AgentService(store=journal, cache_policy=None)
     if args.baseline:
@@ -104,7 +104,7 @@ async def _measure(path, args):
         stats["released_rss_bytes"] = _rss()
     finally:
         await service.aclose()
-        del checkpoints._fetch_item_texts
+        del checkpoints._item_rows
         checkpoints.close()
         journal.close()
     stats["closed_rss_bytes"] = _rss()

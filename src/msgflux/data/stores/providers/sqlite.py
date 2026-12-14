@@ -40,6 +40,7 @@ import asyncio
 import contextvars
 import hashlib
 import sqlite3
+import sys
 import time
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -1422,39 +1423,48 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             raise ValueError("Checkpoint manifest is missing its message state")
 
         discard = needs_messages is not None and not needs_messages(state)
-        if not discard or state.get("status") not in {"completed", "interrupted"}:
-            capture = None
-
-        # Following parent links validates each page once. Full reads already
-        # need a list, so restore chronological order in place after decoding.
         entries = self._reverse_history_entries(
             namespace, thread_id, normalized_messages
         )
-        items = self._iter_message_items(
-            namespace,
-            thread_id,
-            entries,
-            batch_size=MANIFEST_PAGE_SIZE,
-            capture=capture,
-        )
+        if discard:
+            if state.get("status") not in {"completed", "interrupted"}:
+                capture = None
+            yield from self._validate_history_pages(
+                namespace, thread_id, state_text, entries, capture
+            )
+            yield state
+            return
+
         restored = (
             self._take_admitted_items(namespace, thread_id, state_text)
             if needs_messages is None
             else None
         )
         if restored is None:
+            # Walk parent links once and restore chronological order in place.
+            items = self._iter_message_items(
+                namespace, thread_id, entries, batch_size=MANIFEST_PAGE_SIZE
+            )
             restored = []
             for index, item in enumerate(items, 1):
-                if not discard:
-                    restored.append(item)
+                restored.append(item)
                 if index % MANIFEST_PAGE_SIZE == 0:
                     yield None
             restored.reverse()
-        if not discard:
-            state["messages"] = {**message_state, "items": restored}
-        elif capture is not None and capture.rows:
-            capture.stamp = self._history_stamp(namespace, thread_id, state_text)
+        state["messages"] = {**message_state, "items": restored}
         yield state
+
+    def _validate_history_pages(
+        self, namespace, thread_id, state_text, entries, capture
+    ) -> Iterator[None]:
+        """Finish each validation query before yielding to the async reader."""
+        for batch in self._item_batches(entries, MANIFEST_PAGE_SIZE):
+            refs = self._batch_item_refs(namespace, thread_id, batch)
+            self._validate_item_batch(namespace, thread_id, batch, refs, capture)
+            if len(batch) == MANIFEST_PAGE_SIZE:
+                yield None
+        if capture is not None and capture.rows:
+            capture.stamp = self._history_stamp(namespace, thread_id, state_text)
 
     def _needs_prevalidation(self, text, needs_messages):
         state = self._deserialize(text)
@@ -1569,7 +1579,6 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         item_entries: Iterable[Any],
         *,
         batch_size: int = _ITEM_BATCH_SIZE,
-        capture: HistoryHandoff | None = None,
     ) -> Iterator[Dict[str, Any]]:
         """Yield restored items while validating payloads in bounded batches.
 
@@ -1588,10 +1597,6 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 payload = self._decode_item_payload(
                     namespace, thread_id, item_ref, item_text[item_ref]
                 )
-                if capture is not None:
-                    capture.add(item_text[item_ref], entry.get("item_id"))
-                    if not capture.remaining:
-                        capture = None
                 yield restore_item_occurrence(payload, entry)
             del item_text  # Release this batch before fetching the next.
 
@@ -1663,6 +1668,35 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             )
         return payload
 
+    def _validate_item_batch(
+        self, namespace, thread_id, batch, refs, capture: HistoryHandoff | None = None
+    ) -> None:
+        """Check each distinct payload once without rebuilding occurrences."""
+        found = set()
+        remaining = capture.remaining if capture is not None else 0
+        pending = {}
+        # Let the loop replace text on the next fetch. Dropping it sooner can
+        # make glibc release and reacquire the same large pages on every row.
+        for ref, text in self._item_rows(namespace, thread_id, refs):
+            self._decode_item_payload(namespace, thread_id, ref, text)
+            found.add(ref)
+            if capture is not None and remaining:
+                # SQL order can differ from the manifest. Bound temporary rows
+                # by payload size before charging every occurrence in add().
+                remaining -= sys.getsizeof(text)
+                if remaining <= 0:
+                    pending.clear()
+                    capture.clear()
+                    remaining = 0
+                else:
+                    pending[ref] = text
+        self._ensure_batch_refs_present(namespace, thread_id, batch, found)
+        if capture is not None and pending:
+            for entry in batch:
+                capture.add(pending[entry["item_ref"]], entry.get("item_id"))
+                if not capture.remaining:
+                    break
+
     def _validated_occurrences(self, namespace, thread_id, entries):
         """Verify each stored payload and yield occurrence IDs in manifest order.
 
@@ -1678,12 +1712,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             ):
                 yield from self._iter_message_items(namespace, thread_id, batch)
                 continue
-            found = set()
-            for ref, text in self._item_rows(namespace, thread_id, refs):
-                self._decode_item_payload(namespace, thread_id, ref, text)
-                found.add(ref)
-                del text
-            self._ensure_batch_refs_present(namespace, thread_id, batch, found)
+            self._validate_item_batch(namespace, thread_id, batch, refs)
             yield from batch
 
     def _load_commit_envelope(
