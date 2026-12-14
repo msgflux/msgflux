@@ -25,6 +25,7 @@ from msgflux.models.providers.ollama import OllamaChatCompletion
 from msgflux.nn.modules.module import Module
 from msgflux.telemetry import Spans
 from msgflux.telemetry.context import active_span
+from msgflux.telemetry import model as model_telemetry
 
 
 class _Credentials(ModelCredentialResolver):
@@ -1024,3 +1025,114 @@ async def test_native_provider_stream_traces_actual_expanded_tool_chunks(
         assert span.attributes["gen_ai.response.status"] == "requires_action"
         assert span.attributes["gen_ai.response.model"] == "served-model"
         assert span.attributes["gen_ai.response.id"] == "i1"
+
+
+@pytest.mark.asyncio
+async def test_non_recording_streams_skip_collection_and_close(monkeypatch):
+    from opentelemetry.trace import NoOpTracer
+
+    monkeypatch.setattr(tracer_manager, "_tracer", NoOpTracer())
+    monkeypatch.setattr(
+        model_telemetry, "_OutputCollector", lambda: pytest.fail("unexpected collector")
+    )
+    closed = []
+
+    @model_telemetry.trace_model_request
+    def stream(*args):
+        try:
+            yield 1
+            yield 2
+        finally:
+            closed.append("sync")
+
+    @model_telemetry.trace_model_request
+    async def astream(*args):
+        try:
+            yield 1
+            yield 2
+        finally:
+            closed.append("async")
+
+    source = stream(None, _Owner(), "/chat/completions")
+    assert next(source) == 1
+    source.close()
+    async_source = astream(None, _Owner(), "/chat/completions")
+    assert await anext(async_source) == 1
+    await async_source.aclose()
+    assert closed == ["sync", "async"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "reason"),
+    [
+        (
+            {"choices": [{"delta": {"content": "secret"}, "finish_reason": "length"}]},
+            "length",
+        ),
+        ({"message": {"content": "secret"}, "done_reason": "stop"}, "stop"),
+        (
+            {
+                "type": "message",
+                "content": [{"type": "text", "text": "secret"}],
+                "stop_reason": "end_turn",
+            },
+            "end_turn",
+        ),
+        (
+            {
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "output": [{"type": "function_call", "name": "secret"}],
+                },
+            },
+            "stop",
+        ),
+    ],
+)
+def test_disabled_capture_keeps_only_reasons(monkeypatch, payload, reason):
+    monkeypatch.setattr(envs, "telemetry_capture_model_output", False)
+    output = model_telemetry._OutputCollector()
+    output.record({"type": "response.output_text.delta", "delta": "secret"})
+    output.record({"steps": [{"type": "function_call", "name": "secret"}]})
+    output.record(payload)
+    assert output.reasons == {0: reason}
+    assert not output.text and not output.tool_calls and not output.roles
+
+
+def test_long_output_assembles_text_and_tool_arguments_across_batches():
+    output = model_telemetry._OutputCollector()
+
+    def record(fragment):
+        output.record(
+            {
+                "choices": [
+                    {
+                        "delta": {
+                            "content": "é",
+                            "tool_calls": [
+                                {"function": {"name": "find", "arguments": fragment}}
+                            ],
+                        }
+                    }
+                ]
+            }
+        )
+
+    record('{"query":"')
+    for _ in range(600):
+        record("水")
+    record('"}')
+    assert output._messages() == [
+        {
+            "role": "assistant",
+            "parts": [
+                {"type": "text", "content": "é" * 602},
+                {
+                    "type": "tool_call",
+                    "name": "find",
+                    "arguments": {"query": "水" * 600},
+                },
+            ],
+        }
+    ]

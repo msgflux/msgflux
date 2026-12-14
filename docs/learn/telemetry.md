@@ -293,8 +293,10 @@ recorded only when Google supplies their counters.
 
 Model output can contain sensitive data and increase span size. Set
 `MSGFLUX_TELEMETRY_CAPTURE_MODEL_OUTPUT=false` to omit generated text and tool
-call arguments while retaining stop reasons and token usage. Prompts,
-authorization headers, and request bodies are not added to model spans.
+call arguments while retaining stop reasons and token usage. With capture
+disabled, the telemetry collector skips assembling text and tool calls. When
+the model span is not recording, streaming events bypass the collector entirely.
+Prompts, authorization headers, and request bodies are not added to model spans.
 Streaming token usage is recorded
 when the provider includes it in a stream event.
 

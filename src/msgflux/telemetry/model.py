@@ -12,6 +12,7 @@ from typing import Any
 from msgtrace.sdk.tracer import tracer_manager
 from opentelemetry.trace import SpanKind, Status, StatusCode
 
+from msgflux._private.stream_text import StreamText, append_text
 from msgflux.envs import envs
 from msgflux.models.usage import default_usage_codec
 
@@ -74,18 +75,24 @@ class _OutputCollector:
     """Collect text and stop reasons across one response or SSE stream."""
 
     def __init__(self) -> None:
-        self.text: dict[int, str] = {}
-        self.tool_calls: dict[int, dict[int, dict[str, str]]] = {}
+        self.capture = envs.telemetry_capture_model_output
+        self.text: dict[int, str | StreamText] = {}
+        self.tool_calls: dict[int, dict[int, dict[str, str | StreamText]]] = {}
         self.roles: dict[int, str] = {}
         self.reasons: dict[int, str] = {}
 
     def record(self, payload: Any) -> None:
-        self._interaction_steps(payload)
         event_type = _value(payload, "type")
-        if event_type == "response.output_text.delta":
-            self._append(_value(payload, "output_index") or 0, _value(payload, "delta"))
-        elif event_type == "response.output_text.done":
-            self._replace(_value(payload, "output_index") or 0, _value(payload, "text"))
+        if self.capture:
+            self._interaction_steps(payload)
+            if event_type == "response.output_text.delta":
+                self._append(
+                    _value(payload, "output_index") or 0, _value(payload, "delta")
+                )
+            elif event_type == "response.output_text.done":
+                self._replace(
+                    _value(payload, "output_index") or 0, _value(payload, "text")
+                )
 
         if event_type in {
             "response.completed",
@@ -107,7 +114,7 @@ class _OutputCollector:
         ):
             self._anthropic_message(payload)
 
-        output = _value(payload, "output")
+        output = _value(payload, "output") if self.capture else None
         if isinstance(output, list):
             self._response_output(output)
 
@@ -131,15 +138,22 @@ class _OutputCollector:
                 self._tool_call(0, index, step, full=True)
 
     def _native_message(self, payload: Any, message: Any) -> None:
+        reason = _value(payload, "done_reason")
+        if isinstance(reason, str):
+            self.reasons[0] = reason
+        if not self.capture:
+            return
         self._append(0, _text(_value(message, "content")))
         self.roles[0] = _value(message, "role") or "assistant"
         for position, tool in enumerate(_value(message, "tool_calls") or []):
             self._tool_call(0, position, tool, full=True)
-        reason = _value(payload, "done_reason")
-        if isinstance(reason, str):
-            self.reasons[0] = reason
 
     def _anthropic_message(self, payload: Any) -> None:
+        reason = _value(payload, "stop_reason")
+        if isinstance(reason, str):
+            self.reasons[0] = reason
+        if not self.capture:
+            return
         self.roles[0] = _value(payload, "role") or "assistant"
         for position, block in enumerate(_value(payload, "content")):
             block_type = _value(block, "type")
@@ -156,9 +170,6 @@ class _OutputCollector:
                     },
                     full=True,
                 )
-        reason = _value(payload, "stop_reason")
-        if isinstance(reason, str):
-            self.reasons[0] = reason
 
     def _response_output(self, output: list[Any]) -> None:
         self.text.clear()
@@ -174,6 +185,11 @@ class _OutputCollector:
         for position, choice in enumerate(choices):
             index = _value(choice, "index")
             index = index if isinstance(index, int) else position
+            reason = _value(choice, "finish_reason")
+            if isinstance(reason, str):
+                self.reasons[index] = reason
+            if not self.capture:
+                continue
             message = _value(choice, "message")
             delta = _value(choice, "delta")
             if message is not None:
@@ -196,9 +212,6 @@ class _OutputCollector:
                     )
             else:
                 self._replace(index, _value(choice, "text"))
-            reason = _value(choice, "finish_reason")
-            if isinstance(reason, str):
-                self.reasons[index] = reason
 
     def _tool_call(self, choice: int, position: int, tool: Any, *, full: bool) -> None:
         call = self.tool_calls.setdefault(choice, {}).setdefault(position, {})
@@ -215,12 +228,14 @@ class _OutputCollector:
             elif isinstance(value, str):
                 # Names are metadata; native adapters repeat them on argument deltas.
                 call[key] = (
-                    value if full or key == "name" else call.get(key, "") + value
+                    value
+                    if full or key == "name"
+                    else append_text(call.get(key, ""), value)
                 )
 
     def _append(self, index: int, value: Any) -> None:
         if isinstance(value, str) and value:
-            self.text[index] = self.text.get(index, "") + value
+            self.text[index] = append_text(self.text.get(index, ""), value)
 
     def _replace(self, index: int, value: Any) -> None:
         if isinstance(value, str) and value:
@@ -247,7 +262,15 @@ class _OutputCollector:
         for index in sorted(self.text.keys() | self.tool_calls.keys()):
             parts = []
             if index in self.text:
-                parts.append({"type": "text", "content": self.text[index]})
+                text = self.text[index]
+                parts.append(
+                    {
+                        "type": "text",
+                        "content": text.value()
+                        if isinstance(text, StreamText)
+                        else text,
+                    }
+                )
             for position in sorted(self.tool_calls.get(index, {})):
                 tool = self.tool_calls[index][position]
                 name = tool.get("name")
@@ -258,7 +281,11 @@ class _OutputCollector:
                     part["id"] = identifier
                 if arguments := tool.get("arguments"):
                     try:
-                        part["arguments"] = json.loads(arguments)
+                        part["arguments"] = json.loads(
+                            arguments.value()
+                            if isinstance(arguments, StreamText)
+                            else arguments
+                        )
                     except ValueError:
                         pass
                 parts.append(part)
@@ -438,48 +465,61 @@ def _record_http_response(span: Any, response: Any) -> None:
         except (ValueError, TypeError):
             pass
         else:
-            _record_payload(span, payload)
-            output = _OutputCollector()
-            output.record(payload)
-            output.finish(span)
+            _record_response(span, payload)
+
+
+def _record_response(span: Any, payload: Any) -> None:
+    if span.is_recording():
+        _record_payload(span, payload)
+        output = _OutputCollector()
+        output.record(payload)
+        output.finish(span)
+
+
+def _trace_async_stream(func):
+    @wraps(func)
+    async def async_stream(*args, **kwargs):
+        with _span_context(args[1], args[2], kwargs) as span:
+            output = _OutputCollector() if span.is_recording() else None
+            try:
+                async with aclosing(func(*args, **kwargs)) as source:
+                    async for item in source:
+                        if output is not None:
+                            _record_payload(span, item)
+                            output.record(item)
+                        yield item
+            finally:
+                if output is not None:
+                    output.finish(span)
+
+    return async_stream
+
+
+def _trace_stream(func):
+    @wraps(func)
+    def stream(*args, **kwargs):
+        with _span_context(args[1], args[2], kwargs) as span:
+            output = _OutputCollector() if span.is_recording() else None
+            try:
+                with closing(func(*args, **kwargs)) as source:
+                    for item in source:
+                        if output is not None:
+                            _record_payload(span, item)
+                            output.record(item)
+                        yield item
+            finally:
+                if output is not None:
+                    output.finish(span)
+
+    return stream
 
 
 def trace_model_request(func):
     """Trace one logical request, including retries and the stream lifetime."""
     if inspect.isasyncgenfunction(func):
-
-        @wraps(func)
-        async def async_stream(*args, **kwargs):
-            with _span_context(args[1], args[2], kwargs) as span:
-                output = _OutputCollector()
-                try:
-                    async with aclosing(func(*args, **kwargs)) as source:
-                        async for item in source:
-                            _record_payload(span, item)
-                            output.record(item)
-                            yield item
-                finally:
-                    output.finish(span)
-
-        return async_stream
-
+        return _trace_async_stream(func)
     if inspect.isgeneratorfunction(func):
-
-        @wraps(func)
-        def stream(*args, **kwargs):
-            with _span_context(args[1], args[2], kwargs) as span:
-                output = _OutputCollector()
-                try:
-                    with closing(func(*args, **kwargs)) as source:
-                        for item in source:
-                            _record_payload(span, item)
-                            output.record(item)
-                            yield item
-                finally:
-                    output.finish(span)
-
-        return stream
-
+        return _trace_stream(func)
     if inspect.iscoroutinefunction(func):
 
         @wraps(func)
@@ -511,10 +551,7 @@ def trace_model_call(owner, func):
                 owner, owner.endpoint, {"json": {"model": owner.model_id, **kwargs}}
             ) as span:
                 response = await func(**kwargs)
-                _record_payload(span, response)
-                output = _OutputCollector()
-                output.record(response)
-                output.finish(span)
+                _record_response(span, response)
                 return response
 
         return async_call
@@ -525,10 +562,7 @@ def trace_model_call(owner, func):
             owner, owner.endpoint, {"json": {"model": owner.model_id, **kwargs}}
         ) as span:
             response = func(**kwargs)
-            _record_payload(span, response)
-            output = _OutputCollector()
-            output.record(response)
-            output.finish(span)
+            _record_response(span, response)
             return response
 
     return call
