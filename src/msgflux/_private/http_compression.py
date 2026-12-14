@@ -19,9 +19,15 @@ def zstd_module():
         ) from exc
 
 
-def block_compressor(encoding):
+def new_compressor(encoding):
     if encoding == "gzip":
-        codec = zlib.compressobj(_COMPRESSION_LEVEL, wbits=31)
+        return zlib.compressobj(_COMPRESSION_LEVEL, wbits=zlib.MAX_WBITS + 16)
+    return zstd_module().ZstdCompressor(level=_COMPRESSION_LEVEL)
+
+
+def block_compressor(encoding):
+    codec = new_compressor(encoding)
+    if encoding == "gzip":
 
         def compress(body, more):
             return codec.compress(body) + codec.flush(
@@ -29,7 +35,6 @@ def block_compressor(encoding):
             )
 
     else:
-        codec = zstd_module().ZstdCompressor(level=_COMPRESSION_LEVEL)
 
         def compress(body, more):
             return codec.compress(

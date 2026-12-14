@@ -9,6 +9,7 @@ import msgspec
 
 from msgflux._private.http_compression import block_compressor, zstd_module
 from msgflux.models._http_json import JSONBody
+from msgflux.models._http_prefix import Prefix, prefix_key, prepare_prefix, remember
 
 _ENDPOINTS = {
     ("anthropic", "https://api.anthropic.com/v1/messages"): "gzip",
@@ -19,17 +20,16 @@ _OPENAI_MAX_BYTES = 128 * 1024 * 1024
 _OPENAI_MAX_RATIO = 100
 
 
+def _disabled(setting):
+    return getenv(setting, "1").strip().lower() in {"0", "false", "no", "off"}
+
+
 def request_encoding(provider, method, url, headers):
     """Only compress direct native endpoints after credential URL resolution."""
     encoding = _ENDPOINTS.get((provider, url))
     if not encoding or method != "POST":
         return None
-    if getenv("MSGFLUX_REQUEST_COMPRESSION", "1").strip().lower() in {
-        "0",
-        "false",
-        "no",
-        "off",
-    }:
+    if _disabled("MSGFLUX_REQUEST_COMPRESSION"):
         return None
     for name, value in headers.items():
         if (
@@ -50,6 +50,9 @@ class CompressedUpload(msgspec.Struct, repr_omit_defaults=True):
 
     source: JSONBody
     encoding: str
+    scope: object | None = None
+    key: tuple | None = None
+    prefix: Prefix | None = None
     raw_size: int = 0
     size: int = 0
     cached: list[bytes] | None = msgspec.field(default_factory=list)
@@ -64,6 +67,18 @@ class CompressedUpload(msgspec.Struct, repr_omit_defaults=True):
         yield 0, compress(b"", False)
 
     def measure(self) -> Iterator[None]:
+        if self.scope is not None and not _disabled("MSGFLUX_REQUEST_PREFIX_CACHE"):
+            self.key = prefix_key(self.scope, self.encoding)
+            if self.key is not None:
+                prepared = yield from prepare_prefix(
+                    self.source, self.key, self.encoding
+                )
+                if prepared is not None:
+                    self.prefix, tail_length, tail = prepared
+                    self.raw_size = self.prefix.length + tail_length
+                    self.cached = [*self.prefix.blocks, tail]
+                    self.size = sum(map(len, self.cached))
+                    return
         # Give the async caller a cancellation point after each input block.
         for raw_size, block in self._blocks():
             self.raw_size += raw_size
@@ -84,6 +99,8 @@ class CompressedUpload(msgspec.Struct, repr_omit_defaults=True):
         ):
             headers["Content-Length"] = str(self.raw_size)
             return self.source
+        if self.prefix is not None:
+            remember(self.key, self.prefix)
         headers["Content-Encoding"] = self.encoding
         headers["Content-Length"] = str(self.size)
         if self.cached is not None:

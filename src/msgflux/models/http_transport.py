@@ -34,6 +34,7 @@ class HTTPTransport:
         max_retries: int | None = None,
         max_retry_delay: float = 8.0,
     ) -> None:
+        self._prefix_scope = object()
         self._client = client
         self._async_client = async_client
         self._owns_client = client is None
@@ -318,8 +319,8 @@ class HTTPTransport:
             options["content"] = AsyncJSONBody(body)
         return options
 
-    @staticmethod
     def _request_parts(
+        self,
         *,
         owned: bool,
         provider: str | None = None,
@@ -348,7 +349,9 @@ class HTTPTransport:
                     "headers": merge_headers(
                         {"Content-Type": "application/json"}, headers
                     ),
-                    "content": CompressedUpload(body, encoding) if encoding else body,
+                    "content": CompressedUpload(body, encoding, self._prefix_scope)
+                    if encoding
+                    else body,
                 }
         kwargs: dict[str, Any] = {"headers": headers}
         if json is not None:
