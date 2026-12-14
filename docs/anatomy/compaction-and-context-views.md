@@ -170,10 +170,17 @@ unit and process the remaining items in order. They skip turn markers and
 earlier compaction operations. Provider wire items within the selected view
 keep their original order.
 
-For ordinary text messages the encoders build the output containers directly
-and reuse immutable strings. Other occurrences, including tool calls and
-multimodal inputs, are copied individually. This avoids keeping a second
-complete history alongside the growing request. The final request still
+For a privately owned timeline of plain text messages, turn markers and
+standard function calls with string arguments and outputs, both encoders
+share one cursor. It records how many items have passed the shape checks.
+After an append, only the new items need validation. Each request still
+visits all items and builds fresh output containers around immutable strings.
+The cursor takes constant space and retains no projected messages.
+
+A compaction, provider state, reasoning item or other unsupported shape
+switches the timeline to general conversion. That path selects the context
+view and copies complex occurrences individually. Restoring an owned
+timeline starts validation from the beginning. In both paths, the output
 occupies memory proportional to its contents.
 
 A codec can execute user code during conversion and edit a later message.

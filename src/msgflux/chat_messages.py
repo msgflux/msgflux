@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from itertools import islice
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mapping
 
@@ -542,8 +543,50 @@ class ChatMessages:
 
     _materializer = _materialized_items
 
+    @staticmethod
+    def _simple_occurrence(item):
+        """Only immutable values may flow from a borrowed item into a request."""
+        if type(item) is not dict or type(item.get("type")) is not str:
+            return False
+        kind = item["type"]
+        if kind == "turn":
+            return True
+        if item.get("provider_state") is not None:
+            return False
+        if kind == "message":
+            return (
+                type(item.get("role")) is str
+                and item["role"] in {"user", "assistant", "system", "developer"}
+                and type(item.get("content")) is str
+                and item.get("phase") is None
+                and item.get("visibility") is None
+            )
+        if kind not in {"function_call", "function_call_output"}:
+            return False
+        return all(
+            value is None or type(value) is str
+            for key, value in item.items()
+            if key != "metadata"
+        )
+
+    def _simple_projection(self):
+        # Any non-append mutation invalidates the owner's exclusive prefix.
+        # Once a complex occurrence appears, keep using the general encoder.
+        prefix = self._prefix
+        start = prefix.simple_through
+        if start is None:
+            return None
+        items = self._owned_items
+        stop = len(items)
+        for index in range(start, stop):
+            if not self._simple_occurrence(items[index]):
+                prefix.simple_through = None
+                return None
+        prefix.simple_through = stop
+        return islice(items, stop)
+
     def _projection_items(self, provider, api_mode, reasoning_codec):
-        """Convert private history one occurrence at a time for model requests."""
+        """Select a conversion path before exposing any private item."""
         if (
             type(self) is not ChatMessages
             or not self._prefix.exclusive
@@ -553,9 +596,14 @@ class ChatMessages:
         ):
             # Preserve snapshot and copy-hook ordering for mutable borrowers,
             # opaque values and overrides.
-            yield from self._materialized_items(provider=provider, api_mode=api_mode)
-            return
+            return False, self._materialized_items(provider=provider, api_mode=api_mode)
 
+        simple = self._simple_projection()
+        if simple is not None:
+            return True, simple
+        return False, self._project_context(provider, api_mode)
+
+    def _project_context(self, provider, api_mode):
         view, start = self._context_view(provider, api_mode)
         items = self._owned_items
         stop = len(items)
@@ -955,15 +1003,18 @@ class ChatMessages:
         messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
         pending_tool_commentary = False
-        items = (
+        simple, items = (
             self._projection_items(provider, api_mode, reasoning_codec)
             if _observer_items is None
-            else _observer_items
+            else (False, _observer_items)
         )
         for stored_item in items:
             item = stored_item
             item_type = item.get("type")
-            adapter = history_adapter(item)
+            if simple and item_type == "message" and not include_message_ids:
+                messages.append({"role": item["role"], "content": item["content"]})
+                continue
+            adapter = None if simple else history_adapter(item)
             if adapter is not None:
                 item = adapter.project_history(item)
                 item_type = item["type"]
@@ -1145,9 +1196,19 @@ class ChatMessages:
         reasoning_updates: bool = False,
     ) -> List[dict[str, Any]]:
         result: List[dict[str, Any]] = []
-        for stored_item in self._projection_items(provider, api_mode, reasoning_codec):
+        simple, items = self._projection_items(provider, api_mode, reasoning_codec)
+        for stored_item in items:
             item = stored_item
-            adapter = history_adapter(item)
+            if simple and item["type"] == "message":
+                result.append(
+                    {
+                        "type": "message",
+                        "role": item["role"],
+                        "content": item["content"],
+                    }
+                )
+                continue
+            adapter = None if simple else history_adapter(item)
             if adapter is not None:
                 if (
                     native_tools
