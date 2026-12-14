@@ -533,6 +533,44 @@ their validation cost still grows with history length. Agent checkpoint
 selection detects edits to existing mutable messages, including nested edits,
 and uses a full commit when the saved prefix changed.
 
+### Choosing the SQLite Message Format
+
+`SQLiteCheckpointStore` writes new message payloads as MessagePack by
+default. This also applies to stores created through `Agent(agent_dir=...)`,
+`SQLiteAgentBackend`, `AgentResources` and `RuntimeResources.checkpoint_store()`.
+Run records and events stay in JSON.
+
+To keep message payloads readable as text in SQLite tools, pass
+`item_codec="json"` when you open the store.
+
+```python
+from msgflux.data.stores import SQLiteCheckpointStore
+
+store = SQLiteCheckpointStore("./runtime-data/chat.sqlite3", item_codec="json")
+try:
+    store.commit_state(
+        "main",
+        "thread",
+        "run",
+        {
+            "status": "completed",
+            "messages": {
+                "items": [{"item_id": "first", "role": "user", "content": "Olá"}]
+            },
+        },
+        expected_revision=0,
+    )
+finally:
+    store.close()
+```
+
+This example saves a new run with a JSON message. Omit `item_codec` or
+pass `item_codec="msgpack"` to use MessagePack. Both settings read mixed
+histories. The setting affects new payloads on that connection. Reopening
+the database or reusing a stored message leaves its encoding unchanged.
+Values that require JSON conversion, including integers outside the
+MessagePack range, still use JSON.
+
 ### Direct SQLite Adapter Files
 
 The built-in SQLite checkpoint, task, inbox, approval, admission, and workspace

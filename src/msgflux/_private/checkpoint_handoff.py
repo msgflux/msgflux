@@ -15,7 +15,7 @@ _ENTRY_OVERHEAD = 96
 class HistoryHandoff(msgspec.Struct):
     """At most one pending history per service, never one per idle session."""
 
-    rows: list[tuple[str, str]] = msgspec.field(default_factory=list)
+    rows: list[tuple[str | bytes, str]] = msgspec.field(default_factory=list)
     remaining: int = _HANDOFF_BYTES
     stamp: tuple | None = None
 
@@ -24,10 +24,11 @@ class HistoryHandoff(msgspec.Struct):
 
     @staticmethod
     def could_fit(count: int) -> bool:
-        # Even two empty strings occupy space in every captured row.
-        return count * (2 * sys.getsizeof("") + _ENTRY_OVERHEAD) < _HANDOFF_BYTES
+        # Reserve a payload (JSON text or binary) and an occurrence ID.
+        minimum = min(sys.getsizeof(""), sys.getsizeof(b""))
+        return count * (minimum + sys.getsizeof("") + _ENTRY_OVERHEAD) < _HANDOFF_BYTES
 
-    def add(self, text: str, item_id: str | None) -> None:
+    def add(self, text: str | bytes, item_id: str | None) -> None:
         if not self.remaining:
             return
         cost = sys.getsizeof(text) + sys.getsizeof(item_id) + _ENTRY_OVERHEAD

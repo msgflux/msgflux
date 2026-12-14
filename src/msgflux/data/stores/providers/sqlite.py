@@ -11,10 +11,11 @@
 # In SQLite this is represented by four tables. `checkpoints` is keyed by
 # `(namespace, thread_id, run_id)` and stores the normalized JSON state plus the
 # run status/timestamps. `checkpoint_message_items` is keyed by
-# `(namespace, thread_id, item_ref)` and stores one frozen ChatMessages item JSON
-# payload per content hash. `checkpoint_manifest_segments` stores immutable
-# content-addressed manifest pages: each page holds up to
-# `MANIFEST_PAGE_SIZE` occurrence entries and links to its parent page.
+# `(namespace, thread_id, item_ref)` and stores one frozen ChatMessages item as
+# JSON text or a versioned MessagePack BLOB per content hash.
+# `checkpoint_manifest_segments` stores immutable content-addressed manifest
+# pages. Each page holds up to `MANIFEST_PAGE_SIZE` occurrence entries and
+# links to its parent page.
 # `checkpoint_events` keeps append-only events for a run and is removed by
 # SQLite's FK cascade when the run is deleted.
 #
@@ -71,6 +72,7 @@ from msgflux._private.chat_items import (
 )
 from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
 from msgflux._private.sqlite import prepare_sqlite_file
+from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
 from msgflux.data.stores._json import (
     decode_json_text,
     encode_json_text,
@@ -384,7 +386,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         )
 
     def _can_transfer_history(self) -> bool:
-        """Fresh JSON containers belong to the reader, even for repeated refs.
+        """Freshly decoded containers belong to the reader, even for repeated refs.
 
         A wrapper may cache or expose the state elsewhere. Only opt in for
         the original synchronous reads used by both Agent execution paths.
@@ -432,15 +434,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         namespace: str,
         thread_id: str,
         item_ref: str,
-        text: str,
+        text: str | bytes,
         now: float,
         executor: Any | None = None,
     ) -> None:
         """Publish one new item payload and reject a colliding corrupt row.
 
-        An existing row with the same content reference may differ only in JSON
-        mapping insertion order. It is reused only when it still decodes to the
-        same payload; malformed or different bytes fail closed.
+        Encoding and mapping insertion order may differ across writers.
+        Reuse a conflicting row only when both decode to the same payload.
         """
         target = executor or self._conn
         inserted = target.execute(
@@ -459,8 +460,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             # Identical bytes (the common case) need no decode-and-compare.
             return
         try:
-            stored = None if row is None else self._deserialize(row[0])
-            expected = self._deserialize(text)
+            stored = None if row is None else self._deserialize_item(row[0])
+            expected = self._deserialize_item(text)
         except (TypeError, ValueError) as error:
             raise ValueError(
                 "Checkpoint message item is corrupted or could not be "
@@ -534,10 +535,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         items: List[Mapping[str, Any]],
         *,
         start_index: int,
-    ) -> tuple[List[Dict[str, Any]], Dict[str, str]]:
+    ) -> tuple[List[Dict[str, Any]], Dict[str, str | bytes]]:
         """Split only new occurrences and reject payload-ref collisions."""
         entries: List[Dict[str, Any]] = []
-        payloads: Dict[str, str] = {}
+        payloads: Dict[str, str | bytes] = {}
         for offset, item in enumerate(items):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
@@ -546,10 +547,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 item=item,
             )
             item_ref = self._item_ref(payload)
-            text = encode_json_text(payload)
+            text = self._encode_item(payload)
             staged = payloads.get(item_ref)
             if staged is not None and not same_payload_value(
-                self._deserialize(staged), self._deserialize(text)
+                self._deserialize_item(staged), self._deserialize_item(text)
             ):
                 raise ValueError(
                     "Checkpoint message item payload reference collision: "
@@ -1113,6 +1114,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         *,
         synchronous: str = "FULL",
         group_commit: bool = True,
+        item_codec: Literal["msgpack", "json"] = "msgpack",
     ) -> None:
         """Open (or create) a WAL-mode SQLite checkpoint database.
 
@@ -1126,7 +1128,16 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         queued to one writer thread that publishes each queued batch in a
         single transaction, so dozens of subagents share one commit instead
         of contending for the connection lock.
+
+        New message payloads use MessagePack by default. Set ``item_codec="json"``
+        for JSON text. Both modes read mixed histories and leave existing
+        rows unchanged. Run records and events always use JSON.
         """
+        if item_codec not in ("json", "msgpack"):
+            raise ValueError("item_codec must be 'json' or 'msgpack'")
+        self._encode_item = (
+            encode_msgpack_item if item_codec == "msgpack" else encode_json_text
+        )
         mode = synchronous.upper() if isinstance(synchronous, str) else None
         if mode not in _SYNCHRONOUS_MODES:
             raise ValueError(
@@ -1184,6 +1195,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     @staticmethod
     def _deserialize(text: str) -> Dict[str, Any]:
         return decode_json_text(text)
+
+    def _deserialize_item(self, data: str | bytes) -> Dict[str, Any]:
+        if isinstance(data, bytes):
+            return decode_item_blob(data)
+        return self._deserialize(data)
 
     def _committed_history_digest(self, base: CheckpointBase) -> str | None:
         # The Agent may receive its acknowledgement after another commit.
@@ -1264,7 +1280,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     namespace,
                     thread_id,
                     item_ref,
-                    encode_json_text(payload),
+                    self._encode_item(payload),
                     now,
                     now,
                 ),
@@ -1361,12 +1377,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         ):
             return None
 
-        # The same text may occur more than once. Decode each occurrence into
+        # The same payload may occur more than once. Decode each occurrence into
         # its own mutable item and release the raw rows as we go.
         restored = []
         while rows:
             text, item_id = rows.pop()
-            item = self._deserialize(text)
+            item = self._deserialize_item(text)
             item["item_id"] = item_id
             restored.append(item)
         return restored
@@ -1560,7 +1576,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         The manifest is walked in manifest order, but rows are fetched by an
         indexed ``item_ref IN (...)`` query per batch instead of one query per
         occurrence. Each referenced payload is still deserialized and restored,
-        so malformed JSON, wrong payload shapes and corruption fail identically
+        so malformed data and wrong payload shapes fail identically
         to the unbatched path. No full old timeline is accumulated.
         """
         for batch in self._item_batches(item_entries, batch_size):
@@ -1606,7 +1622,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         namespace: str,
         thread_id: str,
         refs: List[str],
-    ) -> Dict[str, str]:
+    ) -> Dict[str, str | bytes]:
         return dict(self._item_rows(namespace, thread_id, refs))
 
     def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
@@ -1637,9 +1653,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         namespace: str,
         thread_id: str,
         item_ref: str,
-        text: str,
+        text: str | bytes,
     ) -> Dict[str, Any]:
-        payload = self._deserialize(text)
+        payload = self._deserialize_item(text)
         if not isinstance(payload, Mapping):
             raise ValueError(
                 "Checkpoint message item is missing or corrupted: "

@@ -332,11 +332,11 @@ Subagents inherit their parent's store through the execution context.
 
 The SQLite writer keeps per-save CPU and I/O low:
 
-- Plain JSON (exact `dict`/`list`/`str`/`int`/finite `float`/`bool`/`None`
-  with string keys) is encoded and decoded with msgspec. Anything else falls
-  back to the stdlib `json` with `default=str`, so stored values keep their
-  previous semantics. Existing databases stay readable: refs are never
-  recomputed on read.
+- New message payloads use MessagePack by default. The encoder accepts
+  exact `dict` and `list` containers with string keys and JSON scalars.
+  Non-native values, non-finite floats and integers outside the MessagePack
+  range use the existing JSON conversion. The writer can also select JSON
+  for every new item with `item_codec="json"`.
 - Content addresses hash the sorted JSON bytes directly. When hashing
   or storing an item, the encoder can use temporary non-ASCII string values
   of at least 512 characters. This limits UTF-8 caches attached to the
@@ -347,7 +347,7 @@ The SQLite writer keeps per-save CPU and I/O low:
   Once mutable references escape, the Agent must rehash the entire prefix
   on each append attempt. These repeated checks let CPython cache UTF-8
   on the original strings to avoid converting the same text on every save.
-  The canonical JSON, content addresses and on-disk format stay the same.
+  Both writers derive the same content addresses from canonical JSON.
 - A new item row is inserted without reading it back; only a conflicting ref
   is re-read and compared.
 - No index duplicates a primary key, and `checkpoint_commits` is a
@@ -363,6 +363,30 @@ uv run python scripts/benchmark_checkpoint_writes.py --turns 1000 --payload-byte
 On CPython, `initial_text_growth_bytes` measures how much the initial strings
 grew during the first commit, including cached UTF-8 representations. The
 later `python_peak_bytes` measurement covers a separate warmed commit.
+
+SQLite readers accept either JSON text or a versioned MessagePack BLOB in
+`checkpoint_message_items.item`. SQLite returns text as `str` and binary
+rows as `bytes`. The MessagePack writer encodes the tagged array
+`[1, payload]` with msgspec. The decoder validates the version, object
+shape, string keys and JSON values. A typed decoder handles common nesting
+depths in one pass. Deeper tool arguments use recursive validation. Unknown
+versions and malformed rows fail before an append can publish.
+
+Duplicate occurrences share a row across writer configurations. Manifest
+pages, event rows and run records keep their existing encodings. The admission handoff
+charges actual object sizes for both text and binary rows. Selecting another
+writer never converts existing rows.
+
+Use the offline benchmark to compare the same synthetic history in both formats.
+
+```bash
+uv run python scripts/benchmark_checkpoint_poll.py --restore continue --nested --item-codec msgpack
+uv run python scripts/benchmark_checkpoint_poll.py --restore continue --nested --item-codec json
+```
+
+The seed process closes its connection before measurement. `item_bytes`
+counts encoded payload bytes and `database_bytes` measures the entire
+SQLite file. Smaller values may occupy the same number of pages.
 
 Item payloads are not compressed. With WAL and `synchronous=NORMAL` a save
 costs mostly CPU, not disk, and compressing would add CPU to every save.

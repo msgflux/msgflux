@@ -8,13 +8,16 @@ from msgflux.data.stores import Store
 from msgflux.tasks import InMemoryTaskStore, SQLiteTaskStore
 
 
-@pytest.fixture(params=["in_memory", "sqlite"])
+@pytest.fixture(params=["in_memory", "sqlite", "sqlite-json"])
 def checkpoint_store(request, tmp_path):
     """Shared atomic checkpoint gate; register new adapters here."""
-    options = (
-        {"path": str(tmp_path / "checkpoints.db")} if request.param == "sqlite" else {}
-    )
-    store = Store.checkpoint(request.param, **options)
+    if request.param == "in_memory":
+        store = Store.checkpoint("in_memory")
+    else:
+        options = {"item_codec": "json"} if request.param == "sqlite-json" else {}
+        store = Store.checkpoint(
+            "sqlite", path=str(tmp_path / "checkpoints.db"), **options
+        )
     yield store
     if hasattr(store, "close"):
         store.close()
