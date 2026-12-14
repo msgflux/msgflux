@@ -144,10 +144,10 @@ async def test_sqlite_admission_rejects_corrupt_history_before_journaling(
             if damage == "segment":
                 store._conn.execute("DELETE FROM checkpoint_manifest_segments")
             else:
-                content = "0" if damage == "oldest" else "512"
+                damaged = items[0] if damage == "oldest" else items[-1]
                 row_id = store._conn.execute(
-                    "SELECT rowid FROM checkpoint_message_items WHERE item LIKE ?",
-                    (f'%"{content}"%',),
+                    "SELECT rowid FROM checkpoint_message_items WHERE item_ref=?",
+                    (store._item_ref(damaged),),
                 ).fetchone()[0]
                 if damage in {"missing", "oldest"}:
                     store._conn.execute(

@@ -79,8 +79,8 @@ def test_same_revision_full_save_invalidates_tail_base(checkpoint_store):
     assert store.load_state(NS, THREAD, RUN) == replaced
 
 
-def _crash_append(path, phase):
-    store = SQLiteCheckpointStore(path)
+def _crash_append(path, phase, item_codec):
+    store = SQLiteCheckpointStore(path, item_codec=item_codec)
     tail = store.load_tail(NS, THREAD, RUN, limit=1)
     if phase == "before_commit":
 
@@ -100,14 +100,15 @@ def _crash_append(path, phase):
 
 
 @pytest.mark.parametrize("phase", ["before_commit", "after_commit"])
-def test_incremental_sqlite_crash_recovery_is_atomic(tmp_path, phase):
+@pytest.mark.parametrize("item_codec", ["json", "msgpack"])
+def test_incremental_sqlite_crash_recovery_is_atomic(tmp_path, phase, item_codec):
     path = str(tmp_path / "incremental-crash.db")
     store = SQLiteCheckpointStore(path)
     store.commit_state(NS, THREAD, RUN, _state(), expected_revision=0)
     before = store.load_state(NS, THREAD, RUN)
     store.close()
     worker = multiprocessing.get_context("spawn").Process(
-        target=_crash_append, args=(path, phase)
+        target=_crash_append, args=(path, phase, item_codec)
     )
     worker.start()
     try:

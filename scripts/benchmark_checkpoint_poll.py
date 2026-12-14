@@ -58,7 +58,7 @@ def _turn_items(count, size, *, paused, nested=False):
 
 
 def _seed(path, args):
-    store = SQLiteCheckpointStore(path)
+    store = SQLiteCheckpointStore(path, item_codec=args.item_codec)
     try:
         if args.restore:
             paused = args.restore == "resume"
@@ -153,6 +153,8 @@ def _measure(path, args):
             __file__,
             "--seed",
             str(path),
+            "--item-codec",
+            args.item_codec,
             "--items",
             str(args.items),
             "--payload-bytes",
@@ -163,8 +165,9 @@ def _measure(path, args):
         ],
         text=True,
     ).strip()
+    database_bytes = path.stat().st_size
     cursor = CheckpointCursor(*_RUN, stream_id, 1)
-    store = SQLiteCheckpointStore(path)
+    store = SQLiteCheckpointStore(path, item_codec=args.item_codec)
 
     try:
         read = _reader(store, cursor, args)
@@ -194,9 +197,15 @@ def _measure(path, args):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
+        item_bytes = conn.execute(
+            "SELECT sum(length(CAST(item AS BLOB))) FROM checkpoint_message_items"
+        ).fetchone()[0]
     finally:
         store.close()
     return {
+        "item_codec": args.item_codec,
+        "database_bytes": database_bytes,
+        "item_bytes": item_bytes,
         "items": args.items,
         "payload_bytes": args.payload_bytes,
         "reads": args.reads,
@@ -220,6 +229,7 @@ def _measure(path, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--seed", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--item-codec", choices=("msgpack", "json"), default="msgpack")
     parser.add_argument("--items", type=positive, default=2048)
     parser.add_argument("--payload-bytes", type=positive, default=4096)
     parser.add_argument("--reads", type=positive, default=20)
