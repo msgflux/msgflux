@@ -464,6 +464,11 @@ def _get_execution_scope_ceiling() -> ExecutionScope:
     return _CURRENT_SCOPE.get() or ExecutionScope()
 
 
+def _get_abort_signal() -> AbortSignal | None:
+    """Read the active cancellation signal without constructing a scope snapshot."""
+    return _CURRENT_ABORT_SIGNAL.get()
+
+
 def get_execution_context() -> Mapping[str, Any | None]:
     """Return the current execution context."""
     scope = get_execution_scope()
@@ -479,7 +484,7 @@ def get_execution_context() -> Mapping[str, Any | None]:
         "agent_inbox": _CURRENT_AGENT_INBOX.get(),
         "task_handle": _CURRENT_TASK_HANDLE.get(),
         "task_activity_recorder": _CURRENT_TASK_ACTIVITY_RECORDER.get(),
-        "abort_signal": _CURRENT_ABORT_SIGNAL.get(),
+        "abort_signal": _get_abort_signal(),
         "tool_call_id": _CURRENT_TOOL_CALL_ID.get(),
         "tool_call_message_offset": _CURRENT_TOOL_CALL_MESSAGE_OFFSET.get(),
         "principal": scope.principal,

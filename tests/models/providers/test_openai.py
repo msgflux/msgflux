@@ -1769,6 +1769,24 @@ class TestOpenAIChatCompletion:
 
         mock_client.return_value.chat.completions.create.assert_not_called()
 
+    def test_stream_abort_check_follows_nested_context(self):
+        from msgflux.models.providers.openai import OpenAIChatCompletion
+
+        check = OpenAIChatCompletion._raise_if_aborted
+        outer = AbortSignal()
+        inner = AbortSignal()
+        with execution_context(abort_signal=outer):
+            check()
+            with execution_context(abort_signal=inner):
+                check()
+                inner.abort("stop nested stream")
+                with pytest.raises(AbortRequestedError, match="stop nested stream"):
+                    check()
+            check()
+            outer.abort("stop outer stream")
+            with pytest.raises(AbortRequestedError, match="stop outer stream"):
+                check()
+
     def test_chat_completion_merges_extra_body_and_kwargs(self, mock_openai_client):
         """Test init merges extra_body dict with direct provider kwargs."""
 

@@ -9,7 +9,7 @@ from typing import Any
 
 import msgspec
 
-from msgflux.runtime.context import get_execution_context
+from msgflux.runtime.context import _get_abort_signal
 
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 1024 * 1024
@@ -256,7 +256,7 @@ class JSONBody(msgspec.Struct, frozen=True):
     async def asize(self) -> int:
         # Only yield after capturing every mutable container. Concurrent
         # steering can now run without changing the body or Content-Length.
-        abort = get_execution_context().get("abort_signal")
+        abort = _get_abort_signal()
         size = 0
         checkpoint = _SIZE_CHECK_INTERVAL
         for block in self._encoded():
@@ -270,7 +270,7 @@ class JSONBody(msgspec.Struct, frozen=True):
 
     def __iter__(self) -> Iterator[bytes]:
         buf = bytearray()
-        abort = get_execution_context().get("abort_signal")
+        abort = _get_abort_signal()
         for block in self._encoded():
             buf.extend(block)
             while len(buf) >= _BLOCK_BYTES:
