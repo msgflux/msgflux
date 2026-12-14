@@ -2705,6 +2705,66 @@ class TestOpenAIChatCompletion:
         )
         assert response.metadata.finish_reason == "stop"
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    async def test_stream_choice_metadata_only_materializes_extras(
+        self, mock_openai_client, asynchronous
+    ):
+        from msgflux.models.providers.openai import OpenAIChatCompletion
+        from msgflux.models.response import ModelStreamResponse
+
+        model = OpenAIChatCompletion(model_id="gpt-4", api_mode="chat_completions")
+        chunks = [
+            SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(content=text, annotations=annotations),
+                        logprobs={"content": [{"token": text}]} if text else None,
+                        finish_reason="stop" if not text else None,
+                    )
+                ],
+                usage=None,
+            )
+            for text, annotations in [
+                ("a", None),
+                ("b", [{"type": "citation"}]),
+                (None, None),
+            ]
+        ]
+        response = ModelStreamResponse(mode="async" if asynchronous else "sync")
+        with patch.object(
+            model, "_build_response_metadata", wraps=model._build_response_metadata
+        ) as build:
+            if asynchronous:
+
+                async def stream():
+                    for chunk in chunks:
+                        yield chunk
+
+                model._aexecute_model = AsyncMock(return_value=stream())
+                await model._astream_generate(stream_response=response)
+            else:
+                model._execute_model = Mock(return_value=iter(chunks))
+                model._stream_generate(stream_response=response)
+        assert response.error is None
+        assert response.metadata.finish_reason == "stop"
+        assert response.metadata.annotations[0].type == "citation"
+        assert [part.token for part in response.metadata.logprobs.content] == ["a", "b"]
+        assert build.call_count == 3  # Stream initialization and two logprob chunks.
+
+    def test_stream_metadata_keeps_custom_completion_builder(self, mock_openai_client):
+        from msgflux.models.providers.openai import OpenAIChatCompletion
+
+        model = OpenAIChatCompletion(model_id="gpt-4", api_mode="chat_completions")
+        metadata = model._build_response_metadata(None)
+        model._build_completion_metadata = Mock(
+            return_value=SimpleNamespace(annotations=["custom"])
+        )
+        model._merge_stream_choice_metadata(
+            metadata, None, SimpleNamespace(), SimpleNamespace()
+        )
+        assert metadata.annotations == ["custom"]
+
     def test_prefilling_is_not_compatible_with_generation_schema(
         self, mock_openai_client
     ):

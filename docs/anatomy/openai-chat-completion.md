@@ -353,7 +353,10 @@ In streaming mode, the selected API adapter:
 - aggregates text, reasoning, and native tool call deltas
 - sets response metadata as the stream completes
 
-Structured schema-heavy normalization is not the primary streaming path.
+The shared Chat Completions loop tracks usage, speed and finish reason
+directly. Plain deltas skip the full completion metadata builder. Chunks
+with annotations or log probabilities and providers with a custom builder
+still use it.
 
 ## ASCII Diagram
 
