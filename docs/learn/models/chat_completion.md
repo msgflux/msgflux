@@ -149,6 +149,44 @@ raise `RequestNotRead`. If you need the actual bytes, call
 `await response.request.aread()` in asynchronous code. Both materialize
 the complete request. Injected clients keep their existing JSON handling.
 
+#### Compressing large model requests
+
+The built-in transport automatically considers compression when a JSON
+history contains at least 262,144 characters of shareable text in strings
+of 512 characters or more. The choice depends on the provider and the final
+URL after credential resolution.
+
+| Direct POST endpoint | Request encoding |
+| --- | --- |
+| OpenAI `https://api.openai.com/v1/responses` | Zstandard (`zstd`) when available |
+| Anthropic `https://api.anthropic.com/v1/messages` | gzip |
+
+Python 3.14 includes Zstandard. On Python 3.11–3.13, install the backport
+with `uv add "msgflux[zstd]"` or use the existing `service` extra.
+Without that codec, OpenAI requests keep their ordinary JSON encoding.
+Anthropic uses the standard library. Chat Completions, Codex, custom
+endpoints, injected clients, multipart uploads and explicitly framed
+requests keep their existing behavior.
+
+Compression changes bytes on the wire and leaves token counts unchanged.
+The transport keeps JSON when compression would increase the size or when
+the compressed request would violate the [OpenAI size and ratio limits](https://developers.openai.com/api/docs/guides/production-best-practices).
+Provider limits on the original input still apply. The transport retains
+up to 1 MiB of compressed blocks for replay. Larger uploads repeat the
+compression pass to send a known `Content-Length` with bounded buffering.
+This trades CPU time for lower upload bandwidth.
+
+To opt out for the current process, set the following before sending requests.
+
+```python
+import os
+
+os.environ["MSGFLUX_REQUEST_COMPRESSION"] = "0"
+```
+
+This disables automatic request compression for both providers. Response
+streaming and the Agent Service's HTTP response compression remain unchanged.
+
 ### 1.2 **API Mode**
 
 `api_mode` names the wire protocol, independently of the provider. Most compatible
