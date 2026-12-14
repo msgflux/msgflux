@@ -191,7 +191,11 @@ streaming and the Agent Service's HTTP response compression remain unchanged.
 
 For a conversation with an active `thread_id`, the built-in transport can
 reuse a compressed prefix for five minutes after its last validated use.
-Each request verifies the SHA-256 digest of the corresponding JSON bytes.
+Before reuse, the transport verifies a SHA-256 digest of the immutable
+JSON parts. It hashes a typed MessagePack representation so it can check
+the original text without escaping it as JSON again. The provider still
+receives JSON. Verification scans the prefix and stores only its digest
+and part count alongside the compressed data.
 Editing earlier messages, compacting history or switching context can
 therefore cause a rebuild. Each request still sends the complete history.
 
