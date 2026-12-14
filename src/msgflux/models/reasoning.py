@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable
 
 
 class ReasoningCodec:
@@ -374,6 +375,15 @@ class OpenRouterReasoningCodec(OpenAICompatibleReasoningCodec):
         return encoded
 
 
+def _copy_thinking_block(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Detach flat string blocks, preserving copy hooks for richer payloads."""
+    block = dict(data)
+    for key, value in block.items():
+        if type(key) is not str or type(value) is not str:
+            return deepcopy(block)
+    return block
+
+
 class AnthropicThinkingCodec(OpenAICompatibleReasoningCodec):
     """Anthropic thinking/redacted blocks in the Messages API.
 
@@ -398,7 +408,7 @@ class AnthropicThinkingCodec(OpenAICompatibleReasoningCodec):
         if isinstance(block, Mapping) and block.get("type") in (
             self.thinking_block_types
         ):
-            return deepcopy(dict(block))
+            return _copy_thinking_block(block)
         return None
 
     def encode_chat_message(
@@ -417,7 +427,7 @@ class AnthropicThinkingCodec(OpenAICompatibleReasoningCodec):
             if isinstance(data, Mapping) and data.get("type") in (
                 self.thinking_block_types
             ):
-                blocks.append(deepcopy(dict(data)))
+                blocks.append(_copy_thinking_block(data))
         return {"thinking_blocks": blocks} if blocks else {}
 
 

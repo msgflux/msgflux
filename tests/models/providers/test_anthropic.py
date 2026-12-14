@@ -1595,3 +1595,49 @@ def test_thinking_projection_keeps_format_checks_independent():
     assert next_request.messages[-1]["content"] == [{"type": "text", "text": "done"}]
     history.add_user([{"type": "text", "text": "part"}])
     assert isinstance(model._project_chat_history(history, None), list)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_thinking_codec_detaches_extracted_and_replayed_blocks(nested):
+    from types import MappingProxyType
+
+    from msgflux.models.reasoning import AnthropicThinkingCodec
+
+    codec = AnthropicThinkingCodec()
+    identity = {"provider": "anthropic", "api_mode": "anthropic_messages"}
+    block = {"type": "thinking", "thinking": "plan", "signature": "sig"}
+    if nested:
+        block["extra"] = {"parts": ["original"]}
+    extracted = codec.extract_state(
+        {"thinking_block": MappingProxyType(block)}, serialize=dict
+    )
+    state = {**codec.state_identity(**identity), "data": extracted}
+    encoded = codec.encode_chat_message([{"provider_state": state}], **identity)
+    replay = encoded["thinking_blocks"][0]
+    assert replay == extracted == block
+    assert list(replay) == list(block)
+    replay["signature"] = "changed"
+    assert extracted["signature"] == "sig"
+    extracted["signature"] = "stored"
+    assert block["signature"] == "sig"
+    if nested:
+        replay["extra"]["parts"].clear()
+        assert extracted["extra"]["parts"] == ["original"]
+        extracted["extra"]["parts"].clear()
+        assert block["extra"]["parts"] == ["original"]
+
+
+def test_thinking_codec_preserves_string_subclass_copy_hooks():
+    from msgflux.models.reasoning import AnthropicThinkingCodec
+
+    class Signature(str):
+        def __deepcopy__(self, memo):
+            return Signature(self)
+
+    signature = Signature("sig")
+    block = {"type": "thinking", "signature": signature}
+    extracted = AnthropicThinkingCodec().extract_state(
+        {"thinking_block": block}, serialize=dict
+    )
+    assert extracted["signature"] == signature
+    assert extracted["signature"] is not signature
