@@ -2,7 +2,9 @@
 
 import pytest
 
+from msgflux._private.chat_items import item_payload
 from msgflux.chat_messages import ChatMessages
+from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores.history import history_before
 
 
@@ -65,3 +67,53 @@ def test_history_cursor_survives_full_checkpoint_commit(checkpoint_store):
         store.load_history_page(
             namespace, thread_id, limit=2, at_item_id=recent.at_item_id
         )
+
+
+@pytest.mark.parametrize("codec", ["msgpack", "json"])
+@pytest.mark.parametrize("older_turns", [1, 64])
+def test_sqlite_history_page_reads_only_requested_occurrences(
+    tmp_path, codec, older_turns
+):
+    store = SQLiteCheckpointStore(tmp_path / "page.db", item_codec=codec)
+    try:
+        items = [
+            {
+                "item_id": str(i),
+                "role": "assistant" if i % 2 else "user",
+                "content": str(i),
+            }
+            for i in range(older_turns * 2)
+        ]
+        items[-1]["content"] = "x" * (512 * 1024)
+        older = items[-1]
+        recent = [
+            {"item_id": "u", "role": "user", "content": "prompt"},
+            {"item_id": "a", "role": "assistant", "content": [{"text": "same"}]},
+            {"item_id": "b", "role": "assistant", "content": [{"text": "same"}]},
+        ]
+        store.commit_state(
+            "agent", "thread", "run", {"messages": {"items": items + recent}}
+        )
+        # The page boundary is in the manifest. The previous payload must be
+        # checked only once the caller requests that older page.
+        with store._conn:
+            deleted = store._conn.execute(
+                "DELETE FROM checkpoint_message_items WHERE item_ref=?",
+                (store._item_ref(item_payload(older)),),
+            )
+            assert deleted.rowcount == 1
+        page = store.load_history_page("agent", "thread", limit=1)
+        assert page.items == tuple(recent)
+        assert page.at_item_id == "u"
+        page.items[1]["content"][0]["text"] = "edited"
+        assert page.items[2] == recent[2]
+        with pytest.raises(ValueError, match="missing or corrupted"):
+            store.load_history_page(
+                "agent", "thread", limit=1, at_item_id=page.at_item_id
+            )
+        with pytest.raises(ValueError, match="missing or corrupted"):
+            store.load_state("agent", "thread", "run")
+        oldest = store.load_history_page("agent", "thread", limit=1, at_item_id="0")
+        assert oldest.items == () and oldest.at_item_id is None
+    finally:
+        store.close()

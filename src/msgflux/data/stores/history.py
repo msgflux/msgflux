@@ -1,6 +1,6 @@
 """Read-only pages of the durable conversation timeline."""
 
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 import msgspec
 
@@ -33,14 +33,22 @@ def history_before(items, at_item_id):
     yield from items
 
 
-def recent_history(items: Iterable[Mapping[str, Any]], limit: int) -> HistoryPage:
+def recent_history(
+    items: Iterable[Mapping[str, Any]],
+    limit: int,
+    *,
+    restore: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
+) -> HistoryPage:
     """Consume newest-first items, keeping whole user-initiated turns."""
     page = []
     turns = 0
     boundary = None
-    for item in items:
+    for entry in items:
         if turns == limit:
             return HistoryPage(tuple(reversed(page)), boundary)
+        # One older entry proves there is another page. Only materialize
+        # payloads after that check, so the next page can stay on disk.
+        item = restore(entry) if restore is not None else entry
         if item.get("role") == "user" and item.get("type") in {None, "message"}:
             turns += 1
             boundary = item["item_id"]

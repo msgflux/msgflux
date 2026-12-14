@@ -60,8 +60,8 @@ async def test_recent_snapshots_page_before_item_without_detaching_watch(
     hub = get_event_hub()
     subscribe = Mock(wraps=hub._subscribe)
     monkeypatch.setattr(hub, "_subscribe", subscribe)
-    fetch = Mock(wraps=store._fetch_item_texts)
-    monkeypatch.setattr(store, "_fetch_item_texts", fetch)
+    fetch = Mock(wraps=store._restore_history_item)
+    monkeypatch.setattr(store, "_restore_history_item", fetch)
 
     try:
         async with _server(lambda _: AgentSession(agent)) as (_, url):
@@ -98,7 +98,7 @@ async def test_recent_snapshots_page_before_item_without_detaching_watch(
                 assert recent.messages == full.messages[-8:]
                 assert isinstance(recent.at_item_id, str)
                 subscribe.assert_not_called()
-                assert sum(len(call.args[2]) for call in fetch.call_args_list) < 60
+                assert fetch.call_count == len(recent.messages)
                 before_answer = await client.snapshot(
                     thread_id, limit=1, at_item_id=full.messages[-1]["message_id"]
                 )

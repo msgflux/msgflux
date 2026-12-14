@@ -1601,7 +1601,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             del item_text  # Release this batch before fetching the next.
 
     @staticmethod
+    def _entry_ref(namespace: str, thread_id: str, entry: Any) -> str:
+        if not isinstance(entry, Mapping):
+            raise ValueError("Checkpoint message entry is corrupted")
+        item_ref = entry.get("item_ref")
+        if not isinstance(item_ref, str) or not item_ref:
+            raise ValueError(
+                "Checkpoint message item is missing or corrupted: "
+                f"{namespace}/{thread_id}/{item_ref!r}"
+            )
+        return item_ref
+
     def _batch_item_refs(
+        self,
         namespace: str,
         thread_id: str,
         batch: List[Any],
@@ -1609,14 +1621,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         refs: List[str] = []
         seen: set[str] = set()
         for entry in batch:
-            if not isinstance(entry, Mapping):
-                raise ValueError("Checkpoint message entry is corrupted")
-            item_ref = entry.get("item_ref")
-            if not isinstance(item_ref, str) or not item_ref:
-                raise ValueError(
-                    "Checkpoint message item is missing or corrupted: "
-                    f"{namespace}/{thread_id}/{item_ref!r}"
-                )
+            item_ref = self._entry_ref(namespace, thread_id, entry)
             if item_ref not in seen:
                 seen.add(item_ref)
                 refs.append(item_ref)
@@ -1658,9 +1663,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         namespace: str,
         thread_id: str,
         item_ref: str,
-        text: str | bytes,
+        text: str | bytes | None,
     ) -> Dict[str, Any]:
-        payload = self._deserialize_item(text)
+        payload = self._deserialize_item(text) if text is not None else None
         if not isinstance(payload, Mapping):
             raise ValueError(
                 "Checkpoint message item is missing or corrupted: "
@@ -2434,10 +2439,23 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 namespace, thread_id, limit=limit, at_item_id=at_item_id
             )
         refs = self._reverse_history_entries(namespace, thread_id, messages)
-        items = self._iter_message_items(
-            namespace, thread_id, history_before(refs, at_item_id), batch_size=24
+        return recent_history(
+            history_before(refs, at_item_id),
+            limit,
+            restore=partial(self._restore_history_item, namespace, thread_id),
         )
-        return recent_history(items, limit)
+
+    def _restore_history_item(self, namespace, thread_id, entry):
+        # A turn may contain one item or many large tool results. Look up
+        # only requested occurrences within the surrounding read snapshot.
+        ref = self._entry_ref(namespace, thread_id, entry)
+        row = self._conn.execute(
+            _SELECT_MESSAGE_ITEM, (namespace, thread_id, ref)
+        ).fetchone()
+        payload = self._decode_item_payload(
+            namespace, thread_id, ref, row[0] if row is not None else None
+        )
+        return restore_item_occurrence(payload, entry)
 
     def _reverse_history_entries(self, namespace, thread_id, messages):
         inline, manifest = resolve_manifest_layout(messages)

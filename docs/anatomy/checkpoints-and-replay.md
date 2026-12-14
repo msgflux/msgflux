@@ -299,6 +299,14 @@ loop. It checks the state digest, schema version and local and external change
 counters inside the next snapshot. A mismatch discards the partial result
 and starts one uninterrupted read. A caller-owned transaction stays intact.
 
+For a snapshot limited to recent turns, SQLite walks the manifest from
+newest to oldest within a single read transaction. It skips entries through
+the requested cursor and fetches each included payload by its indexed
+reference. One older manifest entry tells the reader whether to return a
+cursor. Its payload stays on disk until the next page is requested. This
+trades more indexed queries on long turns for bounded read-ahead when tool
+results are large. Full reads and prompt admission still check all payloads.
+
 When admission only needs the run metadata, SQLite validates each distinct
 message payload once per page as rows arrive. It checks every reference
 without rebuilding the timeline. The optional handoff retains encoded rows
