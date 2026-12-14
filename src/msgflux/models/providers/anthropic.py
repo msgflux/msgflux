@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from contextlib import aclosing, closing
 from copy import deepcopy
-from typing import Any, Dict, Iterator, Mapping, Optional
+from typing import Any, Dict, Iterator, Optional
 
 import msgspec
 
@@ -29,6 +30,7 @@ from msgflux.models.registry import register_model
 
 ANTHROPIC_API_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
+_DELTA_BATCH_SIZE = 256
 ANTHROPIC_TOOL_SEARCH_TYPE = "tool_search_tool_bm25_20251119"
 ANTHROPIC_TOOL_SEARCH_NAME = "tool_search_tool_bm25"
 _ANTHROPIC_CONTENT_BLOCKS = "anthropic_content_blocks"
@@ -60,6 +62,57 @@ class _BaseAnthropic(ProviderEnvBase):
     api_key_env: str = "ANTHROPIC_API_KEY"
     base_url_env: str = "ANTHROPIC_BASE_URL"
     base_url: str = "https://api.anthropic.com"
+
+
+class _BlockText(msgspec.Struct):
+    """Keep at most one batch of individual deltas for native replay."""
+
+    fragments: list[str] = msgspec.field(default_factory=list)
+    batches: list[str] = msgspec.field(default_factory=list)
+
+    def append(self, text: str) -> None:
+        self.fragments.append(text)
+        if len(self.fragments) == _DELTA_BATCH_SIZE:
+            self.batches.append("".join(self.fragments))
+            self.fragments.clear()
+
+    def value(self) -> str:
+        if not self.batches:
+            return "".join(self.fragments)
+        if self.fragments:
+            self.batches.append("".join(self.fragments))
+            self.fragments.clear()
+        return "".join(self.batches)
+
+
+class _TextDelta(msgspec.Struct, omit_defaults=True):
+    content: str | None
+    tool_calls: None
+    audio: None
+    annotations: None
+    thinking: str | None = None
+
+    def get(self, key, default=None):
+        if key not in self.__struct_fields__:
+            return default
+        return getattr(self, key)
+
+
+class _TextChoice(msgspec.Struct):
+    finish_reason: None
+    logprobs: None
+    delta: _TextDelta
+
+
+class _TextChunk(msgspec.Struct):
+    """Compact internal Chat Completions envelope for plain Anthropic deltas."""
+
+    choices: list[_TextChoice]
+
+    @classmethod
+    def create(cls, *, content=None, thinking=None):
+        delta = _TextDelta(content, None, None, None, thinking)
+        return cls([_TextChoice(None, None, delta)])
 
 
 class _NativeHistory(msgspec.Struct, frozen=True):
@@ -1066,20 +1119,21 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 "type": block_type,
                 "block": dict(block),
             }
+            if block_type in ("thinking", "text", "server_tool_use"):
+                block_state["buffer"] = _BlockText()
             blocks[index] = block_state
             if block_type == "text":
-                native_block: Dict[str, Any] = {"type": "text", "text": ""}
-                state.setdefault("assistant_blocks", []).append(native_block)
-                block_state["native_block"] = native_block
+                # Only native server-tool replay needs a second copy of the text.
+                state["assistant_blocks"].append(block_state["buffer"])
             elif block_type == "server_tool_use":
                 native_block = deepcopy(dict(block))
                 native_block["input"] = dict(block.get("input") or {})
-                state.setdefault("assistant_blocks", []).append(native_block)
+                state["assistant_blocks"].append(native_block)
                 state["has_server_blocks"] = True
                 block_state["native_block"] = native_block
             elif block_type == "tool_search_tool_result":
                 native_block = deepcopy(dict(block))
-                state.setdefault("assistant_blocks", []).append(native_block)
+                state["assistant_blocks"].append(native_block)
                 state["has_server_blocks"] = True
                 history_items = self._native_search_history_items([native_block])
                 if history_items:
@@ -1109,15 +1163,16 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             if delta_type == "thinking_delta":
                 thinking = delta.get("thinking") or ""
                 block_state = blocks.get(index)
-                if isinstance(block_state, dict):
-                    block_state["thinking"] = (
-                        f"{block_state.get('thinking', '')}{thinking}"
+                if block_state and block_state["type"] == "thinking":
+                    block_state["buffer"].append(thinking)
+                if thinking:
+                    chunks.append(_TextChunk.create(thinking=thinking))
+                else:
+                    chunks.append(
+                        self._delta_chunk(
+                            delta={**self._blank_delta(), "thinking": None}
+                        )
                     )
-                chunks.append(
-                    self._delta_chunk(
-                        delta={**self._blank_delta(), "thinking": thinking or None}
-                    )
-                )
             elif delta_type == "signature_delta":
                 block_state = blocks.get(index)
                 if isinstance(block_state, dict):
@@ -1128,19 +1183,18 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             elif delta_type == "text_delta":
                 block_state = blocks.get(index)
                 text = delta.get("text") or ""
-                native_block = (block_state or {}).get("native_block")
-                if isinstance(native_block, dict):
-                    native_block["text"] = f"{native_block.get('text', '')}{text}"
-                chunks.append(
-                    self._delta_chunk(delta={**self._blank_delta(), "content": text})
-                )
+                if block_state and block_state["type"] == "text":
+                    block_state["buffer"].append(text)
+                chunks.append(_TextChunk.create(content=text))
             elif delta_type == "input_json_delta":
                 block_state = blocks.get(index)
                 if not isinstance(block_state, dict):
                     return chunks
                 partial = delta.get("partial_json") or ""
-                block_state["input"] = f"{block_state.get('input', '')}{partial}"
-                block_state["has_input_delta"] = True
+                if block_state["type"] == "server_tool_use":
+                    block_state["buffer"].append(partial)
+                elif partial:
+                    block_state["has_input_delta"] = True
                 if block_state.get("type") != "tool_use":
                     # server_tool_use arguments are replayed on Anthropic's
                     # server and never execute as client functions.
@@ -1172,13 +1226,15 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 return chunks
             if block_state.get("type") == "thinking":
                 block = dict(block_state.get("block") or {})
-                block["thinking"] = block_state.get("thinking", "")
+                block["thinking"] = block_state.pop("buffer").value()
                 chunks.append(
                     self._delta_chunk(
                         delta={**self._blank_delta(), "thinking_block": block}
                     )
                 )
-            elif block_state.get("type") == "tool_use" and not block_state.get("input"):
+            elif block_state.get("type") == "tool_use" and not block_state.get(
+                "has_input_delta"
+            ):
                 tool_use = block_state.get("block") or {}
                 chunks.append(
                     self._delta_chunk(
@@ -1203,14 +1259,12 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             elif block_state.get("type") == "server_tool_use":
                 native_block = block_state.get("native_block")
                 if isinstance(native_block, dict):
-                    raw_input = block_state.get("input")
-                    if isinstance(raw_input, str) and raw_input.strip():
+                    raw_input = block_state.pop("buffer").value()
+                    if raw_input.strip():
                         try:
                             native_block["input"] = json.loads(raw_input)
                         except (TypeError, ValueError):
                             native_block["input"] = {}
-                    elif isinstance(raw_input, Mapping):
-                        native_block["input"] = dict(raw_input)
                     history_items = self._native_search_history_items([native_block])
                     if history_items:
                         chunks.append(
@@ -1230,11 +1284,14 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             stop = (data.get("delta") or {}).get("stop_reason")
             native_assistant = None
             if state.get("has_server_blocks"):
-                assistant_blocks = [
-                    deepcopy(block)
-                    for block in state.get("assistant_blocks", [])
-                    if not (block.get("type") == "text" and not block.get("text"))
-                ]
+                assistant_blocks = []
+                for block in state["assistant_blocks"]:
+                    if isinstance(block, _BlockText):
+                        text = block.value()
+                        if text:
+                            assistant_blocks.append({"type": "text", "text": text})
+                    else:
+                        assistant_blocks.append(deepcopy(block))
                 if assistant_blocks:
                     native_assistant = {_ANTHROPIC_CONTENT_BLOCKS: assistant_blocks}
             chunks.append(

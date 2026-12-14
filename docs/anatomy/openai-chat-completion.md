@@ -358,6 +358,20 @@ directly. Plain deltas skip the full completion metadata builder. Chunks
 with annotations or log probabilities and providers with a custom builder
 still use it.
 
+### Anthropic Messages
+
+The native adapter sends each text or thinking delta to the shared loop
+immediately using a private msgspec struct. The adapter also keeps the
+fragments needed for replay. It joins them in batches of 256 so each new
+delta avoids copying the preceding text. Thinking blocks include the
+signature at block completion. Native text is assembled only when server
+tool blocks require ordered replay.
+
+Client tool arguments pass directly to the shared tool accumulator.
+The adapter tracks whether it received any nonempty arguments so it can
+still emit a call with an empty input. Server tool arguments are assembled
+separately and never dispatched as client calls.
+
 ## ASCII Diagram
 
 This is the provider's main decision tree:
