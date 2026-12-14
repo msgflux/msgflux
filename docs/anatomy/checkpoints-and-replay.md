@@ -346,10 +346,32 @@ The SQLite writer keeps per-save CPU and I/O low:
 Item payloads are not compressed. With WAL and `synchronous=NORMAL` a save
 costs mostly CPU, not disk, and compressing would add CPU to every save.
 
-When an agent run ends, msgflux calls glibc `malloc_trim` on a background
-thread to return freed heap pages to the OS, so idle subagents do not keep
-their peak RSS. The trim is process-wide and runs at most once per second.
-Set `MSGFLUX_MALLOC_TRIM=0` to disable it. Outside glibc it is a no-op.
+When an Agent run ends, its cleanup code can still hold the message history.
+On Linux with glibc, msgflux schedules `malloc_trim` on a background thread
+one second after the most recent run completion. This gives the Agent time
+to release its inputs and lets nearby turns reuse heap pages. All Agents in
+a process share the schedule. The worker checks for
+active Agent contexts before starting a trim. An overlapping run postpones
+the scan until the last context exits and the delay elapses again. Continuous
+activity can therefore keep pages resident. A scan that has already started
+can overlap a new request.
+
+The trim returns free heap pages to the OS. Python's automatic garbage
+collection continues as usual. The next turn may need to fault those pages
+back in. Set `MSGFLUX_MALLOC_TRIM=0` before starting the process to disable
+trimming. Platforms without `malloc_trim` skip this work.
+
+To compare idle RSS in fresh processes with the same SQLite history, run
+
+```bash
+uv run python scripts/benchmark_service_history.py --sessions 1 --turns 1000 --payload-bytes 27000 --idle-ms 1500
+MSGFLUX_MALLOC_TRIM=0 uv run python scripts/benchmark_service_history.py --sessions 1 --turns 1000 --payload-bytes 27000 --idle-ms 1500
+```
+
+The probe samples `before_idle_rss_bytes` and `after_idle_rss_bytes` while
+the session stays loaded, before forcing garbage collection for the usual
+`idle_rss_bytes` measurement. The wait is a sampling window. It does not
+guarantee that a background trim finished.
 
 Keep extension durable state small. It is rewritten on every save. Anything
 that is already in the timeline (for example tool outputs) should be referenced,

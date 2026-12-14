@@ -8,6 +8,7 @@ import contextvars
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Union
 
+from msgflux._private.memory import agent_activity
 from msgflux.chat_messages import ChatMessages
 from msgflux.nn.extensions.base import _extension_state_context
 from msgflux.nn.hooks.events import BeforeResume
@@ -139,7 +140,12 @@ def _agent_context(agent: Agent, *, scope, vars):
         else nullcontext()
     )
     try:
-        with _extension_state_context(agent), agent_run_context(run), receipt_context:
+        with (
+            agent_activity(),
+            _extension_state_context(agent),
+            agent_run_context(run),
+            receipt_context,
+        ):
             yield state
     finally:
         _CURRENT_AGENT_CONTEXT.reset(token)

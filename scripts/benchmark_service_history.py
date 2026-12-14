@@ -92,6 +92,11 @@ async def _measure(path, args):
         payload_reads = 0
         await _run_batches(service, ids, args, stats)
         stats["payload_reads"] = payload_reads
+        if args.idle_ms:
+            stats["idle_ms"] = args.idle_ms
+            stats["before_idle_rss_bytes"] = _rss_bytes()
+            await asyncio.sleep(args.idle_ms / 1000)
+            stats["after_idle_rss_bytes"] = _rss_bytes()
         stats["idle_rss_bytes"] = _rss()
         for thread in ids:
             if not await service.release_session(thread):
@@ -145,6 +150,11 @@ def main():
     parser.add_argument("--turns", type=positive, default=128)
     parser.add_argument("--payload-bytes", type=positive, default=1024)
     parser.add_argument("--batch", type=positive, default=1)
+    parser.add_argument(
+        "--idle-ms",
+        type=positive,
+        help="Sample RSS before and after an idle interval, ahead of forced GC",
+    )
     parser.add_argument(
         "--baseline", action="store_true", help="Read SQLite again after admission"
     )
