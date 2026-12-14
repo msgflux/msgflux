@@ -84,6 +84,9 @@ Documentation = "https://github.com/msgflux/msgflux"
 Repository = "https://github.com/msgflux/msgflux"
 
 [project.optional-dependencies]
+zstd = [
+    "backports-zstd>=1.0.0 ; python_version < '3.14'",
+]
 zuvloop = [
     """zuvloop==0.0.22 ; \
         implementation_name == 'cpython' and python_version >= '3.12' and python_version < '3.16' and \

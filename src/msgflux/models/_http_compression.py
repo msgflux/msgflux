@@ -1,0 +1,96 @@
+"""Length-delimited compressed model uploads with bounded replay storage."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from os import getenv
+
+import msgspec
+
+from msgflux._private.http_compression import block_compressor, zstd_module
+from msgflux.models._http_json import JSONBody
+
+_ENDPOINTS = {
+    ("anthropic", "https://api.anthropic.com/v1/messages"): "gzip",
+    ("openai", "https://api.openai.com/v1/responses"): "zstd",
+}
+_REPLAY_BYTES = 1024 * 1024
+_OPENAI_MAX_BYTES = 128 * 1024 * 1024
+_OPENAI_MAX_RATIO = 100
+
+
+def request_encoding(provider, method, url, headers):
+    """Only compress direct native endpoints after credential URL resolution."""
+    encoding = _ENDPOINTS.get((provider, url))
+    if not encoding or method != "POST":
+        return None
+    if getenv("MSGFLUX_REQUEST_COMPRESSION", "1").strip().lower() in {
+        "0",
+        "false",
+        "no",
+        "off",
+    }:
+        return None
+    for name, value in headers.items():
+        if (
+            name.lower() == "content-type"
+            and value.partition(";")[0].strip().lower() != "application/json"
+        ):
+            return None
+    if encoding == "zstd":
+        try:
+            zstd_module()
+        except ImportError:
+            return None
+    return encoding
+
+
+class CompressedUpload(msgspec.Struct, repr_omit_defaults=True):
+    """Measure one frame, caching small results and replaying larger ones."""
+
+    source: JSONBody
+    encoding: str
+    raw_size: int = 0
+    size: int = 0
+    cached: list[bytes] | None = msgspec.field(default_factory=list)
+
+    def __repr__(self) -> str:
+        return f"CompressedUpload(encoding={self.encoding!r}, size={self.size})"
+
+    def _blocks(self):
+        compress = block_compressor(self.encoding)
+        for block in self.source:
+            yield len(block), compress(block, True)
+        yield 0, compress(b"", False)
+
+    def measure(self) -> Iterator[None]:
+        # Give the async caller a cancellation point after each input block.
+        for raw_size, block in self._blocks():
+            self.raw_size += raw_size
+            self.size += len(block)
+            if self.size > _REPLAY_BYTES:
+                self.cached = None
+            elif self.cached is not None:
+                self.cached.append(block)
+            yield None
+
+    def finish(self, headers):
+        if self.size >= self.raw_size or (
+            self.encoding == "zstd"
+            and (
+                self.raw_size > _OPENAI_MAX_BYTES
+                or self.raw_size > self.size * _OPENAI_MAX_RATIO
+            )
+        ):
+            headers["Content-Length"] = str(self.raw_size)
+            return self.source
+        headers["Content-Encoding"] = self.encoding
+        headers["Content-Length"] = str(self.size)
+        if self.cached is not None:
+            return JSONBody(tuple(self.cached))
+        return self
+
+    def __iter__(self) -> Iterator[bytes]:
+        for _, block in self._blocks():
+            if block:
+                yield block

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterable, Iterator
 from typing import Any
 
 import msgspec
@@ -184,7 +184,7 @@ class JSONBody(msgspec.Struct, frozen=True):
 
 
 class AsyncJSONBody(msgspec.Struct, frozen=True):
-    body: JSONBody
+    body: Iterable[bytes]
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for block in self.body:

@@ -14,6 +14,7 @@ from typing import Any
 import httpx2
 
 from msgflux.exceptions import ModelProviderHTTPError
+from msgflux.models._http_compression import CompressedUpload, request_encoding
 from msgflux.models._http_json import AsyncJSONBody, prepare_json
 from msgflux.models.model_credentials import ResolvedModelCredentials
 from msgflux.telemetry.model import trace_model_request
@@ -60,10 +61,14 @@ class HTTPTransport:
             owner._raise_if_aborted()
             try:
                 credentials = owner.credential_resolver.resolve(owner)
+                url = self._url(owner, endpoint, credentials)
                 response = client.request(
                     method,
-                    self._url(owner, endpoint, credentials),
+                    url,
                     **self._request_kwargs(
+                        provider=getattr(owner, "provider", None),
+                        method=method,
+                        url=url,
                         headers=merge_headers(headers or {}, credentials.headers),
                         json=json,
                         data=data,
@@ -104,10 +109,14 @@ class HTTPTransport:
             owner._raise_if_aborted()
             try:
                 credentials = await owner.credential_resolver.aresolve(owner)
+                url = self._url(owner, endpoint, credentials)
                 response = await client.request(
                     method,
-                    self._url(owner, endpoint, credentials),
+                    url,
                     **await self._arequest_kwargs(
+                        provider=getattr(owner, "provider", None),
+                        method=method,
+                        url=url,
                         headers=merge_headers(headers or {}, credentials.headers),
                         json=json,
                         data=data,
@@ -155,10 +164,14 @@ class HTTPTransport:
                     if credentials is not None
                     else owner.credential_resolver.resolve(owner)
                 )
+                url = self._url(owner, endpoint, attempt_credentials)
                 with self._get_client().stream(
                     method,
-                    self._url(owner, endpoint, attempt_credentials),
+                    url,
                     **self._request_kwargs(
+                        provider=getattr(owner, "provider", None),
+                        method=method,
+                        url=url,
                         headers=merge_headers(
                             headers or {}, attempt_credentials.headers
                         ),
@@ -222,10 +235,14 @@ class HTTPTransport:
                     if credentials is not None
                     else await owner.credential_resolver.aresolve(owner)
                 )
+                url = self._url(owner, endpoint, attempt_credentials)
                 async with self._get_async_client().stream(
                     method,
-                    self._url(owner, endpoint, attempt_credentials),
+                    url,
                     **await self._arequest_kwargs(
+                        provider=getattr(owner, "provider", None),
+                        method=method,
+                        url=url,
                         headers=merge_headers(
                             headers or {}, attempt_credentials.headers
                         ),
@@ -279,15 +296,25 @@ class HTTPTransport:
 
     def _request_kwargs(self, **kwargs: Any) -> dict[str, Any]:
         options = self._request_parts(owned=self._owns_client, **kwargs)
-        if "content" in options:
-            options["headers"]["Content-Length"] = str(options["content"].size)
+        body = options.get("content")
+        if isinstance(body, CompressedUpload):
+            for _ in body.measure():
+                pass
+            options["content"] = body.finish(options["headers"])
+        elif body is not None:
+            options["headers"]["Content-Length"] = str(body.size)
         return options
 
     async def _arequest_kwargs(self, **kwargs: Any) -> dict[str, Any]:
         options = self._request_parts(owned=self._owns_async_client, **kwargs)
-        if "content" in options:
-            body = options["content"]
+        body = options.get("content")
+        if isinstance(body, CompressedUpload):
+            for _ in body.measure():
+                await asyncio.sleep(0)
+            body = body.finish(options["headers"])
+        elif body is not None:
             options["headers"]["Content-Length"] = str(await body.asize())
+        if body is not None:
             options["content"] = AsyncJSONBody(body)
         return options
 
@@ -295,6 +322,9 @@ class HTTPTransport:
     def _request_parts(
         *,
         owned: bool,
+        provider: str | None = None,
+        method: str = "POST",
+        url: str = "",
         headers: dict[str, str],
         json: Any,
         data: Any,
@@ -313,11 +343,12 @@ class HTTPTransport:
         ):
             body = prepare_json(json)
             if body is not None:
+                encoding = request_encoding(provider, method, url, headers)
                 return {
                     "headers": merge_headers(
                         {"Content-Type": "application/json"}, headers
                     ),
-                    "content": body,
+                    "content": CompressedUpload(body, encoding) if encoding else body,
                 }
         kwargs: dict[str, Any] = {"headers": headers}
         if json is not None:

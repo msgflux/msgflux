@@ -38,6 +38,12 @@ authorized workspace; installing the extra does not grant filesystem access.
 | Together     | `msgflux`  | `TOGETHER_API_KEY`     |
 | vLLM         | `msgflux`  |                        |
 
+For large OpenAI Responses requests, Python 3.14 provides Zstandard in
+the standard library. On Python 3.11–3.13, `msgflux[zstd]` installs
+`backports-zstd`. The `service` extra already includes this support through
+HTTPX2. Anthropic request compression uses standard-library gzip. See
+[Compressing large model requests](learn/models/chat_completion.md#compressing-large-model-requests).
+
 OpenCode Go uses `OPENCODE_GO_API_KEY` as a Bearer credential for Chat
 Completions, Responses, and native Anthropic Messages; it requires no SDK
 dependency.
