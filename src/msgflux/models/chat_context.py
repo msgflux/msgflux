@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Mapping
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.models.chat_api import PreparedChatRequest
@@ -19,7 +20,8 @@ def normalize_responses_input_roles(items: Any, *, provider: str, model_id: str)
         return items
     return [
         {**item, "role": "developer"}
-        if isinstance(item, Mapping) and item.get("role") == "system"
+        if (type(item) is dict or isinstance(item, Mapping))
+        and item.get("role") == "system"
         else item
         for item in items
     ]

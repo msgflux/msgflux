@@ -128,3 +128,19 @@ def test_openrouter_chat_completions_preserves_system_role(tmp_path):
     )
     request = model.api_adapter.prepare_request(model, params)
     assert request.json["messages"][-2]["role"] == "system"
+
+
+def test_normalization_keeps_mapping_and_non_mapping_items():
+    from types import MappingProxyType
+
+    from msgflux.models.chat_context import normalize_responses_input_roles
+
+    system = MappingProxyType({"role": "system", "content": "policy"})
+    user = {"role": "user", "content": "question"}
+    items = [system, user, "opaque"]
+    converted = normalize_responses_input_roles(
+        items, provider="openai", model_id="gpt-5"
+    )
+    assert converted == [{"role": "developer", "content": "policy"}, user, "opaque"]
+    assert converted[1] is user
+    assert system["role"] == "system"
