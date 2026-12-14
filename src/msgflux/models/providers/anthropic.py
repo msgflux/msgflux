@@ -10,6 +10,7 @@ from typing import Any, Dict, Iterator, Optional
 
 import msgspec
 
+from msgflux._private.stream_text import StreamText
 from msgflux.chat_messages import ChatMessages
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import ModelProviderHTTPError
@@ -30,7 +31,6 @@ from msgflux.models.registry import register_model
 
 ANTHROPIC_API_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
-_DELTA_BATCH_SIZE = 256
 ANTHROPIC_TOOL_SEARCH_TYPE = "tool_search_tool_bm25_20251119"
 ANTHROPIC_TOOL_SEARCH_NAME = "tool_search_tool_bm25"
 _ANTHROPIC_CONTENT_BLOCKS = "anthropic_content_blocks"
@@ -62,27 +62,6 @@ class _BaseAnthropic(ProviderEnvBase):
     api_key_env: str = "ANTHROPIC_API_KEY"
     base_url_env: str = "ANTHROPIC_BASE_URL"
     base_url: str = "https://api.anthropic.com"
-
-
-class _BlockText(msgspec.Struct):
-    """Keep at most one batch of individual deltas for native replay."""
-
-    fragments: list[str] = msgspec.field(default_factory=list)
-    batches: list[str] = msgspec.field(default_factory=list)
-
-    def append(self, text: str) -> None:
-        self.fragments.append(text)
-        if len(self.fragments) == _DELTA_BATCH_SIZE:
-            self.batches.append("".join(self.fragments))
-            self.fragments.clear()
-
-    def value(self) -> str:
-        if not self.batches:
-            return "".join(self.fragments)
-        if self.fragments:
-            self.batches.append("".join(self.fragments))
-            self.fragments.clear()
-        return "".join(self.batches)
 
 
 class _TextDelta(msgspec.Struct, omit_defaults=True):
@@ -1120,7 +1099,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 "block": dict(block),
             }
             if block_type in ("thinking", "text", "server_tool_use"):
-                block_state["buffer"] = _BlockText()
+                block_state["buffer"] = StreamText()
             blocks[index] = block_state
             if block_type == "text":
                 # Only native server-tool replay needs a second copy of the text.
@@ -1286,7 +1265,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             if state.get("has_server_blocks"):
                 assistant_blocks = []
                 for block in state["assistant_blocks"]:
-                    if isinstance(block, _BlockText):
+                    if isinstance(block, StreamText):
                         text = block.value()
                         if text:
                             assistant_blocks.append({"type": "text", "text": text})

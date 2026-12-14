@@ -1646,10 +1646,8 @@ def test_thinking_codec_preserves_string_subclass_copy_hooks():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_native_stream_batches_preserve_deltas_and_server_replay(asynchronous):
-    from msgflux.models.providers.anthropic import (
-        AnthropicChatCompletion,
-        _DELTA_BATCH_SIZE,
-    )
+    from msgflux._private.stream_text import _DELTA_BATCH_SIZE
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
 
     model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
     parts = [f"á🌍{i}" for i in range(_DELTA_BATCH_SIZE * 2 + 1)]
