@@ -243,7 +243,9 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             is ChatMessages._chatml_projector
             and messages._can_borrow_projection(self.reasoning_codec)
         ):
-            items = messages._simple_projection()
+            items = messages._simple_projection(
+                allow_reasoning=type(self.reasoning_codec) is AnthropicThinkingCodec
+            )
             if items is not None:
                 try:
                     return self._project_native(items, system_prompt)
@@ -252,46 +254,79 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                     pass
         return super()._project_chat_history(messages, system_prompt)
 
-    @classmethod
-    def _project_native(cls, items, system_prompt):
+    def _project_native(self, items, system_prompt):
         system = system_prompt if isinstance(system_prompt, str) else None
         messages = []
         pending = None
+        reasoning = []
         for item in items:
             kind = item["type"]
+            if reasoning and kind not in ("reasoning", "turn"):
+                thinking = self._take_thinking(reasoning, messages, item)
+            else:
+                thinking = None
+            if kind == "message":
+                pending = None
+                role, text = item["role"], item["content"]
+                if role == "system":
+                    system = text if system is None else system
+                elif role == "assistant":
+                    blocks = [{"type": "text", "text": text}] if text else []
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": thinking + blocks if thinking else blocks,
+                        }
+                    )
+                else:
+                    messages.append({"role": "user", "content": text})
+                continue
             if kind == "turn":
                 continue
-            if kind == "function_call":
-                if pending is None:
-                    pending = []
-                    messages.append({"role": "assistant", "content": pending})
-                pending.append(
-                    cls._tool_use(
-                        item.get("call_id") or item.get("id"),
-                        item.get("name"),
-                        item.get("arguments"),
-                    )
-                )
+            if kind == "reasoning":
+                reasoning.append(item)
                 continue
-            pending = None
-            if kind == "function_call_output":
-                output = item.get("output")
-                messages.append(
-                    cls._tool_result(
-                        item.get("call_id"), "null" if output is None else output
-                    )
-                )
-                continue
-            role, text = item["role"], item["content"]
-            if role == "system":
-                if system is None:
-                    system = text
-            elif role == "assistant":
-                blocks = [{"type": "text", "text": text}] if text else []
-                messages.append({"role": "assistant", "content": blocks})
-            else:
-                messages.append({"role": "user", "content": text})
+            pending = self._append_native_tool(messages, pending, item, thinking)
+        if reasoning:
+            self._take_thinking(reasoning, messages, None)
         return _NativeHistory(system, messages)
+
+    @classmethod
+    def _append_native_tool(cls, messages, pending, item, thinking):
+        if item["type"] == "function_call_output":
+            output = item.get("output")
+            messages.append(
+                cls._tool_result(
+                    item.get("call_id"), "null" if output is None else output
+                )
+            )
+            return None
+        if pending is None:
+            # As in ChatML, only the first call supplies assistant blocks.
+            pending = thinking or []
+            messages.append({"role": "assistant", "content": pending})
+        pending.append(
+            cls._tool_use(
+                item.get("call_id") or item.get("id"),
+                item.get("name"),
+                item.get("arguments"),
+            )
+        )
+        return pending
+
+    def _take_thinking(self, reasoning, messages, following):
+        blocks = self.reasoning_codec.encode_chat_message(
+            reasoning, provider=self.provider, api_mode=self.api_mode
+        ).get("thinking_blocks")
+        reasoning.clear()
+        if following is not None and (
+            following["type"] == "function_call"
+            or (following["type"] == "message" and following["role"] == "assistant")
+        ):
+            return blocks
+        if blocks:
+            messages.append({"role": "assistant", "content": blocks})
+        return None
 
     def _build_anthropic_generation_params(
         self,

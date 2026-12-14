@@ -569,20 +569,35 @@ class ChatMessages:
             if key != "metadata"
         )
 
-    def _simple_projection(self):
+    def _simple_projection(self, *, allow_reasoning=False):
         # Any non-append mutation invalidates the owner's exclusive prefix.
         # Once a complex occurrence appears, keep using the general encoder.
         prefix = self._prefix
-        start = prefix.simple_through
+        # A codec that detaches reasoning blocks may borrow a wider prefix.
+        # Keep its validation independent of ChatML and Responses.
+        start = prefix.reasoning_through if allow_reasoning else prefix.simple_through
         if start is None:
             return None
         items = self._owned_items
         stop = len(items)
         for index in range(start, stop):
-            if not self._simple_occurrence(items[index]):
-                prefix.simple_through = None
+            item = items[index]
+            if (
+                allow_reasoning
+                and item.get("type") == "reasoning"
+                and item.get("role") == "assistant"
+            ):
+                continue
+            if not self._simple_occurrence(item):
+                if allow_reasoning:
+                    prefix.reasoning_through = None
+                else:
+                    prefix.simple_through = None
                 return None
-        prefix.simple_through = stop
+        if allow_reasoning:
+            prefix.reasoning_through = stop
+        else:
+            prefix.simple_through = stop
         return islice(items, stop)
 
     def _can_borrow_projection(self, reasoning_codec):

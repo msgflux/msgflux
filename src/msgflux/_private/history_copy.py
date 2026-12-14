@@ -40,6 +40,7 @@ class HistoryPrefix(msgspec.Struct):
     saved: tuple[int, Any] | None = None
     text: WeakKeyDictionary | None = None
     simple_through: int | None = 0
+    reasoning_through: int | None = 0
 
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
@@ -47,6 +48,7 @@ class HistoryPrefix(msgspec.Struct):
         self.saved = None
         self.text = None
         self.simple_through = None
+        self.reasoning_through = None
 
 
 def _history_scalar(value: Any) -> bool:
