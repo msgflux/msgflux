@@ -22,7 +22,7 @@ def validate_history_window(limit, at_item_id=None):
 
 
 def history_before(items, at_item_id):
-    """Yield items strictly older than the cursor from newest-first input."""
+    """Position a newest-first iterator immediately after the cursor."""
     items = iter(items)
     if at_item_id is not None:
         for item in items:
@@ -30,7 +30,7 @@ def history_before(items, at_item_id):
                 break
         else:
             raise ValueError("at_item_id no longer exists in this thread's history")
-    yield from items
+    return items
 
 
 def recent_history(

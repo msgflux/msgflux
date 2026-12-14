@@ -73,6 +73,7 @@ from msgflux._private.chat_items import (
 )
 from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
 from msgflux._private.sqlite import prepare_sqlite_file
+from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
 from msgflux.data.stores._json import (
     decode_json_text,
@@ -1148,6 +1149,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self.path = path
         self._lock = RLock()
         self._base_cache: Dict[tuple[str, str, str], tuple[bytes, CheckpointBase]] = {}
+        self._history_positions = HistoryPositions()
         self._head_cache: Dict[str, Dict[str, Any]] = {}
         self._last_history: _CommittedHistory | None = None
         self._verified_archive: _VerifiedArchive | None = None
@@ -2422,10 +2424,23 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         at_item_id: str | None = None,
     ) -> HistoryPage:
         validate_history_window(limit, at_item_id)
+        # Caller-owned transactions can roll back without changing the
+        # connection's total_changes. Never use or publish positions there.
+        reusable = (
+            not self._conn.in_transaction
+            and self._conn_can_reuse_history()
+            and all(
+                type(key) is str and len(key) <= _MAX_VERIFIED_ID_LENGTH
+                for key in (namespace, thread_id, at_item_id)
+                if key is not None
+            )
+        )
         with self._read_snapshot():
-            return self._load_history_page(namespace, thread_id, limit, at_item_id)
+            return self._load_history_page(
+                namespace, thread_id, limit, at_item_id, reusable
+            )
 
-    def _load_history_page(self, namespace, thread_id, limit, at_item_id):
+    def _load_history_page(self, namespace, thread_id, limit, at_item_id, reusable):
         row = self._conn.execute(
             _SELECT_LATEST_STATE, (namespace, thread_id)
         ).fetchone()
@@ -2438,12 +2453,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return super().load_history_page(
                 namespace, thread_id, limit=limit, at_item_id=at_item_id
             )
+        restore = partial(self._restore_history_item, namespace, thread_id)
+        if reusable and "manifest" in messages:
+            _, manifest = resolve_manifest_layout(messages)
+            return self._history_positions.read(
+                self._read_stamp(namespace, thread_id, row[0]),
+                manifest,
+                partial(self._read_manifest_segment, namespace, thread_id),
+                restore,
+                limit,
+                at_item_id,
+            )
         refs = self._reverse_history_entries(namespace, thread_id, messages)
-        return recent_history(
-            history_before(refs, at_item_id),
-            limit,
-            restore=partial(self._restore_history_item, namespace, thread_id),
-        )
+        return recent_history(history_before(refs, at_item_id), limit, restore=restore)
 
     def _restore_history_item(self, namespace, thread_id, entry):
         # A turn may contain one item or many large tool results. Look up
@@ -2585,4 +2607,5 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         if writer is not None:
             writer.join()
         with self._lock:
+            self._history_positions = HistoryPositions()
             self._conn.close()
