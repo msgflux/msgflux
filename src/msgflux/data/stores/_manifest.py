@@ -11,9 +11,8 @@ complete prefix page and only rewrites the rightmost partial page.
 
 The codec is deliberately storage agnostic: callers provide ``write_page`` and
 ``read_page`` callbacks.  Both SQLite and the in-memory store share this module
-so the on-disk and in-memory formats cannot drift.  This module uses only the
-standard library and never mutates the entries supplied to
-:func:`build_manifest`.
+so the on-disk and in-memory formats cannot drift. The codec never mutates
+the entries supplied to :func:`build_manifest`.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ import json
 import math
 import re
 from typing import (
+    Annotated,
     Any,
     Callable,
     Dict,
@@ -32,7 +32,10 @@ from typing import (
     Mapping,
     MutableMapping,
     Tuple,
+    TypedDict,
 )
+
+import msgspec
 
 from msgflux.data.stores._json import encode_canonical_json, is_plain_json
 
@@ -48,6 +51,25 @@ _PAGE_KEYS = frozenset({"parent", "count", "entries"})
 
 ReadPage = Callable[[str], bytes]
 WritePage = Callable[[str, bytes], None]
+
+
+_Identifier = Annotated[str, msgspec.Meta(min_length=1)]
+
+
+class _Occurrence(TypedDict):
+    item_id: _Identifier
+    item_ref: _Identifier
+
+
+class _Segment(TypedDict):
+    count: Annotated[int, msgspec.Meta(ge=1)]
+    entries: Annotated[
+        list[_Occurrence], msgspec.Meta(min_length=1, max_length=MANIFEST_PAGE_SIZE)
+    ]
+    parent: str | None
+
+
+_SEGMENT_DECODER = msgspec.json.Decoder(_Segment)
 
 
 def resolve_manifest_layout(
@@ -381,6 +403,20 @@ def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
             "Checkpoint manifest page digest mismatch: "
             f"expected {ref!r}, computed {actual!r}"
         )
+
+    # The common two-key entries decode straight to ordinary dictionaries.
+    # Require an exact round trip: a typed decoder can drop extension fields
+    # or collapse duplicate keys. Let the strict parser handle either case.
+    try:
+        segment = _SEGMENT_DECODER.decode(raw)
+    except msgspec.DecodeError:
+        pass
+    else:
+        if msgspec.json.encode(segment) == raw:
+            if segment["parent"] is not None:
+                _validate_ref(segment["parent"])
+            return segment
+        del segment  # Release the partial page before decoding extension fields.
 
     try:
         text = raw.decode("utf-8")

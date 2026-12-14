@@ -712,3 +712,33 @@ def test_entry_metadata_is_preserved_exactly():
     descriptor = build_manifest(entries, store.write)
 
     assert list(iter_manifest_entries(descriptor, store.read)) == entries
+
+
+def test_plain_segment_decodes_to_fresh_dicts_without_stdlib(monkeypatch):
+    entries = [{"item_id": "ação", "item_ref": "item_🚀"}]
+    store = PageStore()
+    descriptor = build_manifest(entries, store.write)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("plain segments should decode without a second parser")
+
+    monkeypatch.setattr(_manifest.json, "loads", unexpected)
+    first = list(iter_manifest_entries(descriptor, store.read))
+    assert type(first[0]) is dict
+    first[0]["item_id"] = "mutated"
+    assert list(iter_manifest_entries(descriptor, store.read)) == entries
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"count":1,"count":1,"entries":[{"item_id":"a","item_ref":"b"}],"parent":null}',
+        b'{"count":1,"entries":[{"item_id":"a","item_id":"a","item_ref":"b"}],"parent":null}',
+        b'{"count":1,"entries":[{"item_id":"a","item_ref":"b","meta":{"a":1,"a":2}}],"parent":null}',
+    ],
+)
+def test_typed_segment_cannot_hide_duplicate_keys(raw):
+    store = PageStore()
+    ref = _store_raw(store, raw)
+    with pytest.raises(ValueError, match="duplicate"):
+        list(iter_manifest_pages(_descriptor(ref, 1), store.read))
