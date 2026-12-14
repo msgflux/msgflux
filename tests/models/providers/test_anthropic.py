@@ -1738,3 +1738,59 @@ def test_native_tool_stream_forwards_fragments_and_only_falls_back_for_empty_inp
     assert [call.function.arguments for call in calls] == (
         fragments if any(fragments) else ["", "{}"]
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_native_client_tool_chunks_preserve_order_and_shape(asynchronous):
+    import msgspec
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+    blocks = {
+        2: {"type": "tool_use", "id": "a", "name": "lookup", "input": {}},
+        5: {"type": "tool_use", "id": "b", "name": "write", "input": {"text": "olá"}},
+    }
+    parts = ['{"query":"', "🌍", '"}']
+    events = [
+        ("content_block_start", {"index": index, "content_block": block})
+        for index, block in blocks.items()
+    ]
+    events.extend(
+        (
+            "content_block_delta",
+            {"index": 2, "delta": {"type": "input_json_delta", "partial_json": part}},
+        )
+        for part in parts
+    )
+    events.extend(("content_block_stop", {"index": index}) for index in blocks)
+    with patch(
+        "msgflux.models.providers.anthropic.dotdict", side_effect=AssertionError
+    ):
+        if asynchronous:
+
+            async def source():
+                for event in events:
+                    yield event
+
+            chunks = [chunk async for chunk in model._expand_astream_events(source())]
+        else:
+            chunks = list(model._expand_stream_events(iter(events)))
+
+    expected = [(2, part) for part in parts] + [(5, json.dumps(blocks[5]["input"]))]
+    for chunk, (index, arguments) in zip(chunks, expected, strict=True):
+        block = blocks[index]
+        call = {
+            "index": index,
+            "id": block["id"],
+            "type": "function",
+            "function": {"name": block["name"], "arguments": arguments},
+        }
+        delta = {
+            "content": None,
+            "tool_calls": [call],
+            "audio": None,
+            "annotations": None,
+        }
+        choice = {"finish_reason": None, "logprobs": None, "delta": delta}
+        assert msgspec.json.encode(chunk) == msgspec.json.encode({"choices": [choice]})
