@@ -331,9 +331,16 @@ async def test_provider_dispatch_keeps_owned_text(
         model = OpenAIChatCompletion(model_id="gpt-5")
         transport = model.chat_transport.http
     else:
-        model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+        model = AnthropicChatCompletion(model_id="claude-haiku-4-5", prompt_cache=True)
         transport = model.http_transport
     history = ChatMessages(request_options["json"]["messages"])
+
+    if provider == "anthropic":
+        history.add_reasoning(
+            provider="anthropic",
+            provider_state={"type": "thinking", "thinking": "plan", "signature": "sig"},
+        )
+        history.add_assistant("answer")
 
     class RequestSentError(Exception):
         pass

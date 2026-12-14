@@ -1489,3 +1489,109 @@ def test_compaction_and_multimodal_history_keep_general_projection():
             ],
         }
     ]
+
+
+def _thinking_history():
+    history = ChatMessages()
+    history.add_user("question")
+    for block in (
+        {"type": "thinking", "thinking": "plan", "signature": "sig-1"},
+        {"type": "redacted_thinking", "data": "opaque"},
+    ):
+        history.add_reasoning(provider="anthropic", provider_state=block)
+    return history
+
+
+@pytest.mark.parametrize("following", ["assistant", "tools", "user", "end"])
+def test_thinking_projection_preserves_prompt_cache_bytes(following):
+    from msgflux.models.providers.anthropic import (
+        AnthropicChatCompletion,
+        _NativeHistory,
+    )
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5", prompt_cache=True)
+    history = _thinking_history()
+    if following == "tools":
+        for call_id in ("a", "b"):
+            history.append(
+                {
+                    "type": "function_call",
+                    "call_id": call_id,
+                    "name": "lookup",
+                    "arguments": '{"q":"á"}',
+                }
+            )
+        history.add_tool("a", "ok")
+        history.add_tool("b", "ok")
+    elif following != "end":
+        history.append({"role": following, "content": "next"})
+
+    before = history.to_items()
+
+    def build(expected):
+        params = model._build_generation_params(history, "system", None, None)
+        assert isinstance(params["messages"], expected)
+        return model._to_anthropic_body(params)
+
+    direct = build(_NativeHistory)
+    assert direct["cache_control"] == {"type": "ephemeral"}
+    blocks = direct["messages"][1]["content"]
+    assert blocks[:2] == [item["provider_state"]["data"] for item in before[1:3]]
+    if following == "tools":
+        assert [block["id"] for block in blocks[2:]] == ["a", "b"]
+    assert history[0]["role"] == "user"  # Exposure forces the original ChatML path.
+    assert json.dumps(direct) == json.dumps(build(list))
+    blocks[0]["signature"] = "changed"
+    assert history.to_items() == before
+
+
+def test_response_cache_reuses_chatml_entry_for_owned_history(mock_anthropic_clients):
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+
+    client, _ = mock_anthropic_clients
+    client.request.return_value.status_code = 200
+    client.request.return_value.json.return_value = _native_text_response()
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5", enable_cache=True)
+    owned = _thinking_history()
+    owned.add_assistant("answer")
+    exposed = ChatMessages(owned.to_items())
+    assert exposed[0]["role"] == "user"
+    assert model(exposed).consume() == model(owned).consume() == "OK"
+    assert client.request.call_count == 1
+    assert model._response_cache.hits == 1
+    owned.add_user("changed")
+    model(owned)
+    assert client.request.call_count == 2
+    assert model._response_cache.misses == 2
+
+
+def test_thinking_projection_keeps_format_checks_independent():
+    from msgflux.models.providers.anthropic import (
+        AnthropicChatCompletion,
+        _NativeHistory,
+    )
+
+    model = AnthropicChatCompletion(model_id="claude-haiku-4-5")
+    history = _thinking_history()
+    history.add_assistant("answer")
+    first = model._project_chat_history(history, None)
+    assert isinstance(first, _NativeHistory)
+    assert history._simple_projection() is None
+    assert (
+        history.to_chatml(
+            provider=model.provider,
+            api_mode=model.api_mode,
+            reasoning_codec=model.reasoning_codec,
+        )[1]["thinking_blocks"]
+        == first.messages[1]["content"][:2]
+    )
+    history.add_user("next")
+    history.add_reasoning(
+        provider="other", provider_state={"type": "thinking", "signature": "foreign"}
+    )
+    history.add_assistant("done")
+    next_request = model._project_chat_history(history, None)
+    assert next_request.messages[:-2] == first.messages
+    assert next_request.messages[-1]["content"] == [{"type": "text", "text": "done"}]
+    history.add_user([{"type": "text", "text": "part"}])
+    assert isinstance(model._project_chat_history(history, None), list)
