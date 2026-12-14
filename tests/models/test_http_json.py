@@ -319,3 +319,42 @@ def test_many_inline_tool_objects_across_upload_blocks():
     body = prepare_json(payload)
     assert all(0 < len(block) <= 65536 for block in body)
     assert b"".join(body) == expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "field"),
+    [
+        ("tool_result", "content"),
+        ("thinking", "thinking"),
+        ("thinking", "signature"),
+        ("redacted_thinking", "data"),
+    ],
+)
+def test_native_block_strings_contribute_to_shared_threshold(kind, field):
+    text = "á" * (128 * 1024)
+    block = {"type": kind, field: text[:-1]}
+    payload = {"messages": [{"content": [block]}, {"content": text}]}
+    assert prepare_json(payload) is None
+    block[field] = text
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    body = prepare_json(payload)
+    assert body is not None
+    block.clear()
+    assert sum(part is text for part in body.parts) == 2
+    assert b"".join(body) == expected
+
+
+def test_native_block_scan_is_bounded_and_skips_unrelated_data():
+    text = "x" * 300_000
+    parts = [{"type": "image", "data": text}, {"type": [], "content": text}]
+    tool = {"type": "tool_result", "content": parts}
+    payload = {"messages": [{"content": [tool]}]}
+    parts.append({"type": "tool_result", "content": text})
+    assert prepare_json(payload) is None
+    parts.append({"type": "text", "text": text})
+    body = prepare_json(payload)
+    assert body is not None
+    assert (
+        b"".join(body)
+        == httpx2.Request("POST", "https://example.org", json=payload).content
+    )
