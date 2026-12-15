@@ -16,6 +16,7 @@ from msgflux.data.stores._json import fingerprint_items
 from msgflux.data.stores._manifest import MANIFEST_PAGE_SIZE
 from msgflux.data.stores.providers import sqlite
 from msgflux.nn import Agent
+from msgflux.nn.modules.agent.conversation import _StreamSnapshot
 from msgflux.runtime.context import ExecutionScope
 
 
@@ -28,6 +29,20 @@ from msgflux.runtime.context import ExecutionScope
 async def test_stream_finalization_advances_segmented_history(tmp_path, monkeypatch):
     model = Model.chat_completion("opencode-go/deepseek-v4.1-flash", max_tokens=2048)
     store = SQLiteCheckpointStore(str(tmp_path / "history.db"))
+    snapshots = []
+    take = _StreamSnapshot.take
+
+    def observe_snapshot(handoff, messages, saved):
+        detached = handoff.items
+        state = take(handoff, messages, saved)
+        assert handoff.items is None
+        assert state == messages._to_state()
+        if state["items"] is detached:
+            snapshots.append(len(detached))
+            assert all(a is not b for a, b in zip(detached, messages._owned_items))
+        return state
+
+    monkeypatch.setattr(_StreamSnapshot, "take", observe_snapshot)
     full_hashes = []
     fingerprint = sqlite.fingerprint_state
 
@@ -71,6 +86,7 @@ async def test_stream_finalization_advances_segmented_history(tmp_path, monkeypa
                 history = store._last_history
                 assert history.base.item_count == len(items) > size
                 assert history.hash_state.hexdigest() == fingerprint_items(items, 0)[1]
+                assert size in snapshots
                 if previous is not None:
                     assert size not in full_hashes
                     assert start == len(previous)

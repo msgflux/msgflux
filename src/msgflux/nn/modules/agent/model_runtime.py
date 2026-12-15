@@ -982,7 +982,10 @@ class AgentModelRuntimeMixin:
         if isinstance(model_response, ModelStreamResponse):
             await await_for_event(model_response._response_type_event)
             self._ensure_stream_response_ready(model_response)
-            await self._acheckpoint_save(messages, vars, status="streaming")
+            snapshot_options = self._stream_snapshot_options(messages)
+            await self._acheckpoint_save(
+                messages, vars, status="streaming", **snapshot_options
+            )
             self._attach_stream_checkpoint_finalizer(
                 model_response,
                 messages,
@@ -990,6 +993,7 @@ class AgentModelRuntimeMixin:
                 async_mode=True,
                 model_preference=model_preference,
                 tool_filter=tool_filter,
+                **snapshot_options,
             )
             return self._prepare_response(
                 model_response,
