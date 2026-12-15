@@ -180,13 +180,21 @@ def fingerprint_items(
     Set transient=False for repeatedly rehashed, mutable histories to allow
     the interpreter to reuse its cached UTF-8 representation.
     """
+    prefix, digest = fingerprint_state(items, prefix_count, transient=transient)
+    return prefix, digest.hexdigest()
+
+
+def fingerprint_state(
+    items: Iterable[Any], prefix_count: int, *, transient: bool = True
+) -> tuple[str, Any]:
+    """Retain the resumable SHA-256 state without retaining the input items."""
     digest = hashlib.sha256()
     prefix = digest.hexdigest()
     for index, item in enumerate(items, 1):
         _hash_item(digest, item, transient=transient)
         if index == prefix_count:
             prefix = digest.hexdigest()
-    return prefix, digest.hexdigest()
+    return prefix, digest
 
 
 def fingerprint_append(

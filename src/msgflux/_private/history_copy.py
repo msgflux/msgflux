@@ -63,6 +63,38 @@ def _history_scalar(value: Any) -> bool:
     )
 
 
+def same_history_copy(source: Any, copied: Any) -> bool:
+    """Prove a native copy kept every immutable leaf without hashing text again.
+
+    Normalization can rewrite items. Plain equality also conflates bool and int,
+    or differently signed zeroes. Reject opaque values without invoking hooks.
+    """
+    try:
+        return _same_history_copy(source, copied)
+    except RecursionError:
+        return False
+
+
+def _same_history_copy(source: Any, copied: Any) -> bool:
+    kind = type(source)
+    if kind is not type(copied):
+        return False
+    if kind is not list and kind is not dict:
+        return source is copied and _history_scalar(source)
+    if len(source) != len(copied):
+        return False
+    if kind is dict:
+        for (key, a), (other_key, b) in zip(source.items(), copied.items()):
+            if type(key) is not str or type(other_key) is not str or key != other_key:
+                return False
+            if a is b and type(a) is str:
+                continue
+            if not _same_history_copy(a, b):
+                return False
+        return True
+    return all(_same_history_copy(a, b) for a, b in zip(source, copied))
+
+
 def _is_history_tree(value: Any, seen: set[int]) -> bool:
     """Require exact containers and reject repeated mutable references.
 
