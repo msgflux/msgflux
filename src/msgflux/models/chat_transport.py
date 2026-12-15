@@ -69,7 +69,10 @@ class HTTPChatTransport(ChatTransport):
                 method=request.method,
                 headers=self._headers(request),
                 json=request.json,
-                iterate=lambda response: iter_sse_json(response.iter_lines()),
+                iterate=lambda response: iter_sse_json(
+                    response.iter_lines(),
+                    decoder=getattr(owner.api_adapter, "_sse_decoder", None),
+                ),
             )
         ) as stream:
             for payload in stream:
@@ -87,7 +90,10 @@ class HTTPChatTransport(ChatTransport):
                 method=request.method,
                 headers=self._headers(request),
                 json=request.json,
-                iterate=lambda response: aiter_sse_json(response.aiter_lines()),
+                iterate=lambda response: aiter_sse_json(
+                    response.aiter_lines(),
+                    decoder=getattr(owner.api_adapter, "_sse_decoder", None),
+                ),
             )
         ) as stream:
             async for payload in stream:

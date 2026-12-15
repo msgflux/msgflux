@@ -50,6 +50,7 @@ from msgflux.models.reasoning import (
     ReasoningCodec,
 )
 from msgflux.models.response import ModelResponse, ModelStreamResponse
+from msgflux.models.sse import _decode_sse_json
 from msgflux.models.timing import ModelRequestTimer
 from msgflux.models.tool_call_agg import ToolCallAggregator
 from msgflux.models.tool_search_events import ToolSearchEvents
@@ -72,6 +73,50 @@ from msgflux.utils.msgspec import (
 )
 from msgflux.utils.tenacity import apply_retry, default_model_retry
 from msgflux.utils.validation import is_subclass_of
+
+
+class _TextDelta(msgspec.Struct, forbid_unknown_fields=True):
+    content: str
+    tool_calls: None = None
+    audio: None = None
+    annotations: None = None
+
+
+class _TextChoice(msgspec.Struct, forbid_unknown_fields=True):
+    index: int
+    delta: _TextDelta
+    finish_reason: str | None = None
+    logprobs: None = None
+
+
+class _TextChunk(msgspec.Struct, forbid_unknown_fields=True):
+    """Normalized view of ordinary text events. Extensions use the generic adapter."""
+
+    id: str
+    model: str
+    created: int
+    object: Literal["chat.completion.chunk"]
+    choices: list[_TextChoice]
+    usage: None = None
+    system_fingerprint: str | None = None
+    service_tier: str | None = None
+
+
+_TEXT_CHUNK_DECODER = msgspec.json.Decoder(_TextChunk)
+
+
+def _decode_chat_event(data: str):
+    # Cheap hints only. The strict schema validates the entire event.
+    # Skip null content in tool and reasoning frames. Other whitespace layouts
+    # remain valid through the generic decoder.
+    if (
+        '"content":"' in data or '"content": "' in data
+    ) and '"chat.completion.chunk"' in data:
+        try:
+            return _TEXT_CHUNK_DECODER.decode(data)
+        except (msgspec.DecodeError, UnicodeError, RecursionError):
+            pass
+    return _decode_sse_json(data)
 
 
 class OpenAIChatCompletionsAPI(ChatAPIAdapter):
@@ -103,7 +148,16 @@ class OpenAIChatCompletionsAPI(ChatAPIAdapter):
         payload = self._normalize_choices(payload, stream=False)
         return super().decode_response(payload)
 
+    @property
+    def _sse_decoder(self):
+        # Custom adapters may require raw dictionaries or different defaults.
+        if type(self) is not OpenAIChatCompletionsAPI:
+            return None
+        return None if "decode_stream_event" in vars(self) else _decode_chat_event
+
     def decode_stream_event(self, payload):
+        if isinstance(payload, _TextChunk):
+            return payload
         error = payload.get("error")
         if isinstance(error, Mapping):
             message = error.get("message") or "Chat Completions stream failed"
