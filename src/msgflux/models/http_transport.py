@@ -12,6 +12,7 @@ from os import getenv
 from typing import Any
 
 import httpx2
+import msgspec
 
 from msgflux.exceptions import ModelProviderHTTPError
 from msgflux.models._http_compression import CompressedUpload, request_encoding
@@ -19,7 +20,24 @@ from msgflux.models._http_json import AsyncJSONBody, prepare_json
 from msgflux.models.model_credentials import ResolvedModelCredentials
 from msgflux.telemetry.model import trace_model_request
 
+_STREAM_BURST_LIMIT = 32
 _RETRYABLE_STATUS_CODES = {408, 409, 425, 429, *range(500, 600)}
+
+
+class _StreamBurst(msgspec.Struct):
+    """Bound consecutive buffered events without sleeping after natural I/O."""
+
+    count: int = 0
+
+    def record(self) -> None:
+        self.count += 1
+        # A scheduled callback gets a turn whenever the producer or consumer
+        # suspends. Delay scheduling it to keep sparse streams inexpensive.
+        if self.count == _STREAM_BURST_LIMIT // 2:
+            asyncio.get_running_loop().call_soon(self.reset)
+
+    def reset(self) -> None:
+        self.count = 0
 
 
 class HTTPTransport:
@@ -225,6 +243,7 @@ class HTTPTransport:
         data: Any = None,
         files: Any = None,
     ) -> AsyncIterator[Any]:
+        burst = _StreamBurst()
         attempts = self._max_retries()
         for attempt in range(attempts + 1):
             emitted = False
@@ -268,7 +287,10 @@ class HTTPTransport:
                     async for item in iterate(response):
                         owner._raise_if_aborted()
                         emitted = True
+                        burst.record()
                         yield item
+                        if burst.count >= _STREAM_BURST_LIMIT:
+                            await asyncio.sleep(0)
                     return
             except httpx2.HTTPStatusError:
                 raise

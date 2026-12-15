@@ -423,3 +423,64 @@ async def test_astream_accepts_request_bound_credentials_without_resolving_again
     finally:
         await transport.aclose()
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["task", "signal", "read_error", "complete"])
+async def test_buffered_stream_yields_to_cancellation_without_replay(stop):
+    from msgflux.exceptions import AbortRequestedError
+    from msgflux.models.http_transport import _STREAM_BURST_LIMIT
+    from msgflux.runtime import AbortSignal
+
+    signal = AbortSignal()
+    owner = _Owner(_AsyncCredentials())
+    owner._raise_if_aborted = signal.raise_if_aborted
+    body = _LazyBody(b"buffered")
+    received = []
+    total = _STREAM_BURST_LIMIT * 3
+
+    async def buffered(_response):
+        for i in range(total):
+            yield i
+        if stop == "read_error":
+            raise httpx2.ReadError("after data")
+
+    async def consume(transport):
+        async for item in transport.astream(owner, "/responses", iterate=buffered):
+            received.append(item)
+            if item == 0:
+                loop = asyncio.get_running_loop()
+                if stop == "task":
+                    loop.call_soon(asyncio.current_task().cancel)
+                elif stop == "signal":
+                    loop.call_soon(signal.abort)
+
+    mock = httpx2.MockTransport(lambda _: httpx2.Response(200, stream=body))
+    async with httpx2.AsyncClient(transport=mock) as client:
+        transport = HTTPTransport(async_client=client, max_retries=2)
+        task = asyncio.create_task(consume(transport))
+        errors = {
+            "task": asyncio.CancelledError,
+            "signal": AbortRequestedError,
+            "read_error": httpx2.ReadError,
+        }
+        if stop == "complete":
+            await task
+        else:
+            with pytest.raises(errors[stop]):
+                await task
+        assert body.closed
+    assert owner.credential_resolver.calls == 1
+    expected = _STREAM_BURST_LIMIT if stop in ("signal", "task") else total
+    assert received == list(range(expected))
+
+
+@pytest.mark.asyncio
+async def test_stream_burst_resets_after_natural_suspension():
+    from msgflux.models.http_transport import _STREAM_BURST_LIMIT, _StreamBurst
+
+    burst = _StreamBurst()
+    for _ in range(_STREAM_BURST_LIMIT - 1):
+        burst.record()
+    await asyncio.sleep(0)
+    assert burst.count == 0

@@ -28,10 +28,17 @@ class _StreamReader(msgspec.Struct, eq=False):
 
     def wake(self) -> None:
         # Called under the same lock as the empty check and registration.
-        if self.waiting:
-            self.waiting = False
-            if not self.loop.is_closed():
-                self.loop.call_soon_threadsafe(self.ready.set)
+        if not self.waiting:
+            return
+        self.waiting = False
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None  # Worker thread without an event loop.
+        if current is self.loop:
+            self.ready.set()
+        elif not self.loop.is_closed():
+            self.loop.call_soon_threadsafe(self.ready.set)
 
     def prepare_wait(self) -> None:
         self.ready.clear()
