@@ -922,3 +922,55 @@ def test_stream_snapshot_keeps_custom_hooks_on_defensive_path(method, monkeypatc
     assert agent._stream_snapshot_options(messages)
     monkeypatch.setattr(agent, method, lambda: None)
     assert agent._stream_snapshot_options(messages) == {}
+
+
+@pytest.mark.parametrize("access", ["index", "iterator", "raw", "annotation", "worker"])
+def test_incremental_stream_snapshot_detaches_before_edits(access):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from msgflux._private.response_metadata import attach_response_metadata
+    from msgflux.nn.modules.agent.conversation import _publish_stream, _StreamSnapshot
+
+    messages, settled, original, owner = _private_stream_history()
+    saved = messages._prefix.saved
+    handoff = _StreamSnapshot(saved=saved)
+    baseline = handoff.take(messages, saved)
+    assert messages._stream_baseline is baseline
+    assert baseline["items"] is not messages._owned_items
+    assert baseline["items"][1] is messages._owned_items[1]
+    if access == "annotation":
+        attach_response_metadata(
+            messages, {"usage": {"output_tokens": 2}}, after_index=0
+        )
+    elif access == "worker":
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            item = pool.submit(messages.__getitem__, 1).result()
+        item["content"] = "worker edit"
+    else:
+        if access == "index":
+            item = messages[1]
+        elif access == "iterator":
+            item = list(messages)[1]
+        else:
+            item = messages._items[1]
+        item["content"] = "external"
+    assert messages._stream_baseline is None
+    assert baseline == original
+    assert baseline["items"][1] is not messages._owned_items[1]
+    with pytest.raises(RuntimeError, match="changed while its Agent stream was active"):
+        _publish_stream(messages, settled, baseline, owner)
+
+
+def test_incremental_stream_snapshot_releases_unpublished_baseline():
+    from msgflux.nn.modules.agent.conversation import _StreamSnapshot
+
+    messages, _, original, _ = _private_stream_history()
+    saved = messages._prefix.saved
+    handoff = _StreamSnapshot(saved=saved)
+    baseline = handoff.take(messages, saved)
+    messages._claim_stream(RUN)
+    messages.add_user("concurrent append")
+    assert baseline == original
+    messages._release_stream(RUN)
+    assert messages._stream_baseline is None
+    assert handoff.take(messages, saved) == messages._to_state()

@@ -115,7 +115,9 @@ async def test_stream_checkpoint_digest_survives_only_an_unchanged_copy(tmp_path
 
 
 @pytest.mark.asyncio
-async def test_sqlite_tool_checkpoint_seeds_next_stream(tmp_path):
+async def test_sqlite_tool_checkpoint_seeds_next_stream(tmp_path, monkeypatch):
+    from msgflux.nn.modules.agent.conversation import _StreamSnapshot
+
     saved = []
 
     def runtime_version() -> str:
@@ -124,16 +126,21 @@ async def test_sqlite_tool_checkpoint_seeds_next_stream(tmp_path):
 
         return platform.python_version()
 
-    class ObservedAgent(Agent):
-        async def _acheckpoint_save(self, messages, *args, **kwargs):
-            if kwargs.get("status") == "streaming":
-                saved.append(messages._prefix.saved)
-            await super()._acheckpoint_save(messages, *args, **kwargs)
+    take = _StreamSnapshot.take
 
+    def observe(handoff, messages, digest):
+        snapshot = take(handoff, messages, digest)
+        assert messages._stream_baseline is snapshot
+        assert snapshot["items"] is not messages._owned_items
+        assert all(a is b for a, b in zip(snapshot["items"], messages._owned_items))
+        saved.append((digest, messages))
+        return snapshot
+
+    monkeypatch.setattr(_StreamSnapshot, "take", observe)
     model = Model.chat_completion("opencode-go/deepseek-v4.1-flash", max_tokens=4096)
     store = SQLiteCheckpointStore(str(tmp_path / "history.db"))
     try:
-        agent = ObservedAgent(
+        agent = Agent(
             name="runtime",
             model=model,
             tools=[runtime_version],
@@ -150,8 +157,10 @@ async def test_sqlite_tool_checkpoint_seeds_next_stream(tmp_path):
         state = store.load_state(agent.name, scope.thread_id, scope.run_id)
         assert state["status"] == "completed"
         items = state["messages"]["items"]
-        assert saved and saved[-1] is not None
-        count, digest = saved[-1]
+        assert saved
+        (count, digest), live = saved[-1]
+        assert live._stream_baseline is None
+        assert live.to_items() == items
         assert any(item["type"] == "function_call_output" for item in items[:count])
         assert digest.hexdigest() == fingerprint_items(items, count)[0]
     finally:
