@@ -12,6 +12,7 @@ import msgspec
 
 import msgflux.nn.functional as F
 from msgflux._private.history_copy import request_history
+from msgflux._private.stream_text import StreamText
 from msgflux.chat_messages import ChatMessages, _history_for_read
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import AbortRequestedError
@@ -2328,9 +2329,10 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             if not delta:
                 return
             is_summary = event_type == "response.reasoning_summary_text.delta"
-            state["reasoning_summary" if is_summary else "reasoning"] += delta
-            if self.reasoning_in_tool_call and not is_summary:
-                state["tool_reasoning"] += delta
+            if self.return_reasoning or (
+                self.reasoning_in_tool_call and not is_summary
+            ):
+                state["reasoning_summary" if is_summary else "reasoning"].append(delta)
             if self.return_reasoning:
                 state["request_timer"].mark_first_output()
                 if is_summary:
@@ -2553,9 +2555,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             "metadata": self._build_response_metadata(None),
             "tool_search_events": ToolSearchEvents(self.provider, self.api_mode),
             "request_timer": request_timer,
-            "reasoning": "",
-            "reasoning_summary": "",
-            "tool_reasoning": "",
+            "reasoning": StreamText(),
+            "reasoning_summary": StreamText(),
             "reasoning_stream_started": False,
             "reasoning_summary_stream_started": False,
             "tool_arguments_seen": set(),
@@ -2607,17 +2608,22 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         state: dict[str, Any],
     ) -> None:
         self._flush_responses_content(stream_response, aggregator, state)
-        if aggregator.tool_calls:
-            if state["tool_reasoning"]:
-                aggregator.reasoning = state["tool_reasoning"]
+        has_calls = bool(aggregator.tool_calls)
+        include_tool_reasoning = self.reasoning_in_tool_call and has_calls
+        reasoning = None
+        if self.return_reasoning or include_tool_reasoning:
+            reasoning = state["reasoning"].value() or None
+        if has_calls:
+            if include_tool_reasoning and reasoning:
+                aggregator.reasoning = reasoning
             stream_response.data = aggregator
             if not stream_response.first_chunk_event.is_set():
                 stream_response.first_chunk_event.set()
-        stream_response.reasoning = (
-            state["reasoning"] or None if self.return_reasoning else None
-        )
+        stream_response.reasoning = reasoning if self.return_reasoning else None
         stream_response.reasoning_summary = (
-            state["reasoning_summary"] or None if self.return_reasoning else None
+            state["reasoning_summary"].value() or None
+            if self.return_reasoning
+            else None
         )
         self._set_stop_metadata(
             state["metadata"],

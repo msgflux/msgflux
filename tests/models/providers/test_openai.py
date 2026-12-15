@@ -3362,3 +3362,36 @@ class TestOpenAIBaseURL:
         )
 
         assert model.sampling_params["base_url"] == custom_url
+
+
+@pytest.mark.parametrize("show", [False, True])
+@pytest.mark.parametrize("for_tools", [False, True])
+def test_responses_batches_reasoning_for_independent_consumers(
+    monkeypatch, show, for_tools
+):
+    from msgflux.models.providers.openai import OpenAIChatCompletion
+    from msgflux.models.response import ModelStreamResponse
+    from msgflux.models.tool_call_agg import ToolCallAggregator
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    model = OpenAIChatCompletion(
+        model_id="gpt-4.1",
+        api_mode="responses",
+        return_reasoning=show,
+        reasoning_in_tool_call=for_tools,
+    )
+    result = ModelStreamResponse()
+    state = model._new_responses_stream_state(MagicMock())
+    calls = ToolCallAggregator(api_mode="responses")
+    calls.process(1, "call_1", "lookup", "{}")
+    for kind, text in (("reasoning_text", "é"), ("reasoning_summary_text", "水")):
+        event = {"type": f"response.{kind}.delta", "item_id": "rs_1", "delta": text}
+        for _ in range(513):
+            model._handle_responses_stream_event(event, result, calls, state)
+    model._finish_responses_stream(result, calls, state)
+    result.finish()
+    assert result.reasoning == ("é" * 513 if show else None)
+    assert result.reasoning_summary == ("水" * 513 if show else None)
+    assert calls.reasoning == ("é" * 513 if for_tools else None)
+    if show and for_tools:
+        assert calls.reasoning is result.reasoning
