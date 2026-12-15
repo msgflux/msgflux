@@ -3,15 +3,17 @@
 import asyncio
 import base64
 import warnings
+from collections.abc import Mapping
 from copy import copy, deepcopy
 from functools import partial
 from inspect import isawaitable
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Sequence, Union
 
 import msgspec
 
 import msgflux.nn.functional as F
 from msgflux._private.history_copy import request_history
+from msgflux._private.stream_text import StreamText
 from msgflux.chat_messages import ChatMessages, _history_for_read
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import AbortRequestedError
@@ -117,17 +119,40 @@ class _ChatChunk(msgspec.Struct, forbid_unknown_fields=True):
     service_tier: str | None = None
 
 
-_CHAT_CHUNK_DECODER = msgspec.json.Decoder(_ChatChunk)
+class _ResponseDelta(msgspec.Struct, forbid_unknown_fields=True):
+    type: Literal[
+        "response.output_text.delta",
+        "response.reasoning_text.delta",
+        "response.reasoning_summary_text.delta",
+        "response.function_call_arguments.delta",
+    ]
+    delta: str
+    item_id: str
+    output_index: int
+    sequence_number: int
+    content_index: int | None = None
+    summary_index: int | None = None
+    obfuscation: str | None = None
+    # Keep populated logprobs on the generic path for nested attribute access.
+    logprobs: Annotated[list[Any], msgspec.Meta(max_length=0)] | None = None
 
 
-def _decode_chat_event(data: str):
-    # The strict schema validates the whole event, including nested tool fields.
-    if '"chat.completion.chunk"' in data:
-        try:
-            return _CHAT_CHUNK_DECODER.decode(data)
-        except (msgspec.DecodeError, UnicodeError, RecursionError):
-            pass
-    return _decode_sse_json(data)
+def _event_decoder(schema, marker: str):
+    decoder = msgspec.json.Decoder(schema)
+
+    def decode(data: str):
+        if marker in data:
+            try:
+                return decoder.decode(data)
+            except (msgspec.DecodeError, UnicodeError, RecursionError):
+                pass
+        return _decode_sse_json(data)
+
+    return decode
+
+
+_decode_chat_event = _event_decoder(_ChatChunk, '"chat.completion.chunk"')
+_decode_response_event = _event_decoder(_ResponseDelta, '.delta"')
 
 
 class OpenAIChatCompletionsAPI(ChatAPIAdapter):
@@ -223,7 +248,15 @@ class OpenAIResponsesAPI(ChatAPIAdapter):
     def process_output(self, owner, *args, **kwargs):
         return owner._process_responses_model_output(*args, **kwargs)
 
+    @property
+    def _sse_decoder(self):
+        if type(self) is not OpenAIResponsesAPI or "decode_stream_event" in vars(self):
+            return None
+        return _decode_response_event
+
     def decode_stream_event(self, payload):
+        if isinstance(payload, _ResponseDelta):
+            return payload
         if payload.get("type") == "error" and not payload.get("message"):
             error = payload.get("error")
             if isinstance(error, Mapping) and error.get("message"):
@@ -1532,6 +1565,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
 
     @staticmethod
     def _response_value(payload: Any, field: str, default: Any = None) -> Any:
+        if isinstance(payload, _ResponseDelta):
+            return getattr(payload, field, default)
         if isinstance(payload, Mapping):
             return payload.get(field, default)
         return getattr(payload, field, default)
@@ -2328,9 +2363,10 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             if not delta:
                 return
             is_summary = event_type == "response.reasoning_summary_text.delta"
-            state["reasoning_summary" if is_summary else "reasoning"] += delta
-            if self.reasoning_in_tool_call and not is_summary:
-                state["tool_reasoning"] += delta
+            if self.return_reasoning or (
+                self.reasoning_in_tool_call and not is_summary
+            ):
+                state["reasoning_summary" if is_summary else "reasoning"].append(delta)
             if self.return_reasoning:
                 state["request_timer"].mark_first_output()
                 if is_summary:
@@ -2553,9 +2589,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             "metadata": self._build_response_metadata(None),
             "tool_search_events": ToolSearchEvents(self.provider, self.api_mode),
             "request_timer": request_timer,
-            "reasoning": "",
-            "reasoning_summary": "",
-            "tool_reasoning": "",
+            "reasoning": StreamText(),
+            "reasoning_summary": StreamText(),
             "reasoning_stream_started": False,
             "reasoning_summary_stream_started": False,
             "tool_arguments_seen": set(),
@@ -2607,17 +2642,22 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         state: dict[str, Any],
     ) -> None:
         self._flush_responses_content(stream_response, aggregator, state)
-        if aggregator.tool_calls:
-            if state["tool_reasoning"]:
-                aggregator.reasoning = state["tool_reasoning"]
+        has_calls = bool(aggregator.tool_calls)
+        include_tool_reasoning = self.reasoning_in_tool_call and has_calls
+        reasoning = None
+        if self.return_reasoning or include_tool_reasoning:
+            reasoning = state["reasoning"].value() or None
+        if has_calls:
+            if include_tool_reasoning and reasoning:
+                aggregator.reasoning = reasoning
             stream_response.data = aggregator
             if not stream_response.first_chunk_event.is_set():
                 stream_response.first_chunk_event.set()
-        stream_response.reasoning = (
-            state["reasoning"] or None if self.return_reasoning else None
-        )
+        stream_response.reasoning = reasoning if self.return_reasoning else None
         stream_response.reasoning_summary = (
-            state["reasoning_summary"] or None if self.return_reasoning else None
+            state["reasoning_summary"].value() or None
+            if self.return_reasoning
+            else None
         )
         self._set_stop_metadata(
             state["metadata"],
