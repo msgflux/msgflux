@@ -354,3 +354,65 @@ def test_explicit_id_sees_generated_id_in_same_normalization(monkeypatch):
         ]
     )
     assert _item_ids(messages) == ["first", "second"]
+
+
+def _private_checkpoint(items):
+    from msgflux.data.stores._json import fingerprint_state
+
+    messages = ChatMessages()
+    messages._hydrate_state({"items": items}, take_ownership=True)
+    messages._prefix.saved = (len(items), fingerprint_state(items, 0)[1])
+    return messages
+
+
+def test_stream_copy_detaches_nested_values_and_retains_private_digest():
+    messages = _private_checkpoint(
+        [
+            _message("question", item_id="a"),
+            {
+                "type": "reasoning",
+                "role": "assistant",
+                "text": "thinking",
+                "item_id": "b",
+            },
+            {"type": "function_call", "arguments": {"values": [1]}, "item_id": "c"},
+        ]
+    )
+    messages.metadata["tags"] = ["source"]
+    cloned = messages._copy_for_stream()
+    assert cloned._prefix.saved is messages._prefix.saved
+    assert cloned._to_state() == messages.copy()._to_state()
+    cloned[2]["arguments"]["values"].append(2)
+    cloned.metadata["tags"].clear()
+    assert cloned._prefix.saved is None
+    assert messages._prefix.saved is not None
+    assert messages.metadata["tags"] == ["source"]
+    assert messages[2]["arguments"]["values"] == [1]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "reasoning", "content": "legacy", "item_id": "a"},
+        {"type": "model_configuration", "reasoning_effort": " high ", "item_id": "a"},
+        {"role": "assistant", "content": "legacy", "item_id": "a"},
+    ],
+)
+def test_stream_copy_renormalizes_legacy_history_without_digest(item):
+    messages = _private_checkpoint([item])
+    cloned = messages._copy_for_stream()
+    assert cloned._to_state() == messages.copy()._to_state()
+    assert cloned._prefix.saved is None
+
+
+def test_stream_copy_preserves_aliases_and_custom_copy():
+    shared = ["text"]
+    messages = _private_checkpoint(
+        [dict(_message("question", item_id="a"), a=shared, b=shared)]
+    )
+    cloned = messages._copy_for_stream()
+    assert cloned._prefix.saved is None
+    assert cloned[0]["a"] is cloned[0]["b"]
+    assert cloned[0]["a"] is not shared
+    messages.copy = lambda: cloned
+    assert messages._copy_for_stream() is cloned

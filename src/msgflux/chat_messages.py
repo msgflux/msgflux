@@ -7,7 +7,12 @@ from threading import RLock
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mapping
 
 from msgflux._private.chat_items import legacy_item_id, new_item_id
-from msgflux._private.history_copy import HistoryPrefix, copy_history
+from msgflux._private.history_copy import (
+    HistoryPrefix,
+    copy_history,
+    copy_history_tree,
+    same_history_copy,
+)
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
 from msgflux.models.reasoning import _can_stream_replay
@@ -24,6 +29,18 @@ from msgflux.utils.time import utc_now_isoformat
 
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
+
+
+_PASSTHROUGH_ITEMS = frozenset(
+    {
+        "turn",
+        "message",
+        "function_call",
+        "function_call_output",
+        "tool_search_call",
+        "tool_search_output",
+    }
+)
 
 
 def _history_for_read(messages):
@@ -201,6 +218,65 @@ class ChatMessages:
         )
         copied.metadata = copy_history(self.metadata)
         return copied
+
+    _copy_implementation = copy
+
+    def _copy_for_stream(self) -> ChatMessages:
+        """Clone a proven timeline in bulk, preserving copy() normalization."""
+        saved = self._prefix.saved
+        if (
+            type(self) is ChatMessages
+            and getattr(self.copy, "__func__", None)
+            is ChatMessages._copy_implementation
+            and self._prefix.exclusive
+            and saved is not None
+            and saved[0] == len(self)
+        ):
+            items = copy_history_tree(self._owned_items)
+            if items is not None and self._stream_items_unchanged(items):
+                copied = ChatMessages(
+                    thread_id=self.thread_id, namespace=self.namespace
+                )
+                copied._owned_items = items
+                copied.metadata = copy_history(self.metadata)
+                copied._prefix.saved = saved
+                return copied
+        # A custom copy or legacy normalization may still preserve the
+        # entire timeline. Verify it before transferring a live digest.
+        copied = self.copy()
+        if (
+            type(self) is ChatMessages
+            and type(copied) is ChatMessages
+            and saved is not None
+            and self._prefix.saved is saved
+            and self._prefix.exclusive
+            and saved[0] == len(self)
+            and copied._prefix.exclusive
+            and same_history_copy(self._owned_items, copied._owned_items)
+        ):
+            copied._prefix.saved = saved
+        return copied
+
+    def _stream_items_unchanged(self, items: list) -> bool:
+        # copy() repairs IDs and normalizes legacy representations. Only
+        # transfer a fingerprint if neither operation would change a byte.
+        seen = set()
+        for source, item in zip(self._owned_items, items):
+            if type(item) is not dict:
+                return False
+            uid = item.get("item_id")
+            if type(uid) is not str or not uid or uid in seen:
+                return False
+            seen.add(uid)
+            kind = item.get("type")
+            if kind in _PASSTHROUGH_ITEMS:
+                continue
+            if kind not in ("reasoning", "model_configuration"):
+                return False
+            normalized = self._normalize_detached_item(item)
+            if len(normalized) != 1 or not same_history_copy(source, normalized[0]):
+                return False
+        return True
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ChatMessages:
         copied = self.copy()
@@ -1756,10 +1832,13 @@ class ChatMessages:
         converted = {"role": role, "content": chat_content}
         return self._merge_provider_state(converted, message, provider, api_mode)
 
-    def _normalize_item(  # noqa: C901
-        self, item: Mapping[str, Any]
-    ) -> List[dict[str, Any]]:
+    def _normalize_item(self, item: Mapping[str, Any]) -> List[dict[str, Any]]:
         normalized = copy_history(dict(item), owner=self._prefix)
+        return self._normalize_detached_item(normalized)
+
+    def _normalize_detached_item(  # noqa: C901
+        self, normalized: dict[str, Any]
+    ) -> List[dict[str, Any]]:
         item_type = normalized.get("type")
 
         if item_type == "model_configuration":
@@ -1782,14 +1861,7 @@ class ChatMessages:
                 normalized["text"] = text
             return [normalized]
 
-        if item_type in {
-            "turn",
-            "message",
-            "function_call",
-            "function_call_output",
-            "tool_search_call",
-            "tool_search_output",
-        }:
+        if item_type in _PASSTHROUGH_ITEMS:
             return [normalized]
 
         role = normalized.get("role")
