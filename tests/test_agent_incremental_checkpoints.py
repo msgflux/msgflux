@@ -879,3 +879,46 @@ def test_stream_publication_detaches_hook_history(change):
     settled[1]["content"] = "later edit"
     settled[-1]["content"] = "later suffix edit"
     assert messages._to_state() == expected
+
+
+@pytest.mark.parametrize("change", ["metadata", "expose", "append", "replace"])
+def test_stream_snapshot_handoff_is_one_shot(change):
+    from msgflux.nn.modules.agent.conversation import _StreamSnapshot
+
+    messages, _, snapshot, _ = _private_stream_history()
+    items = snapshot["items"]
+    handoff = _StreamSnapshot(items=items, saved=messages._prefix.saved)
+    if change == "metadata":
+        messages.metadata["receipt"] = "updated"
+    elif change == "expose":
+        messages[1]["content"] = "late edit"
+    elif change == "append":
+        messages.add_user("new request")
+    else:
+        messages._hydrate_state(snapshot, take_ownership=False)
+
+    state = handoff.take(messages, messages._prefix.saved)
+    assert (state["items"] is items) == (change == "metadata")
+    assert state == messages._to_state()
+    assert handoff.items is None
+    assert handoff.take(messages, messages._prefix.saved)["items"] is not items
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "_acheckpoint_save",
+        "_acommit_checkpoint_state",
+        "_prepare_checkpoint_write",
+        "_build_checkpoint_state",
+        "_attach_stream_checkpoint_finalizer",
+    ],
+)
+def test_stream_snapshot_keeps_custom_hooks_on_defensive_path(method, monkeypatch):
+    from msgflux.nn.modules.agent.conversation import AgentConversationMixin
+
+    agent = AgentConversationMixin()
+    messages = _history()
+    assert agent._stream_snapshot_options(messages)
+    monkeypatch.setattr(agent, method, lambda: None)
+    assert agent._stream_snapshot_options(messages) == {}

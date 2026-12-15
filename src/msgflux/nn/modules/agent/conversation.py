@@ -274,6 +274,27 @@ def _native_snapshot(messages, build):
     )
 
 
+class _StreamSnapshot(msgspec.Struct):
+    """One local handoff from an async SQLite save to its stream finalizer."""
+
+    items: list | None = None
+    saved: tuple[int, Any] | None = None
+
+    def take(self, messages, saved):
+        items, self.items = self.items, None
+        if (
+            items is not None
+            and saved is not None
+            and saved is self.saved
+            and messages._prefix.saved is saved
+            and messages._prefix.exclusive
+            and len(items) == len(messages) == saved[0]
+        ):
+            # Receipts and thread metadata may have changed during the await.
+            return messages._state_with_items(items)
+        return messages._to_state()
+
+
 def _publish_stream(messages, settled, snapshot, owner):
     """Check for competing edits, then publish an independent timeline."""
     native = owner is not None and _native_messages(messages)
@@ -1195,6 +1216,25 @@ class AgentConversationMixin:
         finalized.end_turn(event="complete")
         return finalized
 
+    def _stream_snapshot_options(self, messages):
+        # Do not pass private handoff state through custom save/finalizer hooks.
+        if (
+            type(messages) is ChatMessages
+            and messages._prefix.exclusive
+            and getattr(self._acheckpoint_save, "__func__", None)
+            is AgentConversationMixin._stream_save
+            and getattr(self._acommit_checkpoint_state, "__func__", None)
+            is AgentConversationMixin._stream_commit
+            and getattr(self._prepare_checkpoint_write, "__func__", None)
+            is AgentConversationMixin._checkpoint_planner
+            and getattr(self._build_checkpoint_state, "__func__", None)
+            is AgentConversationMixin._checkpoint_builder
+            and getattr(self._attach_stream_checkpoint_finalizer, "__func__", None)
+            is AgentConversationMixin._stream_attach
+        ):
+            return {"_stream_snapshot": _StreamSnapshot()}
+        return {}
+
     def _attach_stream_checkpoint_finalizer(  # noqa: C901
         self,
         model_response: ModelStreamResponse,
@@ -1204,6 +1244,7 @@ class AgentConversationMixin:
         async_mode: bool = False,
         model_preference: str | None = None,
         tool_filter=None,
+        _stream_snapshot: _StreamSnapshot | None = None,
     ) -> None:
         # Producers can finish on a worker thread after Agent.forward has returned.
         # Capture the execution identity while it is still bound.
@@ -1213,7 +1254,13 @@ class AgentConversationMixin:
         saved = (
             messages._prefix.saved if tracked and _native_messages(messages) else None
         )
-        source_state = messages._to_state() if tracked else None
+        source_state = None
+        if tracked:
+            source_state = (
+                _stream_snapshot.take(messages, saved)
+                if _stream_snapshot is not None
+                else messages._to_state()
+            )
         stream_messages = messages._copy_for_stream() if tracked else deepcopy(messages)
         owner = None
         run_id = None
@@ -1393,6 +1440,8 @@ class AgentConversationMixin:
             model_response.add_finalizer(
                 lambda state: context.run(finalize_stream, state)
             )
+
+    _stream_attach = _attach_stream_checkpoint_finalizer
 
     def _close_interrupted_tool_calls(
         self,
@@ -1629,6 +1678,7 @@ class AgentConversationMixin:
         status: str = "running",
         *,
         task_result: Any = _TASK_RESULT_UNSET,
+        _stream_snapshot: _StreamSnapshot | None = None,
     ) -> None:
         checkpoint_store = self._get_effective_checkpoint_store()
         if checkpoint_store is None or not isinstance(messages, ChatMessages):
@@ -1691,12 +1741,28 @@ class AgentConversationMixin:
                         event=event,
                     )
                     advance_revision(run, committed.revision)
+                    before = (
+                        messages._prefix.saved if _stream_snapshot is not None else None
+                    )
                     replacement = _tracker_after_commit(
                         committed, checkpoint_store, messages, status
                     )
                     commit_tracker(
                         run, expected_tracker, replacement, committed.revision
                     )
+                    if (
+                        _stream_snapshot is not None
+                        and replacement is not None
+                        and type(checkpoint_store) is SQLiteCheckpointStore
+                        and checkpoint_store.supports_agent_incremental
+                        and _native_messages(messages)
+                        and committed.state["messages"] is state["messages"]
+                        and messages._prefix.saved is not before
+                    ):
+                        # The native writer consumed a detached full snapshot.
+                        # Only a matching live copy receives a fresh digest.
+                        _stream_snapshot.saved = messages._prefix.saved
+                        _stream_snapshot.items = state["messages"]["items"]
             elif hasattr(checkpoint_store, "asave_state"):
                 invalidate_tracker(run, expected_tracker)
                 await checkpoint_store.asave_state(
@@ -1713,6 +1779,8 @@ class AgentConversationMixin:
             self._release_inbox_notifications(error)
             raise
         self._ack_inbox_notifications(messages)
+
+    _stream_save = _acheckpoint_save
 
     async def _aappend_checkpoint_state(
         self,
@@ -1785,6 +1853,8 @@ class AgentConversationMixin:
         return checkpoint_store.commit_state(
             namespace, thread_id, run_id, state, **params
         )
+
+    _stream_commit = _acommit_checkpoint_state
 
     def _checkpoint_interrupted(
         self,
