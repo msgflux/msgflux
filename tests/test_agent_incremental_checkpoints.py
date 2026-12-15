@@ -823,3 +823,59 @@ def test_changed_owned_prefix_forces_snapshot(checkpoint_store, operation):
     manual.save()
     assert len(manual.appends) == 1
     assert manual.state()["messages"]["items"] == history.to_items()
+
+
+def _private_stream_history():
+    from msgflux.data.stores._json import fingerprint_state
+
+    messages = _history()
+    messages.add_assistant("earlier")
+    items = messages._owned_items
+    messages._prefix.saved = (len(items), fingerprint_state(items, 0)[1])
+    snapshot = messages._to_state()
+    settled = messages._copy_for_stream()
+    settled._prefix.stream_count = len(items)
+    return messages, settled, snapshot, settled._prefix
+
+
+@pytest.mark.parametrize("change", ["nested", "metadata", "append"])
+def test_stream_publication_preserves_concurrent_edits(change):
+    from msgflux.nn.modules.agent.conversation import _publish_stream
+
+    messages, settled, snapshot, owner = _private_stream_history()
+    if change == "nested":
+        messages[1]["content"] = "external"
+    elif change == "metadata":
+        messages.metadata["receipt"] = "external"
+    else:
+        messages.add_user("external")
+    expected = messages._to_state()
+    settled.add_assistant("new answer")
+    with pytest.raises(RuntimeError, match="changed while its Agent stream was active"):
+        _publish_stream(messages, settled, snapshot, owner)
+    assert messages._to_state() == expected
+
+
+@pytest.mark.parametrize("change", ["suffix", "hook", "annotation", "replacement"])
+def test_stream_publication_detaches_hook_history(change):
+    from msgflux._private.response_metadata import attach_response_metadata
+    from msgflux.nn.modules.agent.conversation import _publish_stream
+
+    messages, settled, snapshot, owner = _private_stream_history()
+    previous = snapshot["items"]
+    if change == "hook":
+        settled[1]["content"] = "edited"
+    elif change == "annotation":
+        attach_response_metadata(
+            settled, {"usage": {"output_tokens": 3}}, after_index=0
+        )
+    elif change == "replacement":
+        settled = settled.copy()
+        settled[1]["content"] = "replacement"
+    settled.add_assistant("new answer")
+    expected = settled._to_state()
+    _publish_stream(messages, settled, snapshot, owner)
+    assert (messages._owned_items is previous) == (change == "suffix")
+    settled[1]["content"] = "later edit"
+    settled[-1]["content"] = "later suffix edit"
+    assert messages._to_state() == expected

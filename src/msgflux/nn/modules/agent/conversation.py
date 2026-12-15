@@ -26,7 +26,7 @@ from msgflux._private.checkpoint_write import (
     tracker_from_commit,
     tracker_snapshot,
 )
-from msgflux._private.history_copy import HistoryPrefix
+from msgflux._private.history_copy import HistoryPrefix, copy_history_tree
 from msgflux._private.model_metadata import (
     last_model_configuration,
     last_model_metadata,
@@ -252,8 +252,7 @@ def _tracker_after_commit(committed, store, messages, status):
     return tracker_from_commit(committed, store)
 
 
-def _native_snapshot(messages, build):
-    """Only native serializers can guarantee a private timeline snapshot."""
+def _native_messages(messages):
     return (
         type(messages) is ChatMessages
         and type(messages._owned_items) is list
@@ -261,10 +260,72 @@ def _native_snapshot(messages, build):
         is ChatMessages._snapshot_implementation
         and getattr(messages._state_with_items, "__func__", None)
         is ChatMessages._state_builder
-        and getattr(build, "__func__", None)
-        is AgentConversationMixin._checkpoint_builder
+        and messages._safe_copy is ChatMessages._safe_copy_implementation
         and is_plain_json(messages.metadata)
     )
+
+
+def _native_snapshot(messages, build):
+    """Only native serializers can guarantee a private timeline snapshot."""
+    return (
+        _native_messages(messages)
+        and getattr(build, "__func__", None)
+        is AgentConversationMixin._checkpoint_builder
+    )
+
+
+def _publish_stream(messages, settled, snapshot, owner):
+    """Check for competing edits, then publish an independent timeline."""
+    native = owner is not None and _native_messages(messages)
+    if native and messages._prefix.exclusive:
+        # The comparison does not retain the borrowed list. Metadata and
+        # context anchors still go through the normal snapshot builder.
+        current = messages._state_with_items(messages._owned_items)
+    else:
+        current = messages._to_state()
+    if current != snapshot:
+        raise RuntimeError(
+            "ChatMessages changed while its Agent stream was active; "
+            "the completed stream was checkpointed but was not allowed "
+            "to overwrite the newer in-memory history."
+        )
+
+    if (
+        native
+        and getattr(messages._hydrate_state, "__func__", None)
+        is ChatMessages._hydrate_implementation
+        and owner.stream_count
+        and _native_messages(settled)
+        and settled._prefix is owner
+        and len(settled) >= owner.stream_count
+    ):
+        # The detached snapshot is no longer needed for conflict detection.
+        # Hooks can retain settled, so never lend its new mutable items.
+        suffix = copy_history_tree(settled._owned_items[owner.stream_count :])
+        if suffix is not None:
+            items = snapshot.pop("items")
+            items.extend(suffix)
+            # A steering continuation immediately checkpoints this timeline.
+            # Hydration assigns missing legacy IDs, so only carry a complete
+            # digest when all new occurrences already have stable IDs.
+            saved = owner.saved
+            carry = (
+                saved is not None
+                and saved[0] == len(items)
+                and all(
+                    type(item) is dict
+                    and type(item.get("item_id")) is str
+                    and item["item_id"]
+                    for item in suffix
+                )
+            )
+            messages._hydrate_state(
+                settled._state_with_items(items), take_ownership=True
+            )
+            if carry:
+                messages._prefix.saved = saved
+            return
+    messages._replace_from(settled)
 
 
 class AgentConversationMixin:
@@ -1149,10 +1210,23 @@ class AgentConversationMixin:
         context = contextvars.copy_context()
         scope = get_execution_context().get("scope")
         tracked = isinstance(messages, ChatMessages)
-        source_state = messages._to_state() if tracked else deepcopy(messages)
+        saved = (
+            messages._prefix.saved if tracked and _native_messages(messages) else None
+        )
+        source_state = messages._to_state() if tracked else None
         stream_messages = messages._copy_for_stream() if tracked else deepcopy(messages)
+        owner = None
         run_id = None
         if tracked:
+            if (
+                saved is not None
+                and messages._prefix.saved is saved
+                and type(stream_messages) is ChatMessages
+                and stream_messages._prefix.saved is saved
+                and saved[0] == len(source_state["items"])
+            ):
+                owner = stream_messages._prefix
+                owner.stream_count = saved[0]
             active_turn = messages.get_active_turn()
             if active_turn is None or not isinstance(active_turn.get("turn_id"), str):
                 raise RuntimeError(
@@ -1203,14 +1277,10 @@ class AgentConversationMixin:
                 return
             try:
                 if committed:
-                    if messages._to_state() != source_state:
-                        raise RuntimeError(
-                            "ChatMessages changed while its Agent stream was active; "
-                            "the completed stream was checkpointed but was not allowed "
-                            "to overwrite the newer in-memory history."
-                        )
-                    messages._replace_from(settled)
+                    _publish_stream(messages, settled, source_state, owner)
             finally:
+                if owner is not None:
+                    owner.stream_count = 0
                 messages._release_stream(run_id)
 
         def finalize_stream(final_state):

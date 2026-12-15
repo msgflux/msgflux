@@ -64,6 +64,8 @@ def attach_response_metadata(
             }
         ):
             continue
+        if index < messages._prefix.stream_count:
+            messages._prefix.stream_count = 0
         saved = messages._prefix.saved
         if saved is not None and index < saved[0]:
             messages._prefix.saved = None
