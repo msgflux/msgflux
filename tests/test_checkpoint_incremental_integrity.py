@@ -595,12 +595,16 @@ async def test_queued_append_freezes_extension_state_before_publication(tmp_path
 
     store._publish_batch = delayed_publish
     extensions = {"policy": {"enabled": True}}
+    item = _new_item()
+    item["metadata"] = {"tags": ["original"]}
+    updates = {"metadata": {"labels": ["pending"]}}
     pending = asyncio.create_task(
         store.aappend_state(
             NS,
             THREAD,
             RUN,
-            [_new_item()],
+            [item],
+            state_updates=updates,
             base=committed.base,
             extension_state=extensions,
         )
@@ -608,8 +612,13 @@ async def test_queued_append_freezes_extension_state_before_publication(tmp_path
     try:
         assert await asyncio.to_thread(entered.wait, 5)
         extensions["policy"]["enabled"] = False
+        item["metadata"]["tags"].clear()
+        updates["metadata"]["labels"].clear()
         release.set()
         result = await asyncio.wait_for(pending, 5)
+        saved = store.load_state(NS, THREAD, RUN)
+        assert saved["messages"]["items"][-1]["metadata"]["tags"] == ["original"]
+        assert saved["metadata"]["labels"] == ["pending"]
         assert result.state["_checkpoint"]["extensions"] == {
             "policy": {"enabled": True}
         }
