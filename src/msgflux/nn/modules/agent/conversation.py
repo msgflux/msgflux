@@ -3,6 +3,7 @@
 import asyncio
 import contextvars
 import warnings
+from contextlib import nullcontext
 from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
@@ -279,19 +280,36 @@ class _StreamSnapshot(msgspec.Struct):
 
     items: list | None = None
     saved: tuple[int, Any] | None = None
+    borrowed: bool = False
 
     def take(self, messages, saved):
         items, self.items = self.items, None
+        expected, self.saved = self.saved, None
         if (
             items is not None
             and saved is not None
-            and saved is self.saved
+            and saved is expected
             and messages._prefix.saved is saved
             and messages._prefix.exclusive
             and len(items) == len(messages) == saved[0]
         ):
             # Receipts and thread metadata may have changed during the await.
             return messages._state_with_items(items)
+        if saved is not None and saved is expected and items is None:
+            with messages._runtime_lock:
+                if (
+                    messages._stream_owner is None
+                    and messages._stream_baseline is None
+                    and messages._prefix.exclusive
+                    and messages._prefix.saved is saved
+                    and len(messages) == saved[0]
+                ):
+                    # A successful append has no detached full snapshot. Own
+                    # the list now and detach its contents on mutable access.
+                    baseline = messages._state_with_items(messages._owned_items.copy())
+                    self.borrowed = True
+                    messages._stream_baseline = baseline
+                    return baseline
         return messages._to_state()
 
 
@@ -1261,26 +1279,38 @@ class AgentConversationMixin:
                 if _stream_snapshot is not None
                 else messages._to_state()
             )
-        stream_messages = messages._copy_for_stream() if tracked else deepcopy(messages)
-        owner = None
-        run_id = None
-        if tracked:
-            if (
-                saved is not None
-                and messages._prefix.saved is saved
-                and type(stream_messages) is ChatMessages
-                and stream_messages._prefix.saved is saved
-                and saved[0] == len(source_state["items"])
-            ):
-                owner = stream_messages._prefix
-                owner.stream_count = saved[0]
-            active_turn = messages.get_active_turn()
-            if active_turn is None or not isinstance(active_turn.get("turn_id"), str):
-                raise RuntimeError(
-                    "Cannot attach a stream without an active Agent turn"
-                )
-            run_id = active_turn["turn_id"]
-            messages._claim_stream(run_id)
+        borrowed = _stream_snapshot is not None and _stream_snapshot.borrowed
+        try:
+            stream_messages = (
+                messages._copy_for_stream() if tracked else deepcopy(messages)
+            )
+            owner = None
+            run_id = None
+            if tracked:
+                if (
+                    saved is not None
+                    and messages._prefix.saved is saved
+                    and type(stream_messages) is ChatMessages
+                    and stream_messages._prefix.saved is saved
+                    and saved[0] == len(source_state["items"])
+                ):
+                    owner = stream_messages._prefix
+                    owner.stream_count = saved[0]
+                active_turn = messages.get_active_turn()
+                if active_turn is None or not isinstance(
+                    active_turn.get("turn_id"), str
+                ):
+                    raise RuntimeError(
+                        "Cannot attach a stream without an active Agent turn"
+                    )
+                run_id = active_turn["turn_id"]
+                messages._claim_stream(run_id)
+        except BaseException:
+            if borrowed:
+                with messages._runtime_lock:
+                    if messages._stream_baseline is source_state:
+                        messages._stream_baseline = None
+            raise
 
         def prepare(final_state):
             start = len(stream_messages)
@@ -1324,7 +1354,12 @@ class AgentConversationMixin:
                 return
             try:
                 if committed:
-                    _publish_stream(messages, settled, source_state, owner)
+                    # Serialize publication with the first mutable access,
+                    # even when a reader has already detached the snapshot.
+                    with messages._runtime_lock if borrowed else nullcontext():
+                        if borrowed:
+                            messages._stream_baseline = None
+                        _publish_stream(messages, settled, source_state, owner)
             finally:
                 if owner is not None:
                     owner.stream_count = 0
@@ -1434,12 +1469,16 @@ class AgentConversationMixin:
             finally:
                 release(settled, committed)
 
-        if async_mode:
-            model_response.add_finalizer(finalize_async)
-        else:
-            model_response.add_finalizer(
-                lambda state: context.run(finalize_stream, state)
-            )
+        try:
+            if async_mode:
+                model_response.add_finalizer(finalize_async)
+            else:
+                model_response.add_finalizer(
+                    lambda state: context.run(finalize_stream, state)
+                )
+        except BaseException:
+            release(stream_messages, False)
+            raise
 
     _stream_attach = _attach_stream_checkpoint_finalizer
 
@@ -1725,6 +1764,15 @@ class AgentConversationMixin:
                         event=event,
                     )
                     replacement = accept_append(plan, tail)
+                    if (
+                        _stream_snapshot is not None
+                        and replacement is not None
+                        and type(checkpoint_store) is SQLiteCheckpointStore
+                        and messages._prefix.saved is not None
+                        and messages._prefix.saved[0] == replacement.count
+                        and messages._prefix.saved[1].hexdigest() == replacement.digest
+                    ):
+                        _stream_snapshot.saved = messages._prefix.saved
                     commit_tracker(
                         run, expected_tracker, replacement, tail.base.revision
                     )

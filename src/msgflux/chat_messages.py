@@ -68,6 +68,7 @@ class ChatMessages:
         self._owned_items: List[dict[str, Any]] = []
         self._runtime_lock = RLock()
         self._stream_owner: str | None = None
+        self._stream_baseline: dict | None = None
         self.metadata: dict[str, Any] = {}
         self.thread_id: str | None = (
             thread_id if thread_id is not None else _CURRENT_THREAD_ID.get()
@@ -81,13 +82,17 @@ class ChatMessages:
     @property
     def _items(self) -> List[dict[str, Any]]:
         """Mutable access, including legacy internal callers and scope changes."""
-        self._prefix.expose()
-        return self._owned_items
+        with self._runtime_lock:
+            self._detach_stream_baseline()
+            self._prefix.expose()
+            return self._owned_items
 
     @_items.setter
     def _items(self, items: List[dict[str, Any]]) -> None:
-        self._prefix.expose()
-        self._owned_items = items
+        with self._runtime_lock:
+            self._detach_stream_baseline()
+            self._prefix.expose()
+            self._owned_items = items
 
     def __len__(self) -> int:
         return len(self._owned_items)
@@ -292,6 +297,14 @@ class ChatMessages:
                     "starting another run with the same history."
                 )
 
+    def _detach_stream_baseline(self):
+        """Preserve the original values before handing out mutable references."""
+        # Called under _runtime_lock, shared with stream publication.
+        baseline = self._stream_baseline
+        if baseline is not None:
+            baseline["items"] = copy_history(baseline["items"])
+            self._stream_baseline = None
+
     def _claim_stream(self, run_id: str) -> None:
         if not isinstance(run_id, str) or not run_id:
             raise ValueError("A streaming ChatMessages owner requires a run id")
@@ -303,6 +316,7 @@ class ChatMessages:
         with self._runtime_lock:
             if self._stream_owner == run_id:
                 self._stream_owner = None
+                self._stream_baseline = None
 
     thread_context = staticmethod(thread_context)
     get_thread_context = staticmethod(get_thread_context)
@@ -986,7 +1000,9 @@ class ChatMessages:
         for call_id, item in pending_calls.items():
             adapter = history_adapter(item)
             if adapter is not None:
-                self._prefix.expose()
+                with self._runtime_lock:
+                    self._detach_stream_baseline()
+                    self._prefix.expose()
                 self.append(
                     adapter.interrupted(
                         item,
