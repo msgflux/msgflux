@@ -15,7 +15,10 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from msgflux.exceptions import ModelProviderHTTPError
 from msgflux.envs import envs
+from msgflux.models.chat_api import PreparedChatRequest
+from msgflux.models.chat_transport import HTTPChatTransport
 from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.openai_compatible import OpenAIChatCompletionsAPI
 from msgflux.models.model_credentials import (
     ModelCredentialResolver,
     ResolvedModelCredentials,
@@ -1135,4 +1138,33 @@ def test_long_output_assembles_text_and_tool_arguments_across_batches():
                 },
             ],
         }
+    ]
+
+
+def test_typed_chat_text_and_generic_usage_share_one_span(spans):
+    owner = _Owner()
+    owner.api_adapter = OpenAIChatCompletionsAPI()
+    body = (
+        b'data: {"id":"chat-1","object":"chat.completion.chunk","model":"test-model",'
+        b'"created":1,"choices":[{"index":0,"delta":{"content":"Hello"}}]}\n\n'
+        b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],'
+        b'"usage":{"completion_tokens":2}}\n\n'
+        b"data: [DONE]\n\n"
+    )
+    request = PreparedChatRequest(
+        api="chat_completions", endpoint="/chat/completions", params={"stream": True}
+    )
+    with httpx2.Client(
+        transport=httpx2.MockTransport(lambda _: httpx2.Response(200, content=body))
+    ) as client:
+        first, last = HTTPChatTransport(client=client).create(owner, request)
+        assert isinstance(first, msgspec.Struct)
+        assert last.usage.completion_tokens == 2
+
+    (span,) = spans.get_finished_spans()
+    assert span.attributes["gen_ai.response.id"] == "chat-1"
+    assert span.attributes["gen_ai.response.finish_reasons"] == ("stop",)
+    assert span.attributes["gen_ai.usage.output_tokens"] == 2
+    assert json.loads(span.attributes["gen_ai.output.messages"]) == [
+        {"role": "assistant", "parts": [{"type": "text", "content": "Hello"}]}
     ]

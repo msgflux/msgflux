@@ -2,29 +2,35 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator
 from json import JSONDecodeError, loads
 from typing import Any
 
 import msgspec
 
 
-def iter_sse_json(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
+def iter_sse_json(
+    lines: Iterable[str], *, decoder: Callable[[str], Any] | None = None
+) -> Iterator[Any]:
     """Yield JSON objects from synchronous SSE lines."""
+    decode = decoder or _decode_sse_json
     for data in _iter_sse_data(lines):
         if data.strip() == "[DONE]":
             return
-        yield _decode_sse_json(data)
+        yield decode(data)
 
 
 async def aiter_sse_json(
     lines: AsyncIterator[str],
-) -> AsyncIterator[dict[str, Any]]:
+    *,
+    decoder: Callable[[str], Any] | None = None,
+) -> AsyncIterator[Any]:
     """Yield JSON objects from asynchronous SSE lines."""
+    decode = decoder or _decode_sse_json
     async for data in _aiter_sse_data(lines):
         if data.strip() == "[DONE]":
             return
-        yield _decode_sse_json(data)
+        yield decode(data)
 
 
 def _iter_sse_data(lines: Iterable[str]) -> Iterator[str]:

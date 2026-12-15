@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 
 import httpx2
+import msgspec
 import pytest
 
 from msgflux.exceptions import ModelProviderHTTPError
@@ -361,3 +362,104 @@ def test_chat_completions_stream_surfaces_provider_error_event():
     with pytest.raises(RuntimeError, match="request rejected"):
         next(stream)
     client.close()
+
+
+def _text_frame(text):
+    return {
+        "id": "chatcmpl-1",
+        "model": "gpt-4",
+        "created": 42,
+        "object": "chat.completion.chunk",
+        "system_fingerprint": "fp_1",
+        "service_tier": "default",
+        "choices": [{"index": 0, "delta": {"content": text}}],
+    }
+
+
+def _event_response(*frames):
+    return httpx2.Response(
+        200,
+        content=b"".join(
+            b"data: " + msgspec.json.encode(frame) + b"\n\n" for frame in frames
+        )
+        + b"data: [DONE]\n\n",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_chat_text_stream_preserves_mixed_provider_frames(asynchronous):
+    owner = _Owner()
+    owner.api_adapter = OpenAIChatCompletionsAPI()
+    extra = _text_frame("extra")
+    extra["provider"] = {"trace": 123}
+    choice = _text_frame("choice")
+    choice["choices"][0]["logprobs"] = {"content": [{"token": "choice"}]}
+    reasoning = _text_frame("reason")
+    reasoning["choices"][0]["delta"]["reasoning_content"] = "thinking"
+    tool = _text_frame("tool")
+    tool["choices"][0]["delta"]["tool_calls"] = [
+        {"index": 0, "function": {"arguments": "{}"}}
+    ]
+    null_content = _text_frame(None)
+    frames = [
+        _text_frame("hé"),
+        extra,
+        choice,
+        reasoning,
+        tool,
+        _text_frame("水"),
+        null_content,
+        {"choices": [], "usage": {"completion_tokens": 3}},
+    ]
+    mock = httpx2.MockTransport(lambda _: _event_response(*frames))
+    if asynchronous:
+        async with httpx2.AsyncClient(transport=mock) as client:
+            source = await HTTPChatTransport(async_client=client).acreate(
+                owner, _request(stream=True)
+            )
+            events = [item async for item in source]
+    else:
+        with httpx2.Client(transport=mock) as client:
+            events = list(
+                HTTPChatTransport(client=client).create(owner, _request(stream=True))
+            )
+    assert len(events) == len(frames)
+    for i, (event, frame) in enumerate(zip(events, frames, strict=True)):
+        expected = owner.api_adapter.decode_stream_event(frame).to_dict()
+        if i in (0, 5):
+            assert isinstance(event, msgspec.Struct)
+            assert msgspec.to_builtins(event) == expected
+        else:
+            assert event.to_dict() == expected
+
+
+def test_chat_stream_custom_adapter_still_receives_dicts():
+    class Custom(OpenAIChatCompletionsAPI):
+        def decode_stream_event(self, payload):
+            assert isinstance(payload, dict)
+            return payload["choices"][0]["delta"]["content"]
+
+    owner = _Owner()
+    owner.api_adapter = Custom()
+    with httpx2.Client(
+        transport=httpx2.MockTransport(lambda _: _event_response(_text_frame("ok")))
+    ) as client:
+        assert list(
+            HTTPChatTransport(client=client).create(owner, _request(stream=True))
+        ) == ["ok"]
+
+
+def test_chat_stream_error_after_typed_text():
+    owner = _Owner()
+    owner.api_adapter = OpenAIChatCompletionsAPI()
+    error = {"error": {"message": "provider failed"}}
+    with httpx2.Client(
+        transport=httpx2.MockTransport(
+            lambda _: _event_response(_text_frame("ok"), error)
+        )
+    ) as client:
+        stream = HTTPChatTransport(client=client).create(owner, _request(stream=True))
+        assert next(stream).choices[0].delta.content == "ok"
+        with pytest.raises(RuntimeError, match="provider failed"):
+            next(stream)
