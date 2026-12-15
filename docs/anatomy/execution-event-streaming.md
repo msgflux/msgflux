@@ -61,6 +61,12 @@ queues concurrently cannot reconstruct cross-channel order. For that reason,
 `BaseStreamResponse` also owns a response-local ordered journal of
 `LMStreamEvent` objects.
 
+Each channel keeps its original deque when a consumer connects. A reader that
+finds the deque empty registers for a wakeup under the channel lock. The first
+publication wakes the reader, and further chunks in the same burst stay in the
+deque without scheduling a callback per chunk. The end marker follows the
+accepted chunks in that same deque.
+
 Every producer call such as `add_reasoning()`, `add_reasoning_summary()`, or
 `add()` appends one event to that journal. `consume_events()` first replays the
 events already produced and then follows future events until the response
