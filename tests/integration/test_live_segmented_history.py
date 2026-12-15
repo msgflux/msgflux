@@ -14,6 +14,7 @@ from msgflux import Model
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores._json import fingerprint_items
 from msgflux.data.stores._manifest import MANIFEST_PAGE_SIZE
+from msgflux.data.stores.providers import sqlite
 from msgflux.nn import Agent
 from msgflux.runtime.context import ExecutionScope
 
@@ -27,6 +28,14 @@ from msgflux.runtime.context import ExecutionScope
 async def test_stream_finalization_advances_segmented_history(tmp_path, monkeypatch):
     model = Model.chat_completion("opencode-go/deepseek-v4.1-flash", max_tokens=2048)
     store = SQLiteCheckpointStore(str(tmp_path / "history.db"))
+    full_hashes = []
+    fingerprint = sqlite.fingerprint_state
+
+    def observe_hash(items, count):
+        full_hashes.append(len(items))
+        return fingerprint(items, count)
+
+    monkeypatch.setattr(sqlite, "fingerprint_state", observe_hash)
     starts = []
     write = store._store_message_entries
 
@@ -63,9 +72,11 @@ async def test_stream_finalization_advances_segmented_history(tmp_path, monkeypa
                 assert history.base.item_count == len(items) > size
                 assert history.hash_state.hexdigest() == fingerprint_items(items, 0)[1]
                 if previous is not None:
+                    assert size not in full_hashes
                     assert start == len(previous)
                     assert items[:start] == previous
                     return
+                assert size in full_hashes
                 previous = items
         pytest.fail("Did not reach two consecutive segmented snapshots")
     finally:
