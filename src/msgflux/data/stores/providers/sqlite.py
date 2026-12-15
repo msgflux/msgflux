@@ -1260,7 +1260,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return history.hash_state.hexdigest()
         return None
 
-    def _plan_history_reuse(self, namespace, thread_id, state):
+    def _plan_history_reuse(self, namespace, thread_id, state, *, saved=None):
         """Qualify a fresh run against the last durable segmented prefix."""
         messages = state.get("messages")
         if type(self) is not SQLiteCheckpointStore or type(messages) is not dict:
@@ -1271,6 +1271,31 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         previous = self._last_history
         count = previous.base.item_count if previous is not None else 0
+        if any(
+            type(item) is not dict
+            or type(item.get("item_id")) is not str
+            or not item["item_id"]
+            for item in items
+        ):
+            return None, None
+        candidate = (
+            previous is not None
+            and previous.base.namespace == namespace
+            and previous.base.thread_id == thread_id
+            and count <= len(items)
+        )
+        # A private restore can prove the old bytes. Recheck the database
+        # under BEGIN IMMEDIATE before extending that digest with the suffix.
+        if (
+            candidate
+            and saved is not None
+            and saved[0] == count
+            and saved[1].digest() == previous.hash_state.digest()
+        ):
+            extended = self._extend_history_hash(previous.base, items[count:])
+            if extended is not None:
+                return previous.manifest, extended
+
         # Public histories are mutable, including nested tool arguments. IDs
         # alone cannot prove the old payloads are still correct.
         try:
@@ -1283,18 +1308,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             msgspec.EncodeError,
         ):
             return None, None
-        if any(
-            type(item) is not dict
-            or type(item.get("item_id")) is not str
-            or not item["item_id"]
-            for item in items
-        ):
-            return None, None
         if (
-            previous is not None
-            and previous.base.namespace == namespace
-            and previous.base.thread_id == thread_id
-            and count <= len(items)
+            candidate
             and previous.hash_state.hexdigest() == prefix
             and self._history_is_current(previous)
         ):
@@ -1455,7 +1470,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         return next(state for state in steps if state is not None)
 
     def _restore_steps(
-        self, namespace, thread_id, state_text, *, needs_messages=None, capture=None
+        self,
+        namespace,
+        thread_id,
+        state_text,
+        *,
+        needs_messages=None,
+        capture=None,
+        prefix=None,
     ) -> Iterator[dict[str, Any] | None]:
         """Yield after each decoded page, then return the reconstructed state."""
         state = self._deserialize(state_text)
@@ -1499,6 +1521,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 if index % MANIFEST_PAGE_SIZE == 0:
                     yield None
             restored.reverse()
+        # Only publish after the last page. A restarted read must never
+        # inherit a digest from a discarded partial timeline.
+        history = self._last_history
+        if (
+            prefix is not None
+            and history is not None
+            and history.base.namespace == namespace
+            and history.base.thread_id == thread_id
+            and history.base.item_count == len(restored)
+            and history.manifest == normalized_messages.get("manifest")
+            and self._history_is_current(history)
+        ):
+            self._committed_history_digest(history.base, owner=prefix)
         state["messages"] = {**message_state, "items": restored}
         yield state
 
@@ -1530,7 +1565,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         return (self._history_stamp(namespace, thread_id, text), self._schema_version())
 
     async def _aload_checkpoint(
-        self, namespace, thread_id, run_id=None, *, prevalidate=None
+        self, namespace, thread_id, run_id=None, *, prevalidate=None, prefix=None
     ):
         """Release SQLite and the loop between pages, retrying changed snapshots."""
         query, args = (
@@ -1574,7 +1609,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                         ):
                             return None
                         steps = self._restore_steps(
-                            namespace, thread_id, row[0], needs_messages=prevalidate
+                            namespace,
+                            thread_id,
+                            row[0],
+                            needs_messages=prevalidate,
+                            prefix=prefix,
                         )
                     result = next(steps)
                     if result is not None:
@@ -2202,6 +2241,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         head_item_id,
         extension_state,
         copy_state: bool,
+        saved=None,
     ) -> CheckpointCommit:
         now = time.time()
         cur = self._conn.cursor()
@@ -2221,7 +2261,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 extension_state=extension_state,
             )
             prefix, hash_state = (
-                self._plan_history_reuse(namespace, thread_id, committed)
+                self._plan_history_reuse(namespace, thread_id, committed, saved=saved)
                 if row is None
                 else (None, None)
             )

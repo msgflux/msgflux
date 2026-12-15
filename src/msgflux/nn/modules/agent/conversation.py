@@ -26,7 +26,7 @@ from msgflux._private.checkpoint_write import (
     tracker_from_commit,
     tracker_snapshot,
 )
-from msgflux._private.history_copy import same_history_copy
+from msgflux._private.history_copy import HistoryPrefix, same_history_copy
 from msgflux._private.model_metadata import (
     last_model_configuration,
     last_model_metadata,
@@ -146,6 +146,7 @@ async def _aselect_checkpoint_state(
     *,
     allow_latest: bool = True,
     allow_current: bool = True,
+    prefix: HistoryPrefix | None = None,
 ) -> Mapping[str, Any] | None:
     current = (
         await _aload_checkpoint(store, namespace, thread_id, run_id)
@@ -165,16 +166,20 @@ async def _aselect_checkpoint_state(
     if selection == "fresh":
         return None
     if selection == "source":
-        state = await _aload_checkpoint(store, namespace, thread_id, selected_run_id)
+        state = await _aload_checkpoint(
+            store, namespace, thread_id, selected_run_id, prefix=prefix
+        )
         if state is None:
             raise _missing_origin_checkpoint(namespace, thread_id, selected_run_id)
         return state
-    return await _aload_checkpoint(store, namespace, thread_id)
+    return await _aload_checkpoint(store, namespace, thread_id, prefix=prefix)
 
 
-async def _aload_checkpoint(store, namespace, thread_id, run_id=None):
+async def _aload_checkpoint(store, namespace, thread_id, run_id=None, *, prefix=None):
     if type(store) is SQLiteCheckpointStore and store._can_transfer_history():
-        return await store._aload_checkpoint(namespace, thread_id, run_id)
+        return await store._aload_checkpoint(
+            namespace, thread_id, run_id, prefix=prefix
+        )
     if run_id is not None:
         if hasattr(store, "aload_state"):
             return await store.aload_state(namespace, thread_id, run_id)
@@ -1709,6 +1714,8 @@ class AgentConversationMixin:
             # this await. Never pass live AgentRun extensions to the writer.
             params["extension_state"] = state["runtime"]["extensions"]
             state = {**state, "model_preference": deepcopy(state["model_preference"])}
+            if messages._prefix.exclusive:
+                params["saved"] = messages._prefix.saved
             return await checkpoint_store._acommit_snapshot(
                 namespace, thread_id, run_id, state, **params
             )
@@ -1925,6 +1932,16 @@ class AgentConversationMixin:
 
         namespace = self.get_module_name()
         owned = _can_transfer_history(checkpoint_store, self)
+        prefix = (
+            HistoryPrefix()
+            if owned
+            and type(checkpoint_store) is SQLiteCheckpointStore
+            and getattr(self._restore_thread_history, "__func__", None)
+            is AgentConversationMixin._restore_thread_history
+            and getattr(self._messages_for_restore, "__func__", None)
+            is AgentConversationMixin._messages_for_restore
+            else None
+        )
         latest = await _aselect_checkpoint_state(
             checkpoint_store,
             namespace,
@@ -1932,13 +1949,25 @@ class AgentConversationMixin:
             run_id,
             _get_history_origin(),
             allow_current=False,
+            prefix=prefix,
         )
         if latest is None:
             return messages, vars, model_preference
 
-        return self._restore_thread_history(
+        result = self._restore_thread_history(
             latest, thread_id, namespace, vars, model_preference, owned=owned
         )
+
+        restored = result[0]
+        if (
+            prefix is not None
+            and prefix.saved is not None
+            and restored._prefix.exclusive
+            and restored._owned_items is latest["messages"]["items"]
+            and len(restored) == prefix.saved[0]
+        ):
+            restored._prefix.saved = prefix.saved
+        return result
 
     def _restore_thread_history(
         self, latest, thread_id, namespace, vars, model_preference, *, owned: bool
