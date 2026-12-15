@@ -75,45 +75,56 @@ from msgflux.utils.tenacity import apply_retry, default_model_retry
 from msgflux.utils.validation import is_subclass_of
 
 
-class _TextDelta(msgspec.Struct, forbid_unknown_fields=True):
-    content: str
-    tool_calls: None = None
+class _FunctionDelta(msgspec.Struct, forbid_unknown_fields=True):
+    arguments: str
+    name: str | None = None
+
+
+class _ToolCallDelta(msgspec.Struct, forbid_unknown_fields=True):
+    index: int
+    function: _FunctionDelta
+    id: str | None = None
+    type: Literal["function"] | None = None
+
+
+class _ChatDelta(msgspec.Struct, forbid_unknown_fields=True):
+    content: str | None = None
+    tool_calls: list[_ToolCallDelta] | None = None
     audio: None = None
     annotations: None = None
+    reasoning_content: str | None | msgspec.UnsetType = msgspec.UNSET
+    reasoning: str | None | msgspec.UnsetType = msgspec.UNSET
+    thinking: str | None | msgspec.UnsetType = msgspec.UNSET
 
 
-class _TextChoice(msgspec.Struct, forbid_unknown_fields=True):
+class _ChatChoice(msgspec.Struct, forbid_unknown_fields=True):
     index: int
-    delta: _TextDelta
+    delta: _ChatDelta
     finish_reason: str | None = None
     logprobs: None = None
 
 
-class _TextChunk(msgspec.Struct, forbid_unknown_fields=True):
-    """Normalized view of ordinary text events. Extensions use the generic adapter."""
+class _ChatChunk(msgspec.Struct, forbid_unknown_fields=True):
+    """Normalized view of standard chat deltas. Extensions use the generic adapter."""
 
     id: str
     model: str
     created: int
     object: Literal["chat.completion.chunk"]
-    choices: list[_TextChoice]
+    choices: list[_ChatChoice]
     usage: None = None
     system_fingerprint: str | None = None
     service_tier: str | None = None
 
 
-_TEXT_CHUNK_DECODER = msgspec.json.Decoder(_TextChunk)
+_CHAT_CHUNK_DECODER = msgspec.json.Decoder(_ChatChunk)
 
 
 def _decode_chat_event(data: str):
-    # Cheap hints only. The strict schema validates the entire event.
-    # Skip null content in tool and reasoning frames. Other whitespace layouts
-    # remain valid through the generic decoder.
-    if (
-        '"content":"' in data or '"content": "' in data
-    ) and '"chat.completion.chunk"' in data:
+    # The strict schema validates the whole event, including nested tool fields.
+    if '"chat.completion.chunk"' in data:
         try:
-            return _TEXT_CHUNK_DECODER.decode(data)
+            return _CHAT_CHUNK_DECODER.decode(data)
         except (msgspec.DecodeError, UnicodeError, RecursionError):
             pass
     return _decode_sse_json(data)
@@ -156,7 +167,7 @@ class OpenAIChatCompletionsAPI(ChatAPIAdapter):
         return None if "decode_stream_event" in vars(self) else _decode_chat_event
 
     def decode_stream_event(self, payload):
-        if isinstance(payload, _TextChunk):
+        if isinstance(payload, _ChatChunk):
             return payload
         error = payload.get("error")
         if isinstance(error, Mapping):

@@ -452,7 +452,8 @@ def test_tool_call_is_recorded_as_genai_output_part(spans):
 
 
 @pytest.mark.parametrize("name_delta", [None, "", "get_weather"])
-def test_streamed_tool_call_assembles_arguments(spans, name_delta):
+@pytest.mark.parametrize("typed", [False, True])
+def test_streamed_tool_call_assembles_arguments(spans, name_delta, typed):
     frames = [
         {
             "choices": [
@@ -493,6 +494,17 @@ def test_streamed_tool_call_assembles_arguments(spans, name_delta):
             ]
         },
     ]
+    if typed:
+        decoder = OpenAIChatCompletionsAPI()._sse_decoder
+        for frame in frames:
+            frame.update(
+                id="chat-1",
+                model="test-model",
+                created=42,
+                object="chat.completion.chunk",
+            )
+        frames = [decoder(json.dumps(frame)) for frame in frames]
+        assert all(isinstance(frame, msgspec.Struct) for frame in frames)
     with httpx2.Client(
         transport=httpx2.MockTransport(lambda _: httpx2.Response(200, content=b"ok"))
     ) as client:
