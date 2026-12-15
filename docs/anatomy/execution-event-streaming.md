@@ -97,6 +97,16 @@ resumes. Readers drain up to 64 events at a time and yield control after a full
 batch so a live HTTP watcher can send queued frames during a burst. Slow
 watchers still have independent buffer limits.
 
+When the producer runs on the reader's loop, it sets the wakeup event directly.
+A producer on another loop or a worker thread schedules the wakeup on the
+reader's loop.
+
+The async model HTTP transport also yields control after 32 buffered items.
+Halfway through a burst it schedules a counter reset. If the producer or
+consumer suspends before reaching the limit, the reset runs and avoids an
+extra pause. This gives readers and cancellation callbacks a chance to run
+even when a single network read contains many events.
+
 ## Lifecycle Adaptation
 
 `Module._aconsume_event_response()` maps ordered LM events into public execution

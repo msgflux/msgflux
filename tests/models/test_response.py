@@ -724,3 +724,41 @@ async def test_channel_rejects_another_loop_without_draining_pending_data():
         await asyncio.to_thread(asyncio.run, stream.next_chunk())
     assert await stream.next_chunk() == "second"
     assert await stream.next_chunk() is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("journal", [False, True])
+async def test_same_loop_publication_wakes_reader_directly(monkeypatch, journal):
+    stream = ModelStreamResponse(mode="async")
+    source = stream.consume_events() if journal else stream.consume()
+    pending = asyncio.create_task(anext(source))
+    await asyncio.sleep(0)
+    loop = asyncio.get_running_loop()
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            loop,
+            "call_soon_threadsafe",
+            lambda *_: pytest.fail("unnecessary thread hop"),
+        )
+        stream.add("first")
+        await asyncio.sleep(0)
+        assert pending.done()
+    item = await pending
+    assert (item.data if journal else item) == "first"
+    stream.finish()
+    assert await anext(source, None) is None
+
+
+@pytest.mark.asyncio
+async def test_producer_on_another_loop_wakes_channel_thread_safely():
+    stream = ModelStreamResponse()
+    pending = asyncio.create_task(stream.next_chunk())
+    await asyncio.sleep(0)
+
+    async def publish():
+        stream.add("other loop")
+        stream.finish()
+
+    await asyncio.to_thread(asyncio.run, publish())
+    assert await asyncio.wait_for(pending, 2) == "other loop"
+    assert await stream.next_chunk() is None
