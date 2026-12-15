@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from copy import deepcopy
 from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any, Iterator, Mapping
+
+from msgflux._private.history_copy import copy_history
 
 _CURRENT_AGENT_RUN: ContextVar[AgentRun | None] = ContextVar(
     "msgflux_agent_run", default=None
@@ -55,8 +56,8 @@ class AgentRun:
             self.extension_state, Mapping
         ):
             raise ValueError("AgentRun budgets and extensions must be mappings")
-        self.budgets = deepcopy(dict(self.budgets))
-        self.extension_state = deepcopy(dict(self.extension_state))
+        self.budgets = copy_history(dict(self.budgets))
+        self.extension_state = copy_history(dict(self.extension_state))
 
     @property
     def extensions(self) -> dict[str, Any]:
@@ -68,7 +69,7 @@ class AgentRun:
     def set_extension(self, name: str, value: Any) -> None:
         if not isinstance(name, str) or not name:
             raise ValueError("Extension names must be non-empty strings")
-        self.extension_state[name] = deepcopy(value)
+        self.extension_state[name] = copy_history(value)
 
     def durable_state(self) -> dict[str, Any]:
         """Return a JSON/msgpack-friendly snapshot for checkpoint state."""
@@ -82,8 +83,8 @@ class AgentRun:
             "revision": self.revision,
             "branch_id": self.branch_id,
             "head_item_id": self.head_item_id,
-            "budgets": deepcopy(self.budgets),
-            "extensions": deepcopy(self.extension_state),
+            "budgets": copy_history(self.budgets),
+            "extensions": copy_history(self.extension_state),
         }
 
     @classmethod

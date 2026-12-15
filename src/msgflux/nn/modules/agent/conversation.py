@@ -1988,7 +1988,8 @@ class AgentConversationMixin:
     ) -> Mapping[str, Any]:
         run = get_agent_run()
         context = (_CURRENT_AGENT_CONTEXT.get() or {}).get(id(self), {})
-        scope = context.get("scope") or get_execution_context()["scope"]
+        execution = get_execution_context()
+        scope = context.get("scope") or execution["scope"]
         if run is not None:
             run.head_item_id = (
                 _history_for_read(messages)[-1].get("item_id") if messages else None
@@ -1999,7 +2000,7 @@ class AgentConversationMixin:
 
         workspace_scope = self._workspace_scope(scope)
         workspace_reference = encode_workspace_reference(workspace_scope.workspace)
-        policy_state = get_execution_context().get("workspace_policy")
+        policy_state = execution.get("workspace_policy")
         if run is not None and policy_state is not None:
             # msgspec preserves tuples, but incremental control data requires
             # the same lists a persisted policy yields when decoded.
@@ -2050,7 +2051,7 @@ class AgentConversationMixin:
                 "saved_at": utc_now_isoformat(),
             },
         }
-        task_handle = get_execution_context().get("task_handle")
+        task_handle = execution.get("task_handle")
         if (
             status == "completed"
             and task_result is not _TASK_RESULT_UNSET

@@ -10,7 +10,7 @@ from msgflux.models.response import ModelResponse
 from msgflux.nn.extensions.base import AgentExtension
 from msgflux.nn.hooks import Hook
 from msgflux.nn.modules.agent import Agent
-from msgflux.runtime.agent_run import get_agent_run
+from msgflux.runtime.agent_run import AgentRun, get_agent_run
 from msgflux.runtime.context import ExecutionScope
 
 
@@ -120,3 +120,24 @@ def test_fork_resume_commits_only_to_target_run_and_preserves_lineage():
     assert target["status"] == "completed"
     assert target["_checkpoint"]["fork_of"]["run_id"] == "source"
     assert target["runtime"]["parent_run_id"] == "source"
+
+
+def test_agent_run_snapshots_detach_trees_and_preserve_aliases():
+    limits = {"tokens": [10]}
+    run = AgentRun(budgets=limits, extension_state={"initial": limits})
+    limits["tokens"].clear()
+    assert run.budgets["tokens"] == [10]
+    assert run.get_extension("initial")["tokens"] == [10]
+
+    shared = [{"value": b"data"}]
+    run.set_extension("shared", {"a": shared, "b": shared})
+    shared.clear()
+    live = run.get_extension("shared")
+    assert live["a"] is live["b"]
+    snapshot = run.durable_state()
+    saved = snapshot["extensions"]["shared"]
+    assert saved["a"] is saved["b"]
+    live["a"].clear()
+    run.budgets["tokens"].clear()
+    assert saved["a"] == [{"value": b"data"}]
+    assert snapshot["budgets"]["tokens"] == [10]
