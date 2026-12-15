@@ -237,7 +237,7 @@ class ChatMessages:
             and saved is not None
             and saved[0] == len(self)
         ):
-            items = copy_history_tree(self._owned_items)
+            items = copy_history_tree(self._owned_items, timeline=self._prefix)
             if items is not None and self._stream_items_unchanged(items):
                 copied = ChatMessages(
                     thread_id=self.thread_id, namespace=self.namespace
@@ -1502,7 +1502,14 @@ class ChatMessages:
         return self._owned_items[index]["turn_id"] if index is not None else None
 
     def _to_state(self) -> Mapping[str, Any]:
-        return self._state_with_items(self._safe_copy(self._owned_items))
+        if (
+            type(self) is ChatMessages
+            and self._safe_copy is ChatMessages._safe_copy_implementation
+        ):
+            items = self._safe_copy(self._owned_items, timeline=self._prefix)
+        else:
+            items = self._safe_copy(self._owned_items)
+        return self._state_with_items(items)
 
     _snapshot_implementation = _to_state
 
@@ -2282,9 +2289,11 @@ class ChatMessages:
         }
 
     @staticmethod
-    def _safe_copy(value: Any) -> Any:
+    def _safe_copy(value: Any, *, timeline: HistoryPrefix | None = None) -> Any:
         try:
-            return copy_history(value)
+            if timeline is None:
+                return copy_history(value)
+            return copy_history(value, timeline=timeline)
         except Exception:
             return str(value)
 

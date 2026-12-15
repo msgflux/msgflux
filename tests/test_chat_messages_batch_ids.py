@@ -416,3 +416,49 @@ def test_stream_copy_preserves_aliases_and_custom_copy():
     assert cloned[0]["a"] is not shared
     messages.copy = lambda: cloned
     assert messages._copy_for_stream() is cloned
+
+
+def test_stream_clone_reuses_only_a_private_tree_check(monkeypatch):
+    from msgflux._private import history_copy
+
+    messages = _private_checkpoint([_message("hello", item_id="a")])
+    snapshot = messages._to_state()
+    assert messages._prefix.tree_size == 1
+    visited = []
+    check = history_copy._is_history_tree
+
+    def record(value, seen):
+        if value is messages._owned_items:
+            visited.append(len(value))
+        return check(value, seen)
+
+    monkeypatch.setattr(history_copy, "_is_history_tree", record)
+    copied = messages._copy_for_stream()
+    assert not visited
+    assert copied._to_state() == snapshot
+    assert copied._owned_items[0] is not messages._owned_items[0]
+    messages.add_assistant("reply")
+    messages._to_state()
+    assert visited == [2]
+    assert messages._prefix.tree_size == 2
+    shared = []
+    messages[0]["metadata"] = {"a": shared, "b": shared}
+    assert messages._prefix.tree_size is None
+    edited = messages._to_state()["items"][0]["metadata"]
+    assert edited["a"] is edited["b"] and edited["a"] is not shared
+
+
+def test_tree_check_is_invalidated_by_annotation_and_replacement():
+    from msgflux._private.response_metadata import attach_response_metadata
+
+    messages = _private_checkpoint(
+        [dict(_message("reply", item_id="a"), role="assistant")]
+    )
+    state = messages._to_state()
+    assert messages._prefix.tree_size == 1
+    attach_response_metadata(messages, {"usage": {"output_tokens": 2}}, after_index=0)
+    assert messages._prefix.tree_size is None
+    messages._to_state()
+    assert messages._prefix.tree_size == 1
+    messages._hydrate_state(state, take_ownership=True)
+    assert messages._prefix.tree_size is None

@@ -43,12 +43,24 @@ class HistoryPrefix(msgspec.Struct):
     reasoning_through: int | None = 0
     # Prefix shared by value with the finalizer's detached conflict snapshot.
     stream_count: int = 0
+    # Exact size of a private timeline checked for repeated mutable containers.
+    tree_size: int | None = None
+
+    def invalidate_item(self, index: int) -> None:
+        """Drop only proofs covering an edited occurrence."""
+        if self.tree_size is not None and index < self.tree_size:
+            self.tree_size = None
+        if index < self.stream_count:
+            self.stream_count = 0
+        if self.saved is not None and index < self.saved[0]:
+            self.saved = None
 
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
         self.exclusive = False
         self.saved = None
         self.stream_count = 0
+        self.tree_size = None
         self.text = None
         self.simple_through = None
         self.reasoning_through = None
@@ -124,21 +136,33 @@ def _is_history_tree(value: Any, seen: set[int]) -> bool:
     return True
 
 
-def copy_history_tree(value: list | dict) -> list | dict | None:
+def copy_history_tree(
+    value: list | dict, *, timeline: HistoryPrefix | None = None
+) -> list | dict | None:
     """Return a detached tree, or decline without invoking user copy hooks."""
     try:
-        if _is_history_tree(value, set()):
-            return msgspec.to_builtins(value, builtin_types=(bytes,))
+        private = timeline is not None and timeline.exclusive and type(value) is list
+        size = len(value) if private else None
+        if (private and timeline.tree_size == size) or _is_history_tree(value, set()):
+            copied = msgspec.to_builtins(value, builtin_types=(bytes,))
+            if private and timeline.exclusive:
+                timeline.tree_size = size
+            return copied
     except RecursionError:
         pass
     return None
 
 
-def copy_history(value: Any, *, owner: HistoryPrefix | None = None) -> Any:
+def copy_history(
+    value: Any,
+    *,
+    owner: HistoryPrefix | None = None,
+    timeline: HistoryPrefix | None = None,
+) -> Any:
     """Copy ordinary history containers in C without a serialization buffer."""
     if type(value) is not list and type(value) is not dict:
         return value if _history_scalar(value) else deepcopy(value)
-    copied = copy_history_tree(value)
+    copied = copy_history_tree(value, timeline=timeline)
     if copied is not None:
         return copied
     if owner is not None:
