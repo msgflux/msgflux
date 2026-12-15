@@ -65,6 +65,54 @@ def test_output_pair_must_follow_the_receipt_message_offset():
     )
 
 
+def test_receipts_only_read_latest_relevant_output_for_reused_call_id():
+    class History(list):
+        def __getitem__(self, index):
+            assert index == 2
+            return super().__getitem__(index)
+
+        def __iter__(self):
+            pytest.fail("the older history must not be scanned")
+
+    first = asyncio.run(_complete(_receipt()))
+    later = asyncio.run(
+        _complete(
+            new_command_receipt(
+                workspace_reference=None,
+                backend="local",
+                tool_call_id="call-1",
+                message_offset=3,
+            )
+        )
+    )
+    messages = History([{}, {}, {"type": "function_call_output", "call_id": "call-1"}])
+    saved = mark_tool_outputs_recorded([first, later], messages)
+    assert {item["execution_id"]: item["tool_output_recorded"] for item in saved} == {
+        first.execution_id: True,
+        later.execution_id: False,
+    }
+    # The first output is recorded and the other receipt starts past the end.
+    assert mark_tool_outputs_recorded(saved, messages) == saved
+
+
+def test_recorded_and_running_receipts_skip_history_but_still_apply_retention():
+    class UnreadableHistory(list):
+        def __len__(self):
+            raise AssertionError("receipts have no pending outputs")
+
+        def __iter__(self):
+            pytest.fail("receipts have no pending outputs")
+
+    completed = asyncio.run(_complete(_receipt()))
+    saved = mark_tool_outputs_recorded(
+        [completed], [{}, {}, {"tool_call_id": "call-1"}]
+    )
+    intent = _receipt()
+    assert mark_tool_outputs_recorded(
+        [*saved, intent], UnreadableHistory(), terminal_limit=0
+    ) == [intent.to_dict()]
+
+
 async def _complete(receipt):
     command = CommandExecution(receipt, lambda _receipt: None)
     await command.update("completed", returncode=0, stdout="z" * 20_000)
