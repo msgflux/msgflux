@@ -388,7 +388,7 @@ def _event_response(*frames):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
-async def test_chat_text_stream_preserves_mixed_provider_frames(asynchronous):
+async def test_chat_stream_preserves_mixed_provider_frames(asynchronous):
     owner = _Owner()
     owner.api_adapter = OpenAIChatCompletionsAPI()
     extra = _text_frame("extra")
@@ -399,8 +399,19 @@ async def test_chat_text_stream_preserves_mixed_provider_frames(asynchronous):
     reasoning["choices"][0]["delta"]["reasoning_content"] = "thinking"
     tool = _text_frame("tool")
     tool["choices"][0]["delta"]["tool_calls"] = [
-        {"index": 0, "function": {"arguments": "{}"}}
+        {
+            "index": 0,
+            "id": "call_0",
+            "type": "function",
+            "function": {"name": "find", "arguments": "{}"},
+        }
     ]
+    extended_tool = _text_frame(None)
+    extended_tool["choices"][0]["delta"]["tool_calls"] = [
+        {"index": 0, "function": {"arguments": "{}", "provider_data": {"id": 123}}}
+    ]
+    opaque_reasoning = _text_frame(None)
+    opaque_reasoning["choices"][0]["delta"]["reasoning"] = {"signature": "opaque"}
     null_content = _text_frame(None)
     frames = [
         _text_frame("hé"),
@@ -410,6 +421,8 @@ async def test_chat_text_stream_preserves_mixed_provider_frames(asynchronous):
         tool,
         _text_frame("水"),
         null_content,
+        extended_tool,
+        opaque_reasoning,
         {"choices": [], "usage": {"completion_tokens": 3}},
     ]
     mock = httpx2.MockTransport(lambda _: _event_response(*frames))
@@ -427,7 +440,7 @@ async def test_chat_text_stream_preserves_mixed_provider_frames(asynchronous):
     assert len(events) == len(frames)
     for i, (event, frame) in enumerate(zip(events, frames, strict=True)):
         expected = owner.api_adapter.decode_stream_event(frame).to_dict()
-        if i in (0, 5):
+        if i in (0, 3, 4, 5, 6):
             assert isinstance(event, msgspec.Struct)
             assert msgspec.to_builtins(event) == expected
         else:
@@ -463,3 +476,62 @@ def test_chat_stream_error_after_typed_text():
         assert next(stream).choices[0].delta.content == "ok"
         with pytest.raises(RuntimeError, match="provider failed"):
             next(stream)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_typed_chat_parallel_tool_fragments_with_reasoning(
+    monkeypatch, asynchronous
+):
+    from msgflux.models.providers.openai import OpenAIChatCompletion
+    from msgflux.models.response import ModelStreamResponse
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    model = OpenAIChatCompletion(
+        model_id="gpt-4", api_mode="chat_completions", return_reasoning=True
+    )
+    frames = []
+    for field, fragment in (
+        ("reasoning_content", "a"),
+        ("reasoning", "b"),
+        ("thinking", "c"),
+    ):
+        frame = _text_frame(None)
+        frame["choices"][0]["delta"] = {field: fragment}
+        frames.append(frame)
+    frames[-1]["choices"][0]["delta"]["tool_calls"] = [
+        {
+            "index": i,
+            "id": f"call_{i}",
+            "type": "function",
+            "function": {"name": "find", "arguments": '{"key":"'},
+        }
+        for i in (0, 1)
+    ]
+    frames.append(_text_frame(None))
+    frames[-1]["choices"][0]["delta"]["tool_calls"] = [
+        {"index": i, "function": {"arguments": value + '"}'}}
+        for i, value in [(1, "水"), (0, "é")]
+    ]
+    frames[-1]["choices"][0]["finish_reason"] = "tool_calls"
+    mock = httpx2.MockTransport(lambda _: _event_response(*frames))
+    result = ModelStreamResponse(mode="async" if asynchronous else "sync")
+    kwargs = {
+        "messages": [{"role": "user", "content": "find"}],
+        "stream": True,
+        "stream_response": result,
+    }
+    if asynchronous:
+        async with httpx2.AsyncClient(transport=mock) as client:
+            model.chat_transport = HTTPChatTransport(async_client=client)
+            await model._astream_generate(**kwargs)
+    else:
+        with httpx2.Client(transport=mock) as client:
+            model.chat_transport = HTTPChatTransport(client=client)
+            model._stream_generate(**kwargs)
+    assert result.error is None
+    assert result.reasoning == "abc"
+    assert result.data.get_calls() == [
+        ("call_0", "find", {"key": "é"}),
+        ("call_1", "find", {"key": "水"}),
+    ]

@@ -468,11 +468,12 @@ These modules keep those concerns localized:
   streams and native Anthropic events use `msgspec` for JSON payloads, with a
   standard-library fallback for compatibility and existing decode errors.
   Anthropic retains its named event framing.
-- the standard Chat Completions adapter decodes ordinary text events directly
-  into internal `msgspec.Struct` objects. Each nested schema rejects unknown
-  fields so an extended event is decoded again in full through the generic
-  adapter. Tools, reasoning, usage and provider errors can occur between typed
-  text events. Custom adapters continue to receive dictionaries.
+- the standard Chat Completions adapter decodes text, streamed function
+  arguments and string reasoning fields directly into internal `msgspec.Struct`
+  objects. Each nested schema rejects unknown fields, including extensions
+  inside a function. The generic adapter decodes the entire event when it
+  carries extensions, structured reasoning, usage or provider errors.
+  Custom adapters continue to receive dictionaries.
 - shared non-chat HTTP lifecycle stays in `models/http_transport.py`
 - OpenAI-only capabilities stay in `models/providers/openai.py`
 - final runtime validation still points back to msgFlux contracts
