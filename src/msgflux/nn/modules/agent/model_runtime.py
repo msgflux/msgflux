@@ -768,6 +768,22 @@ class AgentModelRuntimeMixin:
                 ).result()
             self._ensure_stream_response_ready(model_response)
 
+    async def _apublish_pending_reasoning(self, response: ModelStreamResponse) -> None:
+        # Consume only the leading reasoning events. Tool or content settlement
+        # resumes at the first untouched entry, even if the type arrived alone.
+        journal = response._iter_event_journal(
+            response._execution_event_offset, until_typed=True
+        )
+        async with aclosing(journal):
+            async for event in journal:
+                if event.type not in ("reasoning.delta", "reasoning_summary.delta"):
+                    break
+                self._emit_stream_event(
+                    event, emit_content=False, output_transformer=None
+                )
+                response._execution_event_offset += 1
+        await response._response_type_event.wait()
+
     async def _await_stream_response_type(self, model_response) -> None:
         if isinstance(model_response, ModelStreamResponse):
             event = model_response._response_type_event
@@ -779,7 +795,16 @@ class AgentModelRuntimeMixin:
             if isinstance(event, threading.Event):
                 await self._await_thread_event_ready(event, abort_signal)
             else:
-                await self._await_async_event_ready(event, abort_signal)
+                observe = None
+                if (
+                    _is_event_stream_root(self)
+                    and not model_response._streams_unclassified_text
+                    and not self._has_output_settlement_hooks()
+                ):
+                    observe = self._apublish_pending_reasoning(model_response)
+                await self._await_async_event_ready(
+                    event, abort_signal, observe=observe
+                )
             self._ensure_stream_response_ready(model_response)
 
     @staticmethod
