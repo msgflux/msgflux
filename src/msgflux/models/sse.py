@@ -6,6 +6,8 @@ from collections.abc import AsyncIterator, Iterable, Iterator
 from json import JSONDecodeError, loads
 from typing import Any
 
+import msgspec
+
 
 def iter_sse_json(lines: Iterable[str]) -> Iterator[dict[str, Any]]:
     """Yield JSON objects from synchronous SSE lines."""
@@ -65,9 +67,19 @@ async def _aiter_sse_data(lines: AsyncIterator[str]) -> AsyncIterator[str]:
         yield "\n".join(data_lines)
 
 
+def decode_sse_payload(data: str) -> Any:
+    """Decode event data, retaining stdlib extensions and JSONDecodeError."""
+    try:
+        return msgspec.json.decode(data)
+    except (msgspec.DecodeError, UnicodeError, RecursionError):
+        # Keep compatibility with providers emitting e.g. NaN or lone surrogates.
+        pass
+    return loads(data)
+
+
 def _decode_sse_json(data: str) -> dict[str, Any]:
     try:
-        payload = loads(data)
+        payload = decode_sse_payload(data)
     except JSONDecodeError as exc:
         raise ValueError("Provider returned invalid SSE JSON") from exc
     if not isinstance(payload, dict):

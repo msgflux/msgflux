@@ -60,7 +60,7 @@ from msgflux.models.types import (
     validate_reasoning_effort,
 )
 from msgflux.models.usage import UsageCodec, default_usage_codec
-from msgflux.runtime.context import get_execution_context
+from msgflux.runtime.context import _get_abort_signal, get_execution_context
 from msgflux.tools.catalog import ToolCatalogEntry, ToolCatalogView
 from msgflux.tools.definitions import ToolCatalog
 from msgflux.utils.chat import ChatBlock, response_format_from_msgspec_struct
@@ -180,7 +180,7 @@ class OpenAICompatibleModel(ProviderEnvBase, BaseModel):
 
     @staticmethod
     def _raise_if_aborted() -> None:
-        abort_signal = get_execution_context().get("abort_signal")
+        abort_signal = _get_abort_signal()
         if abort_signal is not None:
             abort_signal.raise_if_aborted()
 

@@ -464,7 +464,10 @@ These modules keep those concerns localized:
 - provider and mode capabilities stay in `models/chat_capabilities.py`
 - optional token-count and compaction protocol conversion stays in
   `models/chat_context.py`
-- chat JSON/SSE decoding stays in `models/chat_transport.py`
+- `models/chat_transport.py` delegates SSE decoding to `models/sse.py`. Shared
+  streams and native Anthropic events use `msgspec` for JSON payloads, with a
+  standard-library fallback for compatibility and existing decode errors.
+  Anthropic retains its named event framing.
 - shared non-chat HTTP lifecycle stays in `models/http_transport.py`
 - OpenAI-only capabilities stay in `models/providers/openai.py`
 - final runtime validation still points back to msgFlux contracts
