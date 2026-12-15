@@ -197,6 +197,12 @@ def fingerprint_state(
     return prefix, digest
 
 
+def extend_fingerprint(digest: Any, items: Iterable[Any]) -> None:
+    """Add length-framed items to a private hash state."""
+    for item in items:
+        _hash_item(digest, item)
+
+
 def fingerprint_append(
     items: list[Any], count: int, suffix: list[Any], owner: HistoryPrefix
 ) -> tuple[str, str]:
@@ -209,8 +215,7 @@ def fingerprint_append(
         for index in range(count):
             _hash_item(digest, items[index])
     prefix = digest.hexdigest()
-    for item in suffix:
-        _hash_item(digest, item)
+    extend_fingerprint(digest, suffix)
     # This is a memo of the live history, independent of store publication.
     # The planner still compares its prefix against the acknowledged tracker.
     if owner.exclusive:
