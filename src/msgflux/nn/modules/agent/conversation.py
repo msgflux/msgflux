@@ -18,6 +18,7 @@ from typing import (
 import msgspec
 
 from msgflux._private.checkpoint_write import (
+    HistoryStamp,
     accept_append,
     advance_revision,
     commit_tracker,
@@ -242,14 +243,18 @@ def _can_transfer_history(store, agent) -> bool:
     )
 
 
-def _tracker_after_commit(committed, store, messages, status):
+def _tracker_after_commit(
+    committed, store, messages, status, *, stamp=None, snapshot=None
+):
+    if stamp is not None and committed.state["messages"] is not snapshot["messages"]:
+        stamp = None
     # Tool loops checkpoint as running before asking for the next response.
     # The next streaming save can append to exactly that same timeline.
     if type(messages) is ChatMessages and (
         status == "streaming"
         or (status == "running" and type(store) is SQLiteCheckpointStore)
     ):
-        return tracker_from_commit(committed, store, stream=messages)
+        return tracker_from_commit(committed, store, stream=messages, stamp=stamp)
     return tracker_from_commit(committed, store)
 
 
@@ -1710,6 +1715,22 @@ class AgentConversationMixin:
             raise
         self._ack_inbox_notifications(messages)
 
+    def _snapshot_stamp(self, store, messages, status):
+        if (
+            status in ("running", "streaming")
+            and type(store) is SQLiteCheckpointStore
+            and store._owns_snapshot_write()
+            and _native_snapshot(messages, self._build_checkpoint_state)
+            and messages._prefix.exclusive
+            and getattr(self._prepare_checkpoint_write, "__func__", None)
+            is AgentConversationMixin._checkpoint_planner
+            and getattr(self._acommit_checkpoint_state, "__func__", None)
+            is AgentConversationMixin._stream_commit
+        ):
+            owner = messages._prefix
+            return HistoryStamp(owner, owner.edits, len(messages))
+        return None
+
     async def _acheckpoint_save(
         self,
         messages: Union[ChatMessages, List[Mapping[str, Any]], None],
@@ -1739,6 +1760,13 @@ class AgentConversationMixin:
                 expected_tracker, expected_revision = tracker_snapshot(run)
             atomic = run is not None and getattr(
                 checkpoint_store, "supports_atomic_commit", False
+            )
+            # Capture before building the copy. An edit while the executor
+            # owns the detached state must not seed the live digest.
+            stamp = (
+                self._snapshot_stamp(checkpoint_store, messages, status)
+                if atomic and expected_tracker is None
+                else None
             )
             state, plan = self._prepare_checkpoint_write(
                 messages,
@@ -1793,7 +1821,12 @@ class AgentConversationMixin:
                         messages._prefix.saved if _stream_snapshot is not None else None
                     )
                     replacement = _tracker_after_commit(
-                        committed, checkpoint_store, messages, status
+                        committed,
+                        checkpoint_store,
+                        messages,
+                        status,
+                        stamp=stamp,
+                        snapshot=state,
                     )
                     commit_tracker(
                         run, expected_tracker, replacement, committed.revision

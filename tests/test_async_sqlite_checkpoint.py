@@ -172,3 +172,91 @@ async def test_async_full_commit_joins_writer_and_tracks_result(
         assert manual.revision() == manual.run.revision == 1
         assert manual.run._checkpoint_tracker is not None
     assert not store._conn.in_transaction
+
+
+@pytest.mark.parametrize("status", ["running", "streaming"])
+@pytest.mark.parametrize(
+    "change", ["none", "annotation", "nested", "replace", "append"]
+)
+@pytest.mark.asyncio
+async def test_snapshot_verification_during_sqlite_write(
+    store, monkeypatch, status, change
+):
+    from msgflux._private import checkpoint_write
+    from msgflux._private.response_metadata import attach_response_metadata
+    from msgflux.data.stores._json import fingerprint_items
+
+    manual = _ManualRun(store)
+    messages = manual.messages
+    messages.add_assistant("answer")
+    before = messages._to_state()
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    scans = []
+    compare = checkpoint_write.same_history_copy
+
+    def observe(*args):
+        scans.append(True)
+        return compare(*args)
+
+    def observe_transaction(sql):
+        if sql == "BEGIN IMMEDIATE":
+            loop.call_soon_threadsafe(started.set)
+            release.wait(5)
+
+    async def save():
+        with execution_context(scope=manual.scope), agent_run_context(manual.run):
+            await manual.agent._acheckpoint_save(messages, {}, status=status)
+
+    monkeypatch.setattr(checkpoint_write, "same_history_copy", observe)
+    store._conn.set_trace_callback(observe_transaction)
+    task = asyncio.create_task(save())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        if change == "annotation":
+            attach_response_metadata(
+                messages, {"usage": {"output_tokens": 5}}, after_index=0
+            )
+            # Revalidating the tree cannot resurrect an earlier snapshot.
+            messages._to_state()
+        elif change == "nested":
+            messages[1]["content"] = "edited"
+        elif change == "replace":
+            newer = messages._to_state()
+            newer["items"][1]["content"] = "replacement"
+            messages._hydrate_state(newer, take_ownership=True)
+            messages._to_state()
+        elif change == "append":
+            messages.add_user("next")
+    finally:
+        release.set()
+        await task
+        store._conn.set_trace_callback(None)
+    assert manual.state()["messages"] == before
+    if change == "none":
+        assert not scans
+        saved = messages._prefix.saved
+        assert saved is not None
+        assert saved[1].hexdigest() == fingerprint_items(before["items"], 0)[1]
+    else:
+        assert messages._prefix.saved is None
+        assert bool(scans) == (change != "nested")
+        await save()
+        assert manual.state()["messages"] == messages._to_state()
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "_acommit_snapshot",
+        "_commit_snapshot",
+        "_normalize_state",
+        "_store_message_entries",
+    ],
+)
+def test_custom_snapshot_writers_use_comparison(store, monkeypatch, method):
+    manual = _ManualRun(store)
+    assert manual.agent._snapshot_stamp(store, manual.messages, "running") is not None
+    monkeypatch.setattr(store, method, lambda *args: None)
+    assert manual.agent._snapshot_stamp(store, manual.messages, "running") is None

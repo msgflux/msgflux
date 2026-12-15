@@ -2351,6 +2351,25 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
     # Freeze the original identity so a later class-level wrapper is honored.
     _agent_commit_implementation = commit_state
+    _agent_async_snapshot = _acommit_snapshot
+    _agent_snapshot_writer = _commit_snapshot
+    _agent_normalizer = _normalize_state
+    _agent_entry_writer = _store_message_entries
+
+    def _owns_snapshot_write(self):
+        """Only native snapshot writers guarantee an unmodified item list."""
+        return (
+            type(self) is SQLiteCheckpointStore
+            and self.supports_agent_incremental
+            and getattr(self._acommit_snapshot, "__func__", None)
+            is SQLiteCheckpointStore._agent_async_snapshot
+            and getattr(self._commit_snapshot, "__func__", None)
+            is SQLiteCheckpointStore._agent_snapshot_writer
+            and getattr(self._normalize_state, "__func__", None)
+            is SQLiteCheckpointStore._agent_normalizer
+            and getattr(self._store_message_entries, "__func__", None)
+            is SQLiteCheckpointStore._agent_entry_writer
+        )
 
     @_locked
     def fork_run(
