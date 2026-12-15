@@ -21,6 +21,7 @@ from msgflux._private.checkpoint_write import (
     HistoryStamp,
     accept_append,
     advance_revision,
+    append_checkpoint,
     commit_tracker,
     invalidate_tracker,
     plan_append,
@@ -1591,7 +1592,7 @@ class AgentConversationMixin:
         thread_id: str,
         run_id: str,
         status: str,
-        task_result: Any,
+        task_result: Any = _TASK_RESULT_UNSET,
     ):
         """Plan against the observed revision before any write or await.
 
@@ -1670,18 +1671,15 @@ class AgentConversationMixin:
             )
             if atomic:
                 if plan is not None:
-                    tail = checkpoint_store.append_state(
+                    tail = append_checkpoint(
+                        checkpoint_store,
                         namespace,
                         thread_id,
                         run_id,
-                        plan.items,
-                        base=plan.base,
-                        state_updates=plan.state_updates,
-                        message_updates=plan.message_updates,
+                        plan,
+                        run=run,
+                        extensions=run.extension_state,
                         event=event,
-                        branch_id=run.branch_id,
-                        head_item_id=run.head_item_id,
-                        extension_state=run.extension_state,
                     )
                     replacement = accept_append(plan, tail)
                     commit_tracker(
@@ -2003,10 +2001,12 @@ class AgentConversationMixin:
         workspace_reference = encode_workspace_reference(workspace_scope.workspace)
         policy_state = get_execution_context().get("workspace_policy")
         if run is not None and policy_state is not None:
-            run.set_extension(
-                "workspace_policy", msgspec.to_builtins(policy_state.current)
-            )
-        runtime_state = run.durable_state() if run is not None else {}
+            # msgspec preserves tuples, but incremental control data requires
+            # the same lists a persisted policy yields when decoded.
+            policy = msgspec.to_builtins(policy_state.current)
+            policy["permissions"] = list(policy["permissions"])
+            policy["resources"] = list(policy["resources"])
+            run.set_extension("workspace_policy", policy)
         if run is not None:
             from msgflux.runtime.workspace.receipts import (  # noqa: PLC0415
                 mark_tool_outputs_recorded,
@@ -2018,16 +2018,16 @@ class AgentConversationMixin:
                     "command_receipts",
                     mark_tool_outputs_recorded(receipts, messages._owned_items),
                 )
-                runtime_state = run.durable_state()
-        if workspace_reference is not None:
-            if run is not None:
+            if workspace_reference is not None:
                 run.set_extension("workspace_reference", workspace_reference)
-                runtime_state = run.durable_state()
-            else:
-                runtime_state = {
-                    "schema_version": 1,
-                    "extensions": {"workspace_reference": workspace_reference},
-                }
+            runtime_state = run.durable_state()
+        elif workspace_reference is not None:
+            runtime_state = {
+                "schema_version": 1,
+                "extensions": {"workspace_reference": workspace_reference},
+            }
+        else:
+            runtime_state = {}
         model_configuration = model_configuration_from_history(messages._owned_items)
         state = {
             "schema_version": 1,

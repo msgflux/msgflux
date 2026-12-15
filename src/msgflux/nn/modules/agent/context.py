@@ -179,21 +179,56 @@ def _persist_command_receipt(state, receipt) -> None:
     ):
         raise RuntimeError("Command receipt requires a durable Agent run identity")
     from msgflux._private.checkpoint_write import (  # noqa: PLC0415
+        accept_append,
         advance_revision,
+        append_checkpoint,
         commit_tracker,
         invalidate_tracker,
         tracker_from_commit,
         tracker_snapshot,
     )
+    from msgflux.data.stores._json import is_plain_json  # noqa: PLC0415
 
     with run._command_receipt_lock:
         expected_tracker, expected_revision = tracker_snapshot(run)
-        state_snapshot = agent._build_checkpoint_state(messages, status="running")
+        # The planner validates existing extensions. The incoming receipt is
+        # staged separately until the store acknowledges its revision.
+        tracker = expected_tracker
+        if tracker is not None and not is_plain_json(receipt.to_dict()):
+            tracker = None
+        state_snapshot, plan = agent._prepare_checkpoint_write(
+            messages,
+            store,
+            run,
+            tracker,
+            revision=expected_revision,
+            namespace=namespace,
+            thread_id=thread_id,
+            run_id=run_id,
+            status="running",
+        )
         extensions = dict(run.extension_state)
         extensions["command_receipts"] = retain_command_receipts(
             extensions.get("command_receipts", []), receipt
         )
+        event = {"event_type": "command_receipt", "state": receipt.state}
         try:
+            if plan is not None:
+                tail = append_checkpoint(
+                    store,
+                    namespace,
+                    thread_id,
+                    run_id,
+                    plan,
+                    run=run,
+                    extensions=extensions,
+                    event=event,
+                )
+                run.extension_state = extensions
+                commit_tracker(
+                    run, expected_tracker, accept_append(plan, tail), tail.base.revision
+                )
+                return
             committed = store.commit_state(
                 namespace,
                 thread_id,
@@ -203,7 +238,7 @@ def _persist_command_receipt(state, receipt) -> None:
                 extension_state=extensions,
                 branch_id=run.branch_id,
                 head_item_id=run.head_item_id,
-                event={"event_type": "command_receipt", "state": receipt.state},
+                event=event,
             )
         except BaseException:
             invalidate_tracker(run, expected_tracker)

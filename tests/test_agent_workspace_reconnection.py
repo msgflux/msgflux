@@ -1,8 +1,12 @@
 """Agent checkpoints retain workspace identity without retaining authority."""
 
+from unittest.mock import patch
+
+import msgspec
 import pytest
 
 from msgflux.chat_messages import ChatMessages
+from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.nn.modules.agent.conversation import AgentConversationMixin
 from msgflux.nn.modules.agent.lifecycle import AgentLifecycleMixin
@@ -14,6 +18,11 @@ from msgflux.runtime import (
     PermissionSet,
     execution_context,
 )
+
+from msgflux.runtime.agent_run import AgentRun, agent_run_context
+from msgflux.runtime.permissions import ResourcePermission
+from msgflux.runtime.workspace.policy import WorkspacePolicy, WorkspacePolicyState
+from msgflux.runtime.workspace.receipts import new_command_receipt
 
 
 class _Agent(AgentConversationMixin, AgentLifecycleMixin):
@@ -108,3 +117,73 @@ def test_explicit_lineage_scope_inherits_live_workspace_before_agent_default(tmp
         assert selected.thread_id == "child"
         with execution_context(scope=selected):
             assert selected.workspace.shares_environment(inherited)
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_snapshots_run_once_after_workspace_and_receipts(monkeypatch):
+    backend = InMemoryWorkspaceBackend()
+    binding = await backend.open("project")
+    workspace = AgentWorkspace.from_environment(
+        ExecutionEnvironment.from_binding(binding), cwd="/"
+    )
+    agent = _Agent(workspace)
+    scope = ExecutionScope(workspace=workspace, run_id="run", thread_id="thread")
+    run = AgentRun(namespace="agent", thread_id="thread", run_id="run")
+    receipt = new_command_receipt(workspace_reference=None, backend="local")
+    run.set_extension("command_receipts", [receipt.to_dict()])
+    snapshots = []
+    original = AgentRun.durable_state
+
+    def capture(self):
+        snapshots.append(original(self))
+        return snapshots[-1]
+
+    monkeypatch.setattr(AgentRun, "durable_state", capture)
+    with agent_run_context(run), execution_context(scope=scope):
+        state = agent._build_checkpoint_state(ChatMessages(), status="running")
+    assert snapshots == [state["runtime"]]
+    extensions = state["runtime"]["extensions"]
+    assert extensions["workspace_reference"]["workspace_id"] == workspace.workspace_id
+    run.get_extension("command_receipts").clear()
+    assert extensions["command_receipts"] == [receipt.to_dict()]
+    await workspace.aclose()
+
+
+def test_workspace_policy_allows_incremental_checkpoint_after_grant_change(tmp_path):
+    agent = _Agent(None)
+    store = agent.checkpoint_store = SQLiteCheckpointStore(tmp_path / "policy.db")
+    scope = ExecutionScope(run_id="run", thread_id="thread")
+    run = AgentRun(namespace=agent.get_module_name(), thread_id="thread", run_id="run")
+    messages = ChatMessages(thread_id="thread")
+    messages.begin_turn(turn_id="run")
+    policy = WorkspacePolicyState(
+        None, WorkspacePolicy(thread_id="thread", permissions=())
+    )
+    resource = ResourcePermission("workspace:project:/file", "filesystem.read")
+    try:
+        with (
+            agent_run_context(run),
+            execution_context(scope=scope, workspace_policy=policy),
+        ):
+            agent._checkpoint_save(messages, {})
+            assert run._checkpoint_tracker is not None
+            policy.current = WorkspacePolicy(
+                thread_id="thread",
+                permissions=("filesystem.read",),
+                resources=(resource,),
+                revision=1,
+            )
+            messages.append({"role": "user", "content": "next"})
+            with patch.object(
+                store, "append_state", wraps=store.append_state
+            ) as append:
+                agent._checkpoint_save(messages, {})
+                append.assert_called_once()
+            assert run._checkpoint_tracker is not None
+        state = store.load_state(agent.get_module_name(), "thread", "run")
+        saved = state["runtime"]["extensions"]["workspace_policy"]
+        assert msgspec.convert(saved, type=WorkspacePolicy) == policy.current
+        assert policy.current.resources == (resource,)
+        assert policy.current.permissions == ("filesystem.read",)
+    finally:
+        store.close()

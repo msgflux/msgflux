@@ -175,7 +175,7 @@ def test_removed_control_key_does_not_survive_append_merge(
         assert "obsolete_control" not in store.load_state(NS, THREAD, RUN)
 
 
-def test_coding_receipt_reseeds_provenance_for_next_agent_append(
+def test_command_receipt_appends_without_replacing_history(
     checkpoint_store, monkeypatch
 ):
     store = checkpoint_store
@@ -192,15 +192,61 @@ def test_coding_receipt_reseeds_provenance_for_next_agent_append(
             {"agent": agent, "run": run, "messages": messages}, receipt
         )
         assert run.revision == 2
+        assert len(calls) == 1
+        assert calls[0][0][3] == []
+        assert calls[0][1]["event"] == {
+            "event_type": "command_receipt",
+            "state": "intent",
+        }
+        interim = store.load_state(NS, THREAD, RUN)
+        assert interim["runtime"]["extensions"]["command_receipts"] == [
+            receipt.to_dict()
+        ]
         messages.add_assistant("after receipt")
         _save(agent, messages)
-        assert len(calls) == 1
+        assert len(calls) == 2
         saved = store.load_state(NS, THREAD, RUN)
         assert saved["_checkpoint"]["revision"] == 3
         assert (
             saved["runtime"]["extensions"]["command_receipts"][0]["execution_id"]
             == receipt.execution_id
         )
+
+
+def test_receipt_conflict_does_not_publish_or_retry(checkpoint_store, monkeypatch):
+    store = checkpoint_store
+    calls = _observe_append(store, monkeypatch)
+    with _checkpoint_context(store) as (agent, messages, run):
+        _save(agent, messages)
+        foreign = deepcopy(store.load_state(NS, THREAD, RUN))
+        foreign["metadata"]["foreign"] = "same-revision overwrite"
+        store.save_state(NS, THREAD, RUN, foreign)
+        receipt = new_command_receipt(workspace_reference=None, backend="local")
+        with pytest.raises(CheckpointConflictError):
+            _persist_command_receipt(
+                {"agent": agent, "run": run, "messages": messages}, receipt
+            )
+        assert len(calls) == 1
+        assert run.revision == 1
+        assert run._checkpoint_tracker is None
+        assert run.get_extension("command_receipts") is None
+        assert store.load_state(NS, THREAD, RUN) == foreign
+
+
+def test_receipt_with_tuple_uses_full_commit(checkpoint_store, monkeypatch):
+    store = checkpoint_store
+    calls = _observe_append(store, monkeypatch)
+    with _checkpoint_context(store) as (agent, messages, run):
+        _save(agent, messages)
+        receipt = new_command_receipt(
+            workspace_reference={"legacy": ("entry",)}, backend="local"
+        )
+        _persist_command_receipt(
+            {"agent": agent, "run": run, "messages": messages}, receipt
+        )
+        assert not calls
+        assert run.revision == 2
+        assert run.get_extension("command_receipts") == [receipt.to_dict()]
 
 
 def test_new_non_json_container_metadata_keeps_full_checkpoint_behavior(

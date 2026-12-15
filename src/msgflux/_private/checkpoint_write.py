@@ -377,6 +377,25 @@ def _matching_state(
     return messages, suffix, digest
 
 
+def append_checkpoint(
+    store, namespace, thread_id, run_id, plan, *, run, extensions, event
+):
+    """Write a synchronous delta with the extensions for this transition."""
+    return store.append_state(
+        namespace,
+        thread_id,
+        run_id,
+        plan.items,
+        base=plan.base,
+        state_updates=plan.state_updates,
+        message_updates=plan.message_updates,
+        event=event,
+        branch_id=run.branch_id,
+        head_item_id=run.head_item_id,
+        extension_state=extensions,
+    )
+
+
 def accept_append(plan: AppendPlan, tail: CheckpointTail) -> CheckpointTracker | None:
     """Build the next tracker from an append ack, or disable tracking."""
     base = tail.base
