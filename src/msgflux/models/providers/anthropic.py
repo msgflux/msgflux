@@ -28,6 +28,7 @@ from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
 from msgflux.models.provider_env import ProviderEnvBase
 from msgflux.models.reasoning import AnthropicThinkingCodec
 from msgflux.models.registry import register_model
+from msgflux.models.sse import decode_sse_payload
 
 ANTHROPIC_API_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
@@ -998,7 +999,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             line = raw_line.rstrip("\r\n")
             if not line:
                 if data_lines:
-                    payload = json.loads("\n".join(data_lines))
+                    payload = decode_sse_payload("\n".join(data_lines))
                     yield event_type, payload
                     event_type = None
                     data_lines = []
@@ -1012,7 +1013,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             elif field == "data":
                 data_lines.append(value)
         if data_lines:
-            yield event_type, json.loads("\n".join(data_lines))
+            yield event_type, decode_sse_payload("\n".join(data_lines))
 
     @staticmethod
     async def _aiter_sse_events(lines) -> Any:
@@ -1022,7 +1023,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             line = raw_line.rstrip("\r\n")
             if not line:
                 if data_lines:
-                    payload = json.loads("\n".join(data_lines))
+                    payload = decode_sse_payload("\n".join(data_lines))
                     yield event_type, payload
                     event_type = None
                     data_lines = []
@@ -1036,7 +1037,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             elif field == "data":
                 data_lines.append(value)
         if data_lines:
-            yield event_type, json.loads("\n".join(data_lines))
+            yield event_type, decode_sse_payload("\n".join(data_lines))
 
     @classmethod
     def _blank_delta(cls) -> Dict[str, Any]:
