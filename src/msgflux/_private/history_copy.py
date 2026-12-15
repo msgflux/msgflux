@@ -121,15 +121,23 @@ def _is_history_tree(value: Any, seen: set[int]) -> bool:
     return True
 
 
-def copy_history(value: Any, *, owner: HistoryPrefix | None = None) -> Any:
-    """Copy ordinary history containers in C without a serialization buffer."""
-    if type(value) is not list and type(value) is not dict:
-        return value if _history_scalar(value) else deepcopy(value)
+def copy_history_tree(value: list | dict) -> list | dict | None:
+    """Return a detached tree, or decline without invoking user copy hooks."""
     try:
         if _is_history_tree(value, set()):
             return msgspec.to_builtins(value, builtin_types=(bytes,))
     except RecursionError:
         pass
+    return None
+
+
+def copy_history(value: Any, *, owner: HistoryPrefix | None = None) -> Any:
+    """Copy ordinary history containers in C without a serialization buffer."""
+    if type(value) is not list and type(value) is not dict:
+        return value if _history_scalar(value) else deepcopy(value)
+    copied = copy_history_tree(value)
+    if copied is not None:
+        return copied
     if owner is not None:
         # User-defined copy hooks can return containers the caller still owns.
         owner.expose()

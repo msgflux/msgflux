@@ -26,7 +26,7 @@ from msgflux._private.checkpoint_write import (
     tracker_from_commit,
     tracker_snapshot,
 )
-from msgflux._private.history_copy import HistoryPrefix, same_history_copy
+from msgflux._private.history_copy import HistoryPrefix
 from msgflux._private.model_metadata import (
     last_model_configuration,
     last_model_metadata,
@@ -242,7 +242,12 @@ def _can_transfer_history(store, agent) -> bool:
 
 
 def _tracker_after_commit(committed, store, messages, status):
-    if status == "streaming" and type(messages) is ChatMessages:
+    # Tool loops checkpoint as running before asking for the next response.
+    # The next streaming save can append to exactly that same timeline.
+    if type(messages) is ChatMessages and (
+        status == "streaming"
+        or (status == "running" and type(store) is SQLiteCheckpointStore)
+    ):
         return tracker_from_commit(committed, store, stream=messages)
     return tracker_from_commit(committed, store)
 
@@ -1145,21 +1150,9 @@ class AgentConversationMixin:
         scope = get_execution_context().get("scope")
         tracked = isinstance(messages, ChatMessages)
         source_state = messages._to_state() if tracked else deepcopy(messages)
-        stream_messages = messages.copy() if tracked else deepcopy(messages)
+        stream_messages = messages._copy_for_stream() if tracked else deepcopy(messages)
         run_id = None
         if tracked:
-            if type(messages) is ChatMessages and type(stream_messages) is ChatMessages:
-                saved = messages._prefix.saved
-                if (
-                    saved is not None
-                    and messages._prefix.exclusive
-                    and saved[0] == len(messages)
-                    and stream_messages._prefix.exclusive
-                    and same_history_copy(
-                        messages._owned_items, stream_messages._owned_items
-                    )
-                ):
-                    stream_messages._prefix.saved = saved
             active_turn = messages.get_active_turn()
             if active_turn is None or not isinstance(active_turn.get("turn_id"), str):
                 raise RuntimeError(
