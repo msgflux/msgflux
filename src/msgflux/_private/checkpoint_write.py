@@ -378,10 +378,20 @@ def _matching_state(
 
 
 def append_checkpoint(
-    store, namespace, thread_id, run_id, plan, *, run, extensions, event
+    store,
+    namespace,
+    thread_id,
+    run_id,
+    plan,
+    *,
+    run,
+    extensions,
+    event,
+    asynchronous=False,
 ):
-    """Write a synchronous delta with the extensions for this transition."""
-    return store.append_state(
+    """Write a delta with the extensions staged for this transition."""
+    append = store.aappend_state if asynchronous else store.append_state
+    return append(
         namespace,
         thread_id,
         run_id,

@@ -1,18 +1,19 @@
 """Adversarial Agent write selection and coding-receipt integration."""
 
 import asyncio
+import threading
 from contextlib import contextmanager
 from copy import deepcopy
 
 import pytest
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.data.stores import CheckpointConflictError
+from msgflux.data.stores import CheckpointConflictError, SQLiteCheckpointStore
 from msgflux.nn import Agent
 from msgflux.nn.modules.agent.context import _persist_command_receipt
 from msgflux.runtime.agent_run import AgentRun, agent_run_context
 from msgflux.runtime.context import ExecutionScope, execution_context
-from msgflux.runtime.workspace.receipts import new_command_receipt
+from msgflux.runtime.workspace.receipts import CommandExecution, new_command_receipt
 
 NS, THREAD, RUN = "incremental_integrity", "thread", "run"
 
@@ -188,8 +189,10 @@ def test_command_receipt_appends_without_replacing_history(
             tool_call_id="call-command",
             message_offset=len(messages),
         )
-        _persist_command_receipt(
-            {"agent": agent, "run": run, "messages": messages}, receipt
+        asyncio.run(
+            _persist_command_receipt(
+                {"agent": agent, "run": run, "messages": messages}, receipt
+            )
         )
         assert run.revision == 2
         assert len(calls) == 1
@@ -223,8 +226,10 @@ def test_receipt_conflict_does_not_publish_or_retry(checkpoint_store, monkeypatc
         store.save_state(NS, THREAD, RUN, foreign)
         receipt = new_command_receipt(workspace_reference=None, backend="local")
         with pytest.raises(CheckpointConflictError):
-            _persist_command_receipt(
-                {"agent": agent, "run": run, "messages": messages}, receipt
+            asyncio.run(
+                _persist_command_receipt(
+                    {"agent": agent, "run": run, "messages": messages}, receipt
+                )
             )
         assert len(calls) == 1
         assert run.revision == 1
@@ -241,8 +246,10 @@ def test_receipt_with_tuple_uses_full_commit(checkpoint_store, monkeypatch):
         receipt = new_command_receipt(
             workspace_reference={"legacy": ("entry",)}, backend="local"
         )
-        _persist_command_receipt(
-            {"agent": agent, "run": run, "messages": messages}, receipt
+        asyncio.run(
+            _persist_command_receipt(
+                {"agent": agent, "run": run, "messages": messages}, receipt
+            )
         )
         assert not calls
         assert run.revision == 2
@@ -344,3 +351,61 @@ def test_state_prepared_before_newer_commit_cannot_adopt_its_revision(
         assert [
             item.get("content") for item in persisted["messages"]["items"][-2:]
         ] == ["newer committed item", "next item"]
+
+
+@pytest.mark.parametrize("append", [False, True])
+def test_cancel_during_receipt_write_joins_sqlite_and_publishes_revision(
+    tmp_path, append
+):
+    store = SQLiteCheckpointStore(tmp_path / "receipts.db")
+
+    async def cancel_write(agent, messages, run):
+        state = {"agent": agent, "run": run, "messages": messages}
+        command = CommandExecution(
+            new_command_receipt(workspace_reference=None, backend="local"),
+            lambda receipt: _persist_command_receipt(state, receipt),
+        )
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def trace(sql):
+            if sql == "BEGIN IMMEDIATE":
+                loop.call_soon_threadsafe(started.set)
+                release.wait(5)
+
+        store._conn.set_trace_callback(trace)
+        task = asyncio.create_task(command.update("launched", resource={"pid": 10}))
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            assert not task.done()
+            assert run.get_extension("command_receipts") is None
+            run.set_extension("concurrent", "preserved")
+            for _ in range(2):
+                task.cancel()
+                await asyncio.sleep(0)
+                assert not task.done()
+        finally:
+            release.set()
+            try:
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                store._conn.set_trace_callback(None)
+
+        assert run.revision == 1 + int(append)
+        assert run.get_extension("concurrent") == "preserved"
+        assert command.receipt.state == "launched"
+        saved = store.load_state(NS, THREAD, RUN)["runtime"]["extensions"]
+        assert "concurrent" not in saved
+        assert saved["command_receipts"] == [command.receipt.to_dict()]
+        await command.update("completed", returncode=0)
+        assert run.revision == 2 + int(append)
+
+    try:
+        with _checkpoint_context(store) as (agent, messages, run):
+            if append:
+                _save(agent, messages)
+            asyncio.run(cancel_write(agent, messages, run))
+    finally:
+        store.close()
