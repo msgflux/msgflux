@@ -259,6 +259,12 @@ class DecisionModel:
     model_type = "decision"
 
 
+class ExtractionModel:
+    """Fast, typed extraction models (Cloudflare Clairic, etc.)."""
+
+    model_type = "extraction"
+
+
 class BatchedChatCompletionModel:
     model_type = "batched_chat_completion"
 
