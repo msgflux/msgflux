@@ -69,9 +69,12 @@ async def test_reasoning_arrives_before_classification_and_is_not_replayed(tmp_p
 @pytest.mark.parametrize("edit", [False, True])
 async def test_stream_checkpoint_digest_survives_only_an_unchanged_copy(tmp_path, edit):
     observed = []
+    live = []
 
     class ObservedAgent(Agent):
         async def _acheckpoint_save(self, messages, *args, **kwargs):
+            if kwargs.get("status") == "streaming":
+                live.append(messages)
             if kwargs.get("status") == "completed":
                 saved = messages._prefix.saved
                 assert saved is not None
@@ -101,6 +104,11 @@ async def test_stream_checkpoint_digest_survives_only_an_unchanged_copy(tmp_path
         state = store.load_state(agent.name, scope.thread_id, scope.run_id)
         assert state["status"] == "completed"
         assert observed == [state["messages"]["items"]]
+        assert live[0].to_items() == observed[0]
+        if not edit:
+            saved = live[0]._prefix.saved
+            assert saved is not None and saved[0] == len(observed[0])
+            assert saved[1].hexdigest() == fingerprint_items(observed[0], 0)[1]
     finally:
         await model.aclose()
         store.close()

@@ -1557,6 +1557,8 @@ class ChatMessages:
             self._owned_items = restored_items
         self.metadata = restored_metadata
 
+    _hydrate_implementation = _hydrate_state
+
     def _restore_item_ids(self, items: list[dict[str, Any]]) -> None:
         """Assign deterministic legacy IDs and reject duplicated occurrences."""
         seen_ids: set[str] = set()
@@ -2269,3 +2271,5 @@ class ChatMessages:
             return copy_history(value)
         except Exception:
             return str(value)
+
+    _safe_copy_implementation = _safe_copy

@@ -41,11 +41,14 @@ class HistoryPrefix(msgspec.Struct):
     text: WeakKeyDictionary | None = None
     simple_through: int | None = 0
     reasoning_through: int | None = 0
+    # Prefix shared by value with the finalizer's detached conflict snapshot.
+    stream_count: int = 0
 
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
         self.exclusive = False
         self.saved = None
+        self.stream_count = 0
         self.text = None
         self.simple_through = None
         self.reasoning_through = None
