@@ -14,7 +14,10 @@ from msgflux.models.chat_api import (
     ResolvedChatCredentials,
 )
 from msgflux.models.chat_transport import HTTPChatTransport
-from msgflux.models.openai_compatible import OpenAIChatCompletionsAPI
+from msgflux.models.openai_compatible import (
+    OpenAIChatCompletionsAPI,
+    OpenAIResponsesAPI,
+)
 
 
 class _Adapter(ChatAPIAdapter):
@@ -386,6 +389,19 @@ def _event_response(*frames):
     )
 
 
+async def _read_stream_frames(owner, frames, asynchronous):
+    mock = httpx2.MockTransport(lambda _: _event_response(*frames))
+    request = _request(stream=True)
+    if asynchronous:
+        async with httpx2.AsyncClient(transport=mock) as client:
+            stream = await HTTPChatTransport(async_client=client).acreate(
+                owner, request
+            )
+            return [event async for event in stream]
+    with httpx2.Client(transport=mock) as client:
+        return list(HTTPChatTransport(client=client).create(owner, request))
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_chat_stream_preserves_mixed_provider_frames(asynchronous):
@@ -425,18 +441,7 @@ async def test_chat_stream_preserves_mixed_provider_frames(asynchronous):
         opaque_reasoning,
         {"choices": [], "usage": {"completion_tokens": 3}},
     ]
-    mock = httpx2.MockTransport(lambda _: _event_response(*frames))
-    if asynchronous:
-        async with httpx2.AsyncClient(transport=mock) as client:
-            source = await HTTPChatTransport(async_client=client).acreate(
-                owner, _request(stream=True)
-            )
-            events = [item async for item in source]
-    else:
-        with httpx2.Client(transport=mock) as client:
-            events = list(
-                HTTPChatTransport(client=client).create(owner, _request(stream=True))
-            )
+    events = await _read_stream_frames(owner, frames, asynchronous)
     assert len(events) == len(frames)
     for i, (event, frame) in enumerate(zip(events, frames, strict=True)):
         expected = owner.api_adapter.decode_stream_event(frame).to_dict()
@@ -535,3 +540,71 @@ async def test_typed_chat_parallel_tool_fragments_with_reasoning(
         ("call_0", "find", {"key": "é"}),
         ("call_1", "find", {"key": "水"}),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_responses_stream_preserves_extended_events(asynchronous):
+    owner = _Owner()
+    owner.api_adapter = OpenAIResponsesAPI()
+    base = {
+        "type": "response.output_text.delta",
+        "delta": "Olá 水",
+        "item_id": "m1",
+        "output_index": 0,
+        "content_index": 0,
+        "sequence_number": 1,
+        "logprobs": [],
+        "obfuscation": "xyz",
+    }
+    frames = [
+        base,
+        {**base, "extension": {"trace": 42}},
+        {**base, "logprobs": [{"token": "Olá", "logprob": -0.5}]},
+        {**base, "type": "response.unknown.delta"},
+        {"type": "response.completed", "response": {"status": "completed"}},
+        {"type": "error", "error": {"message": "provider failed"}},
+    ]
+    events = await _read_stream_frames(owner, frames, asynchronous)
+    assert isinstance(events[0], msgspec.Struct)
+    assert events[0].delta == "Olá 水"
+    assert events[0].obfuscation == "xyz"
+    assert events[1].extension.trace == 42
+    assert events[2].logprobs[0].token == "Olá"
+    assert events[3].to_dict() == frames[3]
+    assert events[4].response.status == "completed"
+    assert events[5].message == "provider failed"
+
+
+@pytest.mark.parametrize(
+    "kind", ["reasoning_text", "reasoning_summary_text", "function_call_arguments"]
+)
+def test_responses_typed_delta_requires_complete_standard_shape(kind):
+    adapter = OpenAIResponsesAPI()
+    event = {
+        "type": f"response.{kind}.delta",
+        "item_id": "i1",
+        "delta": "part",
+        "output_index": 1,
+        "sequence_number": 12,
+    }
+    if kind == "reasoning_summary_text":
+        event["summary_index"] = 0
+    decoder = adapter._sse_decoder
+    typed = adapter.decode_stream_event(decoder(msgspec.json.encode(event).decode()))
+    assert isinstance(typed, msgspec.Struct)
+    assert (typed.type, typed.delta, typed.item_id, typed.output_index) == (
+        event["type"],
+        "part",
+        "i1",
+        1,
+    )
+    del event["sequence_number"]
+    assert decoder(msgspec.json.encode(event).decode()) == event
+
+
+def test_custom_responses_adapter_keeps_dictionary_input():
+    class Custom(OpenAIResponsesAPI):
+        pass
+
+    assert Custom()._sse_decoder is None

@@ -474,6 +474,11 @@ These modules keep those concerns localized:
   inside a function. The generic adapter decodes the entire event when it
   carries extensions, structured reasoning, usage or provider errors.
   Custom adapters continue to receive dictionaries.
+- the standard Responses adapter uses a strict decoder for text, reasoning,
+  reasoning summary and function argument deltas. Events with extensions or
+  populated logprobs use the generic adapter. Reasoning and summaries accumulate
+  in batches. When both the caller and a tool need the reasoning, they share
+  the same final string. Summaries stay separate from tool arguments.
 - shared non-chat HTTP lifecycle stays in `models/http_transport.py`
 - OpenAI-only capabilities stay in `models/providers/openai.py`
 - final runtime validation still points back to msgFlux contracts
