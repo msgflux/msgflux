@@ -1,6 +1,6 @@
 """Opt in with MSGFLUX_LIVE_REASONING=1 and OPENCODE_GO_API_KEY.
 
-Runs a real streamed DeepSeek request through the Agent and SQLite checkpoints.
+Each case runs a real streamed DeepSeek request through the Agent and SQLite checkpoints.
 """
 
 import asyncio
@@ -10,15 +10,18 @@ import pytest
 
 from msgflux import Model
 from msgflux.data.stores import SQLiteCheckpointStore
+from msgflux.data.stores._json import fingerprint_items
 from msgflux.nn import Agent
 from msgflux.runtime.context import ExecutionScope
 from msgflux.runtime.events import EventType
 
 
-@pytest.mark.skipif(
+pytestmark = pytest.mark.skipif(
     os.getenv("MSGFLUX_LIVE_REASONING") != "1" or not os.getenv("OPENCODE_GO_API_KEY"),
     reason="Requires explicit opt-in and OpenCode Go credentials",
 )
+
+
 @pytest.mark.asyncio
 async def test_reasoning_arrives_before_classification_and_is_not_replayed(tmp_path):
     responses = []
@@ -57,6 +60,47 @@ async def test_reasoning_arrives_before_classification_and_is_not_replayed(tmp_p
         ]
         state = store.load_state(agent.name, scope.thread_id, scope.run_id)
         assert state["status"] == "completed"
+    finally:
+        await model.aclose()
+        store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("edit", [False, True])
+async def test_stream_checkpoint_digest_survives_only_an_unchanged_copy(tmp_path, edit):
+    observed = []
+
+    class ObservedAgent(Agent):
+        async def _acheckpoint_save(self, messages, *args, **kwargs):
+            if kwargs.get("status") == "completed":
+                saved = messages._prefix.saved
+                assert saved is not None
+                count, digest = saved
+                assert 0 < count < len(messages)
+                expected = fingerprint_items(messages._owned_items, count)[0]
+                assert digest.hexdigest() == expected
+                if edit:
+                    user = next(item for item in messages if item.get("role") == "user")
+                    user["content"] = "Updated after inference"
+                    assert messages._prefix.saved is None
+                observed.append(messages._to_state()["items"])
+            await super()._acheckpoint_save(messages, *args, **kwargs)
+
+    model = Model.chat_completion("opencode-go/deepseek-v4.1-flash", max_tokens=4096)
+    store = SQLiteCheckpointStore(str(tmp_path / "history.db"))
+    try:
+        agent = ObservedAgent(
+            name="hash", model=model, checkpoint_store=store, config={"stream": True}
+        )
+        scope = ExecutionScope(namespace=agent.name, thread_id="live", run_id="first")
+        async with asyncio.timeout(120):
+            async for _ in agent.stream_events(
+                "Explain the purpose of SQLite WAL in one sentence.", scope=scope
+            ):
+                pass
+        state = store.load_state(agent.name, scope.thread_id, scope.run_id)
+        assert state["status"] == "completed"
+        assert observed == [state["messages"]["items"]]
     finally:
         await model.aclose()
         store.close()

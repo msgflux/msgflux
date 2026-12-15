@@ -78,7 +78,7 @@ from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_ite
 from msgflux.data.stores._json import (
     decode_json_text,
     encode_json_text,
-    fingerprint_items,
+    fingerprint_state,
 )
 from msgflux.data.stores._manifest import (
     MANIFEST_PAGE_SIZE,
@@ -198,7 +198,7 @@ class _CommittedHistory(msgspec.Struct, frozen=True):
 
     base: CheckpointBase
     manifest: dict[str, Any]
-    digest: str
+    hash_state: Any
     changes: int
     data_version: int
 
@@ -1204,12 +1204,16 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return decode_item_blob(data)
         return self._deserialize(data)
 
-    def _committed_history_digest(self, base: CheckpointBase) -> str | None:
+    def _committed_history_digest(
+        self, base: CheckpointBase, *, owner=None
+    ) -> str | None:
         # The Agent may receive its acknowledgement after another commit.
         # Only reuse the digest for this exact immutable base object.
         history = self._last_history
         if history is not None and history.base is base:
-            return history.digest
+            if owner is not None:
+                owner.saved = (base.item_count, history.hash_state.copy())
+            return history.hash_state.hexdigest()
         return None
 
     def _plan_history_reuse(self, namespace, thread_id, state):
@@ -1226,7 +1230,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         # Public histories are mutable, including nested tool arguments. IDs
         # alone cannot prove the old payloads are still correct.
         try:
-            prefix, digest = fingerprint_items(items, count)
+            prefix, hash_state = fingerprint_state(items, count)
         except (
             TypeError,
             ValueError,
@@ -1247,13 +1251,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             and previous.base.namespace == namespace
             and previous.base.thread_id == thread_id
             and count <= len(items)
-            and previous.digest == prefix
+            and previous.hash_state.hexdigest() == prefix
             and self._conn_can_reuse_history()
             and previous.changes == self._conn.total_changes
             and previous.data_version == self._data_version()
         ):
-            return previous.manifest, digest
-        return None, digest
+            return previous.manifest, hash_state
+        return None, hash_state
 
     def _data_version(self) -> int:
         return self._conn.execute("PRAGMA data_version").fetchone()[0]
@@ -2174,7 +2178,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 copy_state=copy_state,
                 extension_state=extension_state,
             )
-            prefix, digest = (
+            prefix, hash_state = (
                 self._plan_history_reuse(namespace, thread_id, committed)
                 if row is None
                 else (None, None)
@@ -2243,11 +2247,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 _CommittedHistory(
                     commit_base,
                     normalized["_messages"]["manifest"],
-                    digest,
+                    hash_state,
                     self._conn.total_changes,
                     self._data_version(),
                 )
-                if digest is not None and commit_base is not None
+                if hash_state is not None and commit_base is not None
                 else None
             )
             self._conn.commit()

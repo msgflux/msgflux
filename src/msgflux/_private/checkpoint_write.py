@@ -19,8 +19,12 @@ from typing import Any, Mapping
 
 import msgspec
 
-from msgflux._private.history_copy import HistoryPrefix, copy_history
-from msgflux.data.stores._json import fingerprint_append, fingerprint_items
+from msgflux._private.history_copy import HistoryPrefix, copy_history, same_history_copy
+from msgflux.data.stores._json import (
+    fingerprint_append,
+    fingerprint_items,
+    fingerprint_state,
+)
 from msgflux.data.stores.base import AsyncCheckpointStore
 from msgflux.data.stores.incremental import (
     CheckpointBase,
@@ -129,7 +133,7 @@ def seed_tracker(
 
 
 def tracker_from_commit(
-    committed: Any, store: Any | None = None
+    committed: Any, store: Any | None = None, *, stream=None
 ) -> CheckpointTracker | None:
     """Seed optional provenance without failing an already committed write."""
     try:
@@ -139,8 +143,27 @@ def tracker_from_commit(
         ):
             return None
         base = getattr(committed, "base", None)
+        if type(base) is not CheckpointBase:
+            return None
+        resolved = None
+        if stream is not None and stream._prefix.exclusive:
+            # The writer can yield while committing the detached snapshot.
+            resolved = _messages_and_items(committed.state)
         lookup = getattr(type(store), "_committed_history_digest", None)
-        digest = lookup(store, base) if base is not None and callable(lookup) else None
+        if (
+            resolved is not None
+            and len(resolved[1]) == base.item_count
+            and same_history_copy(resolved[1], stream._owned_items)
+        ):
+            owner = stream._prefix
+            digest = lookup(store, base, owner=owner) if callable(lookup) else None
+            if digest is None:
+                _, state = fingerprint_state(resolved[1], 0)
+                if owner.exclusive:
+                    owner.saved = (base.item_count, state)
+                digest = state.hexdigest()
+        else:
+            digest = lookup(store, base) if callable(lookup) else None
         return seed_tracker(base, committed.state, digest=digest)
     except Exception:
         return None

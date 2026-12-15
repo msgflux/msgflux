@@ -26,6 +26,7 @@ from msgflux._private.checkpoint_write import (
     tracker_from_commit,
     tracker_snapshot,
 )
+from msgflux._private.history_copy import same_history_copy
 from msgflux._private.model_metadata import (
     last_model_configuration,
     last_model_metadata,
@@ -233,6 +234,12 @@ def _can_transfer_history(store, agent) -> bool:
         and getattr(agent._restore_agent_run, "__func__", None)
         is AgentConversationMixin._restore_agent_run
     )
+
+
+def _tracker_after_commit(committed, store, messages, status):
+    if status == "streaming" and type(messages) is ChatMessages:
+        return tracker_from_commit(committed, store, stream=messages)
+    return tracker_from_commit(committed, store)
 
 
 def _native_snapshot(messages, build):
@@ -1136,6 +1143,18 @@ class AgentConversationMixin:
         stream_messages = messages.copy() if tracked else deepcopy(messages)
         run_id = None
         if tracked:
+            if type(messages) is ChatMessages and type(stream_messages) is ChatMessages:
+                saved = messages._prefix.saved
+                if (
+                    saved is not None
+                    and messages._prefix.exclusive
+                    and saved[0] == len(messages)
+                    and stream_messages._prefix.exclusive
+                    and same_history_copy(
+                        messages._owned_items, stream_messages._owned_items
+                    )
+                ):
+                    stream_messages._prefix.saved = saved
             active_turn = messages.get_active_turn()
             if active_turn is None or not isinstance(active_turn.get("turn_id"), str):
                 raise RuntimeError(
@@ -1520,7 +1539,9 @@ class AgentConversationMixin:
                         head_item_id=run.head_item_id,
                     )
                     advance_revision(run, committed.revision)
-                    replacement = tracker_from_commit(committed, checkpoint_store)
+                    replacement = _tracker_after_commit(
+                        committed, checkpoint_store, messages, status
+                    )
                     commit_tracker(
                         run, expected_tracker, replacement, committed.revision
                     )
@@ -1602,7 +1623,9 @@ class AgentConversationMixin:
                         event=event,
                     )
                     advance_revision(run, committed.revision)
-                    replacement = tracker_from_commit(committed, checkpoint_store)
+                    replacement = _tracker_after_commit(
+                        committed, checkpoint_store, messages, status
+                    )
                     commit_tracker(
                         run, expected_tracker, replacement, committed.revision
                     )
