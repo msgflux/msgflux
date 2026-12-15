@@ -104,3 +104,48 @@ async def test_stream_checkpoint_digest_survives_only_an_unchanged_copy(tmp_path
     finally:
         await model.aclose()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_tool_checkpoint_seeds_next_stream(tmp_path):
+    saved = []
+
+    def runtime_version() -> str:
+        """Return the exact Python version of this running service."""
+        import platform
+
+        return platform.python_version()
+
+    class ObservedAgent(Agent):
+        async def _acheckpoint_save(self, messages, *args, **kwargs):
+            if kwargs.get("status") == "streaming":
+                saved.append(messages._prefix.saved)
+            await super()._acheckpoint_save(messages, *args, **kwargs)
+
+    model = Model.chat_completion("opencode-go/deepseek-v4.1-flash", max_tokens=4096)
+    store = SQLiteCheckpointStore(str(tmp_path / "history.db"))
+    try:
+        agent = ObservedAgent(
+            name="runtime",
+            model=model,
+            tools=[runtime_version],
+            checkpoint_store=store,
+            config={"stream": True},
+        )
+        scope = ExecutionScope(namespace=agent.name, thread_id="live", run_id="tool")
+        async with asyncio.timeout(120):
+            async for _ in agent.stream_events(
+                "Call runtime_version once to check the service. Reply with just the version.",
+                scope=scope,
+            ):
+                pass
+        state = store.load_state(agent.name, scope.thread_id, scope.run_id)
+        assert state["status"] == "completed"
+        items = state["messages"]["items"]
+        assert saved and saved[-1] is not None
+        count, digest = saved[-1]
+        assert any(item["type"] == "function_call_output" for item in items[:count])
+        assert digest.hexdigest() == fingerprint_items(items, count)[0]
+    finally:
+        await model.aclose()
+        store.close()

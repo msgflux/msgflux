@@ -242,7 +242,12 @@ def _can_transfer_history(store, agent) -> bool:
 
 
 def _tracker_after_commit(committed, store, messages, status):
-    if status == "streaming" and type(messages) is ChatMessages:
+    # Tool loops checkpoint as running before asking for the next response.
+    # The next streaming save can append to exactly that same timeline.
+    if type(messages) is ChatMessages and (
+        status == "streaming"
+        or (status == "running" and type(store) is SQLiteCheckpointStore)
+    ):
         return tracker_from_commit(committed, store, stream=messages)
     return tracker_from_commit(committed, store)
 

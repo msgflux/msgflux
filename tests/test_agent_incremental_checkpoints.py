@@ -351,8 +351,8 @@ def test_late_full_commit_seed_does_not_overwrite_newer_tracker(
     original = conversation_module.tracker_from_commit
     installed = []
 
-    def delayed(committed, store):
-        replacement = original(committed, store)
+    def delayed(committed, store, **kwargs):
+        replacement = original(committed, store, **kwargs)
         assert replacement is not None
         newer = replace(
             replacement,
@@ -738,7 +738,6 @@ def test_utf8_hashing_follows_history_ownership(tmp_path, monkeypatch, asynchron
         history = manual.messages
         text = "ação" * 2048
         history.add_user([{"type": "text", "text": text}])
-        manual.save()
         observed = []
         encode = _json.encode_canonical_json
 
@@ -748,6 +747,8 @@ def test_utf8_hashing_follows_history_ownership(tmp_path, monkeypatch, asynchron
             return encode(item)
 
         monkeypatch.setattr(_json, "encode_canonical_json", record)
+        manual.save()
+        assert observed == [False]
         history.add_assistant("first")
         manual.save()
         assert observed == [False]
