@@ -78,6 +78,7 @@ from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_ite
 from msgflux.data.stores._json import (
     decode_json_text,
     encode_json_text,
+    extend_fingerprint,
     fingerprint_state,
 )
 from msgflux.data.stores._manifest import (
@@ -247,6 +248,7 @@ class _AppendJob:
 class _PublishedAppend(NamedTuple):
     tail: CheckpointTail
     archive: _VerifiedArchive | None
+    history: _CommittedHistory | None
     cache_entry: tuple[tuple[str, str, str], str, CheckpointBase]
 
 
@@ -772,6 +774,37 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         # Publish only after COMMIT, including for grouped writers.
         self._remember_base(*published.cache_entry)
         self._verified_archive = published.archive
+        self._last_history = published.history
+
+    def _history_is_current(self, history: _CommittedHistory) -> bool:
+        return (
+            self._conn_can_reuse_history()
+            and history.changes == self._conn.total_changes
+            and history.data_version == self._data_version()
+        )
+
+    def _extend_history_hash(self, base, items):
+        # Check the old stamp before the first write changes total_changes.
+        # Work on a copy so a failed transaction cannot advance the proof.
+        history = self._last_history
+        if (
+            history is None
+            or history.base != base
+            or not self._history_is_current(history)
+        ):
+            return None
+        digest = history.hash_state.copy()
+        try:
+            extend_fingerprint(digest, items)
+        except (
+            TypeError,
+            ValueError,
+            RecursionError,
+            OverflowError,
+            msgspec.EncodeError,
+        ):
+            return None
+        return digest
 
     def _validate_append_prefix(
         self,
@@ -895,6 +928,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             previous, old_base, incoming_ids, segmented=manifest is not None
         )
 
+        hash_state = self._extend_history_hash(old_base, new_items) if window else None
         effective_head = (
             job.head_item_id
             if job.head_item_id is not None
@@ -1041,9 +1075,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 self._conn.total_changes,
                 self._data_version(),
             )
+        history = None
+        if archive is not None and hash_state is not None:
+            history = _CommittedHistory(
+                new_base,
+                normalized["_messages"]["manifest"],
+                hash_state,
+                archive.changes,
+                archive.data_version,
+            )
         return _PublishedAppend(
             CheckpointTail(new_base, old_base.item_count, committed),
             archive,
+            history,
             (run_key, payload, new_base),
         )
 
@@ -1252,9 +1296,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             and previous.base.thread_id == thread_id
             and count <= len(items)
             and previous.hash_state.hexdigest() == prefix
-            and self._conn_can_reuse_history()
-            and previous.changes == self._conn.total_changes
-            and previous.data_version == self._data_version()
+            and self._history_is_current(previous)
         ):
             return previous.manifest, hash_state
         return None, hash_state

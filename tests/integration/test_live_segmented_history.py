@@ -1,0 +1,73 @@
+"""Live cross-run SQLite reuse with OpenCode Go.
+
+Set MSGFLUX_LIVE_SEGMENTED_HISTORY=1 and OPENCODE_GO_API_KEY to run.
+This builds a real multi-turn history and may make dozens of billable requests.
+"""
+
+import asyncio
+import inspect
+import os
+
+import pytest
+
+from msgflux import Model
+from msgflux.data.stores import SQLiteCheckpointStore
+from msgflux.data.stores._json import fingerprint_items
+from msgflux.data.stores._manifest import MANIFEST_PAGE_SIZE
+from msgflux.nn import Agent
+from msgflux.runtime.context import ExecutionScope
+
+
+@pytest.mark.skipif(
+    os.getenv("MSGFLUX_LIVE_SEGMENTED_HISTORY") != "1"
+    or not os.getenv("OPENCODE_GO_API_KEY"),
+    reason="Requires explicit opt-in and OpenCode Go credentials",
+)
+@pytest.mark.asyncio
+async def test_stream_finalization_advances_segmented_history(tmp_path, monkeypatch):
+    model = Model.chat_completion("opencode-go/deepseek-v4.1-flash", max_tokens=2048)
+    store = SQLiteCheckpointStore(str(tmp_path / "history.db"))
+    starts = []
+    write = store._store_message_entries
+
+    def observe(namespace, thread, items, start, now, target):
+        starts.append((start, len(items)))
+        return write(namespace, thread, items, start, now, target)
+
+    monkeypatch.setattr(store, "_store_message_entries", observe)
+    try:
+        agent = Agent(
+            name="guide", model=model, checkpoint_store=store, config={"stream": True}
+        )
+        methods = inspect.getmembers(asyncio.AbstractEventLoop, inspect.isfunction)
+        previous = None
+        async with asyncio.timeout(900):
+            for name, _ in methods:
+                if name.startswith("_"):
+                    continue
+                scope = ExecutionScope(
+                    namespace=agent.name, thread_id="asyncio", run_id=name
+                )
+                async for _ in agent.stream_events(
+                    f"For an asyncio guide, explain loop.{name} in one short sentence.",
+                    scope=scope,
+                ):
+                    pass
+                start, size = starts[-1]
+                if size <= MANIFEST_PAGE_SIZE:
+                    continue
+                state = store.load_state(agent.name, scope.thread_id, scope.run_id)
+                assert state["status"] == "completed"
+                items = state["messages"]["items"]
+                history = store._last_history
+                assert history.base.item_count == len(items) > size
+                assert history.hash_state.hexdigest() == fingerprint_items(items, 0)[1]
+                if previous is not None:
+                    assert start == len(previous)
+                    assert items[:start] == previous
+                    return
+                previous = items
+        pytest.fail("Did not reach two consecutive segmented snapshots")
+    finally:
+        await model.aclose()
+        store.close()
