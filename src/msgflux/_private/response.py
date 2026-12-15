@@ -347,18 +347,23 @@ class BaseStreamResponse(CoreResponse):
                     f"`{type(first).__name__}` then `{type(data).__name__}`."
                 )
 
-    def set_response_type(self, response_type: str):
-        super().set_response_type(response_type)
+    def _signal_response_type(self) -> None:
         if not self._response_type_event.is_set():
             self._response_type_event.set()
+            # Classification can precede the next journal entry by seconds.
+            with self._event_queue_lock:
+                self._wake_journal_readers()
+
+    def set_response_type(self, response_type: str):
+        super().set_response_type(response_type)
+        self._signal_response_type()
 
     def set_error(self, error: BaseException):
         self.error = error
         self._source_error = error
         if not self.first_chunk_event.is_set():
             self.first_chunk_event.set()
-        if not self._response_type_event.is_set():
-            self._response_type_event.set()
+        self._signal_response_type()
 
     def add_finalizer(self, finalizer) -> None:
         try:
@@ -1039,7 +1044,7 @@ class BaseStreamResponse(CoreResponse):
                 await self._close_consumer(child_stream, child_error)
             self._adopt_continuation_state(continuation)
 
-    async def _iter_event_journal(self, offset: int = 0):
+    async def _iter_event_journal(self, offset: int = 0, *, until_typed: bool = False):
         subscriber = None
         with self._event_queue_lock:
             if not self._events_closed:
@@ -1050,7 +1055,11 @@ class BaseStreamResponse(CoreResponse):
                 with self._event_queue_lock:
                     events = self._events[offset : offset + _JOURNAL_BATCH_SIZE]
                     if not events:
-                        if subscriber is None or self._events_closed:
+                        if (
+                            subscriber is None
+                            or self._events_closed
+                            or (until_typed and self._response_type_event.is_set())
+                        ):
                             return
                         subscriber.prepare_wait()
                 if not events:
