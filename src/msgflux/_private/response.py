@@ -21,10 +21,34 @@ _STREAM_CONSUMER_OWNERSHIP_LOCK = threading.RLock()
 _JOURNAL_BATCH_SIZE = 64
 
 
-class _JournalSubscriber(msgspec.Struct, eq=False):
+class _StreamReader(msgspec.Struct, eq=False):
     loop: asyncio.AbstractEventLoop
     ready: asyncio.Event
     waiting: bool = False
+
+    def wake(self) -> None:
+        # Called under the same lock as the empty check and registration.
+        if self.waiting:
+            self.waiting = False
+            if not self.loop.is_closed():
+                self.loop.call_soon_threadsafe(self.ready.set)
+
+    def prepare_wait(self) -> None:
+        self.ready.clear()
+        self.waiting = True
+
+
+class _ChannelReader(_StreamReader, kw_only=True):
+    pending: deque
+    lock: threading.Lock
+
+    async def get(self) -> Any:
+        while True:
+            with self.lock:
+                if self.pending:
+                    return self.pending.popleft()
+                self.prepare_wait()
+            await self.ready.wait()
 
 
 class StreamFinalState(msgspec.Struct, frozen=True):
@@ -162,21 +186,18 @@ class BaseStreamResponse(CoreResponse):
 
         # Content queue
         self._queue = None
-        self._queue_loop = None
         self._pending_chunks = deque()
         self._queue_lock = threading.Lock()
         self._content_closed = False
 
         # Reasoning queue
         self._reasoning_queue = None
-        self._reasoning_queue_loop = None
         self._reasoning_pending_chunks = deque()
         self._reasoning_queue_lock = threading.Lock()
         self._reasoning_closed = False
 
         # Reasoning-summary queue
         self._reasoning_summary_queue = None
-        self._reasoning_summary_queue_loop = None
         self._reasoning_summary_pending_chunks = deque()
         self._reasoning_summary_queue_lock = threading.Lock()
         self._reasoning_summary_closed = False
@@ -213,7 +234,6 @@ class BaseStreamResponse(CoreResponse):
         self,
         *,
         queue_attr: str,
-        loop_attr: str,
         pending_attr: str,
         lock_attr: str,
         closed_attr: str,
@@ -223,13 +243,9 @@ class BaseStreamResponse(CoreResponse):
                 return
             setattr(self, closed_attr, True)
             queue = getattr(self, queue_attr)
-            loop = getattr(self, loop_attr)
-            pending = getattr(self, pending_attr)
-            if queue is None or loop is None or loop.is_closed():
-                pending.append(None)
-                return
-
-        loop.call_soon_threadsafe(queue.put_nowait, None)
+            getattr(self, pending_attr).append(None)
+            if queue is not None:
+                queue.wake()
 
     def _fail_stream(self, error: Exception) -> None:
         self.set_error(error)
@@ -244,7 +260,6 @@ class BaseStreamResponse(CoreResponse):
     def _finish_content(self) -> None:
         self._finish_queue_with_none(
             queue_attr="_queue",
-            loop_attr="_queue_loop",
             pending_attr="_pending_chunks",
             lock_attr="_queue_lock",
             closed_attr="_content_closed",
@@ -266,19 +281,13 @@ class BaseStreamResponse(CoreResponse):
             self._wake_journal_readers()
 
     def _wake_journal_readers(self) -> None:
-        # Called under the journal lock. Only the first append after a reader
-        # catches up needs to schedule a wakeup on its loop.
         for reader in self._event_subscribers:
-            if reader.waiting:
-                reader.waiting = False
-                if not reader.loop.is_closed():
-                    reader.loop.call_soon_threadsafe(reader.ready.set)
+            reader.wake()
 
     def finish_reasoning(self) -> None:
         """Close the reasoning stream without finalizing the content stream."""
         self._finish_queue_with_none(
             queue_attr="_reasoning_queue",
-            loop_attr="_reasoning_queue_loop",
             pending_attr="_reasoning_pending_chunks",
             lock_attr="_reasoning_queue_lock",
             closed_attr="_reasoning_closed",
@@ -288,7 +297,6 @@ class BaseStreamResponse(CoreResponse):
         """Close the reasoning-summary stream independently from content."""
         self._finish_queue_with_none(
             queue_attr="_reasoning_summary_queue",
-            loop_attr="_reasoning_summary_queue_loop",
             pending_attr="_reasoning_summary_pending_chunks",
             lock_attr="_reasoning_summary_queue_lock",
             closed_attr="_reasoning_summary_closed",
@@ -770,12 +778,9 @@ class BaseStreamResponse(CoreResponse):
         with self._queue_lock:
             if self._content_closed:
                 raise RuntimeError("Cannot add content chunk to a closed stream.")
-            queue = self._queue
-            loop = self._queue_loop
-            if queue is None or loop is None or loop.is_closed():
-                self._pending_chunks.append(data)
-            else:
-                loop.call_soon_threadsafe(queue.put_nowait, data)
+            self._pending_chunks.append(data)
+            if self._queue is not None:
+                self._queue.wake()
         if _record_event:
             self._add_event(LMStreamEvent(type="output.delta", data=data))
 
@@ -838,12 +843,9 @@ class BaseStreamResponse(CoreResponse):
         with self._reasoning_queue_lock:
             if self._reasoning_closed:
                 raise RuntimeError("Cannot add reasoning chunk to a closed stream.")
-            queue = self._reasoning_queue
-            loop = self._reasoning_queue_loop
-            if queue is None or loop is None or loop.is_closed():
-                self._reasoning_pending_chunks.append(data)
-            else:
-                loop.call_soon_threadsafe(queue.put_nowait, data)
+            self._reasoning_pending_chunks.append(data)
+            if self._reasoning_queue is not None:
+                self._reasoning_queue.wake()
         if data is not None:
             self._add_event(LMStreamEvent(type="reasoning.delta", data=data))
 
@@ -892,66 +894,36 @@ class BaseStreamResponse(CoreResponse):
                 raise RuntimeError(
                     "Cannot add reasoning-summary chunk to a closed stream."
                 )
-            queue = self._reasoning_summary_queue
-            loop = self._reasoning_summary_queue_loop
-            if queue is None or loop is None or loop.is_closed():
-                self._reasoning_summary_pending_chunks.append(data)
-            else:
-                loop.call_soon_threadsafe(queue.put_nowait, data)
+            self._reasoning_summary_pending_chunks.append(data)
+            if self._reasoning_summary_queue is not None:
+                self._reasoning_summary_queue.wake()
         if data is not None:
             self._add_event(LMStreamEvent(type="reasoning_summary.delta", data=data))
 
-    def _bind_consumer_queue(self) -> asyncio.Queue:
+    def _bind_channel(
+        self, attr: str, lock, pending: deque, method: str
+    ) -> _ChannelReader:
         loop = asyncio.get_running_loop()
-        with self._queue_lock:
-            if self._queue is None:
-                self._queue = asyncio.Queue()
-                self._queue_loop = loop
-                while self._pending_chunks:
-                    self._queue.put_nowait(self._pending_chunks.popleft())
-            elif self._queue_loop is not loop:
-                raise RuntimeError(
-                    "BaseStreamResponse.consume() must run on the same event loop."
-                )
-            return self._queue
-
-    def _bind_reasoning_queue(self) -> asyncio.Queue:
-        loop = asyncio.get_running_loop()
-        with self._reasoning_queue_lock:
-            if self._reasoning_queue is None:
-                self._reasoning_queue = asyncio.Queue()
-                self._reasoning_queue_loop = loop
-                while self._reasoning_pending_chunks:
-                    self._reasoning_queue.put_nowait(
-                        self._reasoning_pending_chunks.popleft()
+        reader = getattr(self, attr)
+        if reader is None:
+            with lock:
+                reader = getattr(self, attr)
+                if reader is None:
+                    reader = _ChannelReader(
+                        loop, asyncio.Event(), pending=pending, lock=lock
                     )
-            elif self._reasoning_queue_loop is not loop:
-                raise RuntimeError(
-                    "BaseStreamResponse.consume_reasoning() "
-                    "must run on the same event loop."
-                )
-            return self._reasoning_queue
-
-    def _bind_reasoning_summary_queue(self) -> asyncio.Queue:
-        loop = asyncio.get_running_loop()
-        with self._reasoning_summary_queue_lock:
-            if self._reasoning_summary_queue is None:
-                self._reasoning_summary_queue = asyncio.Queue()
-                self._reasoning_summary_queue_loop = loop
-                while self._reasoning_summary_pending_chunks:
-                    self._reasoning_summary_queue.put_nowait(
-                        self._reasoning_summary_pending_chunks.popleft()
-                    )
-            elif self._reasoning_summary_queue_loop is not loop:
-                raise RuntimeError(
-                    "BaseStreamResponse.consume_reasoning_summary() must run on "
-                    "the same event loop."
-                )
-            return self._reasoning_summary_queue
+                    setattr(self, attr, reader)
+        if reader.loop is not loop:
+            raise RuntimeError(
+                f"BaseStreamResponse.{method}() must run on the same event loop."
+            )
+        return reader
 
     async def next_chunk(self) -> Optional[Union[bytes, str]]:
         """Return the next content chunk, or None when the stream is complete."""
-        queue = self._bind_consumer_queue()
+        queue = self._bind_channel(
+            "_queue", self._queue_lock, self._pending_chunks, "consume"
+        )
         chunk = await queue.get()
         if chunk is None:
             if self._source_error is not None:
@@ -1000,7 +972,12 @@ class BaseStreamResponse(CoreResponse):
 
     async def consume_reasoning(self) -> AsyncGenerator[str, None]:
         """Async generator that yields reasoning chunks until None is received."""
-        queue = self._bind_reasoning_queue()
+        queue = self._bind_channel(
+            "_reasoning_queue",
+            self._reasoning_queue_lock,
+            self._reasoning_pending_chunks,
+            "consume_reasoning",
+        )
         while True:
             chunk = await queue.get()
             if chunk is None:
@@ -1026,7 +1003,12 @@ class BaseStreamResponse(CoreResponse):
 
     async def consume_reasoning_summary(self) -> AsyncGenerator[str, None]:
         """Yield reasoning-summary chunks without conflating them with CoT."""
-        queue = self._bind_reasoning_summary_queue()
+        queue = self._bind_channel(
+            "_reasoning_summary_queue",
+            self._reasoning_summary_queue_lock,
+            self._reasoning_summary_pending_chunks,
+            "consume_reasoning_summary",
+        )
         while True:
             chunk = await queue.get()
             if chunk is None:
@@ -1054,9 +1036,7 @@ class BaseStreamResponse(CoreResponse):
         subscriber = None
         with self._event_queue_lock:
             if not self._events_closed:
-                subscriber = _JournalSubscriber(
-                    asyncio.get_running_loop(), asyncio.Event()
-                )
+                subscriber = _StreamReader(asyncio.get_running_loop(), asyncio.Event())
                 self._event_subscribers.append(subscriber)
         try:
             while True:
@@ -1065,8 +1045,7 @@ class BaseStreamResponse(CoreResponse):
                     if not events:
                         if subscriber is None or self._events_closed:
                             return
-                        subscriber.ready.clear()
-                        subscriber.waiting = True
+                        subscriber.prepare_wait()
                 if not events:
                     await subscriber.ready.wait()
                     continue

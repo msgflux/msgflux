@@ -646,3 +646,81 @@ async def test_failed_sync_finalizer_is_visible_to_consumer():
     with pytest.raises(RuntimeError, match="settlement failed"):
         async for _ in response.consume_events():
             pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publish", "consume"),
+    [
+        ("add", "consume"),
+        ("add_reasoning", "consume_reasoning"),
+        ("add_reasoning_summary", "consume_reasoning_summary"),
+    ],
+)
+async def test_channel_coalesces_worker_bursts_and_preserves_order(
+    monkeypatch, publish, consume
+):
+    from concurrent.futures import ThreadPoolExecutor
+
+    stream = ModelStreamResponse()
+    add = getattr(stream, publish)
+    add("prefix")
+    source = getattr(stream, consume)()
+    assert await anext(source) == "prefix"
+    loop = asyncio.get_running_loop()
+    original = loop.call_soon_threadsafe
+    wakes = []
+
+    def schedule(callback, *args, **kwargs):
+        wakes.append(callback)
+        return original(callback, *args, **kwargs)
+
+    def burst():
+        for i in range(256):
+            add(str(i))
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for _ in range(2):
+            first = asyncio.create_task(anext(source))
+            await asyncio.sleep(0)
+            wakes.clear()
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "call_soon_threadsafe", schedule)
+                # Hold the loop until all worker publications have completed.
+                pool.submit(burst).result(timeout=5)
+            assert len(wakes) == 1
+            assert await asyncio.wait_for(first, 2) == "0"
+            assert [await anext(source) for _ in range(255)] == [
+                str(i) for i in range(1, 256)
+            ]
+        last = asyncio.create_task(anext(source, None))
+        await asyncio.sleep(0)
+        pool.submit(stream.finish).result(timeout=5)
+        assert await asyncio.wait_for(last, 2) is None
+
+
+@pytest.mark.asyncio
+async def test_cancelled_chunk_waiter_does_not_lose_worker_output():
+    stream = ModelStreamResponse()
+    waiter = asyncio.create_task(stream.next_chunk())
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    await asyncio.to_thread(stream.add, "after")
+    assert await asyncio.wait_for(stream.next_chunk(), 2) == "after"
+    stream.finish()
+    assert await stream.next_chunk() is None
+
+
+@pytest.mark.asyncio
+async def test_channel_rejects_another_loop_without_draining_pending_data():
+    stream = ModelStreamResponse()
+    stream.add("first")
+    assert await stream.next_chunk() == "first"
+    stream.add("second")
+    stream.finish()
+    with pytest.raises(RuntimeError, match="same event loop"):
+        await asyncio.to_thread(asyncio.run, stream.next_chunk())
+    assert await stream.next_chunk() == "second"
+    assert await stream.next_chunk() is None
