@@ -394,6 +394,28 @@ def resolved_command_execution_ids(  # noqa: C901
     return frozenset(resolved)
 
 
+def _latest_tool_outputs(
+    messages: Sequence[Mapping[str, Any]], pending: set[str], start: int
+) -> dict[str, int]:
+    from msgflux.models.tool_transport import native_item_types  # noqa: PLC0415
+
+    output_types = {"function_call_output", *native_item_types(output=True)}
+    outputs: dict[str, int] = {}
+    # Only the latest occurrence can satisfy an offset that earlier ones cannot.
+    for index in range(len(messages) - 1, start - 1, -1):
+        message = messages[index]
+        if not isinstance(message, Mapping):
+            continue
+        call_id = message.get("tool_call_id")
+        if message.get("type") in output_types:
+            call_id = message.get("call_id", call_id)
+        if isinstance(call_id, str) and call_id in pending:
+            outputs.setdefault(call_id, index)
+            if len(outputs) == len(pending):
+                break
+    return outputs
+
+
 def mark_tool_outputs_recorded(
     values: Sequence[Mapping[str, Any] | CommandReceipt],
     messages: Sequence[Mapping[str, Any]],
@@ -401,41 +423,28 @@ def mark_tool_outputs_recorded(
     terminal_limit: int = MAX_TERMINAL_RECEIPTS,
 ) -> list[dict[str, Any]]:
     """Mark receipts delivered only when output occurs after its intent offset."""
-    from msgflux.models.tool_transport import native_item_types  # noqa: PLC0415
-
     if not isinstance(messages, Sequence):
         raise TypeError("messages must be a sequence")
-    output_types = {"function_call_output", *native_item_types(output=True)}
-    outputs: dict[str, list[int]] = {}
-    for index, message in enumerate(messages):
-        if not isinstance(message, Mapping):
-            continue
-        call_id = message.get("tool_call_id")
-        if message.get("type") in output_types:
-            call_id = message.get("call_id", call_id)
-        if isinstance(call_id, str):
-            outputs.setdefault(call_id, []).append(index)
-    receipts = [
+    updated = [
         item if isinstance(item, CommandReceipt) else decode_command_receipt(item)
         for item in values
     ]
-    updated = []
-    for receipt in receipts:
-        if (
-            receipt.tool_call_id in outputs
-            and any(
-                receipt.message_offset is None or index >= receipt.message_offset
-                for index in outputs[receipt.tool_call_id]
-            )
-            and receipt.state in {"completed", "failed", "terminated"}
-            and not receipt.tool_output_recorded
-        ):
-            updated_receipt = msgspec.structs.replace(
-                receipt, tool_output_recorded=True, updated_at=_utc_now()
-            )
-            updated.append(updated_receipt)
-            continue
-        updated.append(receipt)
+    pending = {
+        i: receipt.tool_call_id
+        for i, receipt in enumerate(updated)
+        if not receipt.tool_output_recorded
+        and receipt.state in {"completed", "failed", "terminated"}
+        and isinstance(receipt.tool_call_id, str)
+    }
+    if pending:
+        start = min(updated[i].message_offset or 0 for i in pending)
+        outputs = _latest_tool_outputs(messages, set(pending.values()), start)
+        for i, call_id in pending.items():
+            receipt = updated[i]
+            if outputs.get(call_id, -1) >= (receipt.message_offset or 0):
+                updated[i] = msgspec.structs.replace(
+                    receipt, tool_output_recorded=True, updated_at=_utc_now()
+                )
     if not updated:
         return []
     return retain_command_receipts(

@@ -45,9 +45,13 @@ class HistoryPrefix(msgspec.Struct):
     stream_count: int = 0
     # Exact size of a private timeline checked for repeated mutable containers.
     tree_size: int | None = None
+    # Appends change the length and hydration replaces this owner. In-place
+    # annotations also need to invalidate an in-flight snapshot of equal size.
+    edits: int = 0
 
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""
+        self.edits += 1
         if self.tree_size is not None and index < self.tree_size:
             self.tree_size = None
         if index < self.stream_count:

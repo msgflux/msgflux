@@ -37,6 +37,22 @@ _CONTAINER_KEYS = frozenset({"items"})
 _QUALIFICATION_ERRORS = (TypeError, ValueError, RecursionError)
 
 
+class HistoryStamp(msgspec.Struct, frozen=True):
+    """Local to one native async write. Never stored on the run tracker."""
+
+    owner: HistoryPrefix
+    edits: int
+    count: int
+
+    def matches(self, stream, items) -> bool:
+        return (
+            self.owner is stream._prefix
+            and self.owner.exclusive
+            and self.edits == self.owner.edits
+            and self.count == self.owner.tree_size == len(stream) == len(items)
+        )
+
+
 class CheckpointTracker(msgspec.Struct, frozen=True):
     """Opaque validation token for the last atomically committed full state."""
 
@@ -133,7 +149,11 @@ def seed_tracker(
 
 
 def tracker_from_commit(
-    committed: Any, store: Any | None = None, *, stream=None
+    committed: Any,
+    store: Any | None = None,
+    *,
+    stream=None,
+    stamp: HistoryStamp | None = None,
 ) -> CheckpointTracker | None:
     """Seed optional provenance without failing an already committed write."""
     try:
@@ -153,7 +173,10 @@ def tracker_from_commit(
         if (
             resolved is not None
             and len(resolved[1]) == base.item_count
-            and same_history_copy(resolved[1], stream._owned_items)
+            and (
+                (stamp is not None and stamp.matches(stream, resolved[1]))
+                or same_history_copy(resolved[1], stream._owned_items)
+            )
         ):
             owner = stream._prefix
             digest = lookup(store, base, owner=owner) if callable(lookup) else None
@@ -352,6 +375,25 @@ def _matching_state(
         # The full path assigns legacy occurrence ids; append requires them.
         return None
     return messages, suffix, digest
+
+
+def append_checkpoint(
+    store, namespace, thread_id, run_id, plan, *, run, extensions, event
+):
+    """Write a synchronous delta with the extensions for this transition."""
+    return store.append_state(
+        namespace,
+        thread_id,
+        run_id,
+        plan.items,
+        base=plan.base,
+        state_updates=plan.state_updates,
+        message_updates=plan.message_updates,
+        event=event,
+        branch_id=run.branch_id,
+        head_item_id=run.head_item_id,
+        extension_state=extensions,
+    )
 
 
 def accept_append(plan: AppendPlan, tail: CheckpointTail) -> CheckpointTracker | None:
