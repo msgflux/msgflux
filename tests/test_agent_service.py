@@ -1313,3 +1313,43 @@ async def test_receipt_polling_does_not_read_prompt_or_bypass_deletion(tmp_path)
         store._connection.set_authorizer(None)
         await service.aclose()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_service_journal_writes_run_off_the_event_loop_thread():
+    import threading
+
+    loop_thread = threading.get_ident()
+    calls = []
+    store = SQLiteServiceStore()
+    original_admit = store.admit
+    original_claim = store.claim
+    original_finish = store.finish
+
+    def wrap(name, method):
+        def wrapped(*args, **kwargs):
+            calls.append((name, threading.get_ident() != loop_thread))
+            return method(*args, **kwargs)
+
+        return wrapped
+
+    store.admit = wrap("admit", original_admit)
+    store.claim = wrap("claim", original_claim)
+    store.finish = wrap("finish", original_finish)
+    agent = _agent("off-loop-journal")
+    service = _service(lambda _thread: AgentSession(agent), store=store)
+    try:
+        thread = await service.open_thread("main", thread_id="off-loop-journal")
+        receipt = await service.prompt(
+            thread.thread_id, "hello", request_id="off-loop-journal-request"
+        )
+        settled = await asyncio.wait_for(
+            service.wait(thread.thread_id, receipt.request_id), timeout=5
+        )
+        assert settled.status == "completed"
+        assert {name for name, _ in calls} == {"admit", "claim", "finish"}
+        assert all(off_loop for _, off_loop in calls)
+    finally:
+        await service.aclose()
+        store.close()
+        await agent.aclose()
