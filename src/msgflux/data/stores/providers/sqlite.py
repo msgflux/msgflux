@@ -2183,13 +2183,18 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         """Join a detached Agent snapshot before allowing cancellation to escape."""
         # Once dispatched, COMMIT can succeed even after task cancellation.
         # Keep the caller alive until it can apply the revision and inbox ACKs.
-        task = asyncio.current_task()
         loop = asyncio.get_running_loop()
         work = loop.run_in_executor(
             None,
             contextvars.copy_context().run,
             partial(self._commit_snapshot, *args, copy_state=False, **kwargs),
         )
+        return await self._join_write(work)
+
+    @staticmethod
+    async def _join_write(work):
+        """Finish a dispatched write and let the caller publish its revision."""
+        task = asyncio.current_task()
         cancelled = None
         while not work.done():
             try:

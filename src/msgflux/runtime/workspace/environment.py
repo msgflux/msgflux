@@ -388,7 +388,7 @@ async def _begin_command_receipt(execution, environment, scope):
             if activity is None:
                 raise RuntimeError("Could not persist workspace command receipt")
             return
-        agent_persist(current)
+        return agent_persist(current)
 
     command = CommandExecution(receipt, persist)
     await command.update("intent")

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Union
@@ -159,7 +160,30 @@ def _same_agent_invocation(existing_scope, requested_scope) -> bool:
     )
 
 
-def _persist_command_receipt(state, receipt) -> None:
+def _receipt_extensions(run, receipt, snapshot):
+    # Async writes must use the detached extensions even if a parallel
+    # tool changes the live run before the writer starts.
+    extensions = (
+        snapshot["runtime"]["extensions"]
+        if snapshot is not None
+        else dict(run.extension_state)
+    )
+    extensions["command_receipts"] = retain_command_receipts(
+        extensions.get("command_receipts", []), receipt
+    )
+    return extensions
+
+
+async def _persist_command_receipt(state, receipt):
+    # Serialize parallel tools without holding a thread lock across an await.
+    lock = state.get("receipt_lock")
+    if lock is None:
+        lock = state["receipt_lock"] = asyncio.Lock()
+    async with lock:
+        await _write_command_receipt(state, receipt)
+
+
+async def _write_command_receipt(state, receipt) -> None:
     """Atomically checkpoint a command update without running lifecycle hooks."""
     agent = state["agent"]
     run = state["run"]
@@ -188,8 +212,16 @@ def _persist_command_receipt(state, receipt) -> None:
         tracker_snapshot,
     )
     from msgflux.data.stores._json import is_plain_json  # noqa: PLC0415
+    from msgflux.nn.modules.agent.conversation import (  # noqa: PLC0415
+        _tracker_after_commit,
+    )
+    from msgflux.runtime.agent_run import get_agent_run  # noqa: PLC0415
 
-    with run._command_receipt_lock:
+    stamp = agent._snapshot_stamp(store, messages, "running")
+    asynchronous = (
+        stamp is not None and get_agent_run() is run and not store._lock._is_owned()
+    )
+    with nullcontext() if asynchronous else run._command_receipt_lock:
         expected_tracker, expected_revision = tracker_snapshot(run)
         # The planner validates existing extensions. The incoming receipt is
         # staged separately until the store acknowledges its revision.
@@ -207,9 +239,9 @@ def _persist_command_receipt(state, receipt) -> None:
             run_id=run_id,
             status="running",
         )
-        extensions = dict(run.extension_state)
-        extensions["command_receipts"] = retain_command_receipts(
-            extensions.get("command_receipts", []), receipt
+        snapshot = plan.state_updates if plan is not None else state_snapshot
+        extensions = _receipt_extensions(
+            run, receipt, snapshot if asynchronous else None
         )
         event = {"event_type": "command_receipt", "state": receipt.state}
         try:
@@ -223,32 +255,59 @@ def _persist_command_receipt(state, receipt) -> None:
                     run=run,
                     extensions=extensions,
                     event=event,
+                    asynchronous=asynchronous,
                 )
-                run.extension_state = extensions
+                if asynchronous:
+                    tail = await store._join_write(asyncio.create_task(tail))
+                run.extension_state["command_receipts"] = extensions["command_receipts"]
                 commit_tracker(
                     run, expected_tracker, accept_append(plan, tail), tail.base.revision
                 )
                 return
-            committed = store.commit_state(
-                namespace,
-                thread_id,
-                run_id,
-                state_snapshot,
-                expected_revision=expected_revision,
-                extension_state=extensions,
-                branch_id=run.branch_id,
-                head_item_id=run.head_item_id,
-                event=event,
-            )
+            if asynchronous:
+                committed = await agent._acommit_checkpoint_state(
+                    store,
+                    namespace,
+                    thread_id,
+                    run_id,
+                    state_snapshot,
+                    messages=messages,
+                    expected_revision=expected_revision,
+                    run=run,
+                    event=event,
+                )
+            else:
+                committed = store.commit_state(
+                    namespace,
+                    thread_id,
+                    run_id,
+                    state_snapshot,
+                    expected_revision=expected_revision,
+                    extension_state=extensions,
+                    branch_id=run.branch_id,
+                    head_item_id=run.head_item_id,
+                    event=event,
+                )
         except BaseException:
             invalidate_tracker(run, expected_tracker)
             raise
-        run.extension_state = extensions
+        run.extension_state["command_receipts"] = extensions["command_receipts"]
         # Record the new revision before the potentially long seed hash so a
         # concurrent receipt uses the persisted revision instead of conflicting.
         advance_revision(run, committed.revision)
     try:
-        tracker = tracker_from_commit(committed, store)
+        tracker = (
+            _tracker_after_commit(
+                committed,
+                store,
+                messages,
+                "running",
+                stamp=stamp,
+                snapshot=state_snapshot,
+            )
+            if asynchronous
+            else tracker_from_commit(committed, store)
+        )
         commit_tracker(run, expected_tracker, tracker, committed.revision)
     except BaseException:
         invalidate_tracker(run, expected_tracker)
