@@ -217,8 +217,12 @@ class CheckpointStore(ABC):
         runtime = committed.get("runtime", {})
         if not isinstance(runtime, Mapping):
             raise ValueError("Checkpoint runtime must be a mapping")
+        # The selected extensions are detached below. Preserve unknown envelope
+        # fields without copying the entire prior extension tree just to discard it.
+        inherited = dict(checkpoint)
+        inherited.pop("extensions", None)
         envelope = {
-            **deepcopy(dict(checkpoint)),
+            **copy_history(inherited),
             "schema_version": 1,
             "revision": revision + 1,
             "stream_id": checkpoint.get("stream_id") or uuid4().hex,
@@ -228,7 +232,7 @@ class CheckpointStore(ABC):
             "head_item_id": head_item_id
             if head_item_id is not None
             else runtime.get("head_item_id", checkpoint.get("head_item_id")),
-            "extensions": deepcopy(
+            "extensions": copy_history(
                 extension_state
                 if extension_state is not None
                 else runtime.get("extensions", checkpoint.get("extensions", {}))
@@ -242,7 +246,7 @@ class CheckpointStore(ABC):
                 "revision": envelope["revision"],
                 "branch_id": envelope["branch_id"],
                 "head_item_id": envelope["head_item_id"],
-                "extensions": deepcopy(envelope["extensions"]),
+                "extensions": copy_history(envelope["extensions"]),
             }
         return committed, revision + 1
 
