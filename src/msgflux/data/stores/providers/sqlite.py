@@ -44,7 +44,6 @@ import sys
 import time
 from concurrent.futures import Future
 from contextlib import contextmanager
-from copy import deepcopy
 from functools import partial, wraps
 from itertools import islice
 from pathlib import Path
@@ -72,6 +71,7 @@ from msgflux._private.chat_items import (
     split_item_occurrence,
 )
 from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
+from msgflux._private.history_copy import copy_history
 from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
@@ -639,7 +639,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             base, namespace, thread_id, run_id, self.routing_id
         )
         validate_append_items(items)
-        frozen = deepcopy(items)
+        frozen = copy_history(items)
         entries, payloads = self._prepare_append_items(
             namespace, thread_id, frozen, start_index=base.item_count
         )
@@ -651,12 +651,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             entries=entries,
             payloads=payloads,
             base=base,
-            state_updates=deepcopy(dict(state_updates or {})),
-            message_updates=deepcopy(dict(message_updates or {})),
-            event=deepcopy(dict(event)) if event is not None else None,
+            state_updates=copy_history(dict(state_updates or {})),
+            message_updates=copy_history(dict(message_updates or {})),
+            event=copy_history(dict(event)) if event is not None else None,
             branch_id=branch_id,
             head_item_id=head_item_id,
-            extension_state=deepcopy(extension_state),
+            extension_state=copy_history(extension_state),
         )
 
     def _must_append_inline(self) -> bool:

@@ -221,3 +221,24 @@ def test_native_output_items_count_as_recorded_tool_output(output_type):
             for item in mark_tool_outputs_recorded(saved, arbitrary)
         ]
     )
+
+
+@pytest.mark.asyncio
+async def test_receipt_update_detaches_resource_once_and_preserves_aliases():
+    copies = []
+
+    class Resource:
+        def __deepcopy__(self, memo):
+            copies.append(self)
+            return Resource()
+
+    shared = [Resource()]
+    command = CommandExecution(_receipt(), lambda receipt: None)
+    launched = await command.update("launched", resource={"a": shared, "b": shared})
+    assert copies == shared
+    assert launched.resource["a"] is launched.resource["b"]
+    assert launched.resource["a"][0] is not shared[0]
+    shared.clear()
+    completed = await command.update("completed", returncode=0)
+    launched.resource["a"].clear()
+    assert len(completed.resource["a"]) == 1

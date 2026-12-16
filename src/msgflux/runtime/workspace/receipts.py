@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import copy
 import inspect
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import contextmanager
@@ -13,6 +12,8 @@ from typing import Any, Literal
 from uuid import uuid4
 
 import msgspec
+
+from msgflux._private.history_copy import copy_history
 
 ReceiptState = Literal[
     "intent", "launched", "completed", "failed", "terminated", "unknown", "reconciled"
@@ -63,7 +64,7 @@ class CommandReceipt(
             if value is not None and not isinstance(value, Mapping):
                 raise TypeError(f"{name} must be a mapping or None")
             if value is not None:
-                msgspec.structs.force_setattr(self, name, copy.deepcopy(dict(value)))
+                msgspec.structs.force_setattr(self, name, copy_history(dict(value)))
 
     @property
     def unresolved(self) -> bool:
@@ -135,11 +136,8 @@ class CommandExecution:
                 current,
                 state=state,
                 updated_at=_utc_now(),
-                resource=(
-                    copy.deepcopy(dict(resource))
-                    if resource is not None
-                    else current.resource
-                ),
+                # CommandReceipt.__post_init__ detaches both mappings on replace.
+                resource=resource if resource is not None else current.resource,
                 returncode=(
                     returncode if returncode is not None else current.returncode
                 ),
