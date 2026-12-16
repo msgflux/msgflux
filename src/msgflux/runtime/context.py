@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextvars
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
 from uuid import uuid4
 
@@ -451,7 +451,7 @@ def get_execution_scope() -> ExecutionScope:
     scope = _CURRENT_SCOPE.get() or ExecutionScope()
     policy = _CURRENT_WORKSPACE_POLICY.get()
     if policy is not None:
-        return replace(scope, permissions=policy.effective_permissions(scope))
+        return policy.effective_scope(scope)
     return scope
 
 
