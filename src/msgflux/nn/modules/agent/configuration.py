@@ -30,6 +30,7 @@ from msgflux.dsl.signature import (
 from msgflux.generation.templates import PromptSpec
 from msgflux.models import Model
 from msgflux.models.decision.adapter import questions_from_generation_schema
+from msgflux.models.extraction.adapter import fields_from_generation_schema
 from msgflux.models.gateway import ModelGateway
 from msgflux.models.types import ChatCompletionModel
 from msgflux.nn.hooks.events import (
@@ -157,11 +158,12 @@ class AgentConfigurationMixin:
         self.tool_library.set_lifecycle_owner(self)
         self.tool_library.set_agent_inbox(self.agent_inbox)
         if (tools or mcp_servers) and (
-            getattr(self.model, "model_type", None) == "decision"
+            getattr(self.model, "model_type", None) in {"decision", "extraction"}
         ):
             raise NotImplementedError(
-                "Decision models cannot call tools directly; they return typed "
-                "decisions. Use a chat_completion model for tool execution."
+                "Decision and extraction models cannot call tools directly; "
+                "they return typed decisions or extracted fields. Use a "
+                "chat_completion model for tool execution."
             )
 
     def _set_generation_schema(
@@ -184,22 +186,30 @@ class AgentConfigurationMixin:
             model = Model.chat_completion(model)
         if isinstance(model, Generator):
             underlying = getattr(model, "model", None)
-            if getattr(
-                underlying, "model_type", None
-            ) == "decision" and self.config.get("stream", False):
-                raise ValueError("`stream=True` is not supported by Decision models")
+            if getattr(underlying, "model_type", None) in {
+                "decision",
+                "extraction",
+            } and self.config.get("stream", False):
+                raise ValueError(
+                    "`stream=True` is not supported by decision or extraction models"
+                )
             self.generator = model
         else:
             if not hasattr(model, "model_type") or model.model_type not in {
                 "chat_completion",
                 "decision",
+                "extraction",
             }:
                 raise TypeError(
-                    "`model` must be a `chat_completion` or `decision` model, "
-                    f"given `{type(model)}`"
+                    "`model` must be a `chat_completion`, `decision`, or "
+                    f"`extraction` model, given `{type(model)}`"
                 )
-            if model.model_type == "decision" and self.config.get("stream", False):
-                raise ValueError("`stream=True` is not supported by Decision models")
+            if model.model_type in {"decision", "extraction"} and self.config.get(
+                "stream", False
+            ):
+                raise ValueError(
+                    "`stream=True` is not supported by decision or extraction models"
+                )
             self.generator = Generator(model)
 
     @property
@@ -468,11 +478,14 @@ class AgentConfigurationMixin:
                 )
             active_output_struct = fused_output_struct or signature_output_struct
             self._set_generation_schema(active_output_struct)
-            if getattr(self.model, "model_type", None) == "decision":
+            model_type = getattr(self.model, "model_type", None)
+            if model_type == "decision":
                 questions_from_generation_schema(active_output_struct)
-
-            if getattr(self.model, "model_type", None) == "decision":
-                # Decision questions carry their instructions per output field.
+            elif model_type == "extraction":
+                fields_from_generation_schema(active_output_struct)
+            if model_type in {"decision", "extraction"}:
+                # Decision questions / extraction fields carry their instructions
+                # per output field.
                 expected_output = ""
             else:
                 expected_output = SignatureFactory.get_expected_output_from_signature(

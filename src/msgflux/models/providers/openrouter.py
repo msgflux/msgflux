@@ -1,3 +1,4 @@
+import json
 from typing import Any, Dict, Mapping
 
 import msgspec
@@ -9,10 +10,20 @@ from msgflux.models.chat_extensions import ChatRequestContext, ChatSpeedExtensio
 from msgflux.models.decision.api import (
     DecisionAPIAdapter,
     PreparedDecisionRequest,
-    decode_answer_map,
     normalize_questions,
 )
+from msgflux.models.decision.api import (
+    decode_answer_map as decode_decision_answer_map,
+)
 from msgflux.models.decision.base import DecisionHTTPModel
+from msgflux.models.extraction.api import (
+    ExtractionAPIAdapter,
+    PreparedExtractionRequest,
+)
+from msgflux.models.extraction.api import (
+    decode_answer_map as decode_extraction_answer_map,
+)
+from msgflux.models.extraction.base import ExtractionHTTPModel
 from msgflux.models.openai_compatible import (
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
@@ -254,7 +265,7 @@ class OpenRouterDecisionAPI(DecisionAPIAdapter):
     ) -> dotdict:
         if not isinstance(payload, Mapping):
             raise ValueError("OpenRouter System One response must be a JSON object")
-        answers = decode_answer_map(payload.get("answers"), questions)
+        answers = decode_decision_answer_map(payload.get("answers"), questions)
         result = dotdict(
             {
                 "answers": answers,
@@ -282,3 +293,214 @@ class OpenRouterDecision(_BaseOpenRouter, DecisionHTTPModel):
     """
 
     api_adapter = OpenRouterDecisionAPI()
+
+
+def _openrouter_extraction_question(payload: Mapping[str, Any]) -> Dict[str, Any]:
+    field_type = payload.get("type")
+    instructions = payload.get("instructions")
+    options = {
+        key: value
+        for key, value in payload.items()
+        if key not in {"type", "instructions"}
+    }
+    if field_type == "list":
+        items = options.pop("items", None)
+        if not isinstance(items, str) or items not in {"text", "number", "date"}:
+            raise ValueError(
+                "OpenRouter Extractions does not support list items other "
+                f"than text, number, or date; got {items!r}"
+            )
+        question_type = f"multi_extract_{items}"
+    elif field_type in {
+        "text",
+        "number",
+        "date",
+        "time",
+        "datetime",
+        "duration",
+        "estimate",
+        "forecast",
+    }:
+        question_type = f"extract_{field_type}"
+    else:
+        raise ValueError(
+            f"OpenRouter Extractions does not support {field_type!r} fields"
+        )
+    question: Dict[str, Any] = {"type": question_type}
+    if instructions is not None:
+        question["instructions"] = instructions
+    if options:
+        question["criteria"] = options
+    return question
+
+
+def _openrouter_data_url(url: str, *, kind: str) -> tuple[str, str]:
+    if not isinstance(url, str) or not url.startswith("data:") or ";base64," not in url:
+        raise ValueError(
+            f"OpenRouter extraction {kind} assets require base64 data URLs"
+        )
+    header, data = url.split(";base64,", 1)
+    mime = header[5:].strip().lower()
+    if not data:
+        raise ValueError(f"OpenRouter extraction {kind} data URL has no bytes")
+    return mime, data
+
+
+def _openrouter_extraction_state(  # noqa: C901
+    state: Any,
+) -> tuple[str, dict[str, Any] | None]:
+    if state is None:
+        return "", None
+    if isinstance(state, str):
+        return state, None
+    if isinstance(state, Mapping):
+        return json.dumps(state, ensure_ascii=False), None
+    if not isinstance(state, (list, tuple)):
+        return str(state), None
+
+    texts: list[str] = []
+    assets: dict[str, Any] = {}
+    for item in state:
+        if isinstance(item, str):
+            texts.append(item)
+            continue
+        if not isinstance(item, Mapping):
+            texts.append(str(item))
+            continue
+        part_type = item.get("type")
+        if part_type in {"text", "input_text"}:
+            if item.get("text"):
+                texts.append(str(item["text"]))
+            continue
+        if part_type in {"image_url", "input_image"}:
+            image = item.get("image_url")
+            url = image.get("url") if isinstance(image, Mapping) else image
+            if url is None:
+                url = item.get("image_url")
+            mime, data = _openrouter_data_url(url, kind="image")
+            formats = {
+                "image/png": "png",
+                "image/jpeg": "jpg",
+                "image/jpg": "jpg",
+                "image/webp": "webp",
+            }
+            fmt = formats.get(mime)
+            if fmt is None:
+                raise ValueError(
+                    "OpenRouter extraction images must be PNG, JPEG, or WebP"
+                )
+            key = f"asset-{len(assets) + 1}"
+            assets[key] = {
+                "type": "image",
+                "format": fmt,
+                "data_base64": data,
+            }
+            continue
+        if part_type == "file":
+            file_part = item.get("file")
+            if not isinstance(file_part, Mapping):
+                raise ValueError("File part requires a `file` object")
+            url = file_part.get("file_data") or file_part.get("url")
+            mime, data = _openrouter_data_url(url, kind="document")
+            if mime != "application/pdf":
+                raise ValueError(
+                    "OpenRouter extraction documents must be PDF data URLs"
+                )
+            key = f"asset-{len(assets) + 1}"
+            assets[key] = {
+                "type": "document",
+                "format": "pdf",
+                "data_base64": data,
+            }
+            continue
+        if part_type in {"input_audio", "video_url"}:
+            raise ValueError(
+                "OpenRouter extraction models do not accept audio or video parts"
+            )
+        texts.append(json.dumps(item, ensure_ascii=False))
+    if not assets:
+        return "\n".join(texts), None
+    if texts:
+        texts.append("Assets: " + ", ".join(assets))
+    return "\n".join(texts), assets
+
+
+class OpenRouterExtractionAPI(ExtractionAPIAdapter):
+    """OpenRouter ``POST /decisions`` value-question wire protocol."""
+
+    name = "openrouter_extraction"
+    endpoint = "/decisions"
+
+    def prepare_request(
+        self,
+        owner: Any,
+        *,
+        state: Any,
+        fields: Mapping[str, Mapping[str, Any]],
+        reference_date: str | None = None,
+        extra_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> PreparedExtractionRequest:
+        state_payload, assets = _openrouter_extraction_state(state)
+        params: Dict[str, Any] = {
+            "model": owner.model_id,
+            "questions": {
+                name: _openrouter_extraction_question(payload)
+                for name, payload in fields.items()
+            },
+            "extra_headers": {
+                **{str(k): str(v) for k, v in (extra_headers or {}).items()},
+                "HTTP-Referer": "msgflux.com",
+                "X-Title": "msgflux",
+            },
+        }
+        if state_payload or not assets:
+            params["state"] = state_payload
+        if assets:
+            params["assets"] = assets
+        if reference_date is not None:
+            params["reference_date"] = reference_date
+        if extra_body:
+            params["extra_body"] = dict(extra_body)
+        return PreparedExtractionRequest(
+            api=self.name,
+            endpoint=self.endpoint,
+            params=params,
+        )
+
+    def decode_response(
+        self,
+        owner: Any,
+        payload: Any,
+        *,
+        fields: Mapping[str, Mapping[str, Any]],
+    ) -> dotdict:
+        if not isinstance(payload, Mapping):
+            raise ValueError("OpenRouter extraction response must be a JSON object")
+        answers = decode_extraction_answer_map(payload.get("answers"), fields)
+        result = dotdict(
+            {
+                "answers": answers,
+                "model": payload.get("model") or owner.model_id,
+                "usage": payload.get("usage"),
+            }
+        )
+        for key in ("truncated", "state_text", "provider"):
+            if key in payload:
+                result[key] = payload[key]
+        return result
+
+
+@register_model
+class OpenRouterExtraction(_BaseOpenRouter, ExtractionHTTPModel):
+    """OpenRouter extraction models through value questions.
+
+    ``POST /api/v1/decisions`` with ``extract_*`` / ``multi_extract_*``
+    questions. Exposes extraction models OpenRouter routes, including
+    ``cloudflare/clairic``, Liquid D1, Perplexity Decider v1.3, Inception
+    Mercury Decide, Schematron, and ScaleDown Extract. Text plus image/PDF
+    assets are accepted; field types unsupported by OpenRouter's value
+    questions raise a clear error before the request is sent.
+    """
+
+    api_adapter = OpenRouterExtractionAPI()
