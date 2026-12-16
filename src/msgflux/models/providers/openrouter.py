@@ -1,10 +1,18 @@
-from typing import Any, Dict
+from typing import Any, Dict, Mapping
 
 import msgspec
 
 from msgflux.chat_messages import ChatMessages
+from msgflux.core.dotdict import dotdict
 from msgflux.models.chat_capabilities import ChatAPIModeCapabilities
 from msgflux.models.chat_extensions import ChatRequestContext, ChatSpeedExtension
+from msgflux.models.decision.api import (
+    DecisionAPIAdapter,
+    PreparedDecisionRequest,
+    decode_answer_map,
+    normalize_questions,
+)
+from msgflux.models.decision.base import DecisionHTTPModel
 from msgflux.models.openai_compatible import (
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
@@ -192,3 +200,85 @@ class OpenRouterChatCompletion(_BaseOpenRouter, OpenAICompatibleChatCompletion):
             "X-Title": "msgflux",
         }
         return self._with_session_headers(params)
+
+
+class OpenRouterDecisionAPI(DecisionAPIAdapter):
+    """OpenRouter ``POST /systemone`` wire protocol (TypeSafe-compatible)."""
+
+    name = "openrouter_systemone"
+    endpoint = "/systemone"
+
+    def prepare_request(
+        self,
+        owner: Any,
+        *,
+        state: Any,
+        questions: Dict[str, Any],
+        extra_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> PreparedDecisionRequest:
+        normalized = normalize_questions(questions)
+        for name, question in normalized.items():
+            if question.question_type == "locate":
+                raise ValueError(
+                    "OpenRouter System One endpoints do not accept `locate` "
+                    f"questions (question {name!r}); use the native "
+                    "`perplexity` provider for locate"
+                )
+        params: Dict[str, Any] = {
+            "model": owner.model_id,
+            "state": state,
+            "questions": {
+                name: question.to_dict() for name, question in normalized.items()
+            },
+            "extra_headers": {
+                **{str(k): str(v) for k, v in (extra_headers or {}).items()},
+                "HTTP-Referer": "msgflux.com",
+                "X-Title": "msgflux",
+            },
+        }
+        if extra_body:
+            params["extra_body"] = dict(extra_body)
+        return PreparedDecisionRequest(
+            api=self.name,
+            endpoint=self.endpoint,
+            params=params,
+        )
+
+    def decode_response(
+        self,
+        owner: Any,
+        payload: Any,
+        *,
+        questions: Mapping[str, Any],
+    ) -> dotdict:
+        if not isinstance(payload, Mapping):
+            raise ValueError("OpenRouter System One response must be a JSON object")
+        answers = decode_answer_map(payload.get("answers"), questions)
+        result = dotdict(
+            {
+                "answers": answers,
+                "model": payload.get("model") or owner.model_id,
+                "usage": payload.get("usage"),
+            }
+        )
+        provider = payload.get("provider")
+        if isinstance(provider, str) and provider:
+            result.provider = provider
+        annotations = payload.get("annotations")
+        if annotations is not None:
+            result.annotations = annotations
+        return result
+
+
+@register_model
+class OpenRouterDecision(_BaseOpenRouter, DecisionHTTPModel):
+    """OpenRouter System One decision models.
+
+    ``POST /api/v1/systemone`` with the TypeSafe-compatible request and
+    response envelope. Exposes every System One / decision model OpenRouter
+    routes (TypeSafe Jev, Cloudflare Clef, Perplexity Decider, Liquid D1,
+    Inception Mercury Decide, OpenAI Luna Decisions, Gemini Decision 1, ...).
+    """
+
+    api_adapter = OpenRouterDecisionAPI()

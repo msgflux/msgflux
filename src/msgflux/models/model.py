@@ -7,6 +7,7 @@ if TYPE_CHECKING:
 
 from msgflux.models.types import (
     ChatCompletionModel,
+    DecisionModel,
     ImageClassifierModel,
     ImageEmbedderModel,
     ImageTextToImageModel,
@@ -96,6 +97,17 @@ class Model:
     @classmethod
     def speech_to_text(cls, model_path: str, **kwargs) -> SpeechToTextModel:
         return cls._create_model("speech_to_text", model_path, **kwargs)
+
+    @classmethod
+    def decision(cls, model_path: str, **kwargs) -> DecisionModel:
+        """Create a decision model client (System One decision class).
+
+        Args:
+            model_path:
+                ``provider/model_id`` path (e.g. ``typesafe/jev-latest``,
+                ``openai/gpt-6-luna``, ``gemini/gemini-decision-1``).
+        """
+        return cls._create_model("decision", model_path, **kwargs)
 
     @classmethod
     def text_classifier(cls, model_path: str, **kwargs) -> TextClassifierModel:

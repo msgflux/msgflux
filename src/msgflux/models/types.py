@@ -253,6 +253,12 @@ class ChatCompletionModel:
         )
 
 
+class DecisionModel:
+    """Fast, typed decision models (TypeSafe Jev, Cloudflare Clef, etc.)."""
+
+    model_type = "decision"
+
+
 class BatchedChatCompletionModel:
     model_type = "batched_chat_completion"
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import mimetypes
 import re
 from contextlib import aclosing, closing
 from copy import deepcopy
@@ -18,6 +19,13 @@ from msgflux.models.chat_capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
+from msgflux.models.decision.api import (
+    DecisionAPIAdapter,
+    PreparedDecisionRequest,
+    decode_answer_map,
+    normalize_questions,
+)
+from msgflux.models.decision.base import DecisionHTTPModel
 from msgflux.models.http_transport import HTTPTransport
 from msgflux.models.model_credentials import (
     ModelCredentialResolver,
@@ -1727,3 +1735,261 @@ class GeminiChatCompletion(_BaseGemini, OpenAICompatibleChatCompletion):
     async def aclose(self) -> None:
         await self.http_transport.aclose()
         await super().aclose()
+
+
+_GEMINI_AUDIO_MIME_TYPES = {
+    "wav": "audio/wav",
+    "mp3": "audio/mpeg",
+    "mpeg": "audio/mpeg",
+    "aiff": "audio/aiff",
+    "aif": "audio/aiff",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "flac": "audio/flac",
+    "m4a": "audio/mp4",
+    "opus": "audio/opus",
+    "webm": "audio/webm",
+}
+
+
+def _gemini_data_url(url: str) -> tuple[str, str] | None:
+    parsed = _parse_data_url(url)
+    if parsed is None:
+        return None
+    mime, data = parsed
+    return mime or "application/octet-stream", data
+
+
+def _gemini_guess_mime(url: str, default: str) -> str:
+    mime, _ = mimetypes.guess_type(url.split("?", 1)[0])
+    if mime and mime.startswith(default.split("/", 1)[0] + "/"):
+        return mime
+    return default
+
+
+def _gemini_text_instructions(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _gemini_criterion_text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _gemini_state_part(  # noqa: C901
+    part: Mapping[str, Any],
+) -> Dict[str, Any]:
+    part_type = part.get("type")
+    if part_type in {"text", "input_text"}:
+        return {"type": "text", "text": part.get("text", "")}
+    if part_type in {"image_url", "input_image"}:
+        image = part.get("image_url")
+        url = image.get("url") if isinstance(image, Mapping) else image
+        if url is None:
+            url = part.get("image_url")
+        if not isinstance(url, str):
+            raise ValueError("Gemini image parts require a URL")
+        parsed = _gemini_data_url(url)
+        if parsed is not None:
+            mime, data = parsed
+            return {"type": "image", "mime_type": mime, "data": data}
+        if url.startswith(("https://", "http://")):
+            return {
+                "type": "image",
+                "mime_type": _gemini_guess_mime(url, "image/jpeg"),
+                "uri": url,
+            }
+        raise ValueError("Gemini image inputs must be base64 data URLs or https URLs")
+    if part_type == "input_audio":
+        audio = part.get("input_audio")
+        if not isinstance(audio, Mapping):
+            raise ValueError("Gemini audio part requires `input_audio` object")
+        audio_format = str(audio.get("format") or "wav").lower().lstrip(".")
+        mime = _GEMINI_AUDIO_MIME_TYPES.get(audio_format)
+        if mime is None:
+            raise ValueError(f"Unsupported Gemini audio format: {audio_format!r}")
+        data = audio.get("data")
+        if not isinstance(data, str):
+            raise ValueError("Gemini audio part requires base64 `data`")
+        if data.startswith("data:"):
+            parsed = _gemini_data_url(data)
+            if parsed is None:
+                raise ValueError("Gemini audio data URL is not base64 encoded")
+            mime, data = parsed
+        return {"type": "audio", "mime_type": mime, "data": data}
+    if part_type == "video_url":
+        video = part.get("video_url")
+        url = video.get("url") if isinstance(video, Mapping) else video
+        if not isinstance(url, str):
+            raise ValueError("Gemini video part requires a URL")
+        parsed = _gemini_data_url(url)
+        if parsed is not None:
+            mime, data = parsed
+            return {"type": "video", "mime_type": mime, "data": data}
+        if url.startswith(("https://", "http://")):
+            return {
+                "type": "video",
+                "mime_type": _gemini_guess_mime(url, "video/mp4"),
+                "uri": url,
+            }
+        raise ValueError("Gemini video inputs must be base64 data URLs or public URLs")
+    if part_type == "file":
+        file_data = part.get("file")
+        if not isinstance(file_data, Mapping):
+            raise ValueError("Gemini file part requires a `file` object")
+        file_url = file_data.get("file_data") or file_data.get("url")
+        if not isinstance(file_url, str):
+            raise ValueError("Gemini file part requires `file_data` or `url`")
+        parsed = _gemini_data_url(file_url)
+        if parsed is None:
+            raise ValueError("Gemini file parts require a base64 data URL")
+        mime, data = parsed
+        return {"type": "document", "mime_type": mime, "data": data}
+    return {"type": "text", "text": json.dumps(part, ensure_ascii=False)}
+
+
+def _gemini_input(state: Any) -> Any:
+    if isinstance(state, str):
+        return state
+    if isinstance(state, Mapping):
+        return json.dumps(state, ensure_ascii=False)
+    if isinstance(state, (list, tuple)):
+        has_parts = any(
+            isinstance(item, Mapping)
+            and item.get("type")
+            in {
+                "text",
+                "input_text",
+                "image_url",
+                "input_image",
+                "input_audio",
+                "video_url",
+                "file",
+            }
+            for item in state
+        )
+        if has_parts:
+            return [
+                (
+                    {"type": "text", "text": item}
+                    if isinstance(item, str)
+                    else _gemini_state_part(item)
+                )
+                for item in state
+            ]
+        return json.dumps(list(state), ensure_ascii=False)
+    return json.dumps(state, ensure_ascii=False)
+
+
+def _gemini_question(name: str, question: Any) -> Dict[str, Any]:
+    _ = name  # question keys are never read by the model
+    question_type = question.question_type
+    instructions = _gemini_text_instructions(question.instructions)
+    if question_type == "noul":
+        payload: Dict[str, Any] = {
+            "type": "noul",
+            "instructions": instructions,
+        }
+        if question.criteria is not None:
+            criteria = {}
+            if "true" in question.criteria:
+                criteria["true_description"] = _gemini_criterion_text(
+                    question.criteria["true"]
+                )
+            if "false" in question.criteria:
+                criteria["false_description"] = _gemini_criterion_text(
+                    question.criteria["false"]
+                )
+            payload["criteria"] = criteria
+        return payload
+    if question_type == "choice":
+        return {
+            "type": "choice",
+            "instructions": instructions,
+            "criteria": {
+                label: _gemini_criterion_text(description)
+                for label, description in question.criteria.items()
+            },
+        }
+    if question_type == "score":
+        return {
+            "type": "score",
+            "instructions": instructions,
+            "criteria": [_gemini_criterion_text(level) for level in question.criteria],
+        }
+    raise ValueError(
+        f"Gemini Decisions API does not support {question_type!r} questions"
+    )
+
+
+class GeminiDecisionAPI(DecisionAPIAdapter):
+    """Gemini ``POST /v1beta/decisions`` wire protocol."""
+
+    name = "gemini_decisions"
+    endpoint = "/v1beta/decisions"
+
+    def prepare_request(
+        self,
+        owner: Any,
+        *,
+        state: Any,
+        questions: Mapping[str, Any],
+        extra_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> PreparedDecisionRequest:
+        normalized = normalize_questions(questions)
+        base_url = str(owner.sampling_params.get("base_url") or "").rstrip("/")
+        endpoint = "/decisions" if base_url.endswith("/v1beta") else "/v1beta/decisions"
+        params: Dict[str, Any] = {
+            "model": owner.model_id,
+            "input": _gemini_input(state),
+            "questions": {
+                name: _gemini_question(name, question)
+                for name, question in normalized.items()
+            },
+        }
+        if extra_body:
+            params["extra_body"] = dict(extra_body)
+        if extra_headers:
+            params["extra_headers"] = {str(k): str(v) for k, v in extra_headers.items()}
+        return PreparedDecisionRequest(
+            api=self.name,
+            endpoint=endpoint,
+            params=params,
+        )
+
+    def decode_response(
+        self,
+        owner: Any,
+        payload: Any,
+        *,
+        questions: Mapping[str, Any],
+    ) -> dotdict:
+        if not isinstance(payload, Mapping):
+            raise ValueError("Gemini Decisions response must be a JSON object")
+        answers = decode_answer_map(payload.get("answers"), questions)
+        return dotdict(
+            {
+                "answers": answers,
+                "model": payload.get("model") or owner.model_id,
+                "usage": payload.get("usage"),
+            }
+        )
+
+
+@register_model
+class GeminiDecision(_BaseGemini, DecisionHTTPModel):
+    """Gemini Decision 1 through the native Decisions API.
+
+    ``POST /v1beta/decisions`` on ``generativelanguage.googleapis.com``.
+    Accepts text, images, audio, video, and PDF documents in shared input and
+    answers ``noul``, ``choice``, and ``score`` questions (up to 1,000 per
+    request). Uses ``x-goog-api-key`` authentication by default.
+    """
+
+    api_adapter = GeminiDecisionAPI()
