@@ -806,20 +806,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return None
         return digest
 
-    def _validate_append_prefix(
-        self,
-        previous: dict[str, Any],
-        base: CheckpointBase,
-        incoming_ids: list[str],
-        *,
-        segmented: bool,
-    ) -> tuple[dict[str, Any], list[str], tuple[str, str | None] | None]:
+    def _capture_archive(self, base, window):
+        if window and all(len(key) <= _MAX_VERIFIED_ID_LENGTH for key in window if key):
+            return _VerifiedArchive(
+                base,
+                *window,
+                self._schema_version(),
+                self._conn.total_changes,
+                self._data_version(),
+            )
+        return None
+
+    def _can_track_archive(self):
         # A trigger could mutate a previously verified row during publication.
-        track_archive = (
-            segmented
-            and type(self) is SQLiteCheckpointStore
+        return (
+            type(self) is SQLiteCheckpointStore
             and self._conn_can_reuse_history()
-            and all(type(key) is str for key in incoming_ids)
             # A temp database can hold triggers on main or shadow its tables.
             and all(
                 row[1] == "main" for row in self._conn.execute("PRAGMA database_list")
@@ -829,25 +831,47 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             ).fetchone()
             is None
         )
+
+    def _verified_window(self, base, incoming_ids):
         # BEGIN IMMEDIATE pins the database while we compare both connection
         # counters. The caller already validated the envelope and exact base.
         # The delta already has unique IDs. Membership in a known empty
         # interval proves that none of them overlap the stored prefix.
         archive = self._verified_archive
         if (
-            track_archive
-            and archive is not None
+            archive is not None
             and archive.base == base
             and archive.schema_version == self._schema_version()
             and archive.changes == self._conn.total_changes
             and archive.data_version == self._data_version()
-            and all(
-                archive.lower < key and (archive.upper is None or key < archive.upper)
-                for key in incoming_ids
-            )
         ):
-            window = (max(incoming_ids, default=archive.lower), archive.upper)
-            return {"_checkpoint": previous["_checkpoint"]}, [], window
+            lower = archive.lower
+            for key in incoming_ids:
+                if key <= archive.lower or (
+                    archive.upper is not None and key >= archive.upper
+                ):
+                    return None
+                lower = max(lower, key)
+            return lower, archive.upper
+        return None
+
+    def _validate_append_prefix(
+        self,
+        previous: dict[str, Any],
+        base: CheckpointBase,
+        incoming_ids: list[str],
+        *,
+        segmented: bool,
+    ) -> tuple[dict[str, Any], list[str], tuple[str, str | None] | None]:
+        track_archive = (
+            segmented
+            and all(type(key) is str for key in incoming_ids)
+            and self._can_track_archive()
+        )
+        if track_archive:
+            window = self._verified_window(base, incoming_ids)
+            if window is not None:
+                return {"_checkpoint": previous["_checkpoint"]}, [], window
 
         old_item_ids: List[str] = []
         prior = self._commit_envelope_from_state(
@@ -1066,15 +1090,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         )
         # Sample before releasing the write lock. A commit on another
         # connection immediately after ours must invalidate this receipt.
-        archive = None
-        if window and all(len(key) <= _MAX_VERIFIED_ID_LENGTH for key in window if key):
-            archive = _VerifiedArchive(
-                new_base,
-                *window,
-                self._schema_version(),
-                self._conn.total_changes,
-                self._data_version(),
-            )
+        archive = self._capture_archive(new_base, window)
         history = None
         if archive is not None and hash_state is not None:
             history = _CommittedHistory(
@@ -1316,6 +1332,23 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return previous.manifest, hash_state
         return None, hash_state
 
+    def _reused_archive_window(self, prefix, committed):
+        # A matching hash alone says nothing about the stored payloads.
+        # Only extend a previously verified archive before the first write.
+        history = self._last_history
+        if (
+            history is None
+            or history.manifest is not prefix
+            or self._verified_archive is None
+            or not self._owns_snapshot_write()
+            or not self._can_track_archive()
+        ):
+            return None
+        # _plan_history_reuse already checked exact string IDs.
+        items = committed["messages"]["items"]
+        ids = (items[i]["item_id"] for i in range(prefix["count"], len(items)))
+        return self._verified_window(history.base, ids)
+
     def _data_version(self) -> int:
         return self._conn.execute("PRAGMA data_version").fetchone()[0]
 
@@ -1338,17 +1371,29 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             item_ref = self._item_ref(payload)
             entry["item_ref"] = item_ref
             item_entries.append(entry)
-            target.execute(
-                _UPSERT_MESSAGE_ITEM,
-                (
+            if start:
+                # A reused archive can certify the new run only if a colliding
+                # suffix row also contains the payload we intended to write.
+                self._write_message_item(
                     namespace,
                     thread_id,
                     item_ref,
                     self._encode_item(payload),
                     now,
-                    now,
-                ),
-            )
+                    executor=target,
+                )
+            else:
+                target.execute(
+                    _UPSERT_MESSAGE_ITEM,
+                    (
+                        namespace,
+                        thread_id,
+                        item_ref,
+                        self._encode_item(payload),
+                        now,
+                        now,
+                    ),
+                )
 
         # The proven prefix was already checked for uniqueness. Keep only
         # the incoming IDs while checking for collisions with older items.
@@ -2270,6 +2315,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 if row is None
                 else (None, None)
             )
+            window = (
+                self._reused_archive_window(prefix, committed)
+                if prefix is not None
+                else None
+            )
             normalized = self._normalize_state(
                 namespace,
                 thread_id,
@@ -2341,7 +2391,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 if hash_state is not None and commit_base is not None
                 else None
             )
+            archive = (
+                self._capture_archive(commit_base, window)
+                if history is not None
+                else None
+            )
             self._conn.commit()
+            self._verified_archive = archive
             self._last_history = history
             return CheckpointCommit(
                 next_revision,

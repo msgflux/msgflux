@@ -297,3 +297,26 @@ def test_snapshot_commit_detaches_nested_messages_and_runtime(checkpoint_store):
     for snapshot in [ack.state, checkpoint_store.load_state("agent", "thread", "run")]:
         assert snapshot["messages"]["items"][0]["content"][0]["text"] == "original"
         assert snapshot["runtime"]["budget"]["remaining"] == [3]
+
+
+def test_revision_detaches_selected_extensions_and_preserves_unknown_fields(
+    checkpoint_store,
+):
+    prior = {"_checkpoint": {"custom": {"tags": ["keep"]}, "extensions": {"old": 1}}}
+    shared = ["new"]
+    committed, revision = checkpoint_store._prepare_revision_state(
+        {"runtime": {}},
+        prior,
+        expected_revision=0,
+        branch_id=None,
+        head_item_id=None,
+        extension_state={"a": shared, "b": shared},
+    )
+    assert revision == 1
+    prior["_checkpoint"]["custom"]["tags"].clear()
+    shared.clear()
+    envelope = committed["_checkpoint"]
+    assert envelope["custom"] == {"tags": ["keep"]}
+    assert envelope["extensions"]["a"] is envelope["extensions"]["b"]
+    committed["runtime"]["extensions"]["a"].clear()
+    assert envelope["extensions"] == {"a": ["new"], "b": ["new"]}

@@ -218,3 +218,72 @@ async def test_agent_hook_can_change_an_earlier_message(store, monkeypatch, edit
         assert store.load_state("ns", "thread", "first") == first.state
     finally:
         await agent.aclose()
+
+
+def _verified_history(store):
+    items = _items()
+    first = _commit(store, items)
+    extra = _item("x1")
+    store.append_state("ns", "thread", "first", [extra], base=first.base)
+    assert store._verified_archive is not None
+    return [*items, extra]
+
+
+@pytest.mark.parametrize("suffix", [[], [_item("x2")]])
+def test_reused_archive_skips_payload_scan_after_new_run(store, monkeypatch, suffix):
+    items = _verified_history(store) + suffix
+    second = _commit(store, items, "second")
+    rows = Mock(wraps=store._item_rows)
+    monkeypatch.setattr(store, "_item_rows", rows)
+    tail = store.append_state("ns", "thread", "second", [], base=second.base)
+    tail = store.append_state("ns", "thread", "second", [_item("x3")], base=tail.base)
+    rows.assert_not_called()
+    assert store.load_state("ns", "thread", "second")["messages"]["items"] == [
+        *items,
+        _item("x3"),
+    ]
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        store.append_state("ns", "thread", "second", [items[-1]], base=tail.base)
+
+
+@pytest.mark.parametrize("change", ["ddl", "out_of_order", "long_id"])
+def test_reused_archive_falls_back_when_window_is_unproven(store, monkeypatch, change):
+    items = _verified_history(store)
+    if change == "ddl":
+        store._conn.execute("CREATE TABLE unrelated(value TEXT)")
+    elif change == "out_of_order":
+        items.append(_item("a"))
+    else:
+        items.append(_item("y" * 4096))
+    second = _commit(store, items, "second")
+    rows = Mock(wraps=store._item_rows)
+    monkeypatch.setattr(store, "_item_rows", rows)
+    store.append_state("ns", "thread", "second", [], base=second.base)
+    assert rows.called
+
+
+def test_reused_archive_rechecks_external_corruption(store):
+    second = _commit(store, _verified_history(store), "second")
+    other = sqlite3.connect(store.path)
+    try:
+        other.execute(
+            "UPDATE checkpoint_message_items SET item='invalid' WHERE rowid=1"
+        )
+        other.commit()
+    finally:
+        other.close()
+    with pytest.raises(ValueError):
+        store.append_state("ns", "thread", "second", [], base=second.base)
+
+
+def test_reused_archive_cannot_publish_corrupt_suffix_or_advance_on_rollback(store):
+    suffix = _item("x2")
+    _commit(store, [suffix], "donor")
+    store._conn.execute("UPDATE checkpoint_message_items SET item='invalid'")
+    store._conn.commit()
+    items = _verified_history(store)
+    proof = store._verified_archive
+    with pytest.raises(ValueError, match="corrupted"):
+        _commit(store, [*items, suffix], "failed")
+    assert store._verified_archive is proof
+    assert store.load_state("ns", "thread", "failed") is None
