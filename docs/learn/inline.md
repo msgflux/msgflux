@@ -130,11 +130,16 @@ mf.Inline("[left, right]", {"left": left, "right": right})()
 # ValueError: Parallel update conflict between `left` and `right` ...
 ```
 
-List deletions are conservative: deleting `items.0` conflicts with any
-concurrent write under `items`, because removing an item shifts later indexes.
-Index spellings that resolve to the same slot (`0`, `+0`, `01`) are normalized
-before comparison, so parallel deltas cannot accidentally write a different
-item after another branch's deletion.
+Conflict paths are resolved against the pre-group state: numeric path segments
+are normalized only when they traverse a list (`items.01` and `items.1` address
+the same slot), while dictionary keys stay literal (`d.01` and `d.1` are
+independent). A plain dict delta replaces a whole top-level key, so
+`{"+0": {"x": 10}}` conflicts with `Update().set("+0.x", 34)`.
+
+List deletions are conservative: deleting a list element conflicts with any
+concurrent write under that list, because removing an item shifts later
+indexes. Parallel deltas therefore cannot accidentally write to a different item
+after another branch's deletion.
 
 ### State validation
 
@@ -142,7 +147,8 @@ Use `state_schema` with any msgspec-supported type to validate workflow state
 types. A `msgspec.Struct`, a `TypedDict`, or a type annotation such as
 `dict[str, bool]` all work; validation runs through
 `msgspec.convert(state, type=state_schema, strict=True)` on the initial state
-and after every dispatch step. State remains a plain dictionary; the converted
+and after every dispatch step, and validates a supplied initial state again
+before reusing a durable run. State remains a plain dictionary; the converted
 schema value is only used for validation.
 
 ```python
@@ -183,9 +189,10 @@ Initial-state validation happens before a durable run row is created; a failure
 after a dispatch marks the run `failed` and does not checkpoint the invalid
 state.
 
-Because initial-state comparison on resume uses Python equality, `state_schema`
-is the recommended way to enforce strict type invariants such as rejecting `1`
-where a `bool` is required.
+Initial-state comparison on resume is type-sensitive: `True` and `1` are
+different even without `state_schema`. A supplied state is validated against
+`state_schema` before replay reuse, so an invalid replay input is rejected
+instead of silently returning the stored result.
 
 ---
 
@@ -923,9 +930,17 @@ raises `mf.InlineRunBusyError` without executing modules or overwriting the
 active run's result. Failed runs and runs whose lease expired can be reclaimed
 and resumed from the journal.
 
-Leases default to 300 seconds and are renewed on each checkpoint commit. Pass
-`lease_seconds=...` to `Inline` when a single step can run longer than the
-default. Completed runs return their stored result without taking a lease.
+Leases default to 300 seconds and are renewed on each checkpoint commit. Configure
+the duration with `lease_seconds=...` on `Inline`. While a run executes, a
+background heartbeat also renews the lease every third of `lease_seconds`, so a
+long-running step keeps its lease while its process is alive. Completed runs
+return their stored result without taking a lease.
+
+If a process crashes, is suspended, or stalls beyond `lease_seconds`, another
+caller can reclaim the run. SQLite writes are fenced by the lease owner, so a
+stale caller cannot overwrite persisted state, but external side effects are not
+part of that transaction. Keep external effects idempotent or fence them with
+your own idempotency key when retries are possible.
 
 ---
 
@@ -1018,6 +1033,8 @@ listed with `store.list_runs()`.
 - Concurrent calls sharing a durable `run_id` raise `mf.InlineRunBusyError`.
 - `state_schema` failures raise `msgspec.ValidationError`.
 - `state_validator` exceptions propagate; returning `False` raises `ValueError`.
+- Reusing a `run_id` with a different initial state, including type-only
+  differences such as `True` vs `1`, raises `ValueError`.
 - While loops exceeding `max_iterations` raise `RuntimeError`.
 - Node graphs exceeding `max_transitions` raise `RuntimeError`.
 - Syntax and definition errors are reported eagerly when `Inline` is created.
