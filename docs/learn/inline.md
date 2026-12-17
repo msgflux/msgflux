@@ -147,6 +147,45 @@ Conditional branches and loop bodies can contain nested pipelines and other
 constructs. The last item without `?` is the default branch. `_ ? branch` is an
 explicit wildcard default.
 
+Step names come from the explicit mapping keys, or are inferred automatically
+when `modules` is passed as an iterable (`function.__name__` for functions,
+`.name` / `get_module_name()` for `nn.Module` instances). Duplicate inferred
+names raise an error.
+
+### Named nodes and `@goto`
+
+For workflows that need jumps — retries, routing across named stages, or
+cycles — the expression can define named nodes with `@label:` and transfer
+control with `@goto(label)`:
+
+```python
+import msgflux as mf
+
+workflow = """
+@triage_node: classify -> {outputs.triage.department == 'billing' ? @goto(billing_node), @goto(general_node)}
+@billing_node: bill -> @goto(review_node)
+@general_node: answer -> @goto(review_node)
+@review_node: review_step -> {outputs.review.approved == true ? @goto(done_node), @goto(triage_node)}
+@done_node: publish
+"""
+
+flux = mf.Inline(workflow, modules, max_transitions=20)
+state = flux({"question": "Why was I charged twice?"})
+```
+
+- The first defined node is the entry node.
+- Nodes do **not** fall through to the next definition after finishing; use an
+  explicit `@goto(label)` to continue to another node.
+- `@goto` can appear in conditional branches and loop bodies; jumping unwinds
+  any active structured loop in the current node.
+- Node labels live in a separate namespace and cannot collide with module names.
+  `goto` is reserved.
+- `max_transitions` bounds total node entries (default `1000`) and raises a
+  `RuntimeError` when a node cycle exceeds it.
+- Because transitions are determined by state and control flow, checkpoint
+  replay and time-travel forks continue to work: changing state at a fork can
+  route to a different node.
+
 ---
 
 ## 4. **Conditions**
@@ -901,6 +940,7 @@ listed with `store.list_runs()`.
 - Parallel failures wait for all branches and report every failure together.
 - Parallel delta conflicts raise `ValueError` before state is modified.
 - While loops exceeding `max_iterations` raise `RuntimeError`.
+- Node graphs exceeding `max_transitions` raise `RuntimeError`.
 - Syntax and definition errors are reported eagerly when `Inline` is created.
 
 ---
@@ -908,8 +948,11 @@ listed with `store.list_runs()`.
 ## 11. **DSL Grammar**
 
 ```
+program      ::= pipeline | node (NEWLINE node)*
+node         ::= "@" IDENTIFIER ":" pipeline
 pipeline     ::= step ("->" step)*
-step         ::= module | parallel | conditional | while_loop
+step         ::= module | parallel | conditional | while_loop | goto
+goto         ::= "@goto(" IDENTIFIER ")"
 module       ::= IDENTIFIER
 parallel     ::= "[" module ("," module)* "]"
 conditional  ::= "{" branch ("," branch)* "}"
