@@ -133,8 +133,11 @@ mf.Inline("[left, right]", {"left": left, "right": right})()
 Conflict paths are resolved against the pre-group state: numeric path segments
 are normalized only when they traverse a list (`items.01` and `items.1` address
 the same slot), while dictionary keys stay literal (`d.01` and `d.1` are
-independent). A plain dict delta replaces a whole top-level key, so
-`{"+0": {"x": 10}}` conflicts with `Update().set("+0.x", 34)`.
+independent). A plain dict delta replaces a whole top-level key, and every key
+is one literal segment even when it contains dots: `{"d.x": 1}` sets top-level
+key `d.x` and does not conflict with `Update().set("d.x", 2)`, which updates
+nested `d["x"]`. Because it replaces the whole key, `{"+0": {"x": 10}}`
+conflicts with `Update().set("+0.x", 34)`.
 
 List deletions are conservative: deleting a list element conflicts with any
 concurrent write under that list, because removing an item shifts later
