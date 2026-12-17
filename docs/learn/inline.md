@@ -130,6 +130,46 @@ mf.Inline("[left, right]", {"left": left, "right": right})()
 # ValueError: Parallel update conflict between `left` and `right` ...
 ```
 
+List deletions are conservative: deleting `items.0` conflicts with any
+concurrent write under `items`, because removing an item shifts later indexes.
+Index spellings that resolve to the same slot (`0`, `+0`, `01`) are normalized
+before comparison, so parallel deltas cannot accidentally write a different
+item after another branch's deletion.
+
+### State validation
+
+Pass an optional `state_validator` callable to enforce invariants that are
+specific to your workflow. It receives an isolated snapshot of the state before
+execution starts and after every dispatch step. Raise an exception or return
+`False` to reject the state. The validator must be synchronous.
+
+```python
+def validate_types(state):
+    if "approved" in state and type(state["approved"]) is not bool:
+        raise TypeError("`approved` must be a bool")
+
+
+def approve(state):
+    return {"approved": True}
+
+
+flux = mf.Inline(
+    "approve",
+    {"approve": approve},
+    state_validator=validate_types,
+)
+flux({"question": "Can we ship?"})  # returns {"question": ..., "approved": True}
+
+flux({"question": "Can we ship?", "approved": 1})
+# TypeError: `approved` must be a bool
+```
+
+Validator failures propagate unchanged. Initial-state validation happens before
+a durable run row is created; a failure after a dispatch marks the run `failed`
+and does not checkpoint the invalid state. Because initial-state comparison on
+resume uses Python equality, a `state_validator` is the place to enforce strict
+type checks such as rejecting `1` where a `bool` is required.
+
 ---
 
 ## 3. **DSL Syntax**
@@ -825,6 +865,12 @@ What is stored:
 - Per-module journal deltas for deterministic replay.
 - A checkpoint state snapshot after every completed dispatch step.
 
+Checkpoints are committed per dispatch — a single module or a whole parallel
+group. If one branch of a parallel group succeeds and another fails, no journal
+delta or checkpoint from that group is persisted; retrying the run executes all
+branches in the group again. Keep parallel branches idempotent, or isolate
+side effects, when retries matter.
+
 `InlineCheckpointStore` uses SQLite WAL mode with `synchronous="FULL"` by
 default for OS-crash durability. Pass `synchronous="NORMAL"` when lower commit
 latency matters more than surviving an OS-level crash; process-crash recovery
@@ -851,6 +897,18 @@ A completed run returns its stored result for the same `run_id` without
 re-executing modules. Reusing a `run_id` with a different expression or
 different initial state raises `ValueError`. Pass `state=None` when resuming a
 run to use its stored initial state.
+
+### Concurrent calls and leases
+
+Each non-completed durable run has a single-writer lease acquired atomically in
+SQLite before any module executes. A concurrent call using the same `run_id`
+raises `mf.InlineRunBusyError` without executing modules or overwriting the
+active run's result. Failed runs and runs whose lease expired can be reclaimed
+and resumed from the journal.
+
+Leases default to 300 seconds and are renewed on each checkpoint commit. Pass
+`lease_seconds=...` to `Inline` when a single step can run longer than the
+default. Completed runs return their stored result without taking a lease.
 
 ---
 
@@ -938,7 +996,10 @@ listed with `store.list_runs()`.
 
 - Module failures raise `RuntimeError` including the step name.
 - Parallel failures wait for all branches and report every failure together.
-- Parallel delta conflicts raise `ValueError` before state is modified.
+- Parallel delta conflicts raise `ValueError` before state is modified,
+  including list deletions that overlap concurrent writes in the same list.
+- Concurrent calls sharing a durable `run_id` raise `mf.InlineRunBusyError`.
+- `state_validator` exceptions propagate; returning `False` raises `ValueError`.
 - While loops exceeding `max_iterations` raise `RuntimeError`.
 - Node graphs exceeding `max_transitions` raise `RuntimeError`.
 - Syntax and definition errors are reported eagerly when `Inline` is created.
