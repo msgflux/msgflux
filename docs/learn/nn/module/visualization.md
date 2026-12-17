@@ -28,11 +28,25 @@ class QAWorkflow(nn.Module):
         chat_model = mf.Model.chat_completion("openai/gpt-4.1-mini")
 
         # Sub-modules
-        self.retriever = nn.Searcher("wikipedia")
+        self.retriever = nn.Searcher(
+            "wikipedia",
+            message_fields={"query": "query"},
+            response_mode="outputs.context:",
+        )
         self.agent = nn.Agent(
             "qa-agent",
             chat_model,
-            instructions="Answer questions using the provided context."
+            system_prompt="Answer questions using the provided context.",
+            message_fields={
+                "task": {
+                    "question": "query",
+                    "context": "outputs.context",
+                }
+            },
+            templates={
+                "task": "Context:\n{{ context }}\n\nQuestion: {{ question }}"
+            },
+            response_mode="outputs.answer:",
         )
 
         # Components for inline DSL
@@ -42,17 +56,16 @@ class QAWorkflow(nn.Module):
         })
 
         # Workflow definition
-        self.register_buffer("flux", "retrieve -> answer")
+        self.flux = nn.Parameter("retrieve -> answer", "workflow")
+        self.pipe = Inline(self.flux, self.components)
 
     def forward(self, question: str) -> str:
-        msg = mf.dotdict(query=question)
-        msg = Inline(self.flux, self.components)(msg)
-        return msg.answer
+        state = self.pipe({"query": question})
+        return state["outputs"]["answer"]
 
     async def aforward(self, question: str) -> str:
-        msg = mf.dotdict(query=question)
-        msg = await Inline(self.flux, self.components).acall(msg)
-        return msg.answer
+        state = await self.pipe.acall({"query": question})
+        return state["outputs"]["answer"]
 
 # Use it
 qa = QAWorkflow()

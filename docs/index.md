@@ -656,12 +656,14 @@ A composition of modules is a **program** — each module handles one responsibi
 
 ## **Inline**
 
-`Inline` is a lightweight DSL for declaring entire pipelines as a single expression. Sequential steps (`->`), parallel branches (`[a, b]`), conditionals (`{cond ? a, b}`), and loops (`@{cond}: a;`) — all in one readable string. Every module reads from and writes to a shared `dotdict` message. This is the *flux* — the dynamic flow that gives the library its name.
+`Inline` is a lightweight, compiled DSL for declaring entire pipelines as a single expression. Sequential steps (`->`), parallel branches (`[a, b]`), conditionals (`{cond ? a, b}`), and loops (`@{cond}: a;`) — all in one readable string. Modules receive an isolated state snapshot and return `Update` deltas; an optional SQLite checkpointer adds crash recovery and time travel. This is the *flux* — the dynamic flow that gives the library its name.
 
 
 !!! info "Orchestrate agents with a single expression"
 
     ```python linenums="1"
+    from typing import Literal
+
     import msgflux as mf
     import msgflux.nn as nn
 
@@ -672,48 +674,40 @@ A composition of modules is a **program** — each module handles one responsibi
         """Classifies user intent."""
 
         model = model
-        signature = "text -> intent: Literal['technical', 'general']"
+        signature = "question -> intent: Literal['technical', 'general']"
+        message_fields = {"task": {"question": "question"}}
+        response_mode = "outputs.intent:"
 
 
     class TechnicalExpert(nn.Agent):
         """Answers technical questions with precision and depth."""
 
         model = model
-        system_message = "You are a technical expert. Be precise and detailed."
+        system_prompt = "You are a technical expert. Be precise and detailed."
+        message_fields = {"task": {"question": "question"}}
+        response_mode = "outputs.answer:"
 
 
     class GeneralAssistant(nn.Agent):
         """Answers general questions in a friendly, concise way."""
 
         model = model
-        system_message = "You are a friendly assistant. Be concise."
-
-
-    router, expert, assistant = Router(), TechnicalExpert(), GeneralAssistant()
-
-
-    def classify(msg):
-        msg.intent = router(msg.question)
-
-    def expert_answer(msg):
-        msg.answer = expert(msg.question)
-
-    def general_answer(msg):
-        msg.answer = assistant(msg.question)
+        system_prompt = "You are a friendly assistant. Be concise."
+        message_fields = {"task": {"question": "question"}}
+        response_mode = "outputs.answer:"
 
 
     flux = mf.Inline(
-        "classify -> {intent == 'technical' ? expert_answer, general_answer}",
+        "route -> {outputs.intent == 'technical' ? technical, general}",
         {
-            "classify": classify,
-            "expert_answer": expert_answer,
-            "general_answer": general_answer,
+            "route": Router(),
+            "technical": TechnicalExpert(),
+            "general": GeneralAssistant(),
         },
     )
 
-    msg = mf.dotdict(question="How does backpropagation work?")
-    flux(msg)
-    print(msg.answer)
+    state = flux({"question": "How does backpropagation work?"})
+    print(state["outputs"]["answer"])
     ```
 
     The `Router` agent classifies the intent at runtime, and `Inline` **conditionally routes** to the right expert — the pipeline adapts to the input. No `if/else` in Python, just a declarative expression.
