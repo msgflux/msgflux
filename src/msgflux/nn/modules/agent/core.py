@@ -255,6 +255,8 @@ class Agent(
             * ``None`` (default): Returns the response directly.
             * ``"<path>"``: Writes to ``obj.<path>`` and returns ``None``
               (``dotdict`` or ``Message`` is mutated in place).
+            * ``"<path>:"``: Returns an ``Update`` that sets ``<path>`` to the
+              response using replace semantics (no ``Message`` required).
         tools:
             A list of callable objects.
         skills:

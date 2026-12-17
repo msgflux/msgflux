@@ -5,6 +5,7 @@ from types import MappingProxyType
 import pytest
 from unittest.mock import Mock, MagicMock, patch, AsyncMock
 
+import msgflux as mf
 from msgflux.chat_messages import ChatMessages
 from msgflux.runtime.agent_inbox import AgentInbox, InMemoryAgentInboxStore
 from msgflux.nn.modules.agent import Agent, _RESERVED_KWARGS
@@ -322,6 +323,30 @@ class TestAgentForward:
         result = agent(query="Test input")
 
         assert result is not None
+
+    def test_agent_forward_update_response_mode(self):
+        """Test Agent returns an Update delta for colon response_mode."""
+        mock_model = Mock()
+        mock_model.model_type = "chat_completion"
+        mock_response = ModelResponse()
+        mock_response.data = "Test response"
+        mock_response.response_type = "text_generation"
+        mock_model.return_value = mock_response
+        mock_model.acall = AsyncMock(return_value=mock_response)
+
+        agent = Agent(
+            name="agent",
+            model=mock_model,
+            response_mode="outputs.answer:",
+        )
+        agent.generator.forward = Mock(return_value=mock_response)
+
+        update = agent("Hello")
+
+        assert isinstance(update, mf.Update)
+        state = update.apply({"outputs": {"other": 1}})
+        assert state["outputs"]["other"] == 1
+        assert state["outputs"]["answer"] == "Test response"
 
     def test_agent_forward_with_kwargs(self):
         """Test Agent forward with kwargs."""
