@@ -30,7 +30,7 @@ class Registry:
         @modules(name="summarizer")
         class Summarizer(Module): ...
 
-        pipeline = Inline(modules=modules.to_items())
+        pipeline = Inline("summarizer", modules=modules.to_items())
     """
 
     def __init__(self) -> None:

@@ -14,7 +14,6 @@ from threading import RLock
 
 import msgspec
 
-from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.runtime.agent_resources import BoundAgentResources
 from msgflux.runtime.context import execution_context, get_execution_context
@@ -78,7 +77,7 @@ class AgentResourceMixin:
         message = args[0] if args else kwargs.get("message")
         if (
             kwargs.get("messages") is None
-            and isinstance(message, dotdict)
+            and self._is_message_envelope(message)
             and self.messages is not None
         ):
             messages = self._get_content_from_message(self.messages, message)

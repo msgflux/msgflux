@@ -53,7 +53,7 @@ class AgentInputMixin:
         messages = kwargs.pop("messages", None)
         model_preference = kwargs.pop("model_preference", None)
         tool_filter = kwargs.pop("tool_filter", None)
-        if tool_filter is None and isinstance(message, dotdict):
+        if tool_filter is None and self._is_message_envelope(message):
             tool_filter = self._get_tool_filter_from_message(message)
         if tool_filter is not None:
             tool_filter = self._snapshot_tool_filter(tool_filter)
@@ -69,7 +69,7 @@ class AgentInputMixin:
             k: v for k, v in kwargs.items() if k not in _RESERVED_KWARGS
         }
 
-        is_message_envelope = isinstance(message, dotdict)
+        is_message_envelope = self._is_message_envelope(message)
         is_direct_message = message is not None and not is_message_envelope
 
         if task is not _UNSET and remaining_kwargs:
@@ -104,13 +104,13 @@ class AgentInputMixin:
             task = message
 
         # Extract vars from Message if not provided
-        if not vars and isinstance(message, dotdict) and self.vars is not None:
-            vars = message.get(self.vars, {})
+        if not vars and self._is_message_envelope(message) and self.vars is not None:
+            vars = self._extract_message_values(self.vars, message) or {}
 
         # Extract messages from Message if not provided
         if (
             messages is None
-            and isinstance(message, dotdict)
+            and self._is_message_envelope(message)
             and self.messages is not None
         ):
             messages = self._get_content_from_message(self.messages, message)
@@ -173,7 +173,7 @@ class AgentInputMixin:
             else:
                 messages.extend(chat_content)
 
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         return {
@@ -200,7 +200,7 @@ class AgentInputMixin:
         messages = kwargs.pop("messages", None)
         model_preference = kwargs.pop("model_preference", None)
         tool_filter = kwargs.pop("tool_filter", None)
-        if tool_filter is None and isinstance(message, dotdict):
+        if tool_filter is None and self._is_message_envelope(message):
             tool_filter = self._get_tool_filter_from_message(message)
         if tool_filter is not None:
             tool_filter = self._snapshot_tool_filter(tool_filter)
@@ -216,7 +216,7 @@ class AgentInputMixin:
             k: v for k, v in kwargs.items() if k not in _RESERVED_KWARGS
         }
 
-        is_message_envelope = isinstance(message, dotdict)
+        is_message_envelope = self._is_message_envelope(message)
         is_direct_message = message is not None and not is_message_envelope
 
         if task is not _UNSET and remaining_kwargs:
@@ -251,13 +251,13 @@ class AgentInputMixin:
             task = message
 
         # Extract vars from Message if not provided
-        if not vars and isinstance(message, dotdict) and self.vars is not None:
-            vars = message.get(self.vars, {})
+        if not vars and self._is_message_envelope(message) and self.vars is not None:
+            vars = self._extract_message_values(self.vars, message) or {}
 
         # Extract messages from Message if not provided
         if (
             messages is None
-            and isinstance(message, dotdict)
+            and self._is_message_envelope(message)
             and self.messages is not None
         ):
             messages = self._get_content_from_message(self.messages, message)
@@ -320,7 +320,7 @@ class AgentInputMixin:
             else:
                 messages.extend(chat_content)
 
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         return {
@@ -339,7 +339,7 @@ class AgentInputMixin:
         **kwargs,
     ) -> Optional[Union[str, Mapping[str, Any]]]:
         if task is _UNSET:
-            if isinstance(message, dotdict):
+            if self._is_message_envelope(message):
                 task = self._extract_message_values(self.task, message)
             else:
                 task = message
@@ -403,7 +403,7 @@ class AgentInputMixin:
     ) -> Optional[Union[str, Mapping[str, Any]]]:
         """Async version of _render_task."""
         if task is _UNSET:
-            if isinstance(message, dotdict):
+            if self._is_message_envelope(message):
                 task = self._extract_message_values(self.task, message)
             else:
                 task = message
@@ -474,7 +474,7 @@ class AgentInputMixin:
         runtime_context = kwargs.pop("task_context", None)
         if runtime_context is not None:
             context = runtime_context
-        elif isinstance(message, dotdict):
+        elif self._is_message_envelope(message):
             context = self._extract_message_values(self.task_context, message)
 
         if context is not None:
@@ -520,7 +520,7 @@ class AgentInputMixin:
         task_multimodal = kwargs.get("task_multimodal", None)
         if task_multimodal is not None:
             multimodal_paths = task_multimodal
-        elif isinstance(message, dotdict) and self.task_multimodal is not None:
+        elif self._is_message_envelope(message) and self.task_multimodal is not None:
             multimodal_paths = self._extract_message_values(
                 self.task_multimodal, message
             )
@@ -560,7 +560,7 @@ class AgentInputMixin:
         task_multimodal = kwargs.get("task_multimodal", None)
         if task_multimodal is not None:
             multimodal_paths = task_multimodal
-        elif isinstance(message, dotdict) and self.task_multimodal is not None:
+        elif self._is_message_envelope(message) and self.task_multimodal is not None:
             multimodal_paths = self._extract_message_values(
                 self.task_multimodal, message
             )

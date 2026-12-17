@@ -16,7 +16,6 @@ from typing import (
 
 import msgspec
 
-from msgflux.core.dotdict import dotdict
 from msgflux.core.examples import Example
 from msgflux.core.message import Message
 from msgflux.dsl.signature import (
@@ -342,8 +341,11 @@ class AgentConfigurationMixin:
 
     def _get_tool_filter_from_message(self, message: Message) -> Optional[ToolFilter]:
         """Read runtime tool filtering rules from a mapped Message field."""
-        if isinstance(message, dotdict) and isinstance(self.tool_filter, str):
-            return cast(Optional[ToolFilter], message.get(self.tool_filter))
+        if self._is_message_envelope(message) and isinstance(self.tool_filter, str):
+            return cast(
+                Optional[ToolFilter],
+                self._read_message_path(message, self.tool_filter),
+            )
         return None
 
     def _set_signature(
@@ -459,7 +461,7 @@ class AgentConfigurationMixin:
             return None
 
         if task is _UNSET:
-            if isinstance(message, dotdict):
+            if self._is_message_envelope(message):
                 task = self._extract_message_values(self.task, message)
             else:
                 task = message

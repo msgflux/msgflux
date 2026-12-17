@@ -1,34 +1,55 @@
+"""Tests for the compiled delta-based Inline v2 runtime."""
+
+import asyncio
+
+import msgspec
 import pytest
 
-from msgflux.core.dotdict import dotdict
+import msgflux as mf
+from msgflux import nn
+from msgflux.core.update import Update
+from msgflux.exceptions import (
+    AbortRequestedError,
+    TaskInterruptRequestedError,
+    TaskPauseRequestedError,
+)
 from msgflux.dsl.inline import Inline
+from msgflux.models.base import BaseModel
+from msgflux.models.response import ModelResponse
 
 
-def inline(expression: str, modules, message: dotdict) -> dotdict:
-    return Inline(expression, modules)(message)
+def inline(expression: str, modules, state=None) -> dict:
+    return Inline(expression, modules)({} if state is None else state)
 
 
-async def ainline(expression: str, modules, message: dotdict) -> dotdict:
-    return await Inline(expression, modules).acall(message)
+async def ainline(expression: str, modules, state=None) -> dict:
+    return await Inline(expression, modules).acall({} if state is None else state)
 
 
-@pytest.fixture
-def modules():
-    def prep(msg: dotdict) -> None:
-        msg["output"] = {"agent": "xpto", "score": 10, "status": "success"}
-        msg["counter"] = 0
+def sync_modules():
+    def prep(state):
+        return {"counter": 0, "output": {"agent": "xpto", "score": 10}}
 
-    def increment(msg: dotdict) -> None:
-        msg["counter"] = msg.get("counter", 0) + 1
+    def increment(state):
+        return {"counter": state.get("counter", 0) + 1}
 
-    def feat_a(msg: dotdict) -> None:
-        msg["feat_a"] = "result_a"
+    def feat_a(state):
+        return {"feat_a": "result_a"}
 
-    def feat_b(msg: dotdict) -> None:
-        msg["feat_b"] = "result_b"
+    def feat_b(state):
+        return {"feat_b": "result_b"}
 
-    def final(msg: dotdict) -> None:
-        msg["final"] = "done"
+    def final(state):
+        return {"final": "done"}
+
+    def set_high(state):
+        return {"counter": 100}
+
+    def never_stop(state):
+        return {"counter": state.get("counter", 0) + 1}
+
+    def setup_value(value):
+        return lambda state: {"value": value}
 
     return {
         "prep": prep,
@@ -36,26 +57,43 @@ def modules():
         "feat_a": feat_a,
         "feat_b": feat_b,
         "final": final,
+        "set_high": set_high,
+        "never_stop": never_stop,
+        "set_none": setup_value(None),
+        "set_exists": setup_value("exists"),
+        "set_true_string": setup_value("true"),
+        "set_false_string": setup_value("false"),
+        "set_price": setup_value(19.99),
     }
 
 
-@pytest.fixture
 def async_modules():
-    async def prep(msg: dotdict) -> None:
-        msg["output"] = {"agent": "xpto", "score": 10, "status": "success"}
-        msg["counter"] = 0
+    async def prep(state):
+        return {"counter": 0, "output": {"agent": "xpto", "score": 10}}
 
-    async def increment(msg: dotdict) -> None:
-        msg["counter"] = msg.get("counter", 0) + 1
+    async def increment(state):
+        return {"counter": state.get("counter", 0) + 1}
 
-    async def feat_a(msg: dotdict) -> None:
-        msg["feat_a"] = "result_a"
+    async def feat_a(state):
+        return {"feat_a": "result_a"}
 
-    async def feat_b(msg: dotdict) -> None:
-        msg["feat_b"] = "result_b"
+    async def feat_b(state):
+        return {"feat_b": "result_b"}
 
-    async def final(msg: dotdict) -> None:
-        msg["final"] = "done"
+    async def final(state):
+        return {"final": "done"}
+
+    async def set_high(state):
+        return {"counter": 100}
+
+    async def set_none(state):
+        return {"value": None}
+
+    async def set_exists(state):
+        return {"value": "exists"}
+
+    async def set_price(state):
+        return {"price": 25.5}
 
     return {
         "prep": prep,
@@ -63,754 +101,883 @@ def async_modules():
         "feat_a": feat_a,
         "feat_b": feat_b,
         "final": final,
+        "set_high": set_high,
+        "set_none": set_none,
+        "set_exists": set_exists,
+        "set_price": set_price,
     }
 
 
-def test_inline_class_flow(modules):
-    pipeline = Inline("prep -> final", modules)
-    result = pipeline(dotdict())
-
-    assert result["final"] == "done"
-    assert "output" in result
+# ── Basic execution ─────────────────────────────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_inline_class_async_flow(async_modules):
-    pipeline = Inline("prep -> final", async_modules)
-    result = await pipeline.acall(dotdict())
-
-    assert result["final"] == "done"
-    assert "output" in result
-
-
-def test_simple_sequential_flow(modules):
-    expression = "prep -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["final"] == "done"
-    assert "output" in result
+def test_inline_is_module_and_exports():
+    pipeline = Inline("a", {"a": lambda state: {"x": 1}})
+    assert isinstance(pipeline, nn.Module)
+    assert nn.Inline is Inline
+    assert mf.Inline is Inline
+    assert pipeline({"in": 0}) == {"in": 0, "x": 1}
 
 
-def test_parallel_flow(modules):
-    expression = "prep -> [feat_a, feat_b] -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert result["feat_b"] == "result_b"
-    assert result["final"] == "done"
-
-
-def test_conditional_flow_true(modules):
-    expression = "prep -> {output.agent == 'xpto'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-    assert result["final"] == "done"
-
-
-def test_conditional_flow_false(modules):
-    expression = "prep -> {output.agent == 'unknown'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert "feat_a" not in result
-    assert result["feat_b"] == "result_b"
-    assert result["final"] == "done"
-
-
-def test_while_loop(modules):
-    expression = "prep -> @{counter < 5}: increment; -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["counter"] == 5
-    assert result["final"] == "done"
-
-
-def test_nested_while_loop(modules):
-    expression = "prep -> @{counter < 3}: increment -> [feat_a, feat_b]; -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["counter"] == 3
-    assert result["feat_a"] == "result_a"
-    assert result["feat_b"] == "result_b"
-    assert result["final"] == "done"
-
-
-@pytest.mark.asyncio
-async def test_async_simple_sequential_flow(async_modules):
-    expression = "prep -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["final"] == "done"
-    assert "output" in result
-
-
-@pytest.mark.asyncio
-async def test_async_parallel_flow(async_modules):
-    expression = "prep -> [feat_a, feat_b] -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert result["feat_b"] == "result_b"
-    assert result["final"] == "done"
-
-
-@pytest.mark.asyncio
-async def test_async_conditional_flow_true(async_modules):
-    expression = "prep -> {output.agent == 'xpto'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-    assert result["final"] == "done"
-
-
-@pytest.mark.asyncio
-async def test_async_conditional_flow_false(async_modules):
-    expression = "prep -> {output.agent == 'unknown'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert "feat_a" not in result
-    assert result["feat_b"] == "result_b"
-    assert result["final"] == "done"
-
-
-@pytest.mark.asyncio
-async def test_async_while_loop(async_modules):
-    expression = "prep -> @{counter < 5}: increment; -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["counter"] == 5
-    assert result["final"] == "done"
-
-
-@pytest.mark.asyncio
-async def test_async_nested_while_loop(async_modules):
-    expression = "prep -> @{counter < 3}: increment -> [feat_a, feat_b]; -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["counter"] == 3
-    assert result["feat_a"] == "result_a"
-    assert result["feat_b"] == "result_b"
-    assert result["final"] == "done"
-
-
-def test_conditional_with_and_operator(modules):
-    """Test conditional with AND operator."""
-    expression = (
-        "prep -> {output.agent == 'xpto' & output.score >= 10?feat_a,feat_b} -> final"
-    )
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-def test_conditional_with_or_operator(modules):
-    """Test conditional with OR operator."""
-    expression = "prep -> {output.agent == 'unknown' || output.score >= 10?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-def test_conditional_with_not_operator(modules):
-    """Test conditional with NOT operator."""
-    expression = "prep -> {!(output.agent == 'unknown')?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-def test_conditional_is_none(modules):
-    """Test conditional with is None check."""
-
-    def setup(msg: dotdict) -> dotdict:
-        msg["value"] = None
-        return msg
-
-    modules_with_setup = {**modules, "setup": setup}
-    expression = "setup -> {value is None?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_with_setup, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-def test_conditional_is_not_none(modules):
-    """Test conditional with is not None check."""
-
-    def setup(msg: dotdict) -> dotdict:
-        msg["value"] = "exists"
-        return msg
-
-    modules_with_setup = {**modules, "setup": setup}
-    expression = "setup -> {value is not None?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_with_setup, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-def test_conditional_with_comparison_operators(modules):
-    """Test conditional with different comparison operators."""
-    expression = "prep -> {output.score > 5?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_conditional_less_than(modules):
-    """Test conditional with less than operator."""
-    expression = "prep -> {output.score < 100?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_while_loop_with_nested_parallel(modules):
-    """Test while loop with nested parallel execution."""
-    expression = "prep -> @{counter < 2}: increment -> [feat_a, feat_b]; -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
+def test_sync_sequential_flow():
+    modules = sync_modules()
+    result = inline("prep -> increment -> increment -> final", modules)
     assert result["counter"] == 2
+    assert result["final"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_async_sequential_flow():
+    modules = async_modules()
+    result = await ainline("prep -> increment -> increment -> final", modules)
+    assert result["counter"] == 2
+    assert result["final"] == "done"
+
+
+def test_single_module():
+    result = inline("feat_a", sync_modules())
+    assert result == {"feat_a": "result_a"}
+
+
+def test_sync_parallel_flow():
+    result = inline("prep -> [feat_a, feat_b] -> final", sync_modules())
     assert result["feat_a"] == "result_a"
     assert result["feat_b"] == "result_b"
+    assert result["final"] == "done"
 
 
-def test_inline_with_dotted_path(modules):
-    """Test accessing nested attributes in conditions."""
-    expression = "prep -> {output.status == 'success'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_parallel_with_multiple_modules(modules):
-    """Test parallel execution with more than two modules."""
-
-    def feat_c(msg: dotdict) -> dotdict:
-        msg["feat_c"] = "result_c"
-        return msg
-
-    modules_extended = {**modules, "feat_c": feat_c}
-    expression = "prep -> [feat_a, feat_b, feat_c] -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_extended, input_msg)
+@pytest.mark.asyncio
+async def test_async_parallel_flow():
+    result = await ainline("prep -> [feat_a, feat_b] -> final", async_modules())
     assert result["feat_a"] == "result_a"
     assert result["feat_b"] == "result_b"
-    assert result["feat_c"] == "result_c"
+    assert result["final"] == "done"
 
 
 def test_sync_parallel_uses_call_not_acall():
-    """Parallel sync execution should keep the sync module contract."""
+    class DualModeModule(nn.Module):
+        def __init__(self, name):
+            super().__init__()
+            self.module_name = name
 
-    class DualModeModule:
-        def __init__(self, name: str):
-            self.name = name
+        def forward(self, state):
+            return {f"{self.module_name}_mode": "sync"}
 
-        def __call__(self, msg: dotdict) -> None:
-            msg[f"{self.name}_mode"] = "sync"
-
-        async def acall(self, msg: dotdict) -> None:
-            msg[f"{self.name}_mode"] = "async"
+        async def aforward(self, state):
+            return {f"{self.module_name}_mode": "async"}
 
     pipeline = Inline(
         "[left, right]",
+        {"left": DualModeModule("left"), "right": DualModeModule("right")},
+    )
+    result = pipeline()
+    assert result == {"left_mode": "sync", "right_mode": "sync"}
+
+
+@pytest.mark.asyncio
+async def test_async_parallel_runs_concurrently():
+    started = 0
+    both_started = asyncio.Event()
+
+    async def worker_a(state):
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1)
+        return {"a": 1}
+
+    async def worker_b(state):
+        nonlocal started
+        started += 1
+        if started == 2:
+            both_started.set()
+        await asyncio.wait_for(both_started.wait(), timeout=1)
+        return {"b": 2}
+
+    result = await Inline("[a, b]", {"a": worker_a, "b": worker_b}).acall()
+    assert result == {"a": 1, "b": 2}
+
+
+def test_sync_rejects_coroutine_result():
+    async def async_step(state):
+        return {"x": 1}
+
+    with pytest.raises(RuntimeError, match="returned a coroutine in sync execution"):
+        Inline("step", {"step": async_step})()
+
+
+@pytest.mark.asyncio
+async def test_async_accepts_sync_functions():
+    def sync_step(state):
+        return {"ok": True}
+
+    result = await Inline("step", {"step": sync_step}).acall()
+    assert result == {"ok": True}
+
+
+# ── Deltas and state isolation ──────────────────────────────────────────────
+
+
+def test_update_delta_preserves_siblings_and_replaces_leaf():
+    def prep(state):
+        return {"outputs": {"other": 1, "result": "old"}}
+
+    def step(state):
+        return Update().set("outputs.result", "new")
+
+    result = inline("prep -> step", {"prep": prep, "step": step})
+    assert result == {"outputs": {"other": 1, "result": "new"}}
+
+
+def test_dict_delta_replaces_top_level_value_without_deep_merge():
+    def prep(state):
+        return {"outputs": {"old": 1}}
+
+    def step(state):
+        return {"outputs": {"new": 2}}
+
+    result = inline("prep -> step", {"prep": prep, "step": step})
+    assert result == {"outputs": {"new": 2}}
+
+
+def test_update_delete_delta():
+    def prep(state):
+        return {"a": 1, "b": 2}
+
+    def remove(state):
+        return Update().delete("a")
+
+    result = inline("prep -> remove", {"prep": prep, "remove": remove})
+    assert result == {"b": 2}
+
+
+def test_mapping_delta_values_are_normalized_for_conditions():
+    pipeline = Inline(
+        "triage -> {outputs.triage.department == 'billing' ? choose, other}",
         {
-            "left": DualModeModule("left"),
-            "right": DualModeModule("right"),
+            "triage": lambda state: Update().set(
+                "outputs.triage",
+                mf.dotdict(department="billing", urgency=4),
+            ),
+            "choose": lambda state: {"chosen": state["outputs"]["triage"]["urgency"]},
+            "other": lambda state: {"chosen": None},
         },
     )
+    result = pipeline()
+    assert result["chosen"] == 4
 
-    result = pipeline(dotdict())
 
-    assert result["left_mode"] == "sync"
-    assert result["right_mode"] == "sync"
+@pytest.mark.parametrize(
+    "value",
+    [
+        (1, 2),
+        {"value": (1, 2)},
+        {"value": msgspec.Struct()},
+        {"value": __import__("decimal").Decimal("1.2")},
+        {"value": __import__("uuid").uuid4()},
+    ],
+)
+def test_unsupported_state_types_raise(value):
+    with pytest.raises(ValueError, match="not msgpack-serializable"):
+        Inline("a", {"a": lambda state: {"ok": True}})(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [(1, 2), msgspec.Struct(), __import__("decimal").Decimal("1.2")],
+)
+def test_unsupported_delta_types_raise(value):
+    pipeline = Inline("a", {"a": lambda state: {"bad": value}})
+    with pytest.raises(RuntimeError, match="Invalid delta returned by module"):
+        pipeline()
+
+
+def test_none_result_is_noop():
+    result = inline("noop", {"noop": lambda state: None}, {"x": 1})
+    assert result == {"x": 1}
+
+
+def test_modules_receive_isolated_snapshot():
+    def mutate_snapshot(state):
+        state["nested"]["value"] = 99
+        state["extra"] = True
+        return {"safe": True}
+
+    initial = {"nested": {"value": 1}}
+    result = inline("mutate", {"mutate": mutate_snapshot}, initial)
+    assert result == {"nested": {"value": 1}, "safe": True}
+    assert initial == {"nested": {"value": 1}}
+
+
+def test_parallel_modules_receive_pre_group_state():
+    seen = {}
+
+    def left(state):
+        seen["left"] = state.copy()
+        return {"left": 1}
+
+    def right(state):
+        seen["right"] = state.copy()
+        return {"right": 2}
+
+    result = inline("[left, right]", {"left": left, "right": right}, {"base": 0})
+    assert seen == {"left": {"base": 0}, "right": {"base": 0}}
+    assert result == {"base": 0, "left": 1, "right": 2}
+
+
+def test_parallel_conflicting_dict_keys_raise():
+    def left(state):
+        return {"same": 1}
+
+    def right(state):
+        return {"same": 2}
+
+    with pytest.raises(ValueError, match="Parallel update conflict"):
+        Inline("[left, right]", {"left": left, "right": right})()
+
+
+def test_parallel_conflicting_nested_update_paths_raise():
+    def left(state):
+        return Update().set("outputs", {"a": 1})
+
+    def right(state):
+        return Update().set("outputs.b", 2)
+
+    with pytest.raises(ValueError, match="Parallel update conflict"):
+        Inline("[left, right]", {"left": left, "right": right})()
+
+
+def test_parallel_failure_reports_all_failures():
+    def ok(state):
+        return {"ok": True}
+
+    def fail_a(state):
+        raise ValueError("boom-a")
+
+    def fail_b(state):
+        raise ValueError("boom-b")
+
+    with pytest.raises(RuntimeError, match="Parallel execution failed"):
+        Inline(
+            "[ok, fail_a, fail_b]",
+            {"ok": ok, "fail_a": fail_a, "fail_b": fail_b},
+        )()
 
 
 @pytest.mark.asyncio
-async def test_async_conditional_with_and_operator(async_modules):
-    """Test async conditional with AND operator."""
-    expression = (
-        "prep -> {output.agent == 'xpto' & output.score >= 10?feat_a,feat_b} -> final"
+async def test_async_parallel_failure_reports_all_failures():
+    async def ok(state):
+        return {"ok": True}
+
+    async def fail_a(state):
+        raise ValueError("boom-a")
+
+    async def fail_b(state):
+        raise ValueError("boom-b")
+
+    pipeline = Inline(
+        "[ok, fail_a, fail_b]",
+        {"ok": ok, "fail_a": fail_a, "fail_b": fail_b},
     )
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-@pytest.mark.asyncio
-async def test_async_conditional_with_or_operator(async_modules):
-    """Test async conditional with OR operator."""
-    expression = "prep -> {output.agent == 'unknown' || output.score >= 10?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-@pytest.mark.asyncio
-async def test_async_conditional_is_none(async_modules):
-    """Test async conditional with is None check."""
-
-    async def setup(msg: dotdict) -> dotdict:
-        msg["value"] = None
-        return msg
-
-    modules_with_setup = {**async_modules, "setup": setup}
-    expression = "setup -> {value is None?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, modules_with_setup, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-@pytest.mark.asyncio
-async def test_async_parallel_with_multiple_modules(async_modules):
-    """Test async parallel execution with multiple modules."""
-
-    async def feat_c(msg: dotdict) -> dotdict:
-        msg["feat_c"] = "result_c"
-        return msg
-
-    modules_extended = {**async_modules, "feat_c": feat_c}
-    expression = "prep -> [feat_a, feat_b, feat_c] -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, modules_extended, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert result["feat_b"] == "result_b"
-    assert result["feat_c"] == "result_c"
-
-
-def test_conditional_with_parentheses(modules):
-    """Test conditional with parentheses for grouping."""
-    expression = "prep -> {(output.agent == 'xpto') & (output.score >= 10)?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-
-
-def test_conditional_complex_logic(modules):
-    """Test conditional with complex logical expression."""
-    expression = "prep -> {(output.agent == 'xpto' || output.score >= 100) & !(output.status == 'failed')?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_empty_branch_in_conditional(modules):
-    """Test conditional with empty false branch."""
-    expression = "prep -> {output.agent == 'xpto'?feat_a} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-    assert result["final"] == "done"
-
-
-def test_single_module_execution(modules):
-    """Test executing a single module."""
-    expression = "prep"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert "output" in result
-    assert result["counter"] == 0
-
-
-def test_sequential_multiple_steps(modules):
-    """Test sequential execution with many steps."""
-    expression = "prep -> increment -> increment -> increment -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["counter"] == 3
-    assert result["final"] == "done"
-
-
-def test_nested_conditionals(modules):
-    """Test nested conditional expressions."""
-
-    def check_score(msg: dotdict) -> dotdict:
-        if msg["output"]["score"] >= 10:
-            msg["high_score"] = True
-        return msg
-
-    modules_ext = {**modules, "check_score": check_score}
-    expression = "prep -> {output.agent == 'xpto'?check_score,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_ext, input_msg)
-    assert result.get("high_score") is True
-
-
-def test_comparison_greater_equal(modules):
-    """Test >= operator in conditional."""
-    expression = "prep -> {output.score >= 10?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_comparison_less_equal(modules):
-    """Test <= operator in conditional."""
-    expression = "prep -> {output.score <= 100?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_while_loop_zero_iterations(modules):
-    """Test while loop that doesn't execute (condition false from start)."""
-
-    def set_high_counter(msg: dotdict) -> dotdict:
-        msg["counter"] = 100
-        return msg
-
-    modules_ext = {**modules, "set_high": set_high_counter}
-    expression = "set_high -> @{counter < 5}: increment; -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_ext, input_msg)
-    assert result["counter"] == 100  # No increment happened
-    assert result["final"] == "done"
-
-
-@pytest.mark.asyncio
-async def test_async_conditional_with_parentheses(async_modules):
-    """Test async conditional with parentheses."""
-    expression = "prep -> {(output.agent == 'xpto') & (output.score >= 10)?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-@pytest.mark.asyncio
-async def test_async_empty_branch(async_modules):
-    """Test async conditional with empty false branch."""
-    expression = "prep -> {output.agent == 'xpto'?feat_a} -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-@pytest.mark.asyncio
-async def test_async_single_module(async_modules):
-    """Test async single module execution."""
-    expression = "prep"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert "output" in result
-
-
-@pytest.mark.asyncio
-async def test_async_sequential_multiple_steps(async_modules):
-    """Test async sequential with multiple steps."""
-    expression = "prep -> increment -> increment -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, async_modules, input_msg)
-    assert result["counter"] == 2
-
-
-def test_parallel_task_error_raises_runtime_error():
-    def ok(msg: dotdict) -> None:
-        msg["ok"] = True
-
-    def fail(msg: dotdict) -> None:
-        raise ValueError("boom")
-
-    pipeline = Inline("[ok, fail]", {"ok": ok, "fail": fail})
-
     with pytest.raises(RuntimeError, match="Parallel execution failed"):
-        pipeline(dotdict())
+        await pipeline.acall()
 
 
-@pytest.mark.asyncio
-async def test_async_parallel_task_error_raises_runtime_error():
-    async def ok(msg: dotdict) -> None:
-        msg["ok"] = True
+def test_non_serializable_delta_raises_without_checkpointer():
+    class NotSerializable:
+        pass
 
-    async def fail(msg: dotdict) -> None:
-        raise ValueError("boom")
+    def bad(state):
+        return {"obj": NotSerializable()}
 
-    pipeline = Inline("[ok, fail]", {"ok": ok, "fail": fail})
-
-    with pytest.raises(RuntimeError, match="Parallel execution failed"):
-        await pipeline.acall(dotdict())
-
-
-def test_conditional_missing_closing_parenthesis_raises_error(modules):
-    """Test that missing closing parenthesis raises ValueError."""
-    expression = "prep -> {(output.agent == 'xpto'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    with pytest.raises(ValueError, match="Missing closing parenthesis"):
-        inline(expression, modules, input_msg)
+    # Without a checkpoint store serialization is still checked to keep delta
+    # semantics consistent across durable and non-durable execution.
+    with pytest.raises(RuntimeError, match="Invalid delta returned by module `bad`"):
+        Inline("bad", {"bad": bad})()
 
 
-def test_conditional_invalid_format_raises_error(modules):
-    """Test that invalid condition format raises ValueError."""
-    expression = "prep -> {invalid_condition?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    with pytest.raises(ValueError, match="Invalid condition format"):
-        inline(expression, modules, input_msg)
+# ── Conditionals ────────────────────────────────────────────────────────────
 
 
-def test_conditional_is_with_non_none_raises_error(modules):
-    """Test that 'is' operator with non-None value raises error."""
-    expression = "prep -> {output.agent is 'xpto'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    with pytest.raises(ValueError, match="`is` and `is not` operators only support"):
-        inline(expression, modules, input_msg)
-
-
-def test_conditional_empty_condition_raises_error(modules):
-    """Test that empty condition raises ValueError."""
-    expression = "prep -> {?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    with pytest.raises(ValueError, match="Empty condition"):
-        inline(expression, modules, input_msg)
-
-
-def test_conditional_with_boolean_string_values(modules):
-    """Test conditional with string boolean values."""
-
-    def setup(msg: dotdict) -> dotdict:
-        msg["is_active"] = "true"
-        return msg
-
-    modules_ext = {**modules, "setup": setup}
-    expression = "setup -> {is_active == true?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_ext, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_conditional_with_boolean_false_string(modules):
-    """Test conditional with string 'false' value."""
-
-    def setup(msg: dotdict) -> dotdict:
-        msg["is_active"] = "false"
-        return msg
-
-    modules_ext = {**modules, "setup": setup}
-    expression = "setup -> {is_active == false?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_ext, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_conditional_with_float_comparison(modules):
-    """Test conditional with float values."""
-
-    def setup(msg: dotdict) -> dotdict:
-        msg["price"] = 19.99
-        return msg
-
-    modules_ext = {**modules, "setup": setup}
-    expression = "setup -> {price > 10.5?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules_ext, input_msg)
-    assert result["feat_a"] == "result_a"
-
-
-def test_conditional_with_nonexistent_key_returns_false(modules):
-    """Test that nonexistent key in condition evaluates to false."""
-    expression = "prep -> {nonexistent.key == 'value'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
+def test_conditional_true_and_false():
+    modules = sync_modules()
+    assert "feat_a" in inline(
+        "prep -> {output.agent == 'xpto' ? feat_a, feat_b}",
+        modules,
+    )
+    result = inline(
+        "prep -> {output.agent == 'unknown' ? feat_a, feat_b}",
+        modules,
+    )
     assert result["feat_b"] == "result_b"
+
+
+def test_conditional_without_else():
+    result = inline(
+        "prep -> {output.agent == 'unknown' ? feat_a}",
+        sync_modules(),
+    )
     assert "feat_a" not in result
 
 
-def test_conditional_with_string_comparison(modules):
-    """Test conditional with string comparison."""
-    expression = "prep -> {output.status == 'success'?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
+def test_multibranch_conditionals():
+    modules = sync_modules()
+    first = inline(
+        "prep -> {output.score > 9 ? feat_a, output.score > 5 ? feat_b, final}",
+        modules,
+    )
+    assert first["feat_a"] == "result_a"
+    assert "feat_b" not in first
+
+    default = inline(
+        "prep -> {output.score > 100 ? feat_a, output.score > 50 ? feat_b, final}",
+        modules,
+    )
+    assert default["final"] == "done"
 
 
-def test_while_loop_max_iterations_safety(modules):
-    """Test while loop respects max_iterations limit."""
-
-    def never_stop(msg: dotdict) -> dotdict:
-        msg["counter"] = msg.get("counter", 0) + 1
-        return msg
-
-    modules_ext = {**modules, "never_stop": never_stop}
-    # This would be an infinite loop, but should raise RuntimeError at max_iterations
-    expression = "prep -> @{counter < 10000}: never_stop; -> final"
-    input_msg = dotdict()
-    # Should raise RuntimeError due to max_iterations limit (default 1000)
-    with pytest.raises(RuntimeError, match="While loop exceeded maximum iterations"):
-        inline(expression, modules_ext, input_msg)
+def test_multibranch_no_default_and_wildcard():
+    modules = sync_modules()
+    no_match = inline(
+        "prep -> {output.score > 100 ? feat_a, output.score > 50 ? feat_b}",
+        modules,
+    )
+    assert "feat_a" not in no_match and "feat_b" not in no_match
+    wildcard = inline(
+        "prep -> {output.score > 100 ? feat_a, _ ? feat_b}",
+        modules,
+    )
+    assert wildcard["feat_b"] == "result_b"
 
 
-def test_parallel_empty_list_edge_case(modules):
-    """Test parallel with minimal modules."""
-    expression = "prep -> [feat_a] -> final"
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
-    assert result["feat_a"] == "result_a"
+def test_conditional_pipeline_branch():
+    def expand(state):
+        return {"expanded": True}
+
+    def combine(state):
+        return {"combined": state["expanded"] and state["feat_a"] == "result_a"}
+
+    result = inline(
+        "prep -> {output.agent == 'xpto' ? feat_a -> expand, feat_b} -> combine",
+        {**sync_modules(), "expand": expand, "combine": combine},
+    )
+    assert result["combined"] is True
 
 
-def test_conditional_with_quoted_strings(modules):
-    """Test conditional with both single and double quoted strings."""
-    expression = 'prep -> {output.agent == "xpto"?feat_a,feat_b} -> final'
-    input_msg = dotdict()
-    result = inline(expression, modules, input_msg)
+def test_logical_operators_and_parentheses():
+    modules = sync_modules()
+    assert (
+        inline(
+            "prep -> {output.agent == 'xpto' & output.score >= 10 ? feat_a, feat_b}",
+            modules,
+        )["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline(
+            "prep -> {output.agent == 'unknown' || output.score >= 10 ? feat_a, feat_b}",
+            modules,
+        )["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline(
+            "prep -> {!(output.agent == 'unknown') ? feat_a, feat_b}",
+            modules,
+        )["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline(
+            "prep -> {(output.agent == 'xpto' || output.score >= 100) "
+            "& !(output.score == 5) ? feat_a, feat_b}",
+            modules,
+        )["feat_a"]
+        == "result_a"
+    )
+
+
+def test_condition_coercion_and_comparisons():
+    modules = sync_modules()
+    assert (
+        inline("set_true_string -> {value == true ? feat_a, feat_b}", modules)["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline("set_false_string -> {value == false ? feat_a, feat_b}", modules)[
+            "feat_a"
+        ]
+        == "result_a"
+    )
+    assert (
+        inline("set_price -> {value > 10.5 ? feat_a, feat_b}", modules)["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline("set_price -> {value <= 10.5 ? feat_a, feat_b}", modules)["feat_b"]
+        == "result_b"
+    )
+    assert (
+        inline("prep -> {output.score >= 10 ? feat_a, feat_b}", modules)["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline("prep -> {nonexistent.key == 'value' ? feat_a, feat_b}", modules)[
+            "feat_b"
+        ]
+        == "result_b"
+    )
+    assert (
+        inline('prep -> {output.agent == "xpto" ? feat_a, feat_b}', modules)["feat_a"]
+        == "result_a"
+    )
+
+
+def test_condition_is_none_and_is_not_none():
+    modules = sync_modules()
+    assert (
+        inline("set_none -> {value is None ? feat_a, feat_b}", modules)["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline("set_exists -> {value is not None ? feat_a, feat_b}", modules)["feat_a"]
+        == "result_a"
+    )
+    assert (
+        inline("prep -> {missing is None ? feat_a, feat_b}", modules)["feat_a"]
+        == "result_a"
+    )
+
+
+def test_nested_conditionals():
+    result = inline(
+        "prep -> {output.score >= 10 ? "
+        "{output.agent == 'xpto' ? feat_a, feat_b}, feat_b}",
+        sync_modules(),
+    )
     assert result["feat_a"] == "result_a"
 
 
 @pytest.mark.asyncio
-async def test_async_conditional_invalid_format_raises_error(async_modules):
-    """Test async invalid condition format raises ValueError."""
-    expression = "prep -> {invalid?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    with pytest.raises(ValueError, match="Invalid condition format"):
-        await ainline(expression, async_modules, input_msg)
+async def test_async_conditionals_and_loops():
+    modules = async_modules()
+    result = await ainline(
+        "prep -> @{counter < 3}: increment; -> "
+        "{output.agent == 'xpto' ? feat_a, feat_b}",
+        modules,
+    )
+    assert result["counter"] == 3
+    assert result["feat_a"] == "result_a"
+    zero = await ainline("set_high -> @{counter < 5}: increment;", modules)
+    assert zero["counter"] == 100
 
 
 @pytest.mark.asyncio
-async def test_async_conditional_with_float(async_modules):
-    """Test async conditional with float comparison."""
-
-    async def setup(msg: dotdict) -> dotdict:
-        msg["price"] = 25.5
-        return msg
-
-    modules_ext = {**async_modules, "setup": setup}
-    expression = "setup -> {price > 20.0?feat_a,feat_b} -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, modules_ext, input_msg)
+async def test_async_multibranch_and_is_none():
+    modules = async_modules()
+    result = await ainline(
+        "prep -> {output.score > 100 ? feat_a, output.score >= 10 ? feat_b, final}",
+        modules,
+    )
+    assert result["feat_b"] == "result_b"
+    result = await ainline("set_none -> {value is None ? feat_a, feat_b}", modules)
+    assert result["feat_a"] == "result_a"
+    result = await ainline("set_price -> {price > 20.0 ? feat_a, feat_b}", modules)
     assert result["feat_a"] == "result_a"
 
 
-@pytest.mark.asyncio
-async def test_async_while_loop_zero_iterations(async_modules):
-    """Test async while loop with zero iterations."""
+# ── While loops ─────────────────────────────────────────────────────────────
 
-    async def set_high(msg: dotdict) -> dotdict:
-        msg["counter"] = 100
-        return msg
 
-    modules_ext = {**async_modules, "set_high": set_high}
-    expression = "set_high -> @{counter < 5}: increment; -> final"
-    input_msg = dotdict()
-    result = await ainline(expression, modules_ext, input_msg)
+def test_while_loop_and_nested_parallel():
+    result = inline(
+        "prep -> @{counter < 3}: increment -> [feat_a, feat_b]; -> final",
+        sync_modules(),
+    )
+    assert result["counter"] == 3
+    assert result["feat_a"] == "result_a"
+    assert result["feat_b"] == "result_b"
+    assert result["final"] == "done"
+
+
+def test_nested_while_loops():
+    def reset_inner(state):
+        return {"inner": 0}
+
+    def increment_inner(state):
+        return {"inner": state["inner"] + 1, "outer": state["outer"] + 1}
+
+    modules = {
+        "prep": lambda state: {"outer": 0, "inner": 0},
+        "reset_inner": reset_inner,
+        "increment_inner": increment_inner,
+    }
+    result = inline(
+        "prep -> @{outer < 2}: reset_inner -> @{inner < 2}: increment_inner; ;",
+        modules,
+    )
+    assert result["outer"] == 2
+    assert result["inner"] == 2
+
+
+def test_while_loop_zero_iterations():
+    result = inline("set_high -> @{counter < 5}: increment;", sync_modules())
     assert result["counter"] == 100
 
 
-# ── Multi-branch conditional tests ──────────────────────────────────────────
+def test_while_loop_max_iterations():
+    with pytest.raises(RuntimeError, match="While loop exceeded maximum iterations"):
+        pipeline = Inline(
+            "prep -> @{counter < 10000}: never_stop;",
+            sync_modules(),
+            max_iterations=5,
+        )
+        pipeline()
 
 
-def test_multibranch_first_match(modules):
-    """First matching branch is executed."""
-    expression = "prep -> {output.score > 9 ? feat_a, output.score > 5 ? feat_b, final}"
-    result = inline(expression, modules, dotdict())
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-    assert "final" not in result
+# ── Parser validation ───────────────────────────────────────────────────────
 
 
-def test_multibranch_second_match(modules):
-    """Second branch matches when first doesn't."""
-    expression = (
-        "prep -> {output.score > 20 ? feat_a, output.score > 5 ? feat_b, final}"
+@pytest.mark.parametrize(
+    ("expression", "match"),
+    [
+        ("", "Empty pipeline expression"),
+        ("a ->", "expected step after `->`"),
+        ("unknown", "Unknown module"),
+        ("[a,]", "Invalid module name in parallel step|Parallel step"),
+        ("[]", "Parallel step cannot be empty"),
+        ("@{}: a;", "Empty condition"),
+        ("@{counter < 1}: ;", "While loop body cannot be empty"),
+        ("a$b", "Invalid DSL syntax"),
+        ("{(counter > 1 ? a, b}", "Missing closing parenthesis|Unbalanced"),
+        ("{invalid_condition ? a, b}", "Invalid condition format"),
+        ("{? a, b}", "Empty condition"),
+        ("{value is 'x' ? a, b}", "`is` and `is not` operators only support"),
+        ("{counter > 1 ? a, counter < 2 ? b, c, d}", "multiple default branches"),
+        ("{ }", "Empty condition"),
+    ],
+)
+def test_parser_errors(expression, match):
+    modules = {"a": lambda s: None, "b": lambda s: None, "c": lambda s: None}
+    with pytest.raises(ValueError, match=match):
+        Inline(expression, modules)
+
+
+def test_inline_configuration_validation():
+    with pytest.raises(TypeError, match="expression"):
+        Inline(123, {})  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="modules"):
+        Inline("a", [])  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="Invalid module name"):
+        Inline("a", {"a-b": lambda state: None})
+    with pytest.raises(TypeError, match="must be callable"):
+        Inline("a", {"a": 1})  # type: ignore[dict-item]
+    with pytest.raises(TypeError, match="max_iterations"):
+        Inline("a", {"a": lambda state: None}, max_iterations=True)
+    with pytest.raises(ValueError, match="max_iterations"):
+        Inline("a", {"a": lambda state: None}, max_iterations=0)
+    with pytest.raises(TypeError, match="checkpointer"):
+        Inline("a", {"a": lambda state: None}, checkpointer=object())  # type: ignore[arg-type]
+
+
+# ── nn.Module integration ───────────────────────────────────────────────────
+
+
+def test_inline_child_modules_and_state_dict():
+    class Helper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("factor", 2)
+
+        def forward(self, state):
+            return {"result": state["value"] * self.factor}
+
+    helper = Helper()
+    pipeline = Inline("apply", {"apply": helper})
+    state_dict = pipeline.state_dict()
+    assert state_dict["steps.apply.factor"] == 2
+    assert pipeline({"value": 3})["result"] == 6
+
+
+def test_inline_parameter_expression_recompiles():
+    class Wrapper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.flux = nn.Parameter("a -> b", "workflow")
+            self.pipe = mf.Inline(
+                self.flux,
+                {
+                    "a": lambda state: {"order": state.get("order", "") + "a"},
+                    "b": lambda state: {"order": state.get("order", "") + "b"},
+                },
+            )
+
+        def forward(self, state):
+            return self.pipe(state)
+
+    wrapper = Wrapper()
+    assert wrapper({})["order"] == "ab"
+    wrapper.flux.copy_to_data("b -> a")
+    result = wrapper({})
+    assert result["order"] == "ba"
+    wrapper.load_state_dict({"flux": "a -> b"})
+    assert wrapper({})["order"] == "ab"
+
+
+def test_inline_hooks_run_on_inline_module():
+    calls = []
+
+    pipeline = Inline("a", {"a": lambda state: {"x": 1}})
+    handle = pipeline.register_forward_hook(
+        lambda module, args, kwargs, output: calls.append(output) or output
     )
-    result = inline(expression, modules, dotdict())
-    assert "feat_a" not in result
-    assert result["feat_b"] == "result_b"
-    assert "final" not in result
+    result = pipeline()
+    assert result == {"x": 1}
+    assert calls == [{"x": 1}]
+    handle.remove()
 
 
-def test_multibranch_default(modules):
-    """Default branch executes when no condition matches."""
-    expression = (
-        "prep -> {output.score > 100 ? feat_a, output.score > 50 ? feat_b, final}"
+# ── Built-in module integration with plain dict state ─────────────────────────
+
+
+class MockClassifier(BaseModel):
+    model_type = "text_classification"
+    provider = "mock"
+
+    def __init__(self):
+        self.model_id = "mock-classifier"
+        self._api_key = None
+        self.model = None
+        self.processor = None
+        self.client = None
+
+    def _initialize(self):
+        pass
+
+    def __call__(self, *, data, **kwargs):
+        response = ModelResponse()
+        response.set_response_type("text_classification")
+        response.add({"label": "positive", "score": 0.95})
+        return response
+
+    async def acall(self, *, data, **kwargs):
+        return self(data=data, **kwargs)
+
+
+def test_builtin_predictor_works_with_plain_state_and_update_delta():
+    classifier = nn.Predictor(
+        name="classifier",
+        model=MockClassifier(),
+        message_fields={"task": "question"},
+        response_mode="outputs.classification:",
     )
-    result = inline(expression, modules, dotdict())
-    assert "feat_a" not in result
-    assert "feat_b" not in result
-    assert result["final"] == "done"
 
+    def summarize(state):
+        prediction = state["outputs"]["classification"]
+        return {"answer": f"{prediction['label']}:{prediction['score']}"}
 
-def test_multibranch_no_default(modules):
-    """No module executes when no condition matches and no default."""
-    expression = "prep -> {output.score > 100 ? feat_a, output.score > 50 ? feat_b}"
-    result = inline(expression, modules, dotdict())
-    assert "feat_a" not in result
-    assert "feat_b" not in result
-
-
-def test_multibranch_wildcard_default(modules):
-    """Explicit _ wildcard acts as default."""
-    expression = "prep -> {output.score > 100 ? feat_a, _ ? feat_b}"
-    result = inline(expression, modules, dotdict())
-    assert "feat_a" not in result
-    assert result["feat_b"] == "result_b"
-
-
-def test_multibranch_in_pipeline(modules):
-    """Multi-branch conditional works inside a full pipeline."""
-    expression = (
-        "prep -> {output.score > 15 ? feat_a, output.score > 5 ? feat_b, final}"
-        " -> increment"
+    pipeline = Inline(
+        "classify -> summarize",
+        {"classify": classifier, "summarize": summarize},
     )
-    result = inline(expression, modules, dotdict())
-    assert result["feat_b"] == "result_b"
-    assert result["counter"] == 1
+    result = pipeline({"question": "Is this good?", "outputs": {"other": 1}})
+    assert result["outputs"]["other"] == 1
+    assert result["outputs"]["classification"]["label"] == "positive"
+    assert result["answer"] == "positive:0.95"
 
 
-def test_multibranch_with_logic_operators(modules):
-    """Multi-branch with complex conditions."""
-    expression = (
-        "prep -> {"
-        "output.score > 100 & output.agent == 'xpto' ? feat_a, "
-        "output.score >= 10 || output.agent == 'unknown' ? feat_b, "
-        "final"
-        "}"
+class MockChatModel(BaseModel):
+    model_type = "chat_completion"
+    provider = "mock"
+
+    def __init__(self):
+        self.model_id = "mock-chat"
+        self._api_key = None
+        self.model = None
+        self.processor = None
+        self.client = None
+
+    def _initialize(self):
+        pass
+
+    def __call__(self, **kwargs):
+        response = ModelResponse()
+        response.set_response_type("text_generation")
+        response.add("positive")
+        return response
+
+    async def acall(self, **kwargs):
+        return self(**kwargs)
+
+
+def test_builtin_agent_works_with_plain_state_and_update_delta():
+    from msgflux.nn.modules.agent import Agent
+
+    agent = Agent(
+        name="classifier",
+        model=MockChatModel(),
+        message_fields={"task": "question"},
+        response_mode="outputs.answer:",
     )
-    result = inline(expression, modules, dotdict())
-    assert "feat_a" not in result
-    assert result["feat_b"] == "result_b"
+
+    def format_answer(state):
+        return {"answer": state["outputs"]["answer"].upper()}
+
+    pipeline = Inline(
+        "ask -> format",
+        {"ask": agent, "format": format_answer},
+    )
+    result = pipeline({"question": "Is this good?", "outputs": {"other": 1}})
+    assert result["outputs"]["other"] == 1
+    assert result["outputs"]["answer"] == "positive"
+    assert result["answer"] == "POSITIVE"
+
+
+def test_module_traversal_and_training_modes():
+    class Helper(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter("weight", "spec")
+            self.register_buffer("factor", 2)
+
+        def forward(self, state):
+            return {"result": state["value"] * self.factor}
+
+    helper = Helper()
+    pipeline = Inline("apply", {"apply": helper})
+
+    modules = dict(pipeline.named_modules())
+    assert "" in modules
+    assert "steps" in modules
+    assert "steps.apply" in modules
+    parameters = dict(pipeline.named_parameters())
+    assert "definition" in parameters
+    assert "steps.apply.weight" in parameters
+    buffers = dict(pipeline.named_buffers())
+    assert "steps.apply.factor" in buffers
+    assert pipeline.train(mode=False) is pipeline
+    assert helper.training is False
+    pipeline.eval()
+    assert pipeline.training is False
+
+
+def test_steps_replacement_changes_execution():
+    class OldHelper(nn.Module):
+        def forward(self, state):
+            return {"value": "old"}
+
+    class NewHelper(nn.Module):
+        def forward(self, state):
+            return {"value": "new"}
+
+    pipeline = Inline("apply", {"apply": OldHelper()})
+    assert pipeline()["value"] == "old"
+    pipeline.steps["apply"] = NewHelper()
+    assert pipeline()["value"] == "new"
+
+
+def test_direct_inline_registers_definition_parameter():
+    def append_a(state):
+        return {"order": state.get("order", "") + "a"}
+
+    def append_b(state):
+        return {"order": state.get("order", "") + "b"}
+
+    pipeline = Inline(
+        nn.Parameter("a -> b", "workflow"),
+        {"a": append_a, "b": append_b},
+    )
+    assert dict(pipeline.named_parameters())["definition"].data == "a -> b"
+    assert pipeline.state_dict()["definition"] == "a -> b"
+    assert pipeline()["order"] == "ab"
+    pipeline.load_state_dict({"definition": "b -> a"})
+    assert pipeline()["order"] == "ba"
+
+
+def test_max_iterations_update_recompiles():
+    def increment(state):
+        return {"counter": state.get("counter", 0) + 1}
+
+    pipeline = Inline(
+        "@{counter < 5}: increment;",
+        {"increment": increment},
+        max_iterations=2,
+    )
+    with pytest.raises(RuntimeError, match="maximum iterations"):
+        pipeline({"counter": 0})
+    pipeline.max_iterations = 10
+    assert pipeline({"counter": 0})["counter"] == 5
+    with pytest.raises(ValueError, match="max_iterations"):
+        pipeline.max_iterations = 0
+        pipeline({"counter": 0})
+
+
+def test_parallel_control_errors_propagate_sync():
+    def ok(state):
+        return {"ok": True}
+
+    for error in (
+        TaskPauseRequestedError(),
+        AbortRequestedError(),
+        TaskInterruptRequestedError("task-1"),
+    ):
+
+        def fail(state, error=error):
+            raise error
+
+        pipeline = Inline("[ok, fail]", {"ok": ok, "fail": fail})
+        with pytest.raises(type(error)):
+            pipeline()
 
 
 @pytest.mark.asyncio
-async def test_async_multibranch_first_match(async_modules):
-    """Async: first matching branch is executed."""
-    expression = "prep -> {output.score > 9 ? feat_a, output.score > 5 ? feat_b, final}"
-    result = await ainline(expression, async_modules, dotdict())
-    assert result["feat_a"] == "result_a"
-    assert "feat_b" not in result
-    assert "final" not in result
+async def test_parallel_control_errors_and_cancellation_async():
+    async def ok(state):
+        return {"ok": True}
+
+    async def pause(state):
+        raise TaskPauseRequestedError()
+
+    with pytest.raises(TaskPauseRequestedError):
+        await Inline("[ok, pause]", {"ok": ok, "pause": pause}).acall()
+
+    async def cancel(state):
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await Inline("[ok, cancel]", {"ok": ok, "cancel": cancel}).acall()
 
 
-@pytest.mark.asyncio
-async def test_async_multibranch_default(async_modules):
-    """Async: default branch executes when no condition matches."""
-    expression = (
-        "prep -> {output.score > 100 ? feat_a, output.score > 50 ? feat_b, final}"
+def test_parallel_conflict_detects_equivalent_list_indices():
+    pipeline = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: Update().set("items.01", "a"),
+            "right": lambda state: Update().set("items.1", "b"),
+        },
     )
-    result = await ainline(expression, async_modules, dotdict())
-    assert "feat_a" not in result
-    assert "feat_b" not in result
-    assert result["final"] == "done"
+    with pytest.raises(ValueError, match="Parallel update conflict"):
+        pipeline({"items": ["x", "y"]})
 
 
-@pytest.mark.asyncio
-async def test_async_multibranch_no_default(async_modules):
-    """Async: no module executes when nothing matches and no default."""
-    expression = "prep -> {output.score > 100 ? feat_a, output.score > 50 ? feat_b}"
-    result = await ainline(expression, async_modules, dotdict())
-    assert "feat_a" not in result
-    assert "feat_b" not in result
+def test_direct_plain_dict_payloads_are_not_reinterpreted_as_inline_state():
+    class RecordingClassifier(MockClassifier):
+        def __init__(self):
+            super().__init__()
+            self.last_data = None
 
+        def __call__(self, *, data, **kwargs):
+            self.last_data = data
+            return super().__call__(data=data, **kwargs)
 
-@pytest.mark.asyncio
-async def test_async_multibranch_wildcard(async_modules):
-    """Async: explicit _ wildcard acts as default."""
-    expression = "prep -> {output.score > 100 ? feat_a, _ ? feat_b}"
-    result = await ainline(expression, async_modules, dotdict())
-    assert "feat_a" not in result
-    assert result["feat_b"] == "result_b"
+    model = RecordingClassifier()
+    predictor = nn.Predictor(
+        name="predictor",
+        model=model,
+        message_fields={"model_preference": "pref"},
+    )
+    payload = {"text": "hello", "pref": "x"}
+    result = predictor(payload)
+    assert result["label"] == "positive"
+    assert model.last_data == payload

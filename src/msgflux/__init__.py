@@ -19,7 +19,12 @@ if TYPE_CHECKING:
         Store,
     )
     from msgflux.data.types import Audio, File, Image, Video
-    from msgflux.dsl.inline import Inline
+    from msgflux.dsl.inline import (
+        CheckpointInfo,
+        Inline,
+        InlineCheckpointStore,
+        RunInfo,
+    )
     from msgflux.dsl.signature import InputField, OutputField, Signature
     from msgflux.envs import set_envs
     from msgflux.exceptions import TaskError
@@ -80,6 +85,7 @@ __all__ = [
     "ChatMessages",
     "ChatBlock",
     "ChatML",
+    "CheckpointInfo",
     "CheckpointStore",
     "Example",
     "ExecutionScope",
@@ -92,6 +98,7 @@ __all__ = [
     "InMemoryCheckpointStore",
     "InMemoryAgentInboxStore",
     "Inline",
+    "InlineCheckpointStore",
     "InputField",
     "Message",
     "Model",
@@ -100,6 +107,7 @@ __all__ = [
     "Parser",
     "Registry",
     "Retriever",
+    "RunInfo",
     "SQLiteCheckpointStore",
     "SQLiteAgentInboxStore",
     "ThreadSnapshot",
@@ -157,7 +165,9 @@ _LAZY_IMPORTS = {
     "Hidden": ("msgflux.tools", "Hidden"),
     "InMemoryCheckpointStore": ("msgflux.data.stores", "InMemoryCheckpointStore"),
     "InMemoryAgentInboxStore": ("msgflux.runtime", "InMemoryAgentInboxStore"),
+    "CheckpointInfo": ("msgflux.dsl.inline", "CheckpointInfo"),
     "Inline": ("msgflux.dsl.inline", "Inline"),
+    "InlineCheckpointStore": ("msgflux.dsl.inline", "InlineCheckpointStore"),
     "InputField": ("msgflux.dsl.signature", "InputField"),
     "Message": ("msgflux.core.message", "Message"),
     "Model": ("msgflux.models", "Model"),
@@ -166,6 +176,7 @@ _LAZY_IMPORTS = {
     "Parser": ("msgflux.data.parsers", "Parser"),
     "Registry": ("msgflux.core.registry", "Registry"),
     "Retriever": ("msgflux.data.retrievers", "Retriever"),
+    "RunInfo": ("msgflux.dsl.inline", "RunInfo"),
     "SQLiteCheckpointStore": ("msgflux.data.stores", "SQLiteCheckpointStore"),
     "SQLiteAgentInboxStore": ("msgflux.runtime", "SQLiteAgentInboxStore"),
     "ThreadSnapshot": ("msgflux.runtime", "ThreadSnapshot"),
