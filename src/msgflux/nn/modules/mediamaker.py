@@ -193,7 +193,7 @@ class MediaMaker(Module, metaclass=AutoParams):
     def _prepare_inputs(self, message: Union[str, Message], **kwargs) -> Dict[str, Any]:
         inputs = dotdict()
 
-        if isinstance(message, dotdict):
+        if self._is_message_envelope(message):
             prompt = self._extract_message_values(self.task, message)
         else:
             prompt = message
@@ -207,7 +207,7 @@ class MediaMaker(Module, metaclass=AutoParams):
             inputs.prompt = prompt
 
         model_preference = kwargs.pop("model_preference", None)
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         if model_preference:
@@ -224,7 +224,7 @@ class MediaMaker(Module, metaclass=AutoParams):
     ) -> Dict[str, Any]:
         """Processes multimodal image inputs."""
         task_multimodal = kwargs.pop("task_multimodal", None)
-        if task_multimodal is None and isinstance(message, dotdict):
+        if task_multimodal is None and self._is_message_envelope(message):
             task_multimodal = self._extract_message_values(
                 self.task_multimodal, message
             )

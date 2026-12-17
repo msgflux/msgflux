@@ -286,7 +286,7 @@ class Searcher(Module, metaclass=AutoParams):
     def _prepare_inputs(
         self, message: Union[str, List[str], List[Dict[str, Any]], Message], **kwargs
     ) -> List[str]:
-        if isinstance(message, dotdict):
+        if self._is_message_envelope(message):
             queries = self._extract_message_values(self.task, message)
         else:
             queries = message
@@ -298,7 +298,7 @@ class Searcher(Module, metaclass=AutoParams):
                 queries = self._process_list_of_dict_inputs(queries)
 
         model_preference = kwargs.pop("model_preference", None)
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         return {"queries": queries, "model_preference": model_preference}

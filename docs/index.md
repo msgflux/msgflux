@@ -54,7 +54,7 @@ One of the core ideas in msgFlux is that **interaction style is a module-level d
     import msgflux as mf
     import msgflux.nn as nn
 
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
 
     class SupportAgent(nn.Agent):
         model = model
@@ -83,7 +83,7 @@ One of the core ideas in msgFlux is that **interaction style is a module-level d
     import msgflux as mf
     import msgflux.nn as nn
 
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
 
     class SupportAgent(nn.Agent):
         model = model
@@ -133,7 +133,7 @@ On top of this interaction model, msgFlux deliberately distinguishes between **p
     import msgflux.nn as nn
     from typing import Literal
 
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
 
     class ClassifySentiment(mf.Signature):
         """Classify the sentiment of a sentence."""  # (1)!
@@ -161,7 +161,7 @@ On top of this interaction model, msgFlux deliberately distinguishes between **p
     import msgflux as mf
     import msgflux.nn as nn
 
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
 
     class Classifier(nn.Agent):
         """Expert sentiment analyst."""
@@ -206,7 +206,7 @@ Agents in msgFlux are flexible — prompt them directly, use **signatures** for 
         import msgflux.nn as nn
 
         class Support(nn.Agent):
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             instructions = "Help the customer based on their account information."
             extensions = [nn.CurrentDateExtension()]
             config = {"verbose": True}
@@ -266,7 +266,7 @@ Agents in msgFlux are flexible — prompt them directly, use **signatures** for 
         import msgflux.nn as nn
 
         class Extractor(nn.Agent):
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             signature = "text -> summary, topics: list[str], sentiment"
             config = {"verbose": True}
 
@@ -291,7 +291,7 @@ Agents in msgFlux are flexible — prompt them directly, use **signatures** for 
         from msgflux.tools.builtin import WebFetchTool
 
         class ResearchAgent(nn.Agent):
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             generation_schema = ReAct
             tools = [WebFetchTool]
             config = {"verbose": True}
@@ -318,7 +318,7 @@ Agents in msgFlux are flexible — prompt them directly, use **signatures** for 
             return balances.get(customer_id, "Customer not found.")
 
         class BankAgent(nn.Agent):
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             instructions = "You are helping customer {{customer_name}}."
             tools = [get_balance]
             config = {"verbose": True}
@@ -342,12 +342,12 @@ Agents in msgFlux are flexible — prompt them directly, use **signatures** for 
         class SentimentClassifier(nn.Agent):
             """Classify the sentiment of a given text."""  # (1)!
 
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             signature = "sentence: str -> sentiment: str, confidence: float"
             config = {"verbose": True}
 
         class Orchestrator(nn.Agent):
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             tools = [SentimentClassifier]
             config = {"verbose": True}
 
@@ -373,7 +373,7 @@ Agents in msgFlux are flexible — prompt them directly, use **signatures** for 
             confidence: float
 
         class SentimentAnalyzer(nn.Agent):
-            model            = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model            = mf.Model.chat_completion("openai/gpt-6-luna")
             generation_schema = Sentiment
             message_fields   = {"task": "review"}
             response_mode    = "sentiment"
@@ -401,7 +401,7 @@ Agents in msgFlux are flexible — prompt them directly, use **signatures** for 
         from msgflux.generation.reasoning import ChainOfThought
 
         class VisionAnalyzer(nn.Agent):
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             generation_schema = ChainOfThought
             config = {"verbose": True}
 
@@ -536,7 +536,7 @@ A composition of modules is a **program** — each module handles one responsibi
         import msgflux as mf
         import msgflux.nn as nn
 
-        model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+        model = mf.Model.chat_completion("openai/gpt-6-luna")
 
         class Researcher(nn.Agent):
             model = model
@@ -569,7 +569,7 @@ A composition of modules is a **program** — each module handles one responsibi
         import msgflux as mf
         import msgflux.nn as nn
 
-        model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+        model = mf.Model.chat_completion("openai/gpt-6-luna")
 
         class Classifier(nn.Agent):
             model = model
@@ -618,7 +618,7 @@ A composition of modules is a **program** — each module handles one responsibi
             config = {"language": "en"}
 
         class Summarizer(nn.Agent):
-            model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+            model = mf.Model.chat_completion("openai/gpt-6-luna")
             instructions = "Generate a concise meeting summary with action items."
             config = {"verbose": True}
 
@@ -656,64 +656,58 @@ A composition of modules is a **program** — each module handles one responsibi
 
 ## **Inline**
 
-`Inline` is a lightweight DSL for declaring entire pipelines as a single expression. Sequential steps (`->`), parallel branches (`[a, b]`), conditionals (`{cond ? a, b}`), and loops (`@{cond}: a;`) — all in one readable string. Every module reads from and writes to a shared `dotdict` message. This is the *flux* — the dynamic flow that gives the library its name.
+`Inline` is a lightweight, compiled DSL for declaring entire pipelines as a single expression. Sequential steps (`->`), parallel branches (`[a, b]`), conditionals (`{cond ? a, b}`), and loops (`@{cond}: a;`) — all in one readable string. Modules receive an isolated state snapshot and return `Update` deltas; an optional SQLite checkpointer adds crash recovery and time travel. This is the *flux* — the dynamic flow that gives the library its name.
 
 
 !!! info "Orchestrate agents with a single expression"
 
     ```python linenums="1"
+    from typing import Literal
+
     import msgflux as mf
     import msgflux.nn as nn
 
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
 
 
     class Router(nn.Agent):
         """Classifies user intent."""
 
         model = model
-        signature = "text -> intent: Literal['technical', 'general']"
+        signature = "question -> intent: Literal['technical', 'general']"
+        message_fields = {"task": {"question": "question"}}
+        response_mode = "outputs.intent:"
 
 
     class TechnicalExpert(nn.Agent):
         """Answers technical questions with precision and depth."""
 
         model = model
-        system_message = "You are a technical expert. Be precise and detailed."
+        system_prompt = "You are a technical expert. Be precise and detailed."
+        message_fields = {"task": {"question": "question"}}
+        response_mode = "outputs.answer:"
 
 
     class GeneralAssistant(nn.Agent):
         """Answers general questions in a friendly, concise way."""
 
         model = model
-        system_message = "You are a friendly assistant. Be concise."
-
-
-    router, expert, assistant = Router(), TechnicalExpert(), GeneralAssistant()
-
-
-    def classify(msg):
-        msg.intent = router(msg.question)
-
-    def expert_answer(msg):
-        msg.answer = expert(msg.question)
-
-    def general_answer(msg):
-        msg.answer = assistant(msg.question)
+        system_prompt = "You are a friendly assistant. Be concise."
+        message_fields = {"task": {"question": "question"}}
+        response_mode = "outputs.answer:"
 
 
     flux = mf.Inline(
-        "classify -> {intent == 'technical' ? expert_answer, general_answer}",
+        "route -> {outputs.intent == 'technical' ? technical, general}",
         {
-            "classify": classify,
-            "expert_answer": expert_answer,
-            "general_answer": general_answer,
+            "route": Router(),
+            "technical": TechnicalExpert(),
+            "general": GeneralAssistant(),
         },
     )
 
-    msg = mf.dotdict(question="How does backpropagation work?")
-    flux(msg)
-    print(msg.answer)
+    state = flux({"question": "How does backpropagation work?"})
+    print(state["outputs"]["answer"])
     ```
 
     The `Router` agent classifies the intent at runtime, and `Inline` **conditionally routes** to the right expert — the pipeline adapts to the input. No `if/else` in Python, just a declarative expression.
