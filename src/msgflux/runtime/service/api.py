@@ -8,6 +8,7 @@ import inspect
 from collections.abc import Callable
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -773,12 +774,16 @@ class AgentService:
                     else current.approval_policy,
                 )
                 proposed = clipped_policy(proposed, workspace)
-                saved = self.store.update_workspace_policy(
-                    proposed, expected_revision=expected_revision
+                saved, cancelled = await self._run_journal(
+                    self.store.update_workspace_policy,
+                    proposed,
+                    expected_revision=expected_revision,
                 )
                 state.current = saved
                 record, error = self._resume_policy_batch(session, thread_id)
                 self._publish_policy_update(session, saved, record, error)
+                if cancelled is not None:
+                    raise cancelled
                 return saved
 
     def _resume_policy_batch(self, session, thread_id):
@@ -1096,7 +1101,7 @@ class AgentService:
         async with self._use_session(thread_id) as session:
             proof = await self._prevalidate_history(session, thread_id, request_id)
             async with self._lock:
-                return self._admit_prompt_locked(
+                return await self._admit_prompt_locked(
                     session,
                     thread_id,
                     prompt,
@@ -1115,7 +1120,7 @@ class AgentService:
             return HistoryHandoff()
         return None
 
-    def _admit_prompt_locked(
+    async def _admit_prompt_locked(
         self,
         session: AgentSession,
         thread_id: str,
@@ -1135,6 +1140,7 @@ class AgentService:
         self._notify_before_write()
         existing = self.store._get_receipt(thread_id, request_id)
         history = None
+        cancelled = None
         try:
             if existing is None:
                 history = self._reserve_history(session)
@@ -1142,22 +1148,32 @@ class AgentService:
                 session.bind_resources(thread_id, create=True)
                 state = session.workspace_policy_state
                 if state is not None and self.store.workspace_policy(thread_id) is None:
-                    saved = self.store.update_workspace_policy(
-                        state.current, expected_revision=0
+                    saved, cancelled = await self._run_journal(
+                        self.store.update_workspace_policy,
+                        state.current,
+                        expected_revision=0,
                     )
                     state.current = saved
-            record = self.store.admit(
+            account = (
+                account_name
+                or self.store.thread(thread_id).account_name
+                or self.default_account
+            )
+            record, journal_cancel = await self._run_journal(
+                self.store.admit,
                 thread_id,
                 request_id,
                 prompt,
                 session.namespace,
-                account_name=account_name
-                or self.store.thread(thread_id).account_name
-                or self.default_account,
+                account_name=account,
                 check_account=account_name is not None,
             )
+            if journal_cancel is not None:
+                cancelled = journal_cancel
             if record.receipt.status == "accepted":
                 self._schedule(record, session, history=history)
+            if cancelled is not None:
+                raise cancelled
             return record.receipt
         finally:
             if history is not None and self._pending_history is not history:
@@ -1245,6 +1261,26 @@ class AgentService:
                     "AgentService worker failed to settle its journal", exc_info=error
                 )
 
+    async def _run_journal(self, func, *args, **kwargs):
+        """Run one journal write without blocking the service event loop.
+
+        The operation is joined even if the caller is cancelled: an in-flight
+        SQLite commit must settle before its result is applied or reported.
+        """
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(
+            None,
+            contextvars.copy_context().run,
+            partial(func, *args, **kwargs),
+        )
+        cancelled = None
+        while not work.done():
+            try:
+                await asyncio.wait((work,))
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        return work.result(), cancelled
+
     async def _produce(  # noqa: C901 - keep ownership and terminal cleanup together
         self, record: AdmissionRecord, worker: _Worker
     ) -> None:
@@ -1258,7 +1294,12 @@ class AgentService:
             error_type = None
             execution_error: BaseException | None = None
             try:
-                claimed = self.store.claim(record, self._owner_id)
+                claimed_result, cancelled = await self._run_journal(
+                    self.store.claim, record, self._owner_id
+                )
+                claimed = claimed_result
+                if cancelled is not None:
+                    raise cancelled
                 if not claimed:
                     return
                 worker.receipt = self.receipt(receipt.thread_id, receipt.request_id)
@@ -1307,7 +1348,9 @@ class AgentService:
             finally:
                 try:
                     if claimed:
-                        self._finish_worker_run(receipt, status, error, execution_error)
+                        await self._finish_worker_run(
+                            receipt, status, error, execution_error
+                        )
                     if span is not None:
                         finish_execution_span(span, status, error_type)
                 finally:
@@ -1318,7 +1361,7 @@ class AgentService:
                 if status == "paused":
                     await self._resume_quiescent_policy(worker, key)
 
-    def _finish_worker_run(
+    async def _finish_worker_run(
         self,
         receipt: AdmissionReceipt,
         status: AdmissionStatus,
@@ -1326,7 +1369,9 @@ class AgentService:
         execution_error: BaseException | None,
     ) -> None:
         try:
-            self.store.finish(receipt, self._owner_id, status, error)
+            _result, cancelled = await self._run_journal(
+                self.store.finish, receipt, self._owner_id, status, error
+            )
         except BaseException as settlement_error:
             if isinstance(execution_error, asyncio.CancelledError):
                 logger.error(
@@ -1341,6 +1386,8 @@ class AgentService:
                     [execution_error, settlement_error],
                 ) from None
             raise
+        if cancelled is not None and execution_error is None:
+            raise cancelled
 
     async def _resume_quiescent_policy(self, worker, key):
         if self._closed:
@@ -1666,7 +1713,7 @@ class AgentService:
                 worker = self._active_worker_for_thread(thread_id)
                 if worker is not None:
                     return self._steer_running_locked(worker, content)
-                receipt = self._admit_prompt_locked(
+                receipt = await self._admit_prompt_locked(
                     session, thread_id, content, uuid4().hex, proof=proof
                 )
                 return ThreadSteerResult(
