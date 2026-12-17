@@ -641,3 +641,45 @@ def test_call_level_checkpointer_disable_and_fresh_run_id(store):
     assert fresh == {"seed": 0, "a": 0}
     assert pipeline.last_run_id not in (None, "fixed-run")
     assert store.get_run(pipeline.last_run_id).status == "completed"
+
+
+def test_fork_override_changes_goto_branch(store):
+    modules = {
+        "prep": lambda state: {"score": state.get("input_score", 0)},
+        "approve": lambda state: {"decision": "approved"},
+        "reject": lambda state: {"decision": "rejected"},
+    }
+    expression = (
+        "@entry: prep -> {score > 0.5 ? @goto(accept_node), @goto(reject_node)}\n"
+        "@accept_node: approve\n"
+        "@reject_node: reject"
+    )
+    original = Inline(
+        expression,
+        modules,
+        checkpointer=store,
+        run_id="graph-orig",
+    )
+    assert original({"input_score": 0.9}) == {
+        "input_score": 0.9,
+        "score": 0.9,
+        "decision": "approved",
+    }
+
+    store.fork_run(
+        "graph-orig",
+        1,
+        "graph-rejected",
+        state={"input_score": 0.9, "score": 0.1},
+    )
+    branch = Inline(
+        expression,
+        modules,
+        checkpointer=store,
+        run_id="graph-rejected",
+    )
+    assert branch() == {
+        "input_score": 0.9,
+        "score": 0.1,
+        "decision": "rejected",
+    }

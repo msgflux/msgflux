@@ -9,7 +9,9 @@ import msgspec
 
 from msgflux.dsl.inline.parser import (
     ConditionalStep,
+    GotoStep,
     ModuleStep,
+    NodeGraph,
     ParallelStep,
     Step,
     WhileStep,
@@ -26,6 +28,14 @@ class CompiledProgram(msgspec.Struct, frozen=True):
     sites: tuple[tuple[str, ...], ...]
     source: str
     definition_hash: str
+
+
+class _InlineGoto(BaseException):
+    __slots__ = ("state", "target")
+
+    def __init__(self, state: dict[str, Any], target: str):
+        self.state = state
+        self.target = target
 
 
 class _Compiler:
@@ -79,6 +89,12 @@ class _Compiler:
             async_lines.append(
                 f"{pad}state = await dispatch({site_id}, {step.modules!r}, state)"
             )
+            return
+
+        if isinstance(step, GotoStep):
+            line = f"{pad}raise _InlineGoto(state, {step.target!r})"
+            sync_lines.append(line)
+            async_lines.append(line)
             return
 
         if isinstance(step, ConditionalStep):
@@ -167,11 +183,7 @@ class _Compiler:
         return site_id
 
 
-def compile_pipeline(
-    steps: tuple[Step, ...], *, max_iterations: int
-) -> CompiledProgram:
-    """Compile parsed steps into sync and async Python callables."""
-    compiler = _Compiler(max_iterations)
+def _compile_single(steps: tuple[Step, ...], compiler: _Compiler) -> tuple[str, str]:
     sync_lines = ["def _inline_run(state, dispatch):"]
     async_lines = ["async def _inline_run(state, dispatch):"]
     compiler.emit_steps(
@@ -182,11 +194,94 @@ def compile_pipeline(
     )
     sync_lines.append("    return state")
     async_lines.append("    return state")
-    sync_source = "\n".join(sync_lines) + "\n"
-    async_source = "\n".join(async_lines) + "\n"
+    return "\n".join(sync_lines) + "\n", "\n".join(async_lines) + "\n"
+
+
+def _compile_graph(
+    graph: NodeGraph,
+    compiler: _Compiler,
+    *,
+    max_transitions: int,
+) -> tuple[str, str]:
+    sync_functions: list[str] = []
+    async_functions: list[str] = []
+    for index, (_label, steps) in enumerate(graph.nodes):
+        sync_lines = [f"def _inline_node_{index}(state, dispatch):"]
+        async_lines = [f"async def _inline_node_{index}(state, dispatch):"]
+        compiler.emit_steps(
+            steps,
+            depth=1,
+            sync_lines=sync_lines,
+            async_lines=async_lines,
+        )
+        sync_lines.append("    return state")
+        async_lines.append("    return state")
+        sync_functions.extend(sync_lines)
+        async_functions.extend(async_lines)
+
+    first_label = graph.nodes[0][0]
+    message = (
+        f"Inline transition limit exceeded ({max_transitions}). "
+        "Possible node cycle detected."
+    )
+
+    def driver_lines(*, async_mode: bool) -> list[str]:
+        lines = [
+            f"{'async ' if async_mode else ''}def _inline_run(state, dispatch):",
+            f"    _inline_node = {first_label!r}",
+            "    _inline_transitions = 0",
+            "    while _inline_node is not None:",
+            "        _inline_transitions += 1",
+            f"        if _inline_transitions > {max_transitions}:",
+            f"            raise RuntimeError({message!r})",
+            "        try:",
+        ]
+        for index, (label, _steps) in enumerate(graph.nodes):
+            keyword = "if" if index == 0 else "elif"
+            lines.append(f"            {keyword} _inline_node == {label!r}:")
+            call = "_inline_node_" + str(index) + "(state, dispatch)"
+            prefix = "state = await " if async_mode else "state = "
+            lines.append(f"                {prefix}{call}")
+            lines.append("                _inline_node = None")
+        lines.extend(
+            [
+                "            else:",
+                "                raise RuntimeError("
+                "f'Unknown Inline node: {_inline_node!r}')",
+                "        except _InlineGoto as _inline_goto:",
+                "            state = _inline_goto.state",
+                "            _inline_node = _inline_goto.target",
+                "    return state",
+            ]
+        )
+        return lines
+
+    return (
+        "\n".join(sync_functions + driver_lines(async_mode=False)) + "\n",
+        "\n".join(async_functions + driver_lines(async_mode=True)) + "\n",
+    )
+
+
+def compile_pipeline(
+    steps: tuple[Step, ...] | NodeGraph,
+    *,
+    max_iterations: int,
+    max_transitions: int = 1000,
+) -> CompiledProgram:
+    """Compile parsed steps into sync and async Python callables."""
+    compiler = _Compiler(max_iterations)
+    if isinstance(steps, NodeGraph):
+        sync_source, async_source = _compile_graph(
+            steps,
+            compiler,
+            max_transitions=max_transitions,
+        )
+    else:
+        sync_source, async_source = _compile_single(steps, compiler)
     helpers = {
         "_inline_get": get_state_value,
         "_inline_compare": compare_state_value,
+        "_InlineGoto": _InlineGoto,
     }
     sync_namespace: dict[str, Any] = dict(helpers)
     async_namespace: dict[str, Any] = dict(helpers)

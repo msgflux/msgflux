@@ -667,8 +667,10 @@ def test_parser_errors(expression, match):
 def test_inline_configuration_validation():
     with pytest.raises(TypeError, match="expression"):
         Inline(123, {})  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="modules"):
+        Inline("a", [])
     with pytest.raises(TypeError, match="modules"):
-        Inline("a", [])  # type: ignore[arg-type]
+        Inline("a", 1)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="Invalid module name"):
         Inline("a", {"a-b": lambda state: None})
     with pytest.raises(TypeError, match="must be callable"):
@@ -679,6 +681,10 @@ def test_inline_configuration_validation():
         Inline("a", {"a": lambda state: None}, max_iterations=0)
     with pytest.raises(TypeError, match="checkpointer"):
         Inline("a", {"a": lambda state: None}, checkpointer=object())  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="max_transitions"):
+        Inline("a", {"a": lambda state: None}, max_transitions=True)
+    with pytest.raises(ValueError, match="max_transitions"):
+        Inline("a", {"a": lambda state: None}, max_transitions=0)
 
 
 # ── nn.Module integration ───────────────────────────────────────────────────
@@ -981,3 +987,116 @@ def test_direct_plain_dict_payloads_are_not_reinterpreted_as_inline_state():
     result = predictor(payload)
     assert result["label"] == "positive"
     assert model.last_data == payload
+
+
+# ── Named nodes and goto ────────────────────────────────────────────────────
+
+
+def test_goto_skips_intervening_node():
+    modules = {
+        "a": lambda state: {"a": 1},
+        "b": lambda state: {"b": 2},
+        "c": lambda state: {"c": 3},
+    }
+    expression = "@start: a -> @goto(done)\n@skipped: b\n@done: c"
+    result = Inline(expression, modules)()
+    assert result == {"a": 1, "c": 3}
+
+
+def test_goto_cycle_and_condition_routing():
+    modules = {
+        "init": lambda state: {"counter": 0},
+        "increment": lambda state: {"counter": state["counter"] + 1},
+        "finish": lambda state: {"done": True},
+    }
+    expression = (
+        "@entry: init -> @goto(loop)\n"
+        "@loop: increment -> {counter < 3 ? @goto(loop), @goto(done)}\n"
+        "@done: finish"
+    )
+    result = Inline(expression, modules)()
+    assert result == {"counter": 3, "done": True}
+
+
+def test_goto_from_inside_while_unwinds_loop():
+    modules = {
+        "increment": lambda state: {"counter": state.get("counter", 0) + 1},
+        "done": lambda state: {"finished": True},
+    }
+    expression = (
+        "@entry: @{counter < 10}: increment -> "
+        "{counter == 2 ? @goto(finish), @goto(entry)};\n"
+        "@finish: done"
+    )
+    result = Inline(expression, modules)({"counter": 0})
+    assert result == {"counter": 2, "finished": True}
+
+
+def test_goto_transition_limit():
+    modules = {
+        "increment": lambda state: {"counter": state.get("counter", 0) + 1},
+    }
+    expression = "@loop: increment -> @goto(loop)"
+    pipeline = Inline(expression, modules, max_transitions=5)
+    with pytest.raises(RuntimeError, match="transition limit exceeded"):
+        pipeline({"counter": 0})
+
+
+@pytest.mark.asyncio
+async def test_async_goto_graph():
+    async def a(state):
+        return {"a": 1}
+
+    async def b(state):
+        return {"b": 2}
+
+    expression = "@start: a -> @goto(done)\n@unused: b\n@done: b"
+    result = await Inline(expression, [a, b]).acall()
+    assert result == {"a": 1, "b": 2}
+
+
+@pytest.mark.parametrize(
+    ("expression", "match"),
+    [
+        ("@start: a", None),
+        ("@start: a -> @goto(missing)", "Unknown node label"),
+        ("@start: a\n@start: b", "Duplicate node label"),
+        ("@start: a\n@unused:", "has no steps"),
+        ("a\n@start: b", "Unlabeled steps before"),
+        ("@goto(start)", "Unknown node label"),
+        ("@goto: a", "reserved"),
+        ("@start: a\n@start: b", "Duplicate node label"),
+    ],
+)
+def test_goto_parser_errors(expression, match):
+    modules = {"a": lambda state: None, "b": lambda state: None}
+    if match is None:
+        assert Inline(expression, modules)() == {}
+    else:
+        with pytest.raises(ValueError, match=match):
+            Inline(expression, modules)
+
+
+def test_goto_label_cannot_collide_with_module_name():
+    modules = {"a": lambda state: None}
+    with pytest.raises(ValueError, match="conflicts with module name"):
+        Inline("@a: a", modules)
+
+
+def test_modules_iterable_auto_names_functions_and_modules():
+    def first(state):
+        return {"order": state.get("order", "") + "1"}
+
+    class NamedStep(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.set_name("second")
+
+        def forward(self, state):
+            return {"order": state.get("order", "") + "2"}
+
+    result = Inline("first -> second", [first, NamedStep()])()
+    assert result["order"] == "12"
+
+    with pytest.raises(ValueError, match="Duplicate module name"):
+        Inline("first", [first, first])

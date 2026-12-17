@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
 from msgflux.dsl.inline.compiler import CompiledProgram, compile_pipeline
@@ -28,6 +28,20 @@ def _valid_identifier(name: str) -> bool:
         and (name[0].isalpha() or name[0] == "_")
         and all(char in _IDENTIFIER_CHARS for char in name)
     )
+
+
+def _resolve_step_name(target: Callable[..., Any]) -> str:
+    if isinstance(target, Module):
+        name = target.get_module_name()
+        if isinstance(name, str) and name:
+            return name
+    name = getattr(target, "name", None)
+    if isinstance(name, str) and name:
+        return name
+    name = getattr(target, "__name__", None)
+    if isinstance(name, str) and name:
+        return name
+    return type(target).__name__
 
 
 class Inline(Module):
@@ -62,9 +76,12 @@ class Inline(Module):
     def __init__(  # noqa: C901
         self,
         expression: str | Parameter,
-        modules: Mapping[str, Callable[..., Any]] | None = None,
+        modules: Mapping[str, Callable[..., Any]]
+        | Iterable[Callable[..., Any]]
+        | None = None,
         *,
         max_iterations: int = 1000,
+        max_transitions: int = 1000,
         checkpointer: InlineCheckpointStore | None = None,
         namespace: str = "inline",
         session_id: str | None = None,
@@ -74,14 +91,25 @@ class Inline(Module):
         super().__init__()
         if not isinstance(expression, (str, Parameter)):
             raise TypeError("`expression` must be a str or nn.Parameter")
-        if not isinstance(max_iterations, int) or isinstance(max_iterations, bool):
-            raise TypeError("`max_iterations` must be an int")
-        if max_iterations <= 0:
-            raise ValueError("`max_iterations` must be positive")
+        for field_name, value in (
+            ("max_iterations", max_iterations),
+            ("max_transitions", max_transitions),
+        ):
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"`{field_name}` must be an int")
+            if value <= 0:
+                raise ValueError(f"`{field_name}` must be positive")
         if modules is None:
             modules = {}
-        if not isinstance(modules, Mapping):
-            raise TypeError("`modules` must be a mapping")
+        if isinstance(modules, Mapping):
+            module_items = list(modules.items())
+        elif isinstance(modules, Iterable) and not isinstance(modules, (str, bytes)):
+            targets = list(modules)
+            module_items = [(_resolve_step_name(target), target) for target in targets]
+            if not module_items:
+                raise ValueError("`modules` must not be empty")
+        else:
+            raise TypeError("`modules` must be a mapping or iterable of callables")
         if not isinstance(namespace, str) or not namespace:
             raise ValueError("`namespace` must be a non-empty string")
         if session_id is not None and not isinstance(session_id, str):
@@ -106,11 +134,12 @@ class Inline(Module):
         object.__setattr__(self, "session_id", session_id)
         object.__setattr__(self, "run_id", run_id)
         object.__setattr__(self, "max_iterations", max_iterations)
+        object.__setattr__(self, "max_transitions", max_transitions)
         object.__setattr__(self, "last_run_id", None)
 
         callable_steps: dict[str, Callable[..., Any]] = {}
         child_modules: dict[str, Module] = {}
-        for step_name, target in modules.items():
+        for step_name, target in module_items:
             if not isinstance(step_name, str) or not _valid_identifier(step_name):
                 raise ValueError(f"Invalid module name: {step_name!r}")
             if not callable(target):
@@ -118,6 +147,8 @@ class Inline(Module):
                     f"Module `{step_name}` must be callable, "
                     f"got `{type(target).__name__}`"
                 )
+            if step_name in callable_steps or step_name in child_modules:
+                raise ValueError(f"Duplicate module name: `{step_name}`")
             if isinstance(target, Module):
                 child_modules[step_name] = target
             else:
@@ -144,18 +175,28 @@ class Inline(Module):
     def _ensure_compiled(self) -> CompiledProgram:
         expression = self.expression
         max_iterations = self.max_iterations
-        if (
-            isinstance(max_iterations, bool)
-            or not isinstance(max_iterations, int)
-            or max_iterations <= 0
+        max_transitions = self.max_transitions
+        for name, value in (
+            ("max_iterations", max_iterations),
+            ("max_transitions", max_transitions),
         ):
-            raise ValueError("`max_iterations` must be a positive integer")
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"`{name}` must be a positive integer")
         modules = self._module_map()
-        key = (expression, max_iterations, tuple(sorted(modules)))
+        key = (
+            expression,
+            max_iterations,
+            max_transitions,
+            tuple(sorted(modules)),
+        )
         if self._program is not None and self._compiled_key == key:
             return self._program
         steps = parse_pipeline(expression, set(modules))
-        program = compile_pipeline(steps, max_iterations=max_iterations)
+        program = compile_pipeline(
+            steps,
+            max_iterations=max_iterations,
+            max_transitions=max_transitions,
+        )
         object.__setattr__(self, "_compiled_key", key)
         object.__setattr__(self, "_program", program)
         return program

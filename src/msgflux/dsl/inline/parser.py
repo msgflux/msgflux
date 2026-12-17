@@ -15,8 +15,10 @@ __all__ = [
     "Comparison",
     "Condition",
     "ConditionalStep",
+    "GotoStep",
     "Logical",
     "ModuleStep",
+    "NodeGraph",
     "ParallelStep",
     "WhileStep",
     "compare_state_value",
@@ -33,6 +35,8 @@ _COMPARISON_RE = re.compile(
 _INT_RE = re.compile(r"^[+-]?\d+$")
 _FLOAT_RE = re.compile(r"^[+-]?(?:\d+\.\d*|\.\d+|\d+)(?:[eE][+-]?\d+)?$")
 _CLOSING = {"(": ")", "[": "]", "{": "}"}
+_GOTO_RE = re.compile(r"@goto\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)")
+_NODE_LABEL_RE = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)\s*:")
 
 
 class ModuleStep(msgspec.Struct, frozen=True):
@@ -53,7 +57,15 @@ class WhileStep(msgspec.Struct, frozen=True):
     body: tuple[Step, ...]
 
 
-Step = ModuleStep | ParallelStep | ConditionalStep | WhileStep
+class GotoStep(msgspec.Struct, frozen=True):
+    target: str
+
+
+Step = ModuleStep | ParallelStep | ConditionalStep | WhileStep | GotoStep
+
+
+class NodeGraph(msgspec.Struct, frozen=True):
+    nodes: tuple[tuple[str, tuple[Step, ...]], ...]
 
 
 class Comparison(msgspec.Struct, frozen=True):
@@ -486,6 +498,13 @@ class _Parser:
         self._skip_whitespace()
         if self.pos >= self.length:
             raise ValueError("Invalid DSL syntax: expected a step")
+        if self.text.startswith("@goto", self.pos):
+            match = _GOTO_RE.match(self.text, self.pos)
+            if match is None:
+                raise ValueError("Invalid goto syntax: expected `@goto(node)`")
+            self.pos = match.end()
+            return GotoStep(match.group(1))
+
         if self.text.startswith("@{", self.pos):
             content, end = _read_balanced(self.text, self.pos + 1)
             self.pos = end
@@ -569,8 +588,81 @@ class _Parser:
             self.pos += 1
 
 
-def parse_pipeline(expression: str, modules: set[str]) -> tuple[Step, ...]:
-    """Parse an Inline DSL expression into a validated step tree."""
+def _node_label_separator(source: str, index: int):
+    if not source.startswith("@", index) or source.startswith("@{", index):
+        return None
+    match = _NODE_LABEL_RE.match(source, index)
+    if match is None:
+        return None
+    return match.group(1), match.end() - index
+
+
+def _split_node_sections(
+    expression: str,
+) -> list[tuple[str, str]] | None:
+    matches = _scan_top(expression, _node_label_separator)
+    if not matches:
+        return None
+    sections: list[tuple[str, str]] = []
+    labels: list[str] = []
+    first_position = matches[0][0]
+    if expression[:first_position].strip():
+        raise ValueError(
+            "Unlabeled steps before the first node label; label every node"
+        )
+    for match_index, (position, label) in enumerate(matches):
+        label_match = _NODE_LABEL_RE.match(expression, position)
+        if label_match is None:
+            raise ValueError(f"Invalid node label near: {expression[position:]!r}")
+        body_start = label_match.end()
+        next_position = (
+            matches[match_index + 1][0]
+            if match_index + 1 < len(matches)
+            else len(expression)
+        )
+        body = expression[body_start:next_position].strip()
+        if not body:
+            raise ValueError(f"Node `{label}` has no steps")
+        if label in labels:
+            raise ValueError(f"Duplicate node label: `{label}`")
+        if label == "goto":
+            raise ValueError("Node label `goto` is reserved")
+        labels.append(label)
+        sections.append((label, body))
+    return sections
+
+
+def _validate_gotos(steps: tuple[Step, ...], labels: set[str]) -> None:
+    for step in steps:
+        if isinstance(step, GotoStep):
+            if step.target not in labels:
+                raise ValueError(f"Unknown node label: `{step.target}`")
+        elif isinstance(step, ConditionalStep):
+            for _condition, branch in step.branches:
+                _validate_gotos(branch, labels)
+            _validate_gotos(step.default, labels)
+        elif isinstance(step, WhileStep):
+            _validate_gotos(step.body, labels)
+
+
+def parse_pipeline(expression: str, modules: set[str]) -> tuple[Step, ...] | NodeGraph:
+    """Parse an Inline DSL expression into a validated step tree or node graph."""
     if not isinstance(expression, str):
         raise TypeError("`expression` must be a str")
-    return _Parser(expression, modules).parse()
+    sections = _split_node_sections(expression)
+    if sections is None:
+        steps = _Parser(expression, modules).parse()
+        _validate_gotos(steps, set())
+        return steps
+    labels = {label for label, _body in sections}
+    for label, _body in sections:
+        if label in modules:
+            raise ValueError(
+                f"Node label `{label}` conflicts with module name `{label}`"
+            )
+    nodes: list[tuple[str, tuple[Step, ...]]] = []
+    for label, body in sections:
+        steps = _Parser(body, modules).parse()
+        _validate_gotos(steps, labels)
+        nodes.append((label, steps))
+    return NodeGraph(tuple(nodes))
