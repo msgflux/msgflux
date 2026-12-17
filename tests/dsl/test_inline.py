@@ -967,6 +967,138 @@ def test_parallel_conflict_detects_equivalent_list_indices():
         pipeline({"items": ["x", "y"]})
 
 
+def test_parallel_conflict_detects_plus_prefixed_list_indices():
+    pipeline = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: Update().set("items.+0", "a"),
+            "right": lambda state: Update().set("items.0", "b"),
+        },
+    )
+    with pytest.raises(ValueError, match="Parallel update conflict"):
+        pipeline({"items": ["x"]})
+
+
+@pytest.mark.parametrize(
+    ("left_path", "right_path"),
+    [
+        ("items.0", "items.1"),
+        ("items.1", "items.2"),
+        ("items.+0", "items.01"),
+    ],
+)
+def test_parallel_list_delete_conflicts_with_writes_in_same_list(left_path, right_path):
+    pipeline = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: Update().delete(left_path),
+            "right": lambda state: Update().set(right_path, "B"),
+        },
+    )
+    with pytest.raises(ValueError, match="Parallel update conflict"):
+        pipeline({"items": ["a", "b", "c"]})
+
+
+def test_parallel_nested_writes_on_distinct_list_items_are_allowed():
+    pipeline = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: Update().delete("items.0.meta"),
+            "right": lambda state: Update().set("items.1.name", "updated"),
+        },
+    )
+    result = pipeline({"items": [{"meta": 1, "name": "a"}, {"meta": 2, "name": "b"}]})
+    assert result == {"items": [{"name": "a"}, {"meta": 2, "name": "updated"}]}
+
+
+def test_state_validator_checks_initial_state_and_every_dispatch():
+    seen = []
+
+    def strict_bool_validator(state):
+        seen.append(state)
+        if type(state["flag"]) is not bool:
+            raise TypeError("`flag` must be a bool")
+
+    def flip(state):
+        return {"flag": not state["flag"]}
+
+    pipeline = Inline(
+        "flip -> flip",
+        {"flip": flip},
+        state_validator=strict_bool_validator,
+    )
+    assert pipeline({"flag": True}) == {"flag": True}
+    assert seen == [
+        {"flag": True},
+        {"flag": False},
+        {"flag": True},
+    ]
+
+    with pytest.raises(TypeError, match="bool"):
+        pipeline({"flag": 1})
+
+
+@pytest.mark.asyncio
+async def test_state_validator_works_in_async_execution():
+    seen = []
+
+    def validator(state):
+        seen.append(state["count"])
+
+    async def add_one(state):
+        return {"count": state.get("count", 0) + 1}
+
+    pipeline = Inline(
+        "add_one -> add_one",
+        {"add_one": add_one},
+        state_validator=validator,
+    )
+    assert await pipeline.acall({"count": 0}) == {"count": 2}
+    assert seen == [0, 1, 2]
+
+
+def test_state_validator_receives_isolated_snapshot_and_can_return_false():
+    def mutating_validator(state):
+        state["injected"] = True
+        return True
+
+    pipeline = Inline(
+        "noop",
+        {"noop": lambda state: {"ok": True}},
+        state_validator=mutating_validator,
+    )
+    assert pipeline({}) == {"ok": True}
+
+    rejecting = Inline(
+        "noop",
+        {"noop": lambda state: {"ok": True}},
+        state_validator=lambda state: False,
+    )
+    with pytest.raises(ValueError, match="failed validation"):
+        rejecting({})
+
+
+def test_state_validator_configuration_validation():
+    def validator(state):
+        return None
+
+    async def async_validator(state):
+        return None
+
+    with pytest.raises(TypeError, match="state_validator"):
+        Inline("a", {"a": lambda state: None}, state_validator=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="synchronous"):
+        Inline(
+            "a",
+            {"a": lambda state: None},
+            state_validator=async_validator,  # type: ignore[arg-type]
+        )
+    pipeline = Inline("a", {"a": lambda state: None}, state_validator=validator)
+    object.__setattr__(pipeline, "state_validator", object())
+    with pytest.raises(TypeError, match="state_validator"):
+        pipeline()
+
+
 def test_direct_plain_dict_payloads_are_not_reinterpreted_as_inline_state():
     class RecordingClassifier(MockClassifier):
         def __init__(self):

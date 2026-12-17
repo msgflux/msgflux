@@ -4,7 +4,14 @@ from msgflux.dsl.inline.api import Inline
 from msgflux.dsl.inline.store import (
     CheckpointInfo,
     InlineCheckpointStore,
+    InlineRunBusyError,
     RunInfo,
 )
 
-__all__ = ["CheckpointInfo", "Inline", "InlineCheckpointStore", "RunInfo"]
+__all__ = [
+    "CheckpointInfo",
+    "Inline",
+    "InlineCheckpointStore",
+    "InlineRunBusyError",
+    "RunInfo",
+]

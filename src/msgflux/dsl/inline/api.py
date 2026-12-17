@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import inspect
+import math
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
@@ -28,6 +30,18 @@ def _valid_identifier(name: str) -> bool:
         and (name[0].isalpha() or name[0] == "_")
         and all(char in _IDENTIFIER_CHARS for char in name)
     )
+
+
+def _check_state_validator(value: Any) -> Callable[[Mapping[str, Any]], Any] | None:
+    if value is None:
+        return None
+    if not callable(value):
+        raise TypeError("`state_validator` must be callable or None")
+    if inspect.iscoroutinefunction(value) or inspect.iscoroutinefunction(
+        type(value).__call__
+    ):
+        raise TypeError("`state_validator` must be a synchronous callable")
+    return value
 
 
 def _resolve_step_name(target: Callable[..., Any]) -> str:
@@ -59,6 +73,16 @@ class Inline(Module):
             Mapping of step names to callables or ``nn.Module`` instances.
         max_iterations:
             Maximum iterations for each while loop.
+        max_transitions:
+            Maximum node entries for graphs using ``@label:`` /
+            ``@goto(label)``.
+        lease_seconds:
+            SQLite execution lease duration for durable runs. Concurrent calls
+            sharing a ``run_id`` are rejected while a lease is active.
+        state_validator:
+            Optional synchronous callable receiving an isolated state snapshot
+            initially and after every dispatch. It may raise to reject a state
+            or return ``False`` to fail validation.
         checkpointer:
             Optional :class:`InlineCheckpointStore` for durable replay and
             time travel.
@@ -82,6 +106,8 @@ class Inline(Module):
         *,
         max_iterations: int = 1000,
         max_transitions: int = 1000,
+        lease_seconds: float = 300.0,
+        state_validator: Callable[[Mapping[str, Any]], Any] | None = None,
         checkpointer: InlineCheckpointStore | None = None,
         namespace: str = "inline",
         session_id: str | None = None,
@@ -110,6 +136,13 @@ class Inline(Module):
                 raise ValueError("`modules` must not be empty")
         else:
             raise TypeError("`modules` must be a mapping or iterable of callables")
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("`lease_seconds` must be positive")
         if not isinstance(namespace, str) or not namespace:
             raise ValueError("`namespace` must be a non-empty string")
         if session_id is not None and not isinstance(session_id, str):
@@ -120,6 +153,7 @@ class Inline(Module):
             checkpointer, InlineCheckpointStore
         ):
             raise TypeError("`checkpointer` must be an InlineCheckpointStore or None")
+        state_validator = _check_state_validator(state_validator)
 
         definition = (
             expression
@@ -135,6 +169,8 @@ class Inline(Module):
         object.__setattr__(self, "run_id", run_id)
         object.__setattr__(self, "max_iterations", max_iterations)
         object.__setattr__(self, "max_transitions", max_transitions)
+        object.__setattr__(self, "lease_seconds", lease_seconds)
+        object.__setattr__(self, "state_validator", state_validator)
         object.__setattr__(self, "last_run_id", None)
 
         callable_steps: dict[str, Callable[..., Any]] = {}
@@ -224,6 +260,15 @@ class Inline(Module):
         if resolved_session is not None and not isinstance(resolved_session, str):
             raise TypeError("`session_id` must be a string or None")
         program = self._ensure_compiled()
+        lease_seconds = self.lease_seconds
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("`lease_seconds` must be positive")
+        state_validator = _check_state_validator(self.state_validator)
         return InlineRuntime(
             program=program,
             modules=self._module_map(),
@@ -231,6 +276,8 @@ class Inline(Module):
             run_id=resolved_run_id,
             namespace=resolved_namespace,
             session_id=resolved_session,
+            lease_seconds=lease_seconds,
+            state_validator=state_validator,
         )
 
     def forward(

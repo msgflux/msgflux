@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 import msgflux as mf
@@ -103,6 +105,74 @@ def test_completed_run_replays_without_reexecuting_modules(store):
     assert pipeline() == first
     assert pipeline({"seed": 1}) == first
     assert log == []
+
+
+@pytest.mark.asyncio
+async def test_concurrent_calls_with_same_run_id_are_rejected(store):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow(state):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return {"calls": calls}
+
+    pipeline = Inline(
+        "slow",
+        {"slow": slow},
+        checkpointer=store,
+        run_id="shared-run",
+    )
+    first = asyncio.create_task(pipeline.acall({"seed": 1}))
+    await started.wait()
+    try:
+        with pytest.raises(mf.InlineRunBusyError):
+            await pipeline.acall({"seed": 1})
+    finally:
+        release.set()
+    result = await first
+
+    assert calls == 1
+    assert result == {"seed": 1, "calls": 1}
+    assert store.get_run("shared-run").status == "completed"
+    assert store.load_result("shared-run") == result
+
+
+@pytest.mark.asyncio
+async def test_concurrent_call_does_not_execute_module_or_fail_active_run(store):
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    executed = []
+
+    async def step(state):
+        executed.append(state["seed"])
+        entered.set()
+        await release.wait()
+        return {"value": 41}
+
+    pipeline = Inline(
+        "step",
+        {"step": step},
+        checkpointer=store,
+        run_id="busy-run",
+    )
+    active = asyncio.create_task(pipeline.acall({"seed": 7}))
+    await entered.wait()
+    with pytest.raises(mf.InlineRunBusyError):
+        await Inline(
+            "step",
+            {"step": step},
+            checkpointer=store,
+            run_id="busy-run",
+        ).acall({"seed": 7})
+    assert executed == [7]
+    assert store.get_run("busy-run").status == "running"
+    release.set()
+    assert await active == {"seed": 7, "value": 41}
+    assert executed == [7]
 
 
 def test_resume_rejects_different_initial_state_or_definition(store):
@@ -395,6 +465,65 @@ def test_fork_mid_loop_with_override_changes_control_flow(store):
     assert calls == []
     assert store.get_checkpoint("loop-fork", 2) == {"counter": 10}
     assert [item.revision for item in store.list_checkpoints("loop-fork")] == [1, 2]
+
+
+def test_validator_failure_is_not_checkpointed_and_can_resume(store):
+    calls = []
+    allow_bad = {"value": False}
+
+    def validator(state):
+        if state.get("bad") and not allow_bad["value"]:
+            raise ValueError("invalid workflow state")
+
+    def step1(state):
+        calls.append("step1")
+        return {"a": 1}
+
+    def step2(state):
+        calls.append("step2")
+        return {"bad": True}
+
+    pipeline = Inline(
+        "step1 -> step2",
+        {"step1": step1, "step2": step2},
+        checkpointer=store,
+        run_id="validated-run",
+        state_validator=validator,
+    )
+    with pytest.raises(ValueError, match="invalid workflow state"):
+        pipeline({"seed": 0})
+    assert calls == ["step1", "step2"]
+    failed = store.get_run("validated-run")
+    assert failed is not None and failed.status == "failed"
+    assert [item.revision for item in store.list_checkpoints("validated-run")] == [1]
+    assert store.get_checkpoint("validated-run", 1) == {"seed": 0, "a": 1}
+
+    allow_bad["value"] = True
+    calls.clear()
+    assert pipeline() == {"seed": 0, "a": 1, "bad": True}
+    assert calls == ["step2"]
+    assert store.get_run("validated-run").status == "completed"
+    assert [item.revision for item in store.list_checkpoints("validated-run")] == [
+        1,
+        2,
+    ]
+
+
+def test_validator_rejects_invalid_initial_state_before_creating_run(store):
+    def validator(state):
+        if type(state.get("flag")) is not bool:
+            raise TypeError("`flag` must be a bool")
+
+    pipeline = Inline(
+        "noop",
+        {"noop": lambda state: {"ok": True}},
+        checkpointer=store,
+        run_id="invalid-initial",
+        state_validator=validator,
+    )
+    with pytest.raises(TypeError, match="bool"):
+        pipeline({"flag": 1})
+    assert store.get_run("invalid-initial") is None
 
 
 def test_fork_validation_errors(store):

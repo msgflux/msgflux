@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         CheckpointInfo,
         Inline,
         InlineCheckpointStore,
+        InlineRunBusyError,
         RunInfo,
     )
     from msgflux.dsl.signature import InputField, OutputField, Signature
@@ -99,6 +100,7 @@ __all__ = [
     "InMemoryAgentInboxStore",
     "Inline",
     "InlineCheckpointStore",
+    "InlineRunBusyError",
     "InputField",
     "Message",
     "Model",
@@ -168,6 +170,7 @@ _LAZY_IMPORTS = {
     "CheckpointInfo": ("msgflux.dsl.inline", "CheckpointInfo"),
     "Inline": ("msgflux.dsl.inline", "Inline"),
     "InlineCheckpointStore": ("msgflux.dsl.inline", "InlineCheckpointStore"),
+    "InlineRunBusyError": ("msgflux.dsl.inline", "InlineRunBusyError"),
     "InputField": ("msgflux.dsl.signature", "InputField"),
     "Message": ("msgflux.core.message", "Message"),
     "Model": ("msgflux.models", "Model"),

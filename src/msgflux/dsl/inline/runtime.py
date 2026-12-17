@@ -49,6 +49,8 @@ class InlineRuntime:
         run_id: str | None = None,
         namespace: str = "inline",
         session_id: str | None = None,
+        lease_seconds: float = 300.0,
+        state_validator: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> None:
         self.program = program
         self.modules = modules
@@ -56,79 +58,132 @@ class InlineRuntime:
         self.run_id = run_id
         self.namespace = namespace
         self.session_id = session_id
+        self.lease_seconds = lease_seconds
+        self._state_validator = state_validator
+        self._owner = uuid4().hex
         self._sequence = 0
         self._journal: dict[tuple[int, int], tuple[str, StoredDelta]] = {}
         self._start_state: dict[str, Any] = {}
 
     # ── Run preparation and finalization ─────────────────────────────────
 
+    def _validate_state(self, state: Mapping[str, Any]) -> None:
+        if self._state_validator is None:
+            return
+        result = self._state_validator(snapshot_state(state))
+        if inspect.isawaitable(result):
+            if inspect.iscoroutine(result):
+                result.close()
+            raise TypeError(
+                "`state_validator` returned an awaitable; Inline requires a "
+                "synchronous state validator"
+            )
+        if result is False:
+            raise ValueError("Inline workflow state failed validation")
+
     def _prepare(  # noqa: C901
         self, state: Mapping[str, Any] | None
     ) -> dict[str, Any] | None:
         if self.store is None:
-            self._start_state = snapshot_state({} if state is None else state)
+            initial = snapshot_state({} if state is None else state)
+            self._validate_state(initial)
+            self._start_state = initial
             return None
         if self.run_id is None:
             self.run_id = uuid4().hex
-        existing = self.store.get_run(self.run_id)
-        if existing is None:
-            initial = snapshot_state({} if state is None else state)
-            self.store.create_run(
-                self.run_id,
-                namespace=self.namespace,
-                session_id=self.session_id,
-                definition_hash=self.program.definition_hash,
-                source=self.program.source,
-                initial_state=initial,
-            )
-            self._start_state = initial
-            return None
+        for _attempt in range(3):
+            existing = self.store.get_run(self.run_id)
+            if existing is None:
+                initial = snapshot_state({} if state is None else state)
+                self._validate_state(initial)
+                try:
+                    self.store.create_run(
+                        self.run_id,
+                        namespace=self.namespace,
+                        session_id=self.session_id,
+                        definition_hash=self.program.definition_hash,
+                        source=self.program.source,
+                        initial_state=initial,
+                        lease_owner=self._owner,
+                        lease_seconds=self.lease_seconds,
+                    )
+                except ValueError as error:
+                    if "already exists" not in str(error):
+                        raise
+                    continue
+                self._start_state = initial
+                return None
 
-        if existing.definition_hash != self.program.definition_hash:
-            raise ValueError(
-                f"Run `{self.run_id}` was created with a different Inline definition"
-            )
-        if (
-            existing.namespace != self.namespace
-            or existing.session_id != self.session_id
-        ):
-            raise ValueError(
-                f"Run `{self.run_id}` belongs to namespace "
-                f"`{existing.namespace}` and session `{existing.session_id}`"
-            )
-        stored_initial = self.store.load_initial_state(self.run_id)
-        if state is not None:
-            provided = snapshot_state(state)
-            if provided != stored_initial:
+            if existing.definition_hash != self.program.definition_hash:
                 raise ValueError(
-                    f"Run `{self.run_id}` was created with a different initial state"
+                    f"Run `{self.run_id}` was created with a different "
+                    "Inline definition"
                 )
-        if existing.status == "completed":
-            result = self.store.load_result(self.run_id)
-            if result is None:
-                raise RuntimeError(
-                    f"Completed run `{self.run_id}` has no stored result"
+            if (
+                existing.namespace != self.namespace
+                or existing.session_id != self.session_id
+            ):
+                raise ValueError(
+                    f"Run `{self.run_id}` belongs to namespace "
+                    f"`{existing.namespace}` and session `{existing.session_id}`"
                 )
-            return result
-        if existing.status == "failed":
-            self.store.update_run(
-                self.run_id, status="running", result=None, error=None
-            )
+            stored_initial = self.store.load_initial_state(self.run_id)
+            if state is not None:
+                provided = snapshot_state(state)
+                if provided != stored_initial:
+                    raise ValueError(
+                        f"Run `{self.run_id}` was created with a different "
+                        "initial state"
+                    )
+            self._validate_state(stored_initial)
+            if existing.status == "completed":
+                result = self.store.load_result(self.run_id)
+                if result is None:
+                    raise RuntimeError(
+                        f"Completed run `{self.run_id}` has no stored result"
+                    )
+                self._validate_state(result)
+                return result
 
-        self._journal = {}
-        for row in self.store.load_journal(self.run_id):
-            self._journal[(row.sequence, row.worker_index)] = (
-                row.module_name,
-                decode_delta(row.delta),
+            acquired = self.store.acquire_run(
+                self.run_id,
+                owner=self._owner,
+                lease_seconds=self.lease_seconds,
             )
-        self._start_state = stored_initial
-        return None
+            if acquired == "completed":
+                result = self.store.load_result(self.run_id)
+                if result is None:
+                    raise RuntimeError(
+                        f"Completed run `{self.run_id}` has no stored result"
+                    )
+                self._validate_state(result)
+                return result
+            if acquired == "missing":
+                continue
+            try:
+                self._journal = {}
+                for row in self.store.load_journal(self.run_id):
+                    self._journal[(row.sequence, row.worker_index)] = (
+                        row.module_name,
+                        decode_delta(row.delta),
+                    )
+                self._start_state = stored_initial
+            except BaseException as error:
+                self._record_failure(error)
+                raise
+            return None
+        raise RuntimeError(f"Could not acquire Inline run `{self.run_id}`")
 
     def _record_failure(self, error: BaseException) -> None:
         if self.store is None or self.run_id is None:
             return
         try:
-            self.store.update_run(self.run_id, status="failed", error=str(error))
+            self.store.update_run(
+                self.run_id,
+                status="failed",
+                error=str(error),
+                lease_owner=self._owner,
+            )
         except Exception as store_error:
             error.add_note(f"Could not persist Inline failure: {store_error}")
 
@@ -142,7 +197,12 @@ class InlineRuntime:
             self._record_failure(error)
             raise
         if self.store is not None:
-            self.store.update_run(self.run_id, status="completed", result=result)
+            self.store.update_run(
+                self.run_id,
+                status="completed",
+                result=result,
+                lease_owner=self._owner,
+            )
         return result
 
     async def run_async(self, state: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -166,6 +226,7 @@ class InlineRuntime:
                 self.run_id,
                 status="completed",
                 result=result,
+                lease_owner=self._owner,
             )
         return result
 
@@ -309,7 +370,9 @@ class InlineRuntime:
         sequence = self._sequence
         override = self._state_override(sequence)
         if override is not None:
-            return snapshot_state(override)
+            override = snapshot_state(override)
+            self._validate_state(override)
+            return override
         deltas, missing = self._cached_or_missing(sequence, names)
         new_entries: list[tuple[int, str, bytes]] = []
         if missing:
@@ -342,6 +405,7 @@ class InlineRuntime:
             state=state,
             deltas=deltas,
         )
+        self._validate_state(new_state)
         if new_entries and self.store is not None:
             self.store.commit_step(
                 self.run_id,
@@ -350,6 +414,8 @@ class InlineRuntime:
                 modules=names,
                 state=new_state,
                 journal_entries=new_entries,
+                lease_owner=self._owner,
+                lease_seconds=self.lease_seconds,
             )
         return new_state
 
@@ -392,7 +458,9 @@ class InlineRuntime:
         sequence = self._sequence
         override = self._state_override(sequence)
         if override is not None:
-            return snapshot_state(override)
+            override = snapshot_state(override)
+            self._validate_state(override)
+            return override
         deltas, missing = self._cached_or_missing(sequence, names)
         new_entries: list[tuple[int, str, bytes]] = []
         if missing:
@@ -428,6 +496,7 @@ class InlineRuntime:
             state=state,
             deltas=deltas,
         )
+        self._validate_state(new_state)
         if new_entries and self.store is not None:
             await asyncio.to_thread(
                 self.store.commit_step,
@@ -437,5 +506,7 @@ class InlineRuntime:
                 modules=names,
                 state=new_state,
                 journal_entries=new_entries,
+                lease_owner=self._owner,
+                lease_seconds=self.lease_seconds,
             )
         return new_state

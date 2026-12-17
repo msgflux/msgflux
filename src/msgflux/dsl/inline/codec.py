@@ -159,20 +159,34 @@ def apply_delta(state: Mapping[str, Any], delta: StoredDelta) -> dict[str, Any]:
     raise ValueError(f"Unknown stored delta kind: {delta.kind!r}")
 
 
-def _delta_paths(delta: StoredDelta) -> list[tuple[str, ...]]:
+def _normalize_conflict_path(path: str) -> tuple[str, ...]:
+    parts = validate_path(path)
+    normalized: list[str] = []
+    for part in parts:
+        try:
+            normalized.append(str(int(part)))
+        except ValueError:
+            normalized.append(part)
+    return tuple(normalized)
+
+
+def _is_index_token(token: str) -> bool:
+    try:
+        int(token)
+    except ValueError:
+        return False
+    return True
+
+
+def _delta_operations(delta: StoredDelta) -> list[tuple[tuple[str, ...], bool]]:
     if delta.kind in {"none", "state"}:
         return []
     if delta.kind == "dict":
-        return [(str(key),) for key in delta.value]
+        return [((str(key),), False) for key in delta.value]
     if delta.kind == "update":
-
-        def normalized(path: str) -> tuple[str, ...]:
-            parts = validate_path(path)
-            return tuple(str(int(part)) if part.isdigit() else part for part in parts)
-
-        paths = [normalized(path) for path in delta.sets]
-        paths.extend(normalized(path) for path in delta.deletes)
-        return paths
+        sets = [(_normalize_conflict_path(path), False) for path in delta.sets]
+        deletes = [(_normalize_conflict_path(path), True) for path in delta.deletes]
+        return sets + deletes
     raise ValueError(f"Unknown stored delta kind: {delta.kind!r}")
 
 
@@ -181,18 +195,32 @@ def _paths_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
     return left[:size] == right[:size]
 
 
+def _list_delete_shift_conflict(
+    deleted_path: tuple[str, ...], other_path: tuple[str, ...]
+) -> bool:
+    if not deleted_path or not _is_index_token(deleted_path[-1]):
+        return False
+    parent = deleted_path[:-1]
+    return len(other_path) > len(parent) and other_path[: len(parent)] == parent
+
+
 def check_parallel_conflicts(
     named_deltas: list[tuple[str, StoredDelta]],
 ) -> None:
-    """Reject deltas from parallel modules that touch the same/ancestor paths."""
+    """Reject deltas from parallel modules that touch conflicting paths."""
     per_module = [
-        (module_name, _delta_paths(delta)) for module_name, delta in named_deltas
+        (module_name, _delta_operations(delta)) for module_name, delta in named_deltas
     ]
-    for left_index, (left_name, left_paths) in enumerate(per_module):
-        for right_name, right_paths in per_module[left_index + 1 :]:
-            for left_path in left_paths:
-                for right_path in right_paths:
-                    if _paths_overlap(left_path, right_path):
+    for left_index, (left_name, left_ops) in enumerate(per_module):
+        for right_name, right_ops in per_module[left_index + 1 :]:
+            for left_path, left_delete in left_ops:
+                for right_path, right_delete in right_ops:
+                    conflict = _paths_overlap(left_path, right_path)
+                    if not conflict and left_delete:
+                        conflict = _list_delete_shift_conflict(left_path, right_path)
+                    if not conflict and right_delete:
+                        conflict = _list_delete_shift_conflict(right_path, left_path)
+                    if conflict:
                         raise ValueError(
                             "Parallel update conflict between "
                             f"`{left_name}` and `{right_name}` at "
