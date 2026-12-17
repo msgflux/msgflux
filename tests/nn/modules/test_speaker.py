@@ -136,6 +136,18 @@ class TestSpeaker:
 
         assert result == b"audio_data"
 
+    def test_speaker_forward_update_response_mode(self):
+        """Test Speaker returns an Update delta for colon response_mode."""
+        from msgflux.core.update import Update
+
+        mock_model = MockTTSModel()
+        speaker = Speaker(model=mock_model, response_mode="outputs.audio:")
+        update = speaker("Hello world")
+        assert isinstance(update, Update)
+        state = update.apply({"outputs": {"other": 1}})
+        assert state["outputs"]["other"] == 1
+        assert state["outputs"]["audio"] == b"audio_data"
+
     def test_speaker_forward_invalid_message_type(self):
         """Test Speaker raises ValueError for invalid message type."""
         mock_model = MockTTSModel()

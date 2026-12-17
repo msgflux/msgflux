@@ -2,6 +2,8 @@
 
 import copy
 import pytest
+
+import msgflux as mf
 from unittest.mock import Mock
 
 from msgflux.nn.modules.searcher import Searcher
@@ -447,6 +449,16 @@ class TestSearcherResponseMode:
 
         assert result is None
         assert msg.context is not None
+
+    def test_response_mode_update_returns_delta(self):
+        """Test colon response_mode returns an Update delta."""
+        mock_retriever = MockLexicalRetriever()
+        ret = Searcher(retriever=mock_retriever, response_mode="outputs.context:")
+        update = ret("test query")
+        assert isinstance(update, mf.Update)
+        state = update.apply({"outputs": {"other": 1}})
+        assert state["outputs"]["other"] == 1
+        assert "context" in state["outputs"]
 
     def test_response_mode_none_returns_directly(self):
         """Test response_mode=None returns results directly."""

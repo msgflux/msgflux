@@ -2,6 +2,8 @@
 
 import pytest
 
+import msgflux as mf
+
 from msgflux.core.dotdict import dotdict
 from msgflux.core.message import Message
 from msgflux.models.base import BaseModel
@@ -230,6 +232,21 @@ class TestPredictorForward:
 
         assert result is None
         assert message.prediction.label == "positive"
+
+    def test_forward_with_update_response_mode(self):
+        model = MockModel()
+        predictor = Predictor(
+            name="test",
+            model=model,
+            response_mode="outputs.prediction:",
+        )
+
+        update = predictor("some text")
+
+        assert isinstance(update, mf.Update)
+        state = update.apply({"outputs": {"other": 1}})
+        assert state["outputs"]["other"] == 1
+        assert state["outputs"]["prediction"]["label"] == "positive"
 
     def test_forward_with_templates(self):
         model = MockModel()

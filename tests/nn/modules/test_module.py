@@ -1340,3 +1340,92 @@ class TestModuleMisc:
         desc = module.get_module_description()
         # Should be docstring or empty
         assert isinstance(desc, str)
+
+
+class TestResponseMode:
+    """Tests for _set_response_mode and _define_response_mode."""
+
+    def _make_module(self, response_mode=None):
+        """Create a SimpleModule with response_mode configured."""
+        module = SimpleModule()
+        module._set_response_mode(response_mode)
+        return module
+
+    def test_set_response_mode_none(self):
+        module = self._make_module(None)
+        assert module.response_mode is None
+
+    def test_set_response_mode_plain_string(self):
+        module = self._make_module("outputs.result")
+        assert module.response_mode == "outputs.result"
+
+    def test_set_response_mode_update_simple_path(self):
+        module = self._make_module("result:")
+        assert module.response_mode == "result:"
+
+    def test_set_response_mode_update_nested_path(self):
+        module = self._make_module("outputs.result:")
+        assert module.response_mode == "outputs.result:"
+
+    def test_set_response_mode_empty_string_raises(self):
+        with pytest.raises(ValueError):
+            self._make_module("")
+
+    def test_set_response_mode_bare_colon_raises(self):
+        with pytest.raises(ValueError):
+            self._make_module(":")
+
+    def test_set_response_mode_invalid_update_path_raises(self):
+        with pytest.raises(ValueError):
+            self._make_module("outputs..result:")
+
+    def test_set_response_mode_wrong_type_raises(self):
+        with pytest.raises(TypeError):
+            self._make_module(123)  # type: ignore[arg-type]
+
+    def test_define_response_mode_none_returns_response(self):
+        module = self._make_module(None)
+        assert module._define_response_mode("hello", None) == "hello"
+
+    def test_define_response_mode_update_simple_key(self):
+        module = self._make_module("result:")
+        result = module._define_response_mode("hello", None)
+        assert isinstance(result, mf.Update)
+        assert result.apply({}) == {"result": "hello"}
+
+    def test_define_response_mode_update_nested_path(self):
+        module = self._make_module("outputs.text:")
+        result = module._define_response_mode("world", None)
+        assert isinstance(result, mf.Update)
+        assert result.apply({}) == {"outputs": {"text": "world"}}
+
+    def test_define_response_mode_update_deep_path(self):
+        module = self._make_module("a.b.c:")
+        result = module._define_response_mode(42, None)
+        assert result.apply({}) == {"a": {"b": {"c": 42}}}
+
+    def test_define_response_mode_update_ignores_message(self):
+        module = self._make_module("result:")
+        msg = mf.Message(content="original")
+        result = module._define_response_mode("value", msg)
+        assert isinstance(result, mf.Update)
+        assert msg.content == "original"
+        assert msg.get("result") is None
+
+    def test_define_response_mode_update_any_response_type(self):
+        module = self._make_module("data:")
+        payload = {"key": [1, 2, 3]}
+        result = module._define_response_mode(payload, None)
+        assert result.apply({}) == {"data": payload}
+
+    def test_define_response_mode_message_writes_field_and_returns_none(self):
+        module = self._make_module("outputs.result")
+        msg = mf.Message(content="input")
+        result = module._define_response_mode("answer", msg)
+        assert result is None
+        assert msg.get("outputs.result") == "answer"
+
+    def test_define_response_mode_message_without_message_raises(self):
+        module = self._make_module("outputs.result")
+        with pytest.raises(ValueError):
+            module._define_response_mode("answer", None)

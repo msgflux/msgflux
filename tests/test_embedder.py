@@ -215,6 +215,21 @@ def test_embedder_response_mode_plain():
     assert not isinstance(result, Message)
 
 
+def test_embedder_response_mode_update():
+    """Test Embedder with update response_mode returns an Update delta."""
+    from msgflux.core.update import Update
+
+    model = MockBatchEmbedder()
+    embedder = Embedder(model=model, response_mode="embeddings.output:")
+
+    update = embedder("Hello")
+
+    assert isinstance(update, Update)
+    state = update.apply({"embeddings": {"other": 1}})
+    assert state["embeddings"]["other"] == 1
+    assert "output" in state["embeddings"]
+
+
 def test_embedder_invalid_model_type():
     """Test Embedder with invalid model type."""
 

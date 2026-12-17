@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from msgflux.core.examples import Example
     from msgflux.core.message import Message
     from msgflux.core.registry import Registry
+    from msgflux.core.update import Update
     from msgflux.data.parsers import Parser
     from msgflux.data.retrievers import Retriever
     from msgflux.data.stores import (
@@ -112,6 +113,7 @@ __all__ = [
     "TaskError",
     "ToolNotificationHandle",
     "ToolLibraryHandle",
+    "Update",
     "Video",
     "cprint",
     "default_skill_paths",
@@ -180,6 +182,7 @@ _LAZY_IMPORTS = {
     "TaskError": ("msgflux.exceptions", "TaskError"),
     "ToolNotificationHandle": ("msgflux.runtime", "ToolNotificationHandle"),
     "ToolLibraryHandle": ("msgflux.tools", "ToolLibraryHandle"),
+    "Update": ("msgflux.core.update", "Update"),
     "Video": ("msgflux.data.types", "Video"),
     "cprint": ("msgflux.utils.console", "cprint"),
     "default_skill_paths": ("msgflux.runtime", "default_skill_paths"),

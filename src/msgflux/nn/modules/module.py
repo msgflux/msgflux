@@ -38,6 +38,7 @@ from opentelemetry.trace import Status, StatusCode
 from msgflux._private.executor import Executor
 from msgflux.core.dotdict import dotdict
 from msgflux.core.message import Message
+from msgflux.core.update import Update, validate_path
 from msgflux.data.parsers.parser import Parser
 from msgflux.data.retrievers.retriever import Retriever
 from msgflux.envs import envs
@@ -593,8 +594,10 @@ class Module:
         if response_mode is None:
             self.register_buffer("response_mode", None)
         elif isinstance(response_mode, str):
-            if response_mode == "":
+            if response_mode in ("", ":"):
                 raise ValueError("`response_mode` requires a non-empty string or None")
+            if response_mode.endswith(":"):
+                validate_path(response_mode[:-1])
             self.register_buffer("response_mode", response_mode)
         else:
             raise TypeError(
@@ -640,6 +643,8 @@ class Module:
     def _define_response_mode(self, response: Any, message: Any) -> Any:
         if self.response_mode is None:
             return response
+        elif self.response_mode.endswith(":"):
+            return Update().set(self.response_mode[:-1], response)
         elif isinstance(message, dotdict):
             message.set(self.response_mode, response)
             return None

@@ -137,6 +137,18 @@ class TestTranscriber:
 
         assert result == "Hello world"
 
+    def test_transcriber_forward_update_response_mode(self):
+        """Test Transcriber returns an Update delta for colon response_mode."""
+        from msgflux.core.update import Update
+
+        mock_model = MockSTTModel()
+        transcriber = Transcriber(model=mock_model, response_mode="outputs.text:")
+        update = transcriber(b"audio_data")
+        assert isinstance(update, Update)
+        state = update.apply({"outputs": {"other": 1}})
+        assert state["outputs"]["other"] == 1
+        assert state["outputs"]["text"] == "Hello world"
+
     def test_transcriber_forward_with_string_path(self):
         """Test Transcriber forward with string path input."""
         mock_model = MockSTTModel()
