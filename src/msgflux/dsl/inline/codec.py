@@ -220,9 +220,9 @@ def _delta_operations(
     if delta.kind in {"none", "state"}:
         return []
     if delta.kind == "dict":
-        return [
-            (_normalize_conflict_path(str(key), state)[0], False) for key in delta.value
-        ]
+        # Dict deltas replace whole top-level keys; a key containing dots is
+        # still one literal segment, not a nested state path.
+        return [((str(key),), False) for key in delta.value]
     if delta.kind == "update":
         operations: list[tuple[tuple[str, ...], bool]] = []
         for path in delta.sets:

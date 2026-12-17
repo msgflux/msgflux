@@ -77,6 +77,11 @@ class _LeaseHeartbeat:
         if self._thread.ident is not None:
             self._thread.join()
 
+    async def astop(self) -> None:
+        self._stop_event.set()
+        if self._thread.ident is not None:
+            await asyncio.to_thread(self._thread.join)
+
 
 class InlineRuntime:
     """Execute a compiled Inline program with optional SQLite checkpoints."""
@@ -279,12 +284,12 @@ class InlineRuntime:
             )
         except BaseException as error:
             if heartbeat is not None:
-                heartbeat.stop()
+                await heartbeat.astop()
             if self.store is not None:
                 await asyncio.to_thread(self._record_failure, error)
             raise
         if heartbeat is not None:
-            heartbeat.stop()
+            await heartbeat.astop()
         if self.store is not None:
             await asyncio.to_thread(
                 self.store.update_run,

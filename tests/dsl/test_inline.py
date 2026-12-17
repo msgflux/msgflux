@@ -1011,6 +1011,26 @@ def test_parallel_dict_delta_conflicts_with_update_path():
         pipeline({})
 
 
+def test_parallel_dict_delta_keys_with_dots_are_literal_segments():
+    pipeline = Inline(
+        "[dict_branch, update_branch]",
+        {
+            "dict_branch": lambda state: {"d.x": 1},
+            "update_branch": lambda state: Update().set("d.x", 2),
+        },
+    )
+    assert pipeline({"d": {}}) == {"d": {"x": 2}, "d.x": 1}
+
+    independent = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: {"d..x": 1},
+            "right": lambda state: {"other": 2},
+        },
+    )
+    assert independent({}) == {"d..x": 1, "other": 2}
+
+
 def test_parallel_dict_numeric_keys_are_not_normalized_as_list_indices():
     pipeline = Inline(
         "[left, right]",

@@ -233,6 +233,72 @@ def test_active_sync_step_renews_lease_and_blocks_second_caller(store):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("should_fail", [False, True])
+async def test_async_heartbeat_stop_does_not_block_event_loop(
+    store, monkeypatch, should_fail
+):
+    import threading
+    import time
+
+    entered = threading.Event()
+    release = threading.Event()
+    original_renew = store.renew_run_lease
+
+    def blocking_renew(run_id, *, owner, lease_seconds):
+        entered.set()
+        release.wait(timeout=2)
+        return original_renew(run_id, owner=owner, lease_seconds=lease_seconds)
+
+    monkeypatch.setattr(store, "renew_run_lease", blocking_renew)
+
+    started = asyncio.Event()
+    finish = asyncio.Event()
+
+    async def step(state):
+        started.set()
+        await finish.wait()
+        if should_fail:
+            raise ValueError("boom")
+        return {"done": True}
+
+    pipeline = Inline(
+        "step",
+        {"step": step},
+        checkpointer=store,
+        run_id=f"nonblocking-{should_fail}",
+        lease_seconds=0.05,
+    )
+    task = asyncio.create_task(pipeline.acall({"seed": 1}))
+    await started.wait()
+    assert await asyncio.to_thread(entered.wait, 1.0)
+
+    probe_ran = asyncio.Event()
+
+    async def probe():
+        await asyncio.sleep(0.01)
+        probe_ran.set()
+
+    timer = threading.Timer(0.3, release.set)
+    timer.start()
+    try:
+        asyncio.create_task(probe())
+        started_at = time.monotonic()
+        finish.set()
+        await probe_ran.wait()
+        assert time.monotonic() - started_at < 0.15
+        if should_fail:
+            with pytest.raises(RuntimeError, match="boom"):
+                await task
+        else:
+            assert await task == {"seed": 1, "done": True}
+    finally:
+        release.set()
+        timer.cancel()
+        if not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_concurrent_call_does_not_execute_module_or_fail_active_run(store):
     entered = asyncio.Event()
     release = asyncio.Event()
