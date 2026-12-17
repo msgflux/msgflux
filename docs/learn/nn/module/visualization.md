@@ -25,7 +25,7 @@ class QAWorkflow(nn.Module):
         super().__init__()
 
         # Models
-        chat_model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+        chat_model = mf.Model.chat_completion("openai/gpt-6-luna")
 
         # Sub-modules
         self.retriever = nn.Searcher(

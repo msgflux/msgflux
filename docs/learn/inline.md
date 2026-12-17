@@ -307,7 +307,7 @@ from msgflux import nn
 
 
 class Answerer(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     message_fields = {"task": "question"}
     response_mode = "outputs.answer:"
 
@@ -356,7 +356,7 @@ class Triage(mf.Signature):
 
 
 class TriageAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = Triage
     message_fields = {"task": {"question": "question"}}
     response_mode = "outputs.triage:"
@@ -382,7 +382,7 @@ RESOLVER_FIELDS = {
 
 
 class BillingAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Resolve billing issues using policy-compliant steps."
     signature = Resolution
     message_fields = RESOLVER_FIELDS
@@ -390,7 +390,7 @@ class BillingAgent(nn.Agent):
 
 
 class TechnicalAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Resolve technical issues with concrete troubleshooting steps."
     signature = Resolution
     message_fields = RESOLVER_FIELDS
@@ -398,7 +398,7 @@ class TechnicalAgent(nn.Agent):
 
 
 class AccountAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Resolve account, access, and profile questions."
     signature = Resolution
     message_fields = RESOLVER_FIELDS
@@ -415,7 +415,7 @@ class PolicyCheck(mf.Signature):
 
 
 class PolicyAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = PolicyCheck
     message_fields = {
         "task": {
@@ -434,7 +434,7 @@ class ToneCheck(mf.Signature):
 
 
 class ToneAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = ToneCheck
     message_fields = {"task": {"answer": "outputs.resolution.answer"}}
     response_mode = "outputs.tone:"
@@ -452,7 +452,7 @@ class Review(mf.Signature):
 
 
 class ReviewAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = Review
     message_fields = {
         "task": {
@@ -549,7 +549,7 @@ class Plan(mf.Signature):
 
 
 class PlannerAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = Plan
     message_fields = {"task": {"question": "question"}}
     response_mode = "outputs.plan:"
@@ -564,7 +564,7 @@ class Finding(mf.Signature):
 
 
 class MarketAnalyst(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Analyze market size, customers, and competitors."
     signature = Finding
     message_fields = {
@@ -577,7 +577,7 @@ class MarketAnalyst(nn.Agent):
 
 
 class TechnicalAnalyst(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Analyze feasibility, architecture, and key technical risks."
     signature = Finding
     message_fields = {
@@ -590,7 +590,7 @@ class TechnicalAnalyst(nn.Agent):
 
 
 class RiskAnalyst(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Analyze regulatory, operational, and financial risks."
     signature = Finding
     message_fields = {
@@ -613,7 +613,7 @@ class Report(mf.Signature):
 
 
 class WriterAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = Report
     message_fields = {
         "task": {
@@ -636,7 +636,7 @@ class Critique(mf.Signature):
 
 
 class CriticAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = Critique
     message_fields = {
         "task": {
@@ -657,7 +657,7 @@ class Revise(mf.Signature):
 
 
 class ReviserAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     signature = Revise
     message_fields = {
         "task": {
@@ -748,14 +748,14 @@ each agent reads and replaces `working_text`.
 
 ```python
 class SummarizerAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Summarize the working text in one concise paragraph."
     message_fields = {"task": "working_text"}
     response_mode = "working_text:"
 
 
 class TranslatorAgent(nn.Agent):
-    model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+    model = mf.Model.chat_completion("openai/gpt-6-luna")
     system_prompt = "Translate the working text between English and Portuguese."
     message_fields = {"task": "working_text"}
     response_mode = "working_text:"

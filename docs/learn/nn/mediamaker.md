@@ -244,7 +244,7 @@ Chain an `Agent` (prompt engineer) and a `MediaMaker` (image generator) using `I
     import msgflux.nn as nn
 
     class StoryToPrompt(nn.Agent):
-        model = mf.Model.chat_completion("openai/gpt-4.1-mini")
+        model = mf.Model.chat_completion("openai/gpt-6-luna")
         system_prompt = """
         Create a detailed image generation prompt from the story scene.
         Focus on visual elements, lighting, style, and composition.

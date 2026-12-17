@@ -186,7 +186,7 @@ Transcribers are often the first step in a voice processing pipeline.
 
     class Analyzer(nn.Agent):
         """Analyzes the transcribed text."""
-        model          = mf.Model.chat_completion("openai/gpt-4.1-mini")
+        model          = mf.Model.chat_completion("openai/gpt-6-luna")
         message_fields = {"task": "content"}
         response_mode  = "analysis:"
 
