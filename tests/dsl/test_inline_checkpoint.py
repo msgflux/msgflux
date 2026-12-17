@@ -509,6 +509,29 @@ def test_validator_failure_is_not_checkpointed_and_can_resume(store):
     ]
 
 
+def test_state_schema_failure_is_not_checkpointed(store):
+    import msgspec
+
+    class WorkflowState(msgspec.Struct):
+        value: int
+
+    def step(state):
+        return {"value": True}
+
+    pipeline = Inline(
+        "step",
+        {"step": step},
+        checkpointer=store,
+        run_id="schema-failure",
+        state_schema=WorkflowState,
+    )
+    with pytest.raises(msgspec.ValidationError, match="Expected `int`"):
+        pipeline({"value": 0})
+    failed = store.get_run("schema-failure")
+    assert failed is not None and failed.status == "failed"
+    assert store.list_checkpoints("schema-failure") == []
+
+
 def test_validator_rejects_invalid_initial_state_before_creating_run(store):
     def validator(state):
         if type(state.get("flag")) is not bool:

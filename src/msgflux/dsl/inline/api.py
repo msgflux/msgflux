@@ -7,6 +7,8 @@ import math
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
+import msgspec
+
 from msgflux.dsl.inline.compiler import CompiledProgram, compile_pipeline
 from msgflux.dsl.inline.parser import parse_pipeline
 from msgflux.dsl.inline.runtime import InlineRuntime
@@ -41,6 +43,18 @@ def _check_state_validator(value: Any) -> Callable[[Mapping[str, Any]], Any] | N
         type(value).__call__
     ):
         raise TypeError("`state_validator` must be a synchronous callable")
+    return value
+
+
+def _check_state_schema(value: Any) -> Any:
+    if value is None:
+        return None
+    try:
+        msgspec.msgpack.Decoder(value)
+    except (TypeError, ValueError) as error:
+        raise TypeError(
+            f"`state_schema` is not a valid msgspec type: {error}"
+        ) from error
     return value
 
 
@@ -79,10 +93,15 @@ class Inline(Module):
         lease_seconds:
             SQLite execution lease duration for durable runs. Concurrent calls
             sharing a ``run_id`` are rejected while a lease is active.
+        state_schema:
+            Optional msgspec-supported type (for example a ``msgspec.Struct``,
+            ``TypedDict``, or ``dict[str, ...]`` annotation). State snapshots
+            are validated with ``msgspec.convert(..., strict=True)`` initially
+            and after every dispatch.
         state_validator:
             Optional synchronous callable receiving an isolated state snapshot
-            initially and after every dispatch. It may raise to reject a state
-            or return ``False`` to fail validation.
+            initially and after every dispatch. It runs after schema
+            validation and may raise to reject a state or return ``False``.
         checkpointer:
             Optional :class:`InlineCheckpointStore` for durable replay and
             time travel.
@@ -107,6 +126,7 @@ class Inline(Module):
         max_iterations: int = 1000,
         max_transitions: int = 1000,
         lease_seconds: float = 300.0,
+        state_schema: Any = None,
         state_validator: Callable[[Mapping[str, Any]], Any] | None = None,
         checkpointer: InlineCheckpointStore | None = None,
         namespace: str = "inline",
@@ -153,6 +173,7 @@ class Inline(Module):
             checkpointer, InlineCheckpointStore
         ):
             raise TypeError("`checkpointer` must be an InlineCheckpointStore or None")
+        state_schema = _check_state_schema(state_schema)
         state_validator = _check_state_validator(state_validator)
 
         definition = (
@@ -170,6 +191,7 @@ class Inline(Module):
         object.__setattr__(self, "max_iterations", max_iterations)
         object.__setattr__(self, "max_transitions", max_transitions)
         object.__setattr__(self, "lease_seconds", lease_seconds)
+        object.__setattr__(self, "state_schema", state_schema)
         object.__setattr__(self, "state_validator", state_validator)
         object.__setattr__(self, "last_run_id", None)
 
@@ -268,6 +290,7 @@ class Inline(Module):
             or lease_seconds <= 0
         ):
             raise ValueError("`lease_seconds` must be positive")
+        state_schema = _check_state_schema(self.state_schema)
         state_validator = _check_state_validator(self.state_validator)
         return InlineRuntime(
             program=program,
@@ -277,6 +300,7 @@ class Inline(Module):
             namespace=resolved_namespace,
             session_id=resolved_session,
             lease_seconds=lease_seconds,
+            state_schema=state_schema,
             state_validator=state_validator,
         )
 

@@ -9,6 +9,8 @@ from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import uuid4
 
+import msgspec
+
 import msgflux.nn.functional as F
 from msgflux.dsl.inline.codec import (
     STATE_OVERRIDE_MODULE,
@@ -50,6 +52,7 @@ class InlineRuntime:
         namespace: str = "inline",
         session_id: str | None = None,
         lease_seconds: float = 300.0,
+        state_schema: Any = None,
         state_validator: Callable[[Mapping[str, Any]], Any] | None = None,
     ) -> None:
         self.program = program
@@ -59,6 +62,7 @@ class InlineRuntime:
         self.namespace = namespace
         self.session_id = session_id
         self.lease_seconds = lease_seconds
+        self._state_schema = state_schema
         self._state_validator = state_validator
         self._owner = uuid4().hex
         self._sequence = 0
@@ -68,18 +72,22 @@ class InlineRuntime:
     # ── Run preparation and finalization ─────────────────────────────────
 
     def _validate_state(self, state: Mapping[str, Any]) -> None:
-        if self._state_validator is None:
+        if self._state_schema is None and self._state_validator is None:
             return
-        result = self._state_validator(snapshot_state(state))
-        if inspect.isawaitable(result):
-            if inspect.iscoroutine(result):
-                result.close()
-            raise TypeError(
-                "`state_validator` returned an awaitable; Inline requires a "
-                "synchronous state validator"
-            )
-        if result is False:
-            raise ValueError("Inline workflow state failed validation")
+        snapshot = snapshot_state(state)
+        if self._state_schema is not None:
+            msgspec.convert(snapshot, type=self._state_schema, strict=True)
+        if self._state_validator is not None:
+            result = self._state_validator(snapshot)
+            if inspect.isawaitable(result):
+                if inspect.iscoroutine(result):
+                    result.close()
+                raise TypeError(
+                    "`state_validator` returned an awaitable; Inline requires a "
+                    "synchronous state validator"
+                )
+            if result is False:
+                raise ValueError("Inline workflow state failed validation")
 
     def _prepare(  # noqa: C901
         self, state: Mapping[str, Any] | None

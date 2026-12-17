@@ -1078,6 +1078,72 @@ def test_state_validator_receives_isolated_snapshot_and_can_return_false():
         rejecting({})
 
 
+def test_state_schema_uses_msgspec_strict_type_validation():
+    class WorkflowState(msgspec.Struct, forbid_unknown_fields=True):
+        question: str
+        approved: bool = False
+
+    def approve(state):
+        return {"approved": True}
+
+    pipeline = Inline(
+        "approve",
+        {"approve": approve},
+        state_schema=WorkflowState,
+    )
+    assert pipeline({"question": "Can we ship?"}) == {
+        "question": "Can we ship?",
+        "approved": True,
+    }
+
+    with pytest.raises(msgspec.ValidationError, match="Expected `bool`"):
+        pipeline({"question": "Can we ship?", "approved": 1})
+
+    with pytest.raises(msgspec.ValidationError, match="unknown field"):
+        pipeline({"question": "Can we ship?", "extra": True})
+
+
+def test_state_schema_validates_after_dispatch_and_supports_typed_dict():
+    from typing import TypedDict
+
+    class State(TypedDict):
+        count: int
+
+    def bad_count(state):
+        return {"count": True}
+
+    pipeline = Inline(
+        "bad_count",
+        {"bad_count": bad_count},
+        state_schema=State,
+    )
+    with pytest.raises(msgspec.ValidationError, match="Expected `int`"):
+        pipeline({"count": 0})
+
+
+def test_state_schema_runs_before_custom_validator():
+    class WorkflowState(msgspec.Struct):
+        flag: bool
+
+    seen = []
+
+    def validator(state):
+        seen.append(state)
+
+    pipeline = Inline(
+        "noop",
+        {"noop": lambda state: None},
+        state_schema=WorkflowState,
+        state_validator=validator,
+    )
+    with pytest.raises(msgspec.ValidationError):
+        pipeline({"flag": 1})
+    assert seen == []
+
+    assert pipeline({"flag": True}) == {"flag": True}
+    assert seen == [{"flag": True}, {"flag": True}]
+
+
 def test_state_validator_configuration_validation():
     def validator(state):
         return None
@@ -1087,6 +1153,12 @@ def test_state_validator_configuration_validation():
 
     with pytest.raises(TypeError, match="state_validator"):
         Inline("a", {"a": lambda state: None}, state_validator=123)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="state_schema"):
+        Inline("a", {"a": lambda state: None}, state_schema="not-a-msgspec-type")
+    with pytest.raises(TypeError, match="state_schema"):
+        pipeline = Inline("a", {"a": lambda state: None})
+        object.__setattr__(pipeline, "state_schema", "not-a-msgspec-type")
+        pipeline()
     with pytest.raises(TypeError, match="synchronous"):
         Inline(
             "a",
