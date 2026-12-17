@@ -138,15 +138,20 @@ item after another branch's deletion.
 
 ### State validation
 
-Pass an optional `state_validator` callable to enforce invariants that are
-specific to your workflow. It receives an isolated snapshot of the state before
-execution starts and after every dispatch step. Raise an exception or return
-`False` to reject the state. The validator must be synchronous.
+Use `state_schema` with any msgspec-supported type to validate workflow state
+types. A `msgspec.Struct`, a `TypedDict`, or a type annotation such as
+`dict[str, bool]` all work; validation runs through
+`msgspec.convert(state, type=state_schema, strict=True)` on the initial state
+and after every dispatch step. State remains a plain dictionary; the converted
+schema value is only used for validation.
 
 ```python
-def validate_types(state):
-    if "approved" in state and type(state["approved"]) is not bool:
-        raise TypeError("`approved` must be a bool")
+import msgspec
+
+
+class WorkflowState(msgspec.Struct, forbid_unknown_fields=True):
+    question: str
+    approved: bool = False
 
 
 def approve(state):
@@ -156,19 +161,31 @@ def approve(state):
 flux = mf.Inline(
     "approve",
     {"approve": approve},
-    state_validator=validate_types,
+    state_schema=WorkflowState,
 )
-flux({"question": "Can we ship?"})  # returns {"question": ..., "approved": True}
+flux({"question": "Can we ship?"})
+# returns {"question": "Can we ship?", "approved": True}
 
 flux({"question": "Can we ship?", "approved": 1})
-# TypeError: `approved` must be a bool
+# msgspec.ValidationError: Expected `bool`, got `int` - at `$.approved`
 ```
 
-Validator failures propagate unchanged. Initial-state validation happens before
-a durable run row is created; a failure after a dispatch marks the run `failed`
-and does not checkpoint the invalid state. Because initial-state comparison on
-resume uses Python equality, a `state_validator` is the place to enforce strict
-type checks such as rejecting `1` where a `bool` is required.
+Strict mode rejects bool/int mixing (`1` is not accepted for a `bool` field and
+`True` is not accepted for an `int` field). Required `Struct` fields must be
+present; unknown fields are ignored by msgspec unless the struct sets
+`forbid_unknown_fields=True` (as in the example).
+
+For custom invariants beyond type checking, pass a synchronous `state_validator`
+callable. It receives an isolated snapshot after schema validation, and may
+raise an exception or return `False` to reject the state. Schema and validator
+failures both apply to initial state, dispatch results, and fork overrides.
+Initial-state validation happens before a durable run row is created; a failure
+after a dispatch marks the run `failed` and does not checkpoint the invalid
+state.
+
+Because initial-state comparison on resume uses Python equality, `state_schema`
+is the recommended way to enforce strict type invariants such as rejecting `1`
+where a `bool` is required.
 
 ---
 
@@ -999,6 +1016,7 @@ listed with `store.list_runs()`.
 - Parallel delta conflicts raise `ValueError` before state is modified,
   including list deletions that overlap concurrent writes in the same list.
 - Concurrent calls sharing a durable `run_id` raise `mf.InlineRunBusyError`.
+- `state_schema` failures raise `msgspec.ValidationError`.
 - `state_validator` exceptions propagate; returning `False` raises `ValueError`.
 - While loops exceeding `max_iterations` raise `RuntimeError`.
 - Node graphs exceeding `max_transitions` raise `RuntimeError`.
