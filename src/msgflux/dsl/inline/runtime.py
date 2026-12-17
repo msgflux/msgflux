@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import threading
 from collections.abc import Callable, Mapping
 from typing import Any
 from uuid import uuid4
@@ -21,6 +22,7 @@ from msgflux.dsl.inline.codec import (
     encode_delta,
     normalize_delta,
     snapshot_state,
+    states_equal,
 )
 from msgflux.dsl.inline.compiler import CompiledProgram
 from msgflux.dsl.inline.store import InlineCheckpointStore
@@ -37,6 +39,43 @@ _CONTROL_ERRORS = (
     TaskInterruptRequestedError,
     TaskPauseRequestedError,
 )
+
+
+class _LeaseHeartbeat:
+    """Renew a durable run's lease while modules execute."""
+
+    def __init__(self, runtime: InlineRuntime) -> None:
+        self._runtime = runtime
+        self._stop_event = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name=f"inline-lease-{runtime.run_id}",
+            daemon=True,
+        )
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _run(self) -> None:
+        interval = max(0.001, self._runtime.lease_seconds / 3.0)
+        while not self._stop_event.wait(interval):
+            store = self._runtime.store
+            run_id = self._runtime.run_id
+            if store is None or run_id is None:
+                return
+            try:
+                store.renew_run_lease(
+                    run_id,
+                    owner=self._runtime._owner,
+                    lease_seconds=self._runtime.lease_seconds,
+                )
+            except Exception:
+                return
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._thread.ident is not None:
+            self._thread.join()
 
 
 class InlineRuntime:
@@ -138,7 +177,8 @@ class InlineRuntime:
             stored_initial = self.store.load_initial_state(self.run_id)
             if state is not None:
                 provided = snapshot_state(state)
-                if provided != stored_initial:
+                self._validate_state(provided)
+                if not states_equal(provided, stored_initial):
                     raise ValueError(
                         f"Run `{self.run_id}` was created with a different "
                         "initial state"
@@ -195,15 +235,27 @@ class InlineRuntime:
         except Exception as store_error:
             error.add_note(f"Could not persist Inline failure: {store_error}")
 
+    def _start_heartbeat(self) -> _LeaseHeartbeat | None:
+        if self.store is None or self.run_id is None:
+            return None
+        heartbeat = _LeaseHeartbeat(self)
+        heartbeat.start()
+        return heartbeat
+
     def run_sync(self, state: Mapping[str, Any] | None) -> dict[str, Any]:
         completed = self._prepare(state)
         if completed is not None:
             return completed
+        heartbeat = self._start_heartbeat()
         try:
             result = self.program.sync_fn(self._start_state, self._dispatch_sync)
         except BaseException as error:
+            if heartbeat is not None:
+                heartbeat.stop()
             self._record_failure(error)
             raise
+        if heartbeat is not None:
+            heartbeat.stop()
         if self.store is not None:
             self.store.update_run(
                 self.run_id,
@@ -220,14 +272,19 @@ class InlineRuntime:
             completed = self._prepare(state)
         if completed is not None:
             return completed
+        heartbeat = self._start_heartbeat()
         try:
             result = await self.program.async_fn(
                 self._start_state, self._dispatch_async
             )
         except BaseException as error:
+            if heartbeat is not None:
+                heartbeat.stop()
             if self.store is not None:
                 await asyncio.to_thread(self._record_failure, error)
             raise
+        if heartbeat is not None:
+            heartbeat.stop()
         if self.store is not None:
             await asyncio.to_thread(
                 self.store.update_run,
@@ -266,7 +323,7 @@ class InlineRuntime:
             if delta is not None and delta.kind != "none"
         ]
         if len(names) > 1:
-            check_parallel_conflicts(named)
+            check_parallel_conflicts(named, state)
         result = state
         for _name, delta in named:
             result = apply_delta(result, delta)

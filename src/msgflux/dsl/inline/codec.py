@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from typing import Any
 
@@ -20,6 +21,7 @@ __all__ = [
     "encode_state",
     "normalize_delta",
     "snapshot_state",
+    "states_equal",
 ]
 
 STATE_OVERRIDE_MODULE = "__inline_state_override__"
@@ -72,6 +74,27 @@ def _validate_msgpack_tree(value: Any, path: str) -> None:
 def snapshot_state(state: Mapping[str, Any]) -> dict[str, Any]:
     """Return an isolated MessagePack copy of *state* for a module invocation."""
     return decode_state(encode_state(state))
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, Mapping):
+        if len(left) != len(right) or set(left.keys()) != set(right.keys()):
+            return False
+        return all(_values_equal(left[key], right[key]) for key in left)
+    if type(left) is list:
+        return len(left) == len(right) and all(
+            _values_equal(a, b) for a, b in zip(left, right)
+        )
+    if isinstance(left, float) and math.isnan(left) and math.isnan(right):
+        return True
+    return left == right
+
+
+def states_equal(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+    """Compare states while preserving Python types (for example bool != int)."""
+    return _values_equal(dict(left), dict(right))
 
 
 def encode_state(state: Mapping[str, Any]) -> bytes:
@@ -159,34 +182,56 @@ def apply_delta(state: Mapping[str, Any], delta: StoredDelta) -> dict[str, Any]:
     raise ValueError(f"Unknown stored delta kind: {delta.kind!r}")
 
 
-def _normalize_conflict_path(path: str) -> tuple[str, ...]:
+def _normalize_conflict_path(
+    path: str, state: Mapping[str, Any]
+) -> tuple[tuple[str, ...], bool]:
     parts = validate_path(path)
     normalized: list[str] = []
-    for part in parts:
-        try:
-            normalized.append(str(int(part)))
-        except ValueError:
+    container: Any = state
+    leaf_is_list_index = False
+    for position, part in enumerate(parts):
+        is_last = position == len(parts) - 1
+        if isinstance(container, list):
+            try:
+                list_index = int(part)
+            except ValueError:
+                normalized.append(part)
+                container = None
+            else:
+                normalized.append(str(list_index))
+                if is_last:
+                    leaf_is_list_index = True
+                if 0 <= list_index < len(container):
+                    container = container[list_index]
+                else:
+                    container = None
+        else:
             normalized.append(part)
-    return tuple(normalized)
+            if isinstance(container, Mapping):
+                container = container.get(part)
+            else:
+                container = None
+    return tuple(normalized), leaf_is_list_index
 
 
-def _is_index_token(token: str) -> bool:
-    try:
-        int(token)
-    except ValueError:
-        return False
-    return True
-
-
-def _delta_operations(delta: StoredDelta) -> list[tuple[tuple[str, ...], bool]]:
+def _delta_operations(
+    delta: StoredDelta, state: Mapping[str, Any]
+) -> list[tuple[tuple[str, ...], bool]]:
     if delta.kind in {"none", "state"}:
         return []
     if delta.kind == "dict":
-        return [((str(key),), False) for key in delta.value]
+        return [
+            (_normalize_conflict_path(str(key), state)[0], False) for key in delta.value
+        ]
     if delta.kind == "update":
-        sets = [(_normalize_conflict_path(path), False) for path in delta.sets]
-        deletes = [(_normalize_conflict_path(path), True) for path in delta.deletes]
-        return sets + deletes
+        operations: list[tuple[tuple[str, ...], bool]] = []
+        for path in delta.sets:
+            normalized, _ = _normalize_conflict_path(path, state)
+            operations.append((normalized, False))
+        for path in delta.deletes:
+            normalized, list_index = _normalize_conflict_path(path, state)
+            operations.append((normalized, list_index))
+        return operations
     raise ValueError(f"Unknown stored delta kind: {delta.kind!r}")
 
 
@@ -198,27 +243,27 @@ def _paths_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
 def _list_delete_shift_conflict(
     deleted_path: tuple[str, ...], other_path: tuple[str, ...]
 ) -> bool:
-    if not deleted_path or not _is_index_token(deleted_path[-1]):
-        return False
     parent = deleted_path[:-1]
     return len(other_path) > len(parent) and other_path[: len(parent)] == parent
 
 
 def check_parallel_conflicts(
     named_deltas: list[tuple[str, StoredDelta]],
+    state: Mapping[str, Any],
 ) -> None:
     """Reject deltas from parallel modules that touch conflicting paths."""
     per_module = [
-        (module_name, _delta_operations(delta)) for module_name, delta in named_deltas
+        (module_name, _delta_operations(delta, state))
+        for module_name, delta in named_deltas
     ]
     for left_index, (left_name, left_ops) in enumerate(per_module):
         for right_name, right_ops in per_module[left_index + 1 :]:
-            for left_path, left_delete in left_ops:
-                for right_path, right_delete in right_ops:
+            for left_path, left_list_delete in left_ops:
+                for right_path, right_list_delete in right_ops:
                     conflict = _paths_overlap(left_path, right_path)
-                    if not conflict and left_delete:
+                    if not conflict and left_list_delete:
                         conflict = _list_delete_shift_conflict(left_path, right_path)
-                    if not conflict and right_delete:
+                    if not conflict and right_list_delete:
                         conflict = _list_delete_shift_conflict(right_path, left_path)
                     if conflict:
                         raise ValueError(

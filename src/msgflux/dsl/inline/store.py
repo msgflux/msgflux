@@ -387,6 +387,54 @@ class InlineCheckpointStore:
                 self._rollback(error)
                 raise
 
+    def renew_run_lease(
+        self,
+        run_id: str,
+        *,
+        owner: str,
+        lease_seconds: float,
+    ) -> float:
+        """Extend an active execution lease and return its new expiry time."""
+        self._validate_run_id(run_id)
+        if not isinstance(owner, str) or not owner:
+            raise ValueError("`owner` must be a non-empty string")
+        if (
+            isinstance(lease_seconds, bool)
+            or not isinstance(lease_seconds, (int, float))
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise ValueError("`lease_seconds` must be positive")
+        now = time.time()
+        expiry = now + lease_seconds
+        with self._lock:
+            cursor = self._conn.cursor()
+            try:
+                cursor.execute(
+                    """
+                    UPDATE inline_runs
+                    SET updated_at=?, lease_expires_at=?
+                    WHERE run_id=? AND lease_owner=? AND status='running'
+                    """,
+                    (now, expiry, run_id, owner),
+                )
+                if cursor.rowcount == 0:
+                    row = cursor.execute(
+                        """
+                        SELECT lease_owner, lease_expires_at
+                        FROM inline_runs WHERE run_id=?
+                        """,
+                        (run_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise ValueError(f"Run `{run_id}` not found")
+                    raise InlineRunBusyError(run_id, row[0], row[1])
+                self._conn.commit()
+                return expiry
+            except BaseException as error:
+                self._rollback(error)
+                raise
+
     def commit_step(
         self,
         run_id: str,

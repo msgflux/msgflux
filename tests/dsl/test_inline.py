@@ -999,6 +999,59 @@ def test_parallel_list_delete_conflicts_with_writes_in_same_list(left_path, righ
         pipeline({"items": ["a", "b", "c"]})
 
 
+def test_parallel_dict_delta_conflicts_with_update_path():
+    pipeline = Inline(
+        "[dict_branch, update_branch]",
+        {
+            "dict_branch": lambda state: {"+0": {"x": 10}},
+            "update_branch": lambda state: Update().set("+0.x", 34),
+        },
+    )
+    with pytest.raises(ValueError, match="Parallel update conflict"):
+        pipeline({})
+
+
+def test_parallel_dict_numeric_keys_are_not_normalized_as_list_indices():
+    pipeline = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: Update().set("d.01", 1),
+            "right": lambda state: Update().set("d.1", 2),
+        },
+    )
+    assert pipeline({"d": {}}) == {"d": {"01": 1, "1": 2}}
+
+    deleting = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: Update().delete("d.01"),
+            "right": lambda state: Update().set("d.1", 2),
+        },
+    )
+    assert deleting({"d": {"01": 1, "1": 0}}) == {"d": {"1": 2}}
+
+    root_keys = Inline(
+        "[dict_branch, update_branch]",
+        {
+            "dict_branch": lambda state: {"0": {"x": 1}},
+            "update_branch": lambda state: Update().set("+0.x", 2),
+        },
+    )
+    assert root_keys({}) == {"0": {"x": 1}, "+0": {"x": 2}}
+
+
+def test_parallel_list_delete_detects_index_after_container_aware_normalization():
+    pipeline = Inline(
+        "[left, right]",
+        {
+            "left": lambda state: Update().delete("items.01"),
+            "right": lambda state: Update().set("items.1", "B"),
+        },
+    )
+    with pytest.raises(ValueError, match="Parallel update conflict"):
+        pipeline({"items": ["a", "b", "c"]})
+
+
 def test_parallel_nested_writes_on_distinct_list_items_are_allowed():
     pipeline = Inline(
         "[left, right]",

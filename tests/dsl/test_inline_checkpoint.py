@@ -142,6 +142,97 @@ async def test_concurrent_calls_with_same_run_id_are_rejected(store):
 
 
 @pytest.mark.asyncio
+async def test_active_async_step_renews_lease_and_blocks_second_caller(store):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def slow(state):
+        calls.append(state["seed"])
+        started.set()
+        await release.wait()
+        return {"done": True}
+
+    pipeline = Inline(
+        "slow",
+        {"slow": slow},
+        checkpointer=store,
+        run_id="heartbeat-async",
+        lease_seconds=0.2,
+    )
+    first = asyncio.create_task(pipeline.acall({"seed": 1}))
+    await started.wait()
+    try:
+        await asyncio.sleep(0.3)
+        with pytest.raises(mf.InlineRunBusyError):
+            await Inline(
+                "slow",
+                {"slow": slow},
+                checkpointer=store,
+                run_id="heartbeat-async",
+                lease_seconds=0.2,
+            ).acall({"seed": 1})
+        assert calls == [1]
+    finally:
+        release.set()
+    result = await first
+    assert result == {"seed": 1, "done": True}
+    assert store.load_result("heartbeat-async") == result
+
+
+def test_active_sync_step_renews_lease_and_blocks_second_caller(store):
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def slow(state):
+        calls.append(state["seed"])
+        started.set()
+        if not release.wait(timeout=2):
+            raise RuntimeError("timed out waiting for release")
+        return {"done": True}
+
+    pipeline = Inline(
+        "slow",
+        {"slow": slow},
+        checkpointer=store,
+        run_id="heartbeat-sync",
+        lease_seconds=0.2,
+    )
+    outcome = {}
+
+    def run_first():
+        try:
+            outcome["value"] = pipeline({"seed": 1})
+        except BaseException as error:  # pragma: no cover - asserted below
+            outcome["error"] = error
+
+    thread = threading.Thread(target=run_first)
+    thread.start()
+    assert started.wait(timeout=2)
+    try:
+        time.sleep(0.3)
+        with pytest.raises(mf.InlineRunBusyError):
+            Inline(
+                "slow",
+                {"slow": slow},
+                checkpointer=store,
+                run_id="heartbeat-sync",
+                lease_seconds=0.2,
+            )({"seed": 1})
+        assert calls == [1]
+    finally:
+        release.set()
+        thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert "error" not in outcome
+    assert outcome["value"] == {"seed": 1, "done": True}
+
+
+@pytest.mark.asyncio
 async def test_concurrent_call_does_not_execute_module_or_fail_active_run(store):
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -196,6 +287,50 @@ def test_resume_rejects_different_initial_state_or_definition(store):
     )
     with pytest.raises(ValueError, match="different Inline definition"):
         other()
+
+
+def test_resume_rejects_type_different_initial_state_without_schema(store):
+    pipeline = Inline(
+        "noop",
+        {"noop": lambda state: {"done": True}},
+        checkpointer=store,
+        run_id="typed-initial",
+    )
+    assert pipeline({"flag": True}) == {"flag": True, "done": True}
+    with pytest.raises(ValueError, match="different initial state"):
+        pipeline({"flag": 1})
+
+    nested = Inline(
+        "noop",
+        {"noop": lambda state: {"done": True}},
+        checkpointer=store,
+        run_id="typed-nested-initial",
+    )
+    assert nested({"inner": {"flag": True}}) == {
+        "inner": {"flag": True},
+        "done": True,
+    }
+    with pytest.raises(ValueError, match="different initial state"):
+        nested({"inner": {"flag": 1}})
+
+
+def test_state_schema_validates_received_initial_state_on_replay(store):
+    import msgspec
+
+    pipeline = Inline(
+        "noop",
+        {"noop": lambda state: {"approved": True}},
+        checkpointer=store,
+        run_id="schema-replay",
+        state_schema=dict[str, bool],
+    )
+    first = pipeline({"approved": True})
+    assert first == {"approved": True}
+
+    with pytest.raises(msgspec.ValidationError, match="Expected `bool`"):
+        pipeline({"approved": 1})
+    with pytest.raises(ValueError, match="different initial state"):
+        pipeline({"approved": False})
 
 
 def test_resume_rejects_namespace_and_session_mismatch(store):
