@@ -705,3 +705,50 @@ async def test_workspace_identity_http_message_hides_chained_permission_detail()
     finally:
         await service.aclose()
         service.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("waitable", [False, True])
+async def test_receipt_poll_does_not_block_loop_on_journal_lock(monkeypatch, waitable):
+    import asyncio
+    import threading
+
+    service, _ = _service()
+    store = service.store
+    app = create_service_app(service, token="secret")
+    loop = asyncio.get_running_loop()
+    locked = asyncio.Event()
+    reading = asyncio.Event()
+    release = threading.Event()
+    original = store._get_receipt
+
+    def hold_lock():
+        with store._lock:
+            loop.call_soon_threadsafe(locked.set)
+            assert release.wait(5)
+
+    def observe(*args, **kwargs):
+        loop.call_soon_threadsafe(reading.set)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_get_receipt", observe)
+    writer = asyncio.create_task(asyncio.to_thread(hold_lock))
+    try:
+        await asyncio.wait_for(locked.wait(), 3)
+        async with asgi_client(app) as client:
+            request = asyncio.create_task(
+                client.get(
+                    "/v1/threads/t/requests/missing",
+                    params={"require_waitable": str(waitable).lower()},
+                    headers={"Authorization": "Bearer secret"},
+                )
+            )
+            await asyncio.wait_for(reading.wait(), 3)
+            assert not request.done()
+            release.set()
+            assert (await request).status_code == 404
+    finally:
+        release.set()
+        await writer
+        await service.aclose()
+        store.close()

@@ -190,3 +190,57 @@ def test_policy_state_rejects_thread_switch_and_nonincreasing_revision(tmp_path)
         state.current = _policy("thread-2", (), revision=1)
     with pytest.raises(ValueError, match="revision must increase"):
         state.current = _policy("thread-1", (), revision=0)
+
+
+def test_effective_scope_cache_reuses_result_and_invalidates_on_policy_update(
+    tmp_path, monkeypatch
+):
+    workspace = AgentWorkspace.local(tmp_path)
+    full = workspace.permissions
+    state = WorkspacePolicyState(
+        workspace,
+        _policy("thread-1", ("filesystem.read",), resources=full.resources, revision=1),
+    )
+    scope = _scope("thread-1", workspace, full)
+
+    calls = 0
+    original = WorkspacePolicyState._clip_permissions
+
+    def counted(self, *args):
+        nonlocal calls
+        calls += 1
+        return original(self, *args)
+
+    monkeypatch.setattr(WorkspacePolicyState, "_clip_permissions", counted)
+    first = state.effective_scope(scope)
+    second = state.effective_scope(scope)
+    assert second is first
+    assert calls == 1
+
+    # Policy updates must invalidate both cached permissions and scopes.
+    state.current = _policy(
+        "thread-1",
+        ("filesystem.read", "filesystem.list"),
+        resources=full.resources,
+        revision=2,
+    )
+    updated = state.effective_scope(scope)
+    assert updated is not first
+    assert updated.permissions == PermissionSet(
+        frozenset({"filesystem.read", "filesystem.list"})
+    )
+    assert calls == 2
+    assert state.effective_scope(scope) is updated
+    assert calls == 2
+
+    # A different ceiling or workspace scope must not reuse the wrong result.
+    write_scope = _scope(
+        "thread-1",
+        workspace,
+        PermissionSet(frozenset({"filesystem.write", "filesystem.read"})),
+    )
+    clipped = state.effective_scope(write_scope)
+    assert clipped.permissions == PermissionSet(frozenset({"filesystem.read"}))
+    assert calls == 3
+    with pytest.raises(ValueError, match="thread"):
+        state.effective_scope(_scope("thread-2", workspace, full))

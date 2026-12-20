@@ -129,11 +129,11 @@ async def test_result_wait_ctrl_c_detaches_and_second_wait_returns_answer(
     factory.write_text(
         factory.read_text().replace(
             "    def create_agent(thread):",
-            "    original_wait_receipt = service._wait_receipt\n"
-            "    def observed_wait(thread_id, request_id):\n"
+            "    original_wait_receipt = service._check_waitable\n"
+            "    def observed_wait(receipt):\n"
             "        (runtime_dir / 'wait-attached').touch()\n"
-            "        return original_wait_receipt(thread_id, request_id)\n"
-            "    service._wait_receipt = observed_wait\n\n"
+            "        return original_wait_receipt(receipt)\n"
+            "    service._check_waitable = observed_wait\n\n"
             "    def create_agent(thread):",
         )
     )

@@ -216,3 +216,84 @@ async def test_unclaimed_worker_exit_does_not_settle_or_report_storage_failure(
     finally:
         store.claim = original_claim
         await _close(agent, store, service, original_finish)
+
+
+@pytest.mark.asyncio
+async def test_cancel_during_claim_settles_the_claimed_revision():
+    import threading
+
+    agent, store, service, thread = await _service("cancel-claim", None)
+    loop = asyncio.get_running_loop()
+    claimed = asyncio.Event()
+    release = threading.Event()
+    original = store.claim
+
+    def hold_claim(*args):
+        result = original(*args)
+        loop.call_soon_threadsafe(claimed.set)
+        assert release.wait(5)
+        return result
+
+    store.claim = hold_claim
+    try:
+        accepted = await service.prompt(thread.thread_id, "run", request_id="request")
+        await asyncio.wait_for(claimed.wait(), 3)
+        task = service._workers[thread.thread_id, "request"].task
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        settled = service.receipt(thread.thread_id, "request")
+        assert settled.status == "interrupted"
+        assert settled.revision == accepted.revision + 2
+        agent.generator.aforward.assert_not_awaited()
+    finally:
+        release.set()
+        await _close(agent, store, service, store.finish)
+
+
+@pytest.mark.asyncio
+async def test_waitable_read_rechecks_after_worker_finishes(monkeypatch):
+    import threading
+
+    release_model = asyncio.Event()
+    entered = asyncio.Event()
+
+    async def model(**kwargs):
+        entered.set()
+        await release_model.wait()
+        return _response()
+
+    agent, store, service, thread = await _service("receipt-read", model)
+    loop = asyncio.get_running_loop()
+    selected = asyncio.Event()
+    release_read = threading.Event()
+    original = service.receipt
+    loop_thread = threading.get_ident()
+
+    def delayed_read(*args, **kwargs):
+        result = original(*args, **kwargs)
+        if threading.get_ident() != loop_thread and not release_read.is_set():
+            loop.call_soon_threadsafe(selected.set)
+            assert release_read.wait(5)
+        return result
+
+    try:
+        await service.prompt(thread.thread_id, "run", request_id="request")
+        await asyncio.wait_for(entered.wait(), 3)
+        monkeypatch.setattr(service, "receipt", delayed_read)
+        read = asyncio.create_task(
+            service._aread_receipt(thread.thread_id, "request", require_waitable=True)
+        )
+        await asyncio.wait_for(selected.wait(), 3)
+        release_model.set()
+        settled = await asyncio.wait_for(service.wait(thread.thread_id, "request"), 3)
+        release_read.set()
+        assert (await read) == settled
+        assert settled.status == "completed"
+    finally:
+        release_read.set()
+        release_model.set()
+        await _close(agent, store, service, store.finish)
