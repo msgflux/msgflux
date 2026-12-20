@@ -1492,12 +1492,29 @@ class AgentService:
                 tool_calls=worker.activity.tool_calls(limit) if worker else (),
             )
 
+    async def _aread_receipt(
+        self, thread_id: str, request_id: str, *, require_waitable: bool
+    ) -> AdmissionReceipt:
+        """Keep journal lock waits off the loop and worker ownership on it."""
+        key = (thread_id, request_id)
+        while True:
+            worker = self._workers.get(key)
+            receipt = await asyncio.to_thread(self.receipt, thread_id, request_id)
+            if not require_waitable:
+                return receipt
+            # A worker can finish or be replaced between the SELECT and
+            # delivery to the loop. Re-read before reporting lost ownership.
+            if worker is self._workers.get(key):
+                return self._check_waitable(receipt)
+
     def _wait_receipt(self, thread_id: str, request_id: str) -> AdmissionReceipt:
         """Read a receipt only when this service can wait for its live attempt."""
-        receipt = self.receipt(thread_id, request_id)
+        return self._check_waitable(self.receipt(thread_id, request_id))
+
+    def _check_waitable(self, receipt: AdmissionReceipt) -> AdmissionReceipt:
         if (
             receipt.status in {"accepted", "running"}
-            and (thread_id, request_id) not in self._workers
+            and (receipt.thread_id, receipt.request_id) not in self._workers
         ):
             raise ServiceRecoveryRequiredError("This service does not own that attempt")
         return receipt

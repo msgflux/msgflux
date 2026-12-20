@@ -304,10 +304,8 @@ def create_service_app(  # noqa: C901
         *,
         require_waitable: bool = False,
     ) -> Response:
-        receipt = (
-            service._wait_receipt(thread_id, request_id)
-            if require_waitable
-            else service.receipt(thread_id, request_id)
+        receipt = await service._aread_receipt(
+            thread_id, request_id, require_waitable=require_waitable
         )
         return _response(receipt)
 
