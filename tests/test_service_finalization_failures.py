@@ -275,7 +275,8 @@ async def test_waitable_read_rechecks_after_worker_finishes(monkeypatch):
 
     def delayed_read(*args, **kwargs):
         result = original(*args, **kwargs)
-        if threading.get_ident() != loop_thread and not release_read.is_set():
+        assert threading.get_ident() != loop_thread
+        if not selected.is_set():
             loop.call_soon_threadsafe(selected.set)
             assert release_read.wait(5)
         return result

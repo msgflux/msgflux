@@ -1295,13 +1295,13 @@ class AgentService:
             execution_error: BaseException | None = None
             try:
                 claimed_result, cancelled = await self._run_journal(
-                    self.store.claim, record, self._owner_id
+                    self.store._claim_receipt, record, self._owner_id
                 )
-                claimed = claimed_result
-                if claimed:
+                claimed = claimed_result is not None
+                if claimed_result is not None:
                     # A successful claim advanced the revision. Cancellation
                     # still needs that revision to settle the worker in finally.
-                    receipt = self.receipt(receipt.thread_id, receipt.request_id)
+                    receipt = claimed_result
                     worker.receipt = receipt
                 if cancelled is not None:
                     raise cancelled
@@ -1527,7 +1527,9 @@ class AgentService:
             # Completion of a cancelled worker is not cancellation of its observer.
             await asyncio.wait((worker.task,))
             if worker.task.cancelled():
-                receipt = self.receipt(thread_id, request_id)
+                receipt = await self._aread_receipt(
+                    thread_id, request_id, require_waitable=False
+                )
                 if receipt.status not in {"accepted", "running"}:
                     return receipt
             # Preserve execution/settlement errors when no terminal receipt exists.
@@ -1536,7 +1538,7 @@ class AgentService:
             if replacement is worker:
                 break
             worker = replacement
-        return self._wait_receipt(thread_id, request_id)
+        return await self._aread_receipt(thread_id, request_id, require_waitable=True)
 
     @asynccontextmanager
     async def watch(

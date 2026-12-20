@@ -293,6 +293,22 @@ def test_only_one_process_claims_an_admission(tmp_path: Path) -> None:
         result_queue.close()
 
 
+def test_claim_receipt_matches_durable_revision_after_resume(tmp_path: Path) -> None:
+    store = _store(tmp_path / "service.sqlite3")
+    try:
+        record = store.admit("thread-1", "request-1", "hello", "default")
+        for attempt in range(2):
+            claimed = store._claim_receipt(record, "owner")
+            assert claimed is not None
+            assert claimed == store.get("thread-1", "request-1").receipt
+            assert store._claim_receipt(record, "other") is None
+            store.finish(claimed, "owner", "paused")
+            if attempt == 0:
+                record = store.prepare_resume(store.get("thread-1", "request-1"))
+    finally:
+        store.close()
+
+
 def test_finish_is_owner_fenced_and_resume_is_compare_and_swap(tmp_path: Path) -> None:
     store = _store(tmp_path / "service.sqlite3")
     try:
