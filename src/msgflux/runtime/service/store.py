@@ -712,6 +712,18 @@ class SQLiteServiceStore:
             )
             return changed.rowcount == 1
 
+    def _claim_receipt(
+        self, record: AdmissionRecord, owner_id: str
+    ) -> AdmissionReceipt | None:
+        if not self.claim(record, owner_id):
+            return None
+        # The conditional UPDATE matched this exact run and revision. A
+        # separate SELECT could observe a later transition by another owner.
+        receipt = record.receipt
+        return msgspec.structs.replace(
+            receipt, status="running", revision=receipt.revision + 1
+        )
+
     def finish(
         self,
         receipt: AdmissionReceipt,
