@@ -16,6 +16,7 @@ from msgflux.runtime.service.records import (
     ServiceThread,
 )
 from msgflux.runtime.service.store import (
+    DeletedThreadError,
     SQLiteServiceStore,
     _enable_wal,
     _PROMPT_CHUNK_CHARS,
@@ -75,6 +76,20 @@ def _store(path: Path) -> SQLiteServiceStore:
     store = SQLiteServiceStore(path)
     store.bind_thread(ServiceThread("thread-1", "agent-1"))
     return store
+
+
+def test_policy_lookup_distinguishes_missing_deleted_and_unconfigured(tmp_path):
+    store = _store(tmp_path / "service.sqlite3")
+    try:
+        assert store.workspace_policy("thread-1") is None
+        with pytest.raises(KeyError) as missing:
+            store.workspace_policy("missing")
+        assert type(missing.value) is KeyError
+        store.delete_thread("thread-1")
+        with pytest.raises(DeletedThreadError):
+            store.workspace_policy("thread-1")
+    finally:
+        store.close()
 
 
 def test_large_admission_releases_bindings_without_extra_writes(tmp_path: Path) -> None:
