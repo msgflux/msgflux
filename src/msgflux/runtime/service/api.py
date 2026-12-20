@@ -631,13 +631,23 @@ class AgentService:
                 if ready:
                     self.store.thread(thread_id)
                 return lease
-            saved = self.store.workspace_policy(thread_id)
-            if saved is not None and saved.revision > state.current.revision:
-                state.current = clipped_policy(saved, state.workspace)
+            self._refresh_workspace_policy(thread_id, state)
         except BaseException:
             await lease.aclose()
             raise
         return lease
+
+    def _refresh_workspace_policy(
+        self, thread_id: str, state: WorkspacePolicyState
+    ) -> None:
+        revision = state.current.revision
+        saved = (
+            self.store._workspace_policy_after(thread_id, revision)
+            if revision and type(self.store) is SQLiteServiceStore
+            else self.store.workspace_policy(thread_id)
+        )
+        if saved is not None and saved.revision > state.current.revision:
+            state.current = clipped_policy(saved, state.workspace)
 
     @asynccontextmanager
     async def _use_session(self, thread_id: str):
@@ -1155,7 +1165,10 @@ class AgentService:
                 self._validate_new_input(session, thread_id, history, proof=proof)
                 session.bind_resources(thread_id, create=True)
                 state = session.workspace_policy_state
-                if state is not None and self.store.workspace_policy(thread_id) is None:
+                if state is not None:
+                    # History validation may have yielded since session acquisition.
+                    self._refresh_workspace_policy(thread_id, state)
+                if state is not None and state.current.revision == 0:
                     saved, cancelled = await self._run_journal(
                         self.store.update_workspace_policy,
                         state.current,

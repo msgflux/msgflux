@@ -374,14 +374,21 @@ class SQLiteServiceStore:
 
     def workspace_policy(self, thread_id: str) -> WorkspacePolicy | None:
         """Read the current policy for a known thread without creating a row."""
+        return self._workspace_policy_after(thread_id, -1)
+
+    def _workspace_policy_after(
+        self, thread_id: str, revision: int
+    ) -> WorkspacePolicy | None:
+        """Keep the thread visible even when the policy revision is unchanged."""
         validate_identifier(thread_id, "thread_id")
         with self._lock:
             row = self._connection.execute(
                 """SELECT t.deleted_at, p.*
                 FROM service_threads AS t
-                LEFT JOIN service_workspace_policies AS p ON p.thread_id=t.thread_id
+                LEFT JOIN service_workspace_policies AS p
+                  ON p.thread_id=t.thread_id AND p.revision>?
                 WHERE t.thread_id=?""",
-                (thread_id,),
+                (revision, thread_id),
             ).fetchone()
         self._require_live_thread(row, thread_id)
         return self._workspace_policy(row) if row["thread_id"] is not None else None
