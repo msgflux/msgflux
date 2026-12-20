@@ -1298,12 +1298,15 @@ class AgentService:
                     self.store.claim, record, self._owner_id
                 )
                 claimed = claimed_result
+                if claimed:
+                    # A successful claim advanced the revision. Cancellation
+                    # still needs that revision to settle the worker in finally.
+                    receipt = self.receipt(receipt.thread_id, receipt.request_id)
+                    worker.receipt = receipt
                 if cancelled is not None:
                     raise cancelled
                 if not claimed:
                     return
-                worker.receipt = self.receipt(receipt.thread_id, receipt.request_id)
-                receipt = worker.receipt
                 span = spans.enter_context(
                     execution_span(
                         receipt,
