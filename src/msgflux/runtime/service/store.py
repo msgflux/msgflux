@@ -522,6 +522,16 @@ class SQLiteServiceStore:
         with self._lock:
             return self._connection.execute(select + query, (thread_id, key)).fetchone()
 
+    def _has_admission(self, thread_id: str, request_id: str) -> bool:
+        # Only a preflight hint for an acquired session. admit() rechecks
+        # liveness and input identity in its write transaction.
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT 1 FROM service_admissions WHERE thread_id=? AND request_id=?",
+                (thread_id, request_id),
+            ).fetchone()
+        return row is not None
+
     def _get_receipt(
         self, thread_id: str, key: str, *, by_run: bool = False
     ) -> AdmissionReceipt | None:
@@ -656,9 +666,18 @@ class SQLiteServiceStore:
         with self._lock, self._connection:
             # Serialize admission across independent connections as well as callers.
             self._connection.execute("BEGIN IMMEDIATE")
-            effort = self.thread_effort(thread_id)
-            existing = self.get(thread_id, request_id)
-            if existing is not None:
+            row = self._connection.execute(
+                """SELECT t.deleted_at, t.reasoning_effort AS thread_effort, a.*
+                FROM service_threads AS t
+                LEFT JOIN service_admissions AS a
+                  ON a.thread_id=t.thread_id AND a.request_id=? AND t.deleted_at IS NULL
+                WHERE t.thread_id=?""",
+                (request_id, thread_id),
+            ).fetchone()
+            self._require_live_thread(row, thread_id)
+            effort = row["thread_effort"]
+            if row["request_id"] is not None:
+                existing = self._record(row)
                 if (existing.namespace, existing.prompt) != (namespace, prompt):
                     raise ServiceConflictError("request_id identifies another input")
                 if check_account and existing.account_name != account_name:

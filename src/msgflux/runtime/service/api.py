@@ -1093,7 +1093,7 @@ class AgentService:
             or thread_id in self._maintenance_tasks
             or (
                 request_id is not None
-                and self.store._get_receipt(thread_id, request_id)
+                and self.store._has_admission(thread_id, request_id)
             )
         ):
             return None
@@ -1156,11 +1156,11 @@ class AgentService:
         self._require_no_maintenance(thread_id)
         self._require_open()
         self._notify_before_write()
-        existing = self.store._get_receipt(thread_id, request_id)
+        existing = self.store._has_admission(thread_id, request_id)
         history = None
         cancelled = None
         try:
-            if existing is None:
+            if not existing:
                 history = self._reserve_history(session)
                 self._validate_new_input(session, thread_id, history, proof=proof)
                 session.bind_resources(thread_id, create=True)
