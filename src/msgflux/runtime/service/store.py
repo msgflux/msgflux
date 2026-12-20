@@ -296,10 +296,7 @@ class SQLiteServiceStore:
                 "WHERE thread_id=?",
                 (thread_id,),
             ).fetchone()
-            if row is None:
-                raise KeyError(thread_id)
-            if row["deleted_at"] is not None:
-                raise DeletedThreadError(thread_id)
+            self._require_live_thread(row, thread_id)
             return row["reasoning_effort"]
 
     def set_thread_effort(self, thread_id: str, effort: str) -> None:
@@ -318,11 +315,15 @@ class SQLiteServiceStore:
                 "SELECT * FROM service_threads WHERE thread_id=?",
                 (thread_id,),
             ).fetchone()
+        self._require_live_thread(row, thread_id)
+        return self._thread(row)
+
+    @staticmethod
+    def _require_live_thread(row: sqlite3.Row | None, thread_id: str) -> None:
         if row is None:
             raise KeyError(thread_id)
         if row["deleted_at"] is not None:
             raise DeletedThreadError(thread_id)
-        return self._thread(row)
 
     @staticmethod
     def _thread(row: sqlite3.Row) -> ServiceThread:
@@ -374,13 +375,16 @@ class SQLiteServiceStore:
     def workspace_policy(self, thread_id: str) -> WorkspacePolicy | None:
         """Read the current policy for a known thread without creating a row."""
         validate_identifier(thread_id, "thread_id")
-        self.thread(thread_id)
         with self._lock:
             row = self._connection.execute(
-                "SELECT * FROM service_workspace_policies WHERE thread_id=?",
+                """SELECT t.deleted_at, p.*
+                FROM service_threads AS t
+                LEFT JOIN service_workspace_policies AS p ON p.thread_id=t.thread_id
+                WHERE t.thread_id=?""",
                 (thread_id,),
             ).fetchone()
-        return self._workspace_policy(row) if row is not None else None
+        self._require_live_thread(row, thread_id)
+        return self._workspace_policy(row) if row["thread_id"] is not None else None
 
     def update_workspace_policy(
         self,
