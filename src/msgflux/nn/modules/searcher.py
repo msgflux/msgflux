@@ -68,6 +68,8 @@ class Searcher(Module, metaclass=AutoParams):
             * ``None`` (default): Returns the response directly.
             * ``"<path>"``: Writes to ``obj.<path>`` and returns ``None``
               (``dotdict`` or ``Message`` is mutated in place).
+            * ``"<path>:"``: Returns an ``Update`` that sets ``<path>`` to the
+              response using replace semantics (no ``Message`` required).
         templates:
             Dictionary mapping template types to Jinja template strings.
             Valid keys: "response"

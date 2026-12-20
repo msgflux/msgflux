@@ -103,6 +103,18 @@ class TestMediaMaker:
 
         assert result == "generated_media_url"
 
+    def test_mediamaker_forward_update_response_mode(self):
+        """Test MediaMaker returns an Update delta for colon response_mode."""
+        from msgflux.core.update import Update
+
+        mock_model = MockMediaModel()
+        mediamaker = MediaMaker(model=mock_model, response_mode="outputs.image:")
+        update = mediamaker("A beautiful landscape")
+        assert isinstance(update, Update)
+        state = update.apply({"outputs": {"other": 1}})
+        assert state["outputs"]["other"] == 1
+        assert state["outputs"]["image"] == "generated_media_url"
+
     def test_mediamaker_forward_with_none_prompt(self):
         """Test MediaMaker raises ValueError for None prompt."""
         mock_model = MockMediaModel()

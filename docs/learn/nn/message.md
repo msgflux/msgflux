@@ -79,17 +79,35 @@ print(msg.outputs.analysis)  # Agent's response
 | Mode | Behavior |
 |------|----------|
 | `None` (default) | Return response directly |
-| `"<path>"` | Write to `msg.<path>` and return the `Message` |
+| `"<path>"` | Write to `msg.<path>` in place and return `None` |
+| `"<path>:"` | Return an [`Update`](../update.md) that replaces `<path>` with the response |
 
 **Writing to a Message** — pass a string path *without* a trailing colon. The
-module writes to that field of the `Message` object and returns it:
+module writes to that field of the `Message` object and returns `None`:
 
 ```python
-# Write response to msg.outputs.result, return the Message
+# Write response to msg.outputs.result, return None
 agent = nn.Agent(model, response_mode="outputs.result")
-msg = agent(Message(content="Hi"))
+msg = Message(content="Hi")
+result = agent(msg)
+print(result)  # None
 print(msg.outputs.result)
 ```
+
+**Returning an Update** — add a trailing colon (`:`). The module returns an
+`Update` for the path without needing a `Message`:
+
+```python
+# Returns Update().set("outputs.result", response)
+agent = nn.Agent(model, response_mode="outputs.result:")
+update = agent("What is Python?")
+state = update.apply({})
+print(state["outputs"]["result"])
+```
+
+`Update` replaces the value at the target path without merging dictionaries.
+See the [`Update` documentation](../update.md) for path operations,
+serialization, and `apply()` semantics.
 
 ---
 
