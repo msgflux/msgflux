@@ -33,6 +33,32 @@ def _scope(thread_id, workspace, permissions=None):
 
 
 @pytest.mark.asyncio
+async def test_cached_policy_rechecks_deleted_thread_without_loading_binding(
+    tmp_path, monkeypatch
+):
+    workspace = AgentWorkspace.local(tmp_path)
+    service = AgentService(store=SQLiteServiceStore())
+    service.register(
+        "assistant", lambda _: AgentSession(_agent("cached-policy", workspace))
+    )
+    try:
+        thread = await service.open_thread("assistant", thread_id="cached-thread")
+        lease = await service.acquire_session(thread.thread_id)
+        await lease.aclose()
+        lookup = Mock(wraps=service.store.thread)
+        monkeypatch.setattr(service.store, "thread", lookup)
+        lease = await service.acquire_session(thread.thread_id)
+        await lease.aclose()
+        service.store.delete_thread(thread.thread_id)
+        with pytest.raises(KeyError):
+            await service.acquire_session(thread.thread_id)
+        lookup.assert_not_called()
+    finally:
+        await service.aclose()
+        service.store.close()
+
+
+@pytest.mark.asyncio
 async def test_service_policy_change_clips_permissions_inside_an_active_scope(tmp_path):
     workspace = AgentWorkspace.local(tmp_path)
     agent = _agent("live-policy", workspace)

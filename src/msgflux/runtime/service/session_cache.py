@@ -145,6 +145,13 @@ class _SessionCache:
             {key: entry.session for key, entry in self._entries.items()}
         )
 
+    def has_ready_session(self, key: str) -> bool:
+        """Advisory only. Callers must validate the session they actually pin."""
+        entry = self._entries.get(key)
+        return (
+            entry is not None and entry.close_task is None and entry.close_error is None
+        )
+
     async def acquire(self, thread: Any) -> SessionLease:
         key = self._thread_key(thread)
         if (id(self), key) in _LOADING_SESSIONS.get():

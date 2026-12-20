@@ -133,6 +133,7 @@ class AgentSession:
             )
         self._managed = managed
         self._thread_id = None
+        self._binding: ServiceThread  # Installed by AgentService before publication.
         self._host_on_close = on_close
         agent_store = getattr(agent, "checkpoint_store", None)
         if (
@@ -607,6 +608,7 @@ class AgentService:
                     )
                     raise _SessionLoadCleanupError(session, failure) from failure
             raise
+        session._binding = thread
         return session
 
     @property
@@ -616,14 +618,20 @@ class AgentService:
     async def acquire_session(self, thread_id: str) -> SessionLease:
         """Pin trusted live dependencies until the returned lease is closed."""
         self._require_open()
-        self.store.thread(thread_id)
+        # Reject unknown IDs before a cache miss can evict another session.
+        # On hits the policy lookup also checks that the thread is live.
+        ready = self._cache.has_ready_session(thread_id)
+        if not ready:
+            self.store.thread(thread_id)
         lease = await self._cache.acquire(thread_id)
         try:
             session = lease.session
             state = session.workspace_policy_state
-            saved = (
-                self.store.workspace_policy(thread_id) if state is not None else None
-            )
+            if state is None:
+                if ready:
+                    self.store.thread(thread_id)
+                return lease
+            saved = self.store.workspace_policy(thread_id)
             if saved is not None and saved.revision > state.current.revision:
                 state.current = clipped_policy(saved, state.workspace)
         except BaseException:
@@ -1155,9 +1163,7 @@ class AgentService:
                     )
                     state.current = saved
             account = (
-                account_name
-                or self.store.thread(thread_id).account_name
-                or self.default_account
+                account_name or session._binding.account_name or self.default_account
             )
             record, journal_cancel = await self._run_journal(
                 self.store.admit,
@@ -1310,7 +1316,7 @@ class AgentService:
                 span = spans.enter_context(
                     execution_span(
                         receipt,
-                        self.store.thread(receipt.thread_id).agent_id,
+                        worker.session._binding.agent_id,
                         worker.trace_trigger,
                     )
                 )
