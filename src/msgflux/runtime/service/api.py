@@ -1066,6 +1066,33 @@ class AgentService:
         )
 
     @staticmethod
+    async def _checkpoint_run_exists(
+        session: AgentSession,
+        thread_id: str,
+        run_id: str,
+    ) -> bool:
+        store = session.checkpoint_store
+        if store is None:
+            return False
+        if hasattr(store, "ahas_run"):
+            return await store.ahas_run(session.namespace, thread_id, run_id)
+        if hasattr(store, "has_run"):
+            return await asyncio.to_thread(
+                store.has_run, session.namespace, thread_id, run_id
+            )
+        if hasattr(store, "aload_state"):
+            return (
+                await store.aload_state(session.namespace, thread_id, run_id)
+                is not None
+            )
+        return (
+            await asyncio.to_thread(
+                store.load_state, session.namespace, thread_id, run_id
+            )
+            is not None
+        )
+
+    @staticmethod
     def _validate_new_input(
         session: AgentSession,
         thread_id: str,
@@ -1174,21 +1201,12 @@ class AgentService:
                 history = self._reserve_history(session)
                 self._validate_new_input(session, thread_id, history, proof=proof)
                 session.bind_resources(thread_id, create=True)
-                if run_id is not None:
-                    checkpoint_store = session.checkpoint_store
-                    if checkpoint_store is not None:
-                        if hasattr(checkpoint_store, "aload_state"):
-                            checkpoint = await checkpoint_store.aload_state(
-                                session.namespace, thread_id, run_id
-                            )
-                        else:
-                            checkpoint = checkpoint_store.load_state(
-                                session.namespace, thread_id, run_id
-                            )
-                        if checkpoint is not None:
-                            raise ServiceConflictError(
-                                "run_id identifies an existing checkpoint"
-                            )
+                if run_id is not None and await self._checkpoint_run_exists(
+                    session, thread_id, run_id
+                ):
+                    raise ServiceConflictError(
+                        "run_id identifies an existing checkpoint"
+                    )
                 state = session.workspace_policy_state
                 if state is not None:
                     # History validation may have yielded since session acquisition.

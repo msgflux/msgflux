@@ -269,6 +269,27 @@ class CheckpointStore(ABC):
     ) -> Mapping[str, Any] | None:
         raise NotImplementedError
 
+    def has_run(
+        self,
+        namespace: str,
+        thread_id: str,
+        run_id: str,
+    ) -> bool:
+        """Return whether a checkpoint exists without loading its full state."""
+        try:
+            runs = self.list_runs(namespace, thread_id)
+        except NotImplementedError:
+            return self.load_state(namespace, thread_id, run_id) is not None
+        return any(run.get("run_id") == run_id for run in runs)
+
+    async def ahas_run(
+        self,
+        namespace: str,
+        thread_id: str,
+        run_id: str,
+    ) -> bool:
+        return await asyncio.to_thread(self.has_run, namespace, thread_id, run_id)
+
     @abstractmethod
     def append_event(
         self,
@@ -660,6 +681,19 @@ class AsyncCheckpointStore(ABC):
         run_id: str,
     ) -> Mapping[str, Any] | None:
         raise NotImplementedError
+
+    async def ahas_run(
+        self,
+        namespace: str,
+        thread_id: str,
+        run_id: str,
+    ) -> bool:
+        """Return whether a checkpoint exists without loading its full state."""
+        try:
+            runs = await self.alist_runs(namespace, thread_id)
+        except NotImplementedError:
+            return await self.aload_state(namespace, thread_id, run_id) is not None
+        return any(run.get("run_id") == run_id for run in runs)
 
     @abstractmethod
     async def aappend_event(

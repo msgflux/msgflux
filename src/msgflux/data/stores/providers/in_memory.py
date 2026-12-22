@@ -810,6 +810,15 @@ class InMemoryCheckpointStore(CheckpointStore, CheckpointStoreType):
                 return None
             return self._denormalize_state(namespace, thread_id, run["state"])
 
+    def has_run(
+        self,
+        namespace: str,
+        thread_id: str,
+        run_id: str,
+    ) -> bool:
+        with self._lock:
+            return self._get_run(namespace, thread_id, run_id) is not None
+
     def append_event(
         self,
         namespace: str,

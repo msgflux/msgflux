@@ -154,6 +154,10 @@ _SELECT_STATE = """\
 SELECT state FROM checkpoints WHERE namespace=? AND thread_id=? AND run_id=?
 """
 
+_SELECT_RUN_EXISTS = """\
+SELECT 1 FROM checkpoints WHERE namespace=? AND thread_id=? AND run_id=? LIMIT 1
+"""
+
 _SELECT_LATEST_STATE = """\
 SELECT state FROM checkpoints WHERE namespace=? AND thread_id=?
 ORDER BY updated_at DESC LIMIT 1
@@ -2149,6 +2153,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 if row is None
                 else self._denormalize_state(namespace, thread_id, row[0])
             )
+
+    @_locked
+    def has_run(
+        self,
+        namespace: str,
+        thread_id: str,
+        run_id: str,
+    ) -> bool:
+        row = self._conn.execute(
+            _SELECT_RUN_EXISTS,
+            (namespace, thread_id, run_id),
+        ).fetchone()
+        return row is not None
 
     @_locked
     def _load_latest_for_validation(
