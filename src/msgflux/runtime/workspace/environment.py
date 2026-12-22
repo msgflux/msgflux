@@ -7,7 +7,7 @@ import inspect
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
 
@@ -247,7 +247,7 @@ class ExecutionEnvironment:
         if self.binding is not None:
             self.binding.require_active()
 
-    async def arun(  # noqa: C901
+    async def arun(
         self,
         request: ProcessRequest,
         *,
@@ -270,7 +270,16 @@ class ExecutionEnvironment:
         if on_output is not None and not callable(on_output):
             raise TypeError("on_output must be callable")
         execution_context = get_execution_context()
-        receipt_execution = await _begin_command_receipt(execution_context, self, scope)
+        async with _command_receipt(
+            execution_context, self, scope
+        ) as receipt_execution:
+            return await self._run_process(
+                request, executor, scope, on_output, receipt_execution
+            )
+
+    async def _run_process(  # noqa: C901
+        self, request, executor, scope, on_output, receipt_execution
+    ):
         streamed_bytes = 0
         output_lock = asyncio.Lock()
 
@@ -358,14 +367,16 @@ class ExecutionEnvironment:
         return result
 
 
-async def _begin_command_receipt(execution, environment, scope):
+@asynccontextmanager
+async def _command_receipt(execution, environment, scope):
     """Persist a command intent before handing control to a process adapter."""
     recorder = execution.get("task_activity_recorder")
     task_handle = execution.get("task_handle")
     task_id = getattr(task_handle, "task_id", None)
     agent_persist = get_command_receipt_persist()
     if recorder is None and agent_persist is None:
-        return None
+        yield None
+        return
     _reject_unknown_prior_command(execution, scope, recorder=recorder)
     identity = environment.filesystem.identity
     receipt = new_command_receipt(
@@ -390,9 +401,35 @@ async def _begin_command_receipt(execution, environment, scope):
             return
         return agent_persist(current)
 
-    command = CommandExecution(receipt, persist)
-    await command.update("intent")
-    return command
+    from msgflux.runtime.workspace.local_executor import (  # noqa: PLC0415
+        LocalProcessExecutor,
+        _LocalCommandExecution,
+    )
+
+    if (
+        recorder is not None
+        or type(environment.process_executor) is not LocalProcessExecutor
+    ):
+        command = CommandExecution(receipt, persist)
+        await command.update("intent")
+        yield command
+        return
+
+    # Reserve only empty host containment. No adapter or process starts
+    # until the identity is durable in the foreground checkpoint.
+    command = _LocalCommandExecution(receipt, persist)
+    try:
+        group = command.pending_cgroup
+        resource = {"cgroup": group.record()} if group is not None else None
+        await command.update("intent", resource=resource)
+        yield command
+    except BaseException as error:
+        if command.pending_cgroup is not None:
+            try:
+                await command.pending_cgroup.close()
+            except Exception as cleanup_error:
+                error.add_note(f"Command cgroup cleanup failed: {cleanup_error}")
+        raise
 
 
 def _reject_unknown_prior_command(execution, scope, *, recorder) -> None:
