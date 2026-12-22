@@ -3195,6 +3195,26 @@ async def main():
 asyncio.run(main())
 ```
 
+### Detecting the output token limit
+
+Chat Completions, OpenAI Responses, Anthropic Messages and Gemini Interactions
+set `response.metadata.output_limit_reached` to `True` when they report an
+output token limit. The original finish reason and any provider details remain
+available in the metadata. For streaming responses, inspect metadata after
+consuming the stream.
+
+```python
+response = model("Summarize the report.")
+text = response.consume()
+
+if response.metadata.get("output_limit_reached"):
+    print("The model reached its output token limit.")
+print(text)
+```
+
+This example prints the available text and reports whether the model reached its
+output token limit.
+
 ## 16. **Error Handling**
 
 Handle common errors gracefully:

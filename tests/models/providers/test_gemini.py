@@ -270,6 +270,40 @@ def test_missing_api_key_raises(monkeypatch):
         GeminiChatCompletion(model_id="gemini-3.8-flash")
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("status", "limited"), [("incomplete", True), ("completed", False)]
+)
+def test_gemini_output_limit_metadata(stream, status, limited):
+    frames = stream_frames()
+    frames[-1]["interaction"]["status"] = status
+
+    def handler(_request):
+        if stream:
+            return httpx2.Response(
+                200,
+                text=sse(frames),
+                headers={"content-type": "text/event-stream"},
+            )
+        return httpx2.Response(200, json={**text_payload(), "status": status})
+
+    with httpx2.Client(transport=httpx2.MockTransport(handler)) as client:
+        model = GeminiChatCompletion(model_id="gemini-3.8-flash", retry=False)
+        model.http_transport = HTTPTransport(client=client, max_retries=0)
+        response = model("Reply", stream=stream)
+        if stream:
+
+            async def consume():
+                return "".join([chunk async for chunk in response.consume()])
+
+            assert asyncio.run(consume()) == "OK"
+        else:
+            assert response.consume() == "OK"
+
+    assert response.metadata.provider_stop_reason == status
+    assert response.metadata.get("output_limit_reached", False) is limited
+
+
 def test_native_text_request_response_and_usage():
     requests = []
 

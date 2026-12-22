@@ -149,6 +149,57 @@ def test_anthropic_text_thinking_round_trip(mock_anthropic_clients):
     assert "cache_control" not in body
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("reason", "limited"),
+    [
+        ("max_tokens", True),
+        ("model_context_window_exceeded", False),
+        ("end_turn", False),
+    ],
+)
+def test_anthropic_output_limit_metadata(
+    mock_anthropic_clients, stream, reason, limited
+):
+    from msgflux.models.providers.anthropic import AnthropicChatCompletion
+
+    client, _ = mock_anthropic_clients
+    transport_response = MagicMock(status_code=200)
+    transport_response.json.return_value = {
+        **_native_text_response(),
+        "stop_reason": reason,
+    }
+    transport_response.iter_lines.return_value = [
+        "event: content_block_start",
+        'data: {"index":0,"content_block":{"type":"text","text":""}}',
+        "",
+        "event: content_block_delta",
+        'data: {"index":0,"delta":{"type":"text_delta","text":"OK"}}',
+        "",
+        "event: content_block_stop",
+        'data: {"index":0}',
+        "",
+        "event: message_delta",
+        f'data: {{"delta":{{"stop_reason":"{reason}"}}}}',
+        "",
+    ]
+    client.request.return_value = transport_response
+    client.stream.return_value.__enter__.return_value = transport_response
+
+    model = AnthropicChatCompletion(model_id="claude-opus-4-8")
+    response = model("Reply", stream=stream)
+    if stream:
+
+        async def consume():
+            return "".join([chunk async for chunk in response.consume()])
+
+        assert asyncio.run(consume()) == "OK"
+    else:
+        assert response.consume() == "OK"
+    assert response.metadata.provider_stop_reason == reason
+    assert response.metadata.get("output_limit_reached", False) is limited
+
+
 def test_anthropic_async_request_uses_shared_transport(mock_anthropic_clients):
     from msgflux.models.providers.anthropic import AnthropicChatCompletion
 

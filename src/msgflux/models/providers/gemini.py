@@ -1240,6 +1240,8 @@ class GeminiChatCompletion(_BaseGemini, OpenAICompatibleChatCompletion):
         finish_reason = (
             "tool_calls" if has_tool_calls else _FINISH_REASONS.get(status, status)
         )
+        if status is not None:
+            metadata.provider_stop_reason = status
         self._set_stop_metadata(
             metadata,
             finish_reason=finish_reason,
@@ -1310,6 +1312,7 @@ class GeminiChatCompletion(_BaseGemini, OpenAICompatibleChatCompletion):
             chunk["model"] = model
         if status is not None:
             chunk["status"] = status
+            chunk["provider_stop_reason"] = status
         if interaction_id is not None:
             chunk["id"] = interaction_id
         return dotdict(chunk)

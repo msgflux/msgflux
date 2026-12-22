@@ -885,6 +885,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
             "id": payload.get("id"),
             "model": payload.get("model"),
             "usage": usage,
+            "provider_stop_reason": payload.get("stop_reason"),
             "choices": [
                 {
                     "finish_reason": _STOP_REASON_TO_FINISH.get(
@@ -1054,6 +1055,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
         *,
         delta: Dict[str, Any],
         finish_reason: Any = None,
+        provider_stop_reason: str | None = None,
         usage: Any = None,
         history_items: list[Dict[str, Any]] | None = None,
         native_assistant: Dict[str, Any] | None = None,
@@ -1063,6 +1065,8 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 {"finish_reason": finish_reason, "logprobs": None, "delta": delta}
             ]
         }
+        if provider_stop_reason is not None:
+            chunk["provider_stop_reason"] = provider_stop_reason
         if usage is not None:
             chunk["usage"] = usage
         if history_items:
@@ -1260,6 +1264,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                 self._delta_chunk(
                     delta=self._blank_delta(),
                     finish_reason=_STOP_REASON_TO_FINISH.get(stop),
+                    provider_stop_reason=stop,
                     usage=self._aggregate_usage(merged),
                     native_assistant=native_assistant,
                 )
