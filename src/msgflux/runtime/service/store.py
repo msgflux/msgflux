@@ -663,6 +663,7 @@ class SQLiteServiceStore:
         namespace: str,
         account_name: str | None = None,
         *,
+        run_id: str | None = None,
         check_account: bool = True,
     ) -> AdmissionRecord:
         record, _ = self._admit(
@@ -671,10 +672,56 @@ class SQLiteServiceStore:
             prompt,
             namespace,
             account_name,
+            run_id=run_id,
             check_account=check_account,
             initial_policy=None,
         )
         return record
+
+    def _run_id_exists(self, run_id: str) -> bool:
+        return (
+            self._connection.execute(
+                "SELECT 1 FROM service_admissions WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            is not None
+        )
+
+    def _admission_run_id(self, run_id: str | None) -> str:
+        if run_id is None:
+            return new_run_id()
+        if self._run_id_exists(run_id):
+            raise ServiceConflictError("run_id identifies another admission")
+        return run_id
+
+    def _validate_duplicate_admission(
+        self,
+        existing: AdmissionRecord,
+        namespace: str,
+        prompt: str,
+        account_name: str | None,
+        *,
+        check_account: bool,
+        run_id: str | None,
+    ) -> None:
+        if (existing.namespace, existing.prompt) != (namespace, prompt):
+            raise ServiceConflictError("request_id identifies another input")
+        if check_account and existing.account_name != account_name:
+            raise ServiceConflictError("request_id identifies another account")
+        if run_id is not None and existing.receipt.run_id != run_id:
+            raise ServiceConflictError("request_id identifies another run")
+
+    def _admission_conflict(self, thread_id: str, run_id: str):
+        if self._run_id_exists(run_id):
+            return ServiceConflictError("run_id identifies another admission")
+        active = self._connection.execute(
+            """SELECT 1 FROM service_admissions WHERE thread_id=?
+            AND status IN ('accepted', 'running', 'paused')""",
+            (thread_id,),
+        ).fetchone()
+        if active is not None:
+            return ServiceBusyError("The thread has unfinished admitted work")
+        return None
 
     def _admit(
         self,
@@ -684,12 +731,15 @@ class SQLiteServiceStore:
         namespace: str,
         account_name: str | None,
         *,
+        run_id: str | None = None,
         check_account: bool,
         initial_policy: WorkspacePolicy | None,
     ) -> tuple[AdmissionRecord, WorkspacePolicy | None]:
         validate_identifier(thread_id, "thread_id")
         validate_identifier(request_id, "request_id")
         validate_identifier(namespace, "namespace")
+        if run_id is not None:
+            validate_identifier(run_id, "run_id")
         try:
             prompt = msgspec.convert(prompt, type=str, strict=True)
         except (msgspec.ValidationError, TypeError) as error:
@@ -722,12 +772,16 @@ class SQLiteServiceStore:
                 )
             if row["request_id"] is not None:
                 existing = self._record(row)
-                if (existing.namespace, existing.prompt) != (namespace, prompt):
-                    raise ServiceConflictError("request_id identifies another input")
-                if check_account and existing.account_name != account_name:
-                    raise ServiceConflictError("request_id identifies another account")
+                self._validate_duplicate_admission(
+                    existing,
+                    namespace,
+                    prompt,
+                    account_name,
+                    check_account=check_account,
+                    run_id=run_id,
+                )
                 return existing, saved
-            run_id = new_run_id()
+            run_id = self._admission_run_id(run_id)
             params = (
                 thread_id,
                 request_id,
@@ -748,15 +802,9 @@ class SQLiteServiceStore:
                 if inserted != 1:
                     raise sqlite3.IntegrityError("Admission was not inserted")
             except sqlite3.IntegrityError as error:
-                active = self._connection.execute(
-                    """SELECT 1 FROM service_admissions WHERE thread_id=?
-                    AND status IN ('accepted', 'running', 'paused')""",
-                    (thread_id,),
-                ).fetchone()
-                if active is not None:
-                    raise ServiceBusyError(
-                        "The thread has unfinished admitted work"
-                    ) from error
+                conflict = self._admission_conflict(thread_id, run_id)
+                if conflict is not None:
+                    raise conflict from error
                 raise
             record = AdmissionRecord(
                 AdmissionReceipt(thread_id, request_id, run_id, "accepted"),

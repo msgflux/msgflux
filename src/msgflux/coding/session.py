@@ -290,17 +290,16 @@ class CodingSession:
         prompt: str,
         *,
         request_id: str | None = None,
+        run_id: str | None = None,
         account_name: str | None = None,
     ) -> AdmissionReceipt:
         """Admit input without attaching an event observer."""
         if request_id is None:
             request_id = uuid4().hex
-        return await self.service.prompt(
-            self._thread_id,
-            prompt,
-            request_id=request_id,
-            account_name=account_name,
-        )
+        kwargs = {"request_id": request_id, "account_name": account_name}
+        if run_id is not None:
+            kwargs["run_id"] = run_id
+        return await self.service.prompt(self._thread_id, prompt, **kwargs)
 
     async def stream(
         self, prompt: str, *, request_id: str | None = None

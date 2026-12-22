@@ -1142,7 +1142,8 @@ a new thread needs an explicit ID. Authentication and workspace permissions
 remain governed by the existing service policies.
 
 Thread-open bodies contain `agent_id` and may include `thread_id` and an absolute
-`cwd`. Prompt bodies contain `prompt` and `request_id`; steer bodies contain
+`cwd`. Prompt bodies contain `prompt` and `request_id` and may include an
+explicit `run_id` and `account_name`; steer bodies contain
 `content`; resume bodies are empty JSON objects. Unknown fields are rejected.
 The native API is separate from any future Chat Completions compatibility adapter.
 
