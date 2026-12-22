@@ -36,6 +36,7 @@ task to be treated in isolation.
 | [Task and Context](task-and-context.md) | Input handling, templates, multimodal, chat history |
 | [Local Service](service-local.md) | Shared backend discovery and on-demand process startup |
 | [Service HTTP/SSE](service-http.md) | Native backend transport, remote observation, and reconnection |
+| [Service gRPC](service-grpc.md) | Native gRPC transport, server-streaming observation, and remote SDK client |
 | [Coding Session](coding-session.md) | Headless coding conversations, service-owned execution, and reconnection |
 | [Runtime](runtime.md) | Threads, runs, checkpoints, inbox controls, and abort signals |
 | [Conversation Compaction](compaction.md) | Bound model context with append-only, replayable context views |
