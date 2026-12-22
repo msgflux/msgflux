@@ -424,12 +424,10 @@ async def test_child_agent_tool_result_is_checkpoint_and_watch_serializable(
         "lite-coding"
     ).executor.impl
 
+    partial = _text_response("child")
+    partial.set_metadata({"output_limit_reached": True})
     child_agent.generator.aforward = AsyncMock(
-        side_effect=lambda **_kwargs: (
-            _stream_response("child answer")
-            if child_agent.config["stream"]
-            else _text_response("child answer")
-        )
+        side_effect=[partial, _text_response(" answer")]
     )
     calls = ToolCallAggregator()
     calls.process(
@@ -468,6 +466,8 @@ async def test_child_agent_tool_result_is_checkpoint_and_watch_serializable(
         assert any(record.type == "run.end" for record in records)
         assert snapshot.messages is not None
         assert child_agent.config["stream"] is False
+        assert child_agent.generator.aforward.call_count == 2
+        assert "child answer" in str(snapshot.messages)
         assert (
             parent_agent.agent_dir / "runtime" / "backend" / "checkpoints.sqlite3"
         ).is_file()
