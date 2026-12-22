@@ -2,7 +2,7 @@
 
 import asyncio
 import inspect
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import aclosing
 from typing import get_type_hints
 from urllib.parse import parse_qs
@@ -21,23 +21,48 @@ _SSE_HEADERS = (
 )
 
 
+def _header_bytes(value: bytes | str) -> bytes:
+    return value.encode("latin-1") if isinstance(value, str) else value
+
+
+def _normalize_headers(
+    headers: Iterable[tuple[bytes | str, bytes | str]],
+) -> list[tuple[bytes, bytes]]:
+    return [
+        (_header_bytes(name).lower(), _header_bytes(value)) for name, value in headers
+    ]
+
+
+def _merge_headers(
+    defaults: Iterable[tuple[bytes, bytes]],
+    overrides: Iterable[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    override_list = list(overrides)
+    overridden = {name.lower() for name, _ in override_list}
+    return [
+        (name, value) for name, value in defaults if name.lower() not in overridden
+    ] + override_list
+
+
 class Response(msgspec.Struct, frozen=True):
     content: bytes
     status_code: int = 200
     on_sent: Callable[[], None] | None = None
     allow: bytes | None = None
+    headers: tuple[tuple[bytes | str, bytes | str], ...] = ()
 
     async def send(self, _receive, send):
-        headers = []
+        defaults = []
         if self.status_code != 204:
-            headers = [
+            defaults = [
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(self.content)).encode()),
             ]
         if self.allow:
-            headers.append((b"allow", self.allow))
+            defaults.append((b"allow", self.allow))
         if self.status_code == 401:
-            headers.append((b"www-authenticate", b"Bearer"))
+            defaults.append((b"www-authenticate", b"Bearer"))
+        headers = _merge_headers(defaults, _normalize_headers(self.headers))
         await send(
             {
                 "type": "http.response.start",
@@ -61,14 +86,16 @@ async def _disconnected(receive):
 
 class EventStream(msgspec.Struct, frozen=True):
     iterator: AsyncGenerator[bytes, None]
+    headers: tuple[tuple[bytes | str, bytes | str], ...] = ()
 
     async def _write(self, send):
+        headers = _merge_headers(_SSE_HEADERS, _normalize_headers(self.headers))
         async with aclosing(self.iterator):
             await send(
                 {
                     "type": "http.response.start",
                     "status": 200,
-                    "headers": list(_SSE_HEADERS),
+                    "headers": headers,
                 }
             )
             async for chunk in self.iterator:
@@ -217,9 +244,20 @@ class Router:
         return node.methods.get(scope["method"]), params, node.methods.keys()
 
 
-async def lifespan(receive, send, close):
+async def lifespan(receive, send, close, startup=None):
     if (await receive())["type"] != "lifespan.startup":
         raise RuntimeError("Expected ASGI lifespan.startup")
+    if startup is not None:
+        try:
+            await startup()
+        except Exception:
+            await send(
+                {
+                    "type": "lifespan.startup.failed",
+                    "message": "Service startup failed",
+                }
+            )
+            raise
     try:
         await send({"type": "lifespan.startup.complete"})
         if (await receive())["type"] != "lifespan.shutdown":
