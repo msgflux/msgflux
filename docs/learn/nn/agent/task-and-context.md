@@ -1018,3 +1018,28 @@ new identity. A newer response without identity returns `None` rather than
 suggesting an older model. Manual compaction preserves the snapshot. Reading it
 does not mutate a newly constructed model or replay updates; applying a recovered
 selection is a separate host action.
+
+
+## Continue text after the output limit
+
+Set `truncated_response_retries` in the Agent configuration to continue a text
+response that reached the provider's output token limit. The default is `0`.
+Each retry makes another model request in the same run with the partial text
+and a request to continue. If checkpointing is enabled, the Agent saves the
+partial text and remaining retry budget before the next request.
+
+```python
+from msgflux import nn
+
+agent = nn.Agent(
+    name="report_writer",
+    model="openai/gpt-5.6-luna",
+    config={"truncated_response_retries": 2},
+)
+
+answer = agent("Summarize the report and list the open questions.")
+```
+
+This Agent can make up to two continuation requests per run. The returned text
+includes the earlier fragments. In streaming mode, each fragment is delivered
+as it arrives and the final message event carries the combined text.

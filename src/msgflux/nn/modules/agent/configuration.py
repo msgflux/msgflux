@@ -220,6 +220,7 @@ class AgentConfigurationMixin:
             "video_block_kwargs",
             "reasoning_in_response",
             "max_tool_turns",
+            "truncated_response_retries",
             "validate_inputs",
         }
 
@@ -248,6 +249,11 @@ class AgentConfigurationMixin:
                 raise TypeError(f"`{key}` must be a dict, given `{type(config[key])}`")
 
     def _validate_config_limits(self, config: Dict[str, Any]):
+        retries = config.get("truncated_response_retries", 0)
+        if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+            raise ValueError(
+                "`truncated_response_retries` must be a nonnegative integer"
+            )
         if "max_tool_turns" in config:
             max_turns = config["max_tool_turns"]
             if (

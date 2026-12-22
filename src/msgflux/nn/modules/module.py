@@ -2046,13 +2046,15 @@ class Module:
 
     @staticmethod
     def _emit_stream_event(event, *, emit_content, output_transformer) -> None:
-        if event.type == "output.delta":
-            if emit_content:
-                delta = event.data
-                if output_transformer is not None and isinstance(delta, str):
-                    delta = output_transformer.feed(delta)
-                if delta:
-                    emit_event(EventType.MESSAGE_DELTA, {"delta": delta})
+        if event.type == "output.delta" and emit_content:
+            delta = event.data
+            if output_transformer is not None and isinstance(delta, str):
+                delta = output_transformer.feed(delta)
+            if delta:
+                data = {"delta": delta}
+                if event.message_id is not None:
+                    data["message_id"] = event.message_id
+                emit_event(EventType.MESSAGE_DELTA, data)
         elif event.type in {"tool.start", "tool.update", "tool.end", "tools.updated"}:
             emit_event(event.type, event.data)
         elif event.type == "output.classified":

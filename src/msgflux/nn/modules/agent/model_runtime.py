@@ -367,6 +367,7 @@ class AgentModelRuntimeMixin:
         if (
             isinstance(response, ModelStreamResponse)
             and response._streams_unclassified_text
+            and self._truncated_response_prefix() is None
             and _is_event_stream_root(self)
             and not self._has_output_settlement_hooks()
         ):
@@ -911,13 +912,27 @@ class AgentModelRuntimeMixin:
         )
         if response_type not in self._supported_outputs:
             raise ValueError(f"Unsupported `response_type={response_type}`")
-        response = self._prepare_response(
-            raw_response, response_type, messages, message, vars, reasoning
-        )
         forced = (
             not isinstance(model_response, ModelResponse)
             or isinstance(model_response, _TerminalResponse)
             or getattr(model_response, "_steering_terminal", False)
+        )
+        if self._schedule_truncated_response_retry(
+            messages,
+            response_type,
+            raw_response,
+            getattr(model_response, "metadata", None),
+            forced=forced,
+        ):
+            self._checkpoint_save(messages, vars)
+            return _SteeringContinuation(messages)
+        output = (
+            self._compose_truncated_response(raw_response)
+            if response_type == "text_generation" and not forced
+            else raw_response
+        )
+        response = self._prepare_response(
+            output, response_type, messages, message, vars, reasoning
         )
         if not self._ready_to_complete(messages, vars, force=forced):
             self._emit_intermediate_answer(response)
@@ -1033,13 +1048,27 @@ class AgentModelRuntimeMixin:
         )
         if response_type not in self._supported_outputs:
             raise ValueError(f"Unsupported `response_type={response_type}`")
-        response = self._prepare_response(
-            raw_response, response_type, messages, message, vars, reasoning
-        )
         forced = (
             not isinstance(model_response, ModelResponse)
             or isinstance(model_response, _TerminalResponse)
             or getattr(model_response, "_steering_terminal", False)
+        )
+        if self._schedule_truncated_response_retry(
+            messages,
+            response_type,
+            raw_response,
+            getattr(model_response, "metadata", None),
+            forced=forced,
+        ):
+            await self._acheckpoint_save(messages, vars)
+            return _SteeringContinuation(messages)
+        output = (
+            self._compose_truncated_response(raw_response)
+            if response_type == "text_generation" and not forced
+            else raw_response
+        )
+        response = self._prepare_response(
+            output, response_type, messages, message, vars, reasoning
         )
         if not await self._aready_to_complete(messages, vars, force=forced):
             self._emit_intermediate_answer(response)

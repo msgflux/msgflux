@@ -1,11 +1,14 @@
 """Run-scoped user input admission and final-response continuation."""
 
+from collections.abc import Mapping
 from typing import Any
 
 import msgspec
 
+from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import TaskPauseRequestedError, _GuardInterrupt
 from msgflux.runtime.agent_inbox.base import _USER_CONTENT_SOURCES
+from msgflux.runtime.agent_run import get_agent_run
 from msgflux.runtime.events import EventType, emit_event
 
 
@@ -57,6 +60,52 @@ class AgentSteeringMixin:
         inbox = self._get_effective_agent_inbox()
         if inbox is not None:
             inbox.open_user_messages()
+
+    def _schedule_truncated_response_retry(
+        self, messages, response_type, output, metadata, *, forced
+    ):
+        limit = self.config.get("truncated_response_retries", 0)
+        if (
+            not limit
+            or forced
+            or response_type != "text_generation"
+            or not isinstance(output, str)
+            or not isinstance(metadata, Mapping)
+            or metadata.get("output_limit_reached") is not True
+        ):
+            return False
+        run = get_agent_run()
+        if run is None:
+            return False
+        used = run.get_extension("truncated_response_retries", 0)
+        if used >= limit:
+            return False
+        nudge = (
+            "Your previous response reached the output token limit. "
+            "Continue from where it stopped without repeating the text already written."
+        )
+        if isinstance(messages, ChatMessages):
+            messages.add_user(nudge)
+        else:
+            messages.append({"role": "user", "content": nudge})
+        run.set_extension("truncated_response_retries", used + 1)
+        run.set_extension(
+            "truncated_response_prefix",
+            run.get_extension("truncated_response_prefix", "") + output,
+        )
+        return True
+
+    @staticmethod
+    def _truncated_response_prefix():
+        run = get_agent_run()
+        return run.get_extension("truncated_response_prefix") if run else None
+
+    @staticmethod
+    def _compose_truncated_response(output):
+        run = get_agent_run()
+        if run is None or not isinstance(output, str):
+            return output
+        return run.extension_state.pop("truncated_response_prefix", "") + output
 
     def _seal_steering(self, messages, *, force=False):
         inbox = self._get_effective_agent_inbox()

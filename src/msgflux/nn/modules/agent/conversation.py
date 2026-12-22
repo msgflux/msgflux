@@ -1318,18 +1318,26 @@ class AgentConversationMixin:
                         messages._stream_baseline = None
             raise
 
-        def prepare(final_state):
+        def append_stream_history(final_state):
             start = len(stream_messages)
             stream_messages.extend(final_state.items)
             attach_response_metadata(
                 stream_messages, final_state.metadata, after_index=start
             )
+
+        def prepare(final_state):
+            output = final_state.output
+            if (
+                final_state.status == "completed"
+                and final_state.response_type == "text_generation"
+            ):
+                output = self._compose_truncated_response(output)
             return self._run_end_context(
                 outcome=final_state.status,
                 messages=stream_messages,
                 vars=vars,
                 scope=scope,
-                output=final_state.output,
+                output=output,
                 error=final_state.error,
             )
 
@@ -1375,11 +1383,22 @@ class AgentConversationMixin:
             settled = stream_messages
             committed = False
             try:
-                run_end = prepare(final_state)
+                append_stream_history(final_state)
                 try:
-                    complete = self._ready_to_complete(
-                        settled, vars, force=final_state.status != "completed"
+                    forced = final_state.status != "completed"
+                    retry = self._schedule_truncated_response_retry(
+                        settled,
+                        final_state.response_type,
+                        final_state.output,
+                        final_state.metadata,
+                        forced=forced,
                     )
+                    if retry:
+                        self._checkpoint_save(settled, vars)
+                        complete = False
+                    else:
+                        run_end = prepare(final_state)
+                        complete = self._ready_to_complete(settled, vars, force=forced)
                     if complete:
                         run_end = self._run_run_end_hook("before_run_end", run_end)
                 except (Exception, asyncio.CancelledError) as error:
@@ -1390,9 +1409,12 @@ class AgentConversationMixin:
                     committed = True
                     raise
                 if not complete:
+                    if not retry:
+                        model_response._settled_output = run_end.output
                     # Publish the durable intermediate history and release this
                     # provider stream's claim before a successor can claim it.
                     release(settled, True)
+                    prefix = self._truncated_response_prefix() if retry else None
                     result = self._execute_prepared_run(
                         None,
                         {
@@ -1405,7 +1427,8 @@ class AgentConversationMixin:
                         continuation=True,
                     )
                     model_response._set_continuation(
-                        self._steering_stream_result(result)
+                        self._steering_stream_result(result),
+                        output_prefix=prefix,
                     )
                     return
                 settled = run_end.messages
@@ -1426,11 +1449,24 @@ class AgentConversationMixin:
             settled = stream_messages
             committed = False
             try:
-                run_end = prepare(final_state)
+                append_stream_history(final_state)
                 try:
-                    complete = await self._aready_to_complete(
-                        settled, vars, force=final_state.status != "completed"
+                    forced = final_state.status != "completed"
+                    retry = self._schedule_truncated_response_retry(
+                        settled,
+                        final_state.response_type,
+                        final_state.output,
+                        final_state.metadata,
+                        forced=forced,
                     )
+                    if retry:
+                        await self._acheckpoint_save(settled, vars)
+                        complete = False
+                    else:
+                        run_end = prepare(final_state)
+                        complete = await self._aready_to_complete(
+                            settled, vars, force=forced
+                        )
                     if complete:
                         run_end = await self._arun_run_end_hook(
                             "before_run_end", run_end
@@ -1443,9 +1479,12 @@ class AgentConversationMixin:
                     committed = True
                     raise
                 if not complete:
+                    if not retry:
+                        model_response._settled_output = run_end.output
                     # Publish the durable intermediate history and release this
                     # provider stream's claim before a successor can claim it.
                     release(settled, True)
+                    prefix = self._truncated_response_prefix() if retry else None
                     result = await self._aexecute_prepared_run(
                         None,
                         {
@@ -1458,7 +1497,8 @@ class AgentConversationMixin:
                         continuation=True,
                     )
                     model_response._set_continuation(
-                        self._steering_stream_result(result)
+                        self._steering_stream_result(result),
+                        output_prefix=prefix,
                     )
                     return
                 settled = run_end.messages
