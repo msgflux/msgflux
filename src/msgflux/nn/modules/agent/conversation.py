@@ -2091,6 +2091,13 @@ class AgentConversationMixin:
                 "saved_at": utc_now_isoformat(),
             },
         }
+        if (
+            status == "completed"
+            and isinstance(task_result, str)
+            and run is not None
+            and run.get_extension("truncated_response_retries", 0)
+        ):
+            state["response_text"] = task_result
         task_handle = execution.get("task_handle")
         if (
             status == "completed"

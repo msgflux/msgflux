@@ -5,11 +5,12 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from msgflux.data.stores import InMemoryCheckpointStore
+from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.models.response import ModelResponse, ModelStreamResponse
 from msgflux.nn.modules.agent import Agent
 from msgflux.runtime.context import ExecutionScope, get_execution_context
 from msgflux.runtime.events import EventType
+from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 
 
 def response(text, *, limited=False, mode=None):
@@ -238,3 +239,55 @@ async def test_stream_recovery_with_nonstream_terminal_does_not_repeat_prefix():
     assert [
         event.data["content"] for event in events if event.type == EventType.MESSAGE_END
     ] == ["first second third"]
+
+
+@pytest.mark.asyncio
+async def test_service_reads_composed_text_from_reopened_checkpoint(tmp_path):
+    path = tmp_path / "checkpoints.sqlite3"
+    store = SQLiteCheckpointStore(path)
+    agent, _ = make_agent(stream=True, store=store)
+    agent.generator.aforward = AsyncMock(
+        side_effect=[
+            response("first", mode="async", limited=True),
+            response(" second", mode="async"),
+        ]
+    )
+    service_path = tmp_path / "service.sqlite3"
+    service = AgentService(store=SQLiteServiceStore(service_path))
+    service.register("recovery", lambda _: AgentSession(agent, checkpoint_store=store))
+    try:
+        thread = await service.open_thread("recovery")
+        async with service.watch(thread.thread_id) as watcher:
+            receipt = await service.prompt(
+                thread.thread_id, "Start", request_id="request"
+            )
+            settled = await service.wait(thread.thread_id, receipt.request_id)
+            assert settled.status == "completed"
+            ends = []
+            async for event in watcher:
+                if event.run_id != receipt.run_id:
+                    continue
+                if event.type == EventType.MESSAGE_END:
+                    ends.append(event.data["content"])
+                if event.type == EventType.RUN_END:
+                    break
+        assert ends == ["first second"]
+    finally:
+        await service.aclose()
+        store.close()
+
+    reopened_store = SQLiteCheckpointStore(path)
+    reopened = AgentService(store=SQLiteServiceStore(service_path))
+    restored, _ = make_agent(stream=True, store=reopened_store)
+    reopened.register("recovery", lambda _: AgentSession(restored))
+    try:
+        result = await reopened.run_result(thread.thread_id, receipt.run_id)
+        assert result.output == ends[0]
+        state = reopened_store.load_state("recovery", thread.thread_id, receipt.run_id)
+        items = state["messages"]["items"]
+        assert any("Continue from where it stopped" in str(item) for item in items)
+        assert any(item.get("content") == "first" for item in items)
+        assert any(item.get("content") == " second" for item in items)
+    finally:
+        await reopened.aclose()
+        reopened_store.close()

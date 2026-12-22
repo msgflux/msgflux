@@ -1043,3 +1043,6 @@ answer = agent("Summarize the report and list the open questions.")
 This Agent can make up to two continuation requests per run. The returned text
 includes the earlier fragments. In streaming mode, each fragment is delivered
 as it arrives and the final message event carries the combined text.
+
+The service returns the composed text through `run_result()`. The conversation
+snapshot retains each generated fragment and the continuation prompt.
