@@ -33,6 +33,35 @@ def _scope(thread_id, workspace, permissions=None):
 
 
 @pytest.mark.asyncio
+async def test_cached_policy_decodes_only_new_external_revisions(tmp_path, monkeypatch):
+    workspace = AgentWorkspace.local(tmp_path)
+    path = tmp_path / "journal.sqlite3"
+    store = SQLiteServiceStore(path)
+    writer = SQLiteServiceStore(path)
+    service = AgentService(store=store)
+    service.register("assistant", lambda _: AgentSession(_agent("external", workspace)))
+    try:
+        await service.open_thread("assistant", thread_id="external")
+        initial = await service.workspace_policy("external")
+        first = writer.update_workspace_policy(initial, expected_revision=0)
+        assert (await service.workspace_policy("external")).revision == first.revision
+        decode = Mock(wraps=store._workspace_policy)
+        monkeypatch.setattr(store, "_workspace_policy", decode)
+        assert (await service.workspace_policy("external")).revision == first.revision
+        decode.assert_not_called()
+        second = writer.update_workspace_policy(first, expected_revision=first.revision)
+        assert (await service.workspace_policy("external")).revision == second.revision
+        decode.assert_called_once()
+        writer.delete_thread("external")
+        with pytest.raises(KeyError):
+            await service.acquire_session("external")
+    finally:
+        await service.aclose()
+        writer.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 async def test_cached_policy_rechecks_deleted_thread_without_loading_binding(
     tmp_path, monkeypatch
 ):
