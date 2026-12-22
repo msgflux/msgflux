@@ -104,6 +104,7 @@ coding = [
 ]
 service = [
     # The zstd extra keeps the client and server codec available together.
+    "grpcio>=1.70",
     "httpx2[zstd]>=2.16.0",
     "opentelemetry-instrumentation-asgi>=0.60b0",
     "tomlkit>=0.15.2",
