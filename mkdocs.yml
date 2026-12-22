@@ -176,6 +176,7 @@ nav:
         - learn/nn/agent/event-streaming.md
         - learn/nn/agent/service.md
         - learn/nn/agent/service-http.md
+        - learn/nn/agent/service-grpc.md
         - learn/nn/agent/service-local.md
         - learn/nn/agent/coding-cli.md
         - learn/nn/agent/accounts.md

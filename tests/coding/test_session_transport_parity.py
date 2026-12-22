@@ -10,6 +10,7 @@ import pytest
 
 pytest.importorskip("opentelemetry.instrumentation.asgi")
 uvicorn = pytest.importorskip("uvicorn")
+pytest.importorskip("grpc")
 
 from msgflux.coding import CodingSession
 from msgflux.data.stores import InMemoryCheckpointStore
@@ -32,11 +33,16 @@ from msgflux.runtime.service import (
     SQLiteServiceStore,
 )
 from msgflux.runtime.service.records import EventRecord, SnapshotRecord
+from msgflux.runtime.service.grpc import (
+    AgentServiceGrpcClient,
+    create_service_server,
+)
 from msgflux.runtime.service.http import (
     AgentServiceClient,
     AgentServiceHTTPError,
     AgentSessionClient,
 )
+from msgflux.runtime.service.remote import AgentServiceRemoteError
 from msgflux.runtime.service.http import create_service_app
 from msgflux.runtime.events import _hub_event_sink
 from msgflux.runtime.workspace.receipts import new_command_receipt
@@ -108,6 +114,24 @@ async def _session(kind, agent, thread_id, *, foreign_request=None):
             store.close()
         return
 
+    if kind == "grpc":
+        server = create_service_server(service, token=TOKEN)
+        await server.start()
+        client = AgentServiceGrpcClient(server.address, token=TOKEN)
+        try:
+            session = await AgentSessionClient.open(
+                client, thread_id=thread_id, agent_id="main"
+            )
+            if foreign_request is not None:
+                _mark_foreign_attempt(service, session.thread_id, foreign_request)
+            yield session
+        finally:
+            await client.aclose()
+            await server.stop(0.2)
+            await service.aclose()
+            store.close()
+        return
+
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen(128)
@@ -156,7 +180,7 @@ async def _session(kind, agent, thread_id, *, foreign_request=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_empty_history_is_typed_and_does_not_create_managed_thread_dirs(
     tmp_path, kind
 ):
@@ -166,13 +190,13 @@ async def test_empty_history_is_typed_and_does_not_create_managed_thread_dirs(
     async with _session(kind, agent, "lazy-thread") as session:
         assert await session.runs() == ()
         assert await session.latest_run() is None
-        with pytest.raises((KeyError, AgentServiceHTTPError)):
+        with pytest.raises((KeyError, AgentServiceRemoteError)):
             await session.result()
         assert not (agent_dir / "threads").exists()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_result_facades_select_latest_or_explicit_historical_run(kind):
     answers = iter(("first answer", "second answer"))
     agent = _agent(answer=lambda **_kwargs: _text(next(answers)))
@@ -190,7 +214,7 @@ async def test_result_facades_select_latest_or_explicit_historical_run(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_prompt_wait_receipt_and_run_summaries_share_types(kind):
     agent = _agent(answer=lambda **_kwargs: _text("finished"))
     async with _session(kind, agent, "typed-thread") as session:
@@ -215,7 +239,7 @@ async def test_prompt_wait_receipt_and_run_summaries_share_types(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 @pytest.mark.parametrize("approved", [False, True])
 async def test_approval_resume_returns_receipt_for_same_run_and_is_observed_by_watch(
     kind,
@@ -279,7 +303,7 @@ async def test_approval_resume_returns_receipt_for_same_run_and_is_observed_by_w
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_closing_watch_observer_leaves_service_producer_running(kind):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -301,7 +325,7 @@ async def test_closing_watch_observer_leaves_service_producer_running(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_reconnect_snapshot_and_events_cover_run_after_observer_closes(kind):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -350,7 +374,7 @@ async def test_reconnect_snapshot_and_events_cover_run_after_observer_closes(kin
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_read_only_workspace_errors_are_delivered_and_do_not_write(
     tmp_path, kind
 ):
@@ -397,7 +421,7 @@ async def test_read_only_workspace_errors_are_delivered_and_do_not_write(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_resuming_terminal_run_returns_its_receipt_without_a_new_execution(kind):
     agent = _agent(answer=lambda **_kwargs: _text("finished"))
     async with _session(kind, agent, "terminal-resume-thread") as session:
@@ -412,7 +436,7 @@ async def test_resuming_terminal_run_returns_its_receipt_without_a_new_execution
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_invalid_run_and_unknown_request_fail_without_creating_managed_state(
     tmp_path, kind
 ):
@@ -424,9 +448,11 @@ async def test_invalid_run_and_unknown_request_fail_without_creating_managed_sta
             with pytest.raises(ValueError):
                 await session.resume(" ")
         else:
-            with pytest.raises(AgentServiceHTTPError) as invalid_run_error:
+            with pytest.raises(AgentServiceRemoteError) as invalid_run_error:
                 await session.resume(" ")
-            assert invalid_run_error.value.status_code == 422
+            assert invalid_run_error.value.code == "invalid_request"
+            if kind == "http":
+                assert invalid_run_error.value.status_code == 422
         with pytest.raises(ServiceRecoveryRequiredError):
             await session.resume("unknown-run")
 
@@ -436,19 +462,23 @@ async def test_invalid_run_and_unknown_request_fail_without_creating_managed_sta
             with pytest.raises(KeyError):
                 await session.wait("unknown-request")
         else:
-            with pytest.raises(AgentServiceHTTPError) as receipt_error:
+            with pytest.raises(AgentServiceRemoteError) as receipt_error:
                 await session.receipt("unknown-request")
-            assert receipt_error.value.status_code == 404
-            with pytest.raises(AgentServiceHTTPError) as wait_error:
+            assert receipt_error.value.code == "not_found"
+            if kind == "http":
+                assert receipt_error.value.status_code == 404
+            with pytest.raises(AgentServiceRemoteError) as wait_error:
                 await session.wait("unknown-request", poll_interval=0.01)
-            assert wait_error.value.status_code == 404
+            assert wait_error.value.code == "not_found"
+            if kind == "http":
+                assert wait_error.value.status_code == 404
 
         assert not (agent_dir / "threads").exists()
         assert not (agent_dir / "runtime").exists()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_unresolved_command_receipt_reason_survives_prompt_and_resume(kind):
     async def pause_once(**_kwargs):
         raise TaskPauseRequestedError(message="seed paused admission")
@@ -507,13 +537,15 @@ async def test_unresolved_command_receipt_reason_survives_prompt_and_resume(kind
             with pytest.raises(KeyError):
                 await session.receipt("blocked-request")
         else:
-            with pytest.raises(AgentServiceHTTPError) as missing:
+            with pytest.raises(AgentServiceRemoteError) as missing:
                 await session.receipt("blocked-request")
-            assert missing.value.status_code == 404
+            assert missing.value.code == "not_found"
+            if kind == "http":
+                assert missing.value.status_code == 404
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_cancelling_waiter_does_not_cancel_service_owned_execution(kind):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -541,7 +573,7 @@ async def test_cancelling_waiter_does_not_cancel_service_owned_execution(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_foreign_owned_wait_has_bounded_known_recovery_behavior(kind):
     agent = _agent(answer=lambda **_kwargs: _text("unused"))
     async with _session(
@@ -562,7 +594,7 @@ async def test_foreign_owned_wait_has_bounded_known_recovery_behavior(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_unknown_id_is_not_lazy_or_mutating(tmp_path, kind):
     agent_dir = tmp_path / kind / "managed-agent"
     agent_dir.mkdir(parents=True)
@@ -572,9 +604,11 @@ async def test_inspect_run_unknown_id_is_not_lazy_or_mutating(tmp_path, kind):
             with pytest.raises(KeyError):
                 await session.inspect_run("missing-run")
         else:
-            with pytest.raises(AgentServiceHTTPError) as missing:
+            with pytest.raises(AgentServiceRemoteError) as missing:
                 await session.inspect_run("missing-run")
-            assert missing.value.status_code == 404
+            assert missing.value.code == "not_found"
+            if kind == "http":
+                assert missing.value.status_code == 404
 
         assert not (agent_dir / "threads").exists()
         assert not (agent_dir / "runtime").exists()
@@ -582,7 +616,7 @@ async def test_inspect_run_unknown_id_is_not_lazy_or_mutating(tmp_path, kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_active_reports_local_worker_without_mutating(kind):
     entered, release = asyncio.Event(), asyncio.Event()
 
@@ -610,7 +644,7 @@ async def test_inspect_run_active_reports_local_worker_without_mutating(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_failed_provider_preserves_receipt_error_in_reasons(kind):
     async def fail(**_kwargs):
         raise RuntimeError("provider unavailable for inspection")
@@ -631,7 +665,7 @@ async def test_inspect_run_failed_provider_preserves_receipt_error_in_reasons(ki
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_preserves_terminal_receipt_and_paused_checkpoint_disagreement(
     kind,
 ):
@@ -679,7 +713,7 @@ async def test_inspect_run_preserves_terminal_receipt_and_paused_checkpoint_disa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_paused_approval_reports_phase_without_mutation(kind):
     def lookup(value):
         return value
@@ -722,7 +756,7 @@ async def test_inspect_run_paused_approval_reports_phase_without_mutation(kind):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_uncertain_command_reports_reason_without_new_admission(kind):
     async def pause_once(**_kwargs):
         raise TaskPauseRequestedError(message="seed paused admission")
@@ -775,7 +809,7 @@ async def test_inspect_run_uncertain_command_reports_reason_without_new_admissio
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_foreign_owner_requires_quiescence_without_model_call(kind):
     agent = _agent(answer=lambda **_kwargs: _text("must not run"))
     async with _session(
@@ -805,7 +839,7 @@ async def test_inspect_run_foreign_owner_requires_quiescence_without_model_call(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_checkpoint_without_admission_requires_quiescence(kind):
     agent = _agent(answer=lambda **_kwargs: _text("must not run"))
     async with _session(kind, agent, "inspect-checkpoint-only-thread") as session:
@@ -830,7 +864,7 @@ async def test_inspect_run_checkpoint_without_admission_requires_quiescence(kind
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_retains_only_background_tasks_for_matching_root_after_reopen(
     tmp_path, kind
 ):
@@ -943,7 +977,7 @@ async def test_inspect_run_retains_only_background_tasks_for_matching_root_after
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["local", "http"])
+@pytest.mark.parametrize("kind", ["local", "http", "grpc"])
 async def test_inspect_run_malformed_checkpoint_status_is_diagnostic(kind):
     agent = _agent(answer=lambda **_kwargs: _text("must not run"))
     async with _session(kind, agent, "inspect-malformed-thread") as session:

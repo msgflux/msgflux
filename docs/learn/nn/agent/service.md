@@ -3,7 +3,8 @@
 `AgentService` owns Agent executions independently of clients observing them.
 A TUI or application can submit an input, disconnect its watcher, and attach
 again while the run continues. No HTTP framework is required for this API.
-The optional [HTTP/SSE adapter](service-http.md) exposes it to separate processes.
+The optional [HTTP/SSE adapter](service-http.md) and
+[gRPC adapter](service-grpc.md) expose it to separate processes.
 The [local service launcher](service-local.md#register-agents-from-toml) can
 register named coding agents or custom Python factories from TOML at startup.
 It can initialize a default configuration containing ready-to-use coding agents;
