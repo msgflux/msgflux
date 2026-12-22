@@ -135,6 +135,31 @@ def test_large_admission_releases_bindings_without_extra_writes(tmp_path: Path) 
         reopened.close()
 
 
+def test_admission_rechecks_binding_and_keeps_original_effort(tmp_path: Path) -> None:
+    path = tmp_path / "service.sqlite3"
+    store = _store(path)
+    writer = SQLiteServiceStore(path)
+    try:
+        with pytest.raises(KeyError):
+            store.admit("missing", "one", "hello", "default")
+        assert not store._has_admission("thread-1", "one")
+        writer.set_thread_effort("thread-1", "high")
+        first = writer.admit("thread-1", "one", "hello", "default", "work")
+        writer.set_thread_effort("thread-1", "low")
+        assert store._has_admission("thread-1", "one")
+        assert store.admit("thread-1", "one", "hello", "default", "work") == first
+        with pytest.raises(ServiceConflictError):
+            store.admit("thread-1", "one", "hello", "default", "other")
+        assert writer.claim(first, "owner")
+        writer.finish(writer.get("thread-1", "one").receipt, "owner", "completed")
+        writer.delete_thread("thread-1")
+        with pytest.raises(DeletedThreadError):
+            store.admit("thread-1", "one", "hello", "default", "work")
+    finally:
+        writer.close()
+        store.close()
+
+
 def test_admission_deduplicates_and_survives_reopen(tmp_path: Path) -> None:
     path = tmp_path / "service.sqlite3"
     store = _store(path)
