@@ -4,6 +4,8 @@ The native HTTP adapter serves an existing [AgentService](service.md) using JSON
 and Server-Sent Events (SSE). A separate application can prompt a configured Agent,
 observe its progress, detach, and reconnect while execution remains owned by the
 service. Coding Agents retain the same workspace, checkpoint and inbox behavior.
+For unary RPCs and server-streaming observation over gRPC, see the
+[gRPC adapter](service-grpc.md).
 
 Install the optional server dependencies:
 
