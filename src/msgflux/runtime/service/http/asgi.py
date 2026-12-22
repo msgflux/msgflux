@@ -234,31 +234,44 @@ class Router:
         parts = path.removesuffix("/").split("/")[1:]
         return self._match(parts, 0, {}, scope["method"])
 
-    def _match(self, parts, index, params, method):
+    def _match(self, parts, index, params, method):  # noqa: C901
         if index == len(parts):
             route = self.methods.get(method)
             if route is not None:
-                return route, params, self.methods.keys()
+                return route, params, tuple(self.methods)
             if self.methods:
-                return None, params, self.methods.keys()
+                return None, params, tuple(self.methods)
             return None, {}, ()
         part = parts[index]
+        fallback_methods = []
+        fallback_params = {}
         literal = self.children.get(part)
         if literal is not None:
             route, matched_params, methods = literal._match(
                 parts, index + 1, params, method
             )
-            if route is not None or methods:
+            if route is not None:
                 return route, matched_params, methods
+            if methods:
+                fallback_methods.extend(methods)
+                fallback_params = matched_params
         if self.parameter and part:
             parameter_node = self.children.get(None)
             if parameter_node is not None:
-                return parameter_node._match(
+                route, matched_params, methods = parameter_node._match(
                     parts,
                     index + 1,
                     {**params, self.parameter: part},
                     method,
                 )
+                if route is not None:
+                    return route, matched_params, methods
+                if methods:
+                    fallback_methods.extend(methods)
+                    if not fallback_params:
+                        fallback_params = matched_params
+        if fallback_methods:
+            return None, fallback_params, tuple(dict.fromkeys(fallback_methods))
         return None, {}, ()
 
 
@@ -268,7 +281,7 @@ async def lifespan(receive, send, close, startup=None):
     if startup is not None:
         try:
             await startup()
-        except Exception as startup_error:
+        except BaseException as startup_error:
             if close is not None:
                 try:
                     await close()
@@ -277,12 +290,13 @@ async def lifespan(receive, send, close, startup=None):
                         "Service cleanup after startup failure also failed: "
                         f"{cleanup_error}"
                     )
-            await send(
-                {
-                    "type": "lifespan.startup.failed",
-                    "message": "Service startup failed",
-                }
-            )
+            if isinstance(startup_error, Exception):
+                await send(
+                    {
+                        "type": "lifespan.startup.failed",
+                        "message": "Service startup failed",
+                    }
+                )
             raise
     try:
         await send({"type": "lifespan.startup.complete"})

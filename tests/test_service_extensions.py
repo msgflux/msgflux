@@ -128,19 +128,51 @@ async def test_extension_literal_route_does_not_shadow_native_parameter_routes()
             async def custom() -> Response:
                 return Response(b'{"custom":true}')
 
+            @router.route("POST", "/v1/threads/example/runs")
+            async def custom_runs() -> Response:
+                return Response(b'{"custom_runs":true}')
+
     service = Mock(runs=AsyncMock(return_value=()))
     app = create_service_app(service, token="secret", extensions=[ShadowExtension()])
     async with asgi_client(app) as client:
         custom = await client.get("/v1/threads/example/custom", headers=_AUTH)
         native = await client.get("/v1/threads/example/runs", headers=_AUTH)
+        extension_runs = await client.post("/v1/threads/example/runs", headers=_AUTH)
         wrong_method = await client.post("/v1/threads/example/custom", headers=_AUTH)
+        wrong_both = await client.put("/v1/threads/example/runs", headers=_AUTH)
     assert custom.status_code == 200
     assert custom.json() == {"custom": True}
     assert native.status_code == 200
     assert native.json() == {"runs": []}
     service.runs.assert_awaited_once_with("example")
+    assert extension_runs.status_code == 200
+    assert extension_runs.json() == {"custom_runs": True}
     assert wrong_method.status_code == 405
     assert wrong_method.headers["allow"] == "GET"
+    assert wrong_both.status_code == 405
+    assert set(wrong_both.headers["allow"].split(", ")) == {"GET", "POST"}
+
+
+@pytest.mark.asyncio
+async def test_extension_startup_cancellation_closes_owned_service():
+    class CancellingExtension(_DummyExtension):
+        async def on_startup(self):
+            await super().on_startup()
+            raise asyncio.CancelledError
+
+    extension = CancellingExtension()
+    service = Mock(aclose=AsyncMock())
+    app = create_service_app(
+        service, token="secret", close_service=True, extensions=[extension]
+    )
+    receive = AsyncMock(side_effect=[{"type": "lifespan.startup"}])
+    send = AsyncMock()
+    with pytest.raises(asyncio.CancelledError):
+        await app({"type": "lifespan"}, receive, send)
+    assert extension.startup_calls == 1
+    assert extension.close_calls == 1
+    service.aclose.assert_awaited_once()
+    send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
