@@ -325,7 +325,10 @@ class _CodingSessionBuilder:
             ),
             # Children return through AgentTool as checkpointed tool results, so
             # they must settle to a plain value before the parent records them.
-            config={"stream": selected.agent_id == self.options.agent_id},
+            config={
+                "stream": selected.agent_id == self.options.agent_id,
+                "truncated_response_retries": 2,
+            },
             tools=tools,
             workspace=workspace,
             agent_dir=self.agent_dir

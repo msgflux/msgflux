@@ -118,6 +118,12 @@ is part of the thread binding and survives restart; use a new thread when switch
 between interactive and print modes. Application factories receive this flag on
 ServiceThread and are responsible for honoring it.
 
+
+The coding harness allows up to two continuation requests per run when a
+supported provider reports that a text response reached its output token limit.
+The CLI streams the continuation and includes the earlier text in the final
+answer.
+
 ## Send Without Waiting
 
 ```bash
