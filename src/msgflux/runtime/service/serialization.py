@@ -97,6 +97,9 @@ __all__ = ["encode_json", "encode_snapshot", "event_record", "snapshot_record"]
 
 def checkpoint_answer(checkpoint: dict) -> str | None:
     """Extract final assistant text, if present, from a completed checkpoint."""
+    response_text = checkpoint.get("response_text")
+    if isinstance(response_text, str):
+        return response_text
     messages = ChatMessages()
     messages._hydrate_state(checkpoint["messages"])
     for message in reversed(messages.to_chatml()):

@@ -206,7 +206,7 @@ class Agent(
             Dictionary with configuration options.
             Valid keys: "verbose", "return_messages", "tool_choice",
             "stream", "image_block_kwargs", "video_block_kwargs",
-            "reasoning_in_response", "validate_inputs"
+            "reasoning_in_response", "validate_inputs", "truncated_response_retries"
             !!! example
                 config={
                     "verbose": True,

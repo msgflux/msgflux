@@ -69,7 +69,7 @@ class StreamFinalState(msgspec.Struct, frozen=True):
     items: list[dict[str, Any]]
 
 
-class LMStreamEvent(msgspec.Struct, frozen=True):
+class LMStreamEvent(msgspec.Struct, frozen=True, omit_defaults=True):
     """One provider-ordered event produced by a streaming language model."""
 
     type: Literal[
@@ -87,6 +87,7 @@ class LMStreamEvent(msgspec.Struct, frozen=True):
         "message.start",
     ]
     data: Any
+    message_id: str | None = None
 
 
 class CoreResponse:
@@ -228,6 +229,7 @@ class BaseStreamResponse(CoreResponse):
         self._consumer_finalized = False
         self._final_status = None
         self._continuation: BaseStreamResponse | None = None
+        self._continuation_same_message = False
         self._live_message_id: str | None = None
         self._pending_message_id: str | None = None
         self._streams_unclassified_text = False
@@ -431,7 +433,9 @@ class BaseStreamResponse(CoreResponse):
         with self._finalizer_lock:
             return self._finalized
 
-    def _set_continuation(self, result: Any) -> None:
+    def _set_continuation(
+        self, result: Any, *, output_prefix: str | None = None
+    ) -> None:
         """Link a subsequent stream or terminal result to this response."""
         if isinstance(result, BaseStreamResponse):
             continuation = result
@@ -439,7 +443,13 @@ class BaseStreamResponse(CoreResponse):
             continuation = BaseStreamResponse(mode="async")
             continuation._settled_output = result
             if isinstance(result, (str, bytes)):
-                continuation.add(result)
+                # A joined terminal result already includes earlier text.
+                delta = (
+                    result.removeprefix(output_prefix)
+                    if output_prefix is not None and isinstance(result, str)
+                    else result
+                )
+                continuation.add(delta)
             continuation.finish()
 
         with _STREAM_CONSUMER_OWNERSHIP_LOCK:
@@ -477,6 +487,7 @@ class BaseStreamResponse(CoreResponse):
                 parent_state = self._consumer_ownership
                 for node in nodes:
                     node._consumer_ownership = parent_state
+                self._continuation_same_message = output_prefix is not None
                 self._continuation = continuation
                 continuation._is_continuation_member = True
 
@@ -875,15 +886,22 @@ class BaseStreamResponse(CoreResponse):
             self._add_event(LMStreamEvent(type="commentary.delta", data=data))
 
     def _message_end_payload(
-        self, output: Any, *, include_continuations: bool = False
+        self,
+        output: Any,
+        *,
+        include_continuations: bool = False,
+        message_id: str | None = None,
     ) -> dict[str, Any]:
         stream = self
+        message_id = self._live_message_id or message_id
         if include_continuations:
             while continuation := stream._get_continuation():
+                if not stream._continuation_same_message:
+                    message_id = continuation._live_message_id
                 stream = continuation
         data = {"content": output}
-        if stream._live_message_id is not None:
-            data["message_id"] = stream._live_message_id
+        if message_id is not None:
+            data["message_id"] = message_id
             data["phase"] = "final"
         return data
 
@@ -1109,8 +1127,31 @@ class BaseStreamResponse(CoreResponse):
         else:
             yield event
 
+    @staticmethod
+    def _with_message_id(event, message_id):
+        if event.type == "output.delta" and message_id is not None:
+            return LMStreamEvent(event.type, event.data, message_id)
+        return event
+
+    def _joined_message_id(self, inherited):
+        if self._continuation_same_message:
+            return self._live_message_id or inherited
+        return None
+
+    def _continuation_boundaries(self, continuation, message_id):
+        if self._continuation_same_message:
+            return
+        yield LMStreamEvent(
+            type="message.end",
+            data=self._message_end_payload(
+                getattr(self, "_settled_output", self.data), message_id=message_id
+            ),
+        )
+        if continuation._live_message_id is None:
+            yield LMStreamEvent(type="message.start", data={"buffered": False})
+
     async def consume_events(
-        self, *, _execution: bool = False
+        self, *, _execution: bool = False, _message_id: str | None = None
     ) -> AsyncGenerator[LMStreamEvent, None]:
         """Yield language-model events in their original provider order."""
         ownership = self._acquire_content_event_consumer()
@@ -1126,18 +1167,17 @@ class BaseStreamResponse(CoreResponse):
                 for projected in self._project_journal_event(
                     event, pending, classify_live=_execution and self._live_message_id
                 ):
-                    yield projected
+                    yield self._with_message_id(projected, _message_id)
             continuation = self._get_continuation()
             if continuation is not None:
-                yield LMStreamEvent(
-                    type="message.end",
-                    data=self._message_end_payload(
-                        getattr(self, "_settled_output", self.data)
-                    ),
+                for boundary in self._continuation_boundaries(
+                    continuation, _message_id
+                ):
+                    yield boundary
+                child_events = continuation.consume_events(
+                    _execution=_execution,
+                    _message_id=self._joined_message_id(_message_id),
                 )
-                if continuation._live_message_id is None:
-                    yield LMStreamEvent(type="message.start", data={"buffered": False})
-                child_events = continuation.consume_events(_execution=_execution)
                 child_error = None
                 try:
                     async for event in child_events:
