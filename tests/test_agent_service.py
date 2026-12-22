@@ -1410,7 +1410,7 @@ async def test_receipt_polling_does_not_read_prompt_or_bypass_deletion(tmp_path)
     def authorize(action, table, column, _database, _source):
         if (
             action == sqlite3.SQLITE_READ
-            and table == "service_admissions"
+            and table in {"service_admissions", "service_admission_prompts"}
             and column == "prompt"
         ):
             return sqlite3.SQLITE_DENY

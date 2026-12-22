@@ -26,10 +26,14 @@ from msgflux.utils.time import utc_now_isoformat
 from msgflux.utils.validation import validate_model_path
 
 _PROMPT_CHUNK_CHARS = 32 * 1024
+# Keep large immutable inputs off pages rewritten by claim and finish.
+_INLINE_PROMPT_CHARS = 32 * 1024
+_INSERT_PROMPT = """INSERT INTO service_admission_prompts (run_id, prompt)
+    SELECT ?, ? WHERE ?1 IS NOT NULL"""
 _INSERT_ADMISSION = """INSERT INTO service_admissions
     (thread_id, request_id, run_id, namespace, prompt,
-     fingerprint, status, account_name, reasoning_effort)
-    SELECT ?, ?, ?, ?, ?, ?, 'accepted', ?, ? WHERE ?1 IS NOT NULL"""
+     fingerprint, status, account_name, reasoning_effort, separate_prompt)
+    SELECT ?, ?, ?, ?, ?, ?, 'accepted', ?, ?, ? WHERE ?1 IS NOT NULL"""
 
 
 def _admission_fingerprint(namespace: str, prompt: str) -> str:
@@ -167,6 +171,18 @@ class SQLiteServiceStore:
                     self._connection.execute(
                         "ALTER TABLE service_admissions ADD COLUMN account_name TEXT"
                     )
+                if "separate_prompt" not in admission_columns:
+                    self._connection.execute(
+                        "ALTER TABLE service_admissions "
+                        "ADD COLUMN separate_prompt INTEGER NOT NULL DEFAULT 0"
+                    )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_admission_prompts (
+                    run_id TEXT PRIMARY KEY REFERENCES service_admissions(run_id)
+                        ON DELETE CASCADE,
+                    prompt TEXT NOT NULL
+                    ) WITHOUT ROWID"""
+                )
                 self._connection.execute(
                     """CREATE UNIQUE INDEX IF NOT EXISTS service_active_thread
                     ON service_admissions(thread_id)
@@ -495,12 +511,21 @@ class SQLiteServiceStore:
             revision=row["revision"],
         )
 
-    @classmethod
-    def _record(cls, row: sqlite3.Row) -> AdmissionRecord:
+    def _record(self, row: sqlite3.Row) -> AdmissionRecord:
+        prompt = row["prompt"]
+        if row["separate_prompt"]:
+            with self._lock:
+                payload = self._connection.execute(
+                    "SELECT prompt FROM service_admission_prompts WHERE run_id=?",
+                    (row["run_id"],),
+                ).fetchone()
+            if payload is None:
+                raise sqlite3.DatabaseError("Missing admission prompt")
+            prompt = payload["prompt"]
         return AdmissionRecord(
-            cls._receipt(row),
+            self._receipt(row),
             row["namespace"],
-            row["prompt"],
+            prompt,
             row["owner_id"],
             row["account_name"],
             row["reasoning_effort"],
@@ -782,30 +807,28 @@ class SQLiteServiceStore:
                 )
                 return existing, saved
             run_id = self._admission_run_id(run_id)
+            separate = len(prompt) > _INLINE_PROMPT_CHARS
             params = (
                 thread_id,
                 request_id,
                 run_id,
                 namespace,
-                prompt,
+                "" if separate else prompt,
                 fingerprint,
                 account_name,
                 effort,
+                separate,
             )
-            try:
+            self._insert_admission(thread_id, run_id, params)
+            if separate:
                 inserted = execute_guarded_write(
                     self._connection,
-                    _INSERT_ADMISSION,
-                    params,
+                    _INSERT_PROMPT,
+                    (run_id, prompt),
                     payload_chars=len(prompt),
                 )
                 if inserted != 1:
-                    raise sqlite3.IntegrityError("Admission was not inserted")
-            except sqlite3.IntegrityError as error:
-                conflict = self._admission_conflict(thread_id, run_id)
-                if conflict is not None:
-                    raise conflict from error
-                raise
+                    raise sqlite3.IntegrityError("Admission prompt was not inserted")
             record = AdmissionRecord(
                 AdmissionReceipt(thread_id, request_id, run_id, "accepted"),
                 namespace,
@@ -814,6 +837,17 @@ class SQLiteServiceStore:
                 reasoning_effort=effort,
             )
             return record, saved
+
+    def _insert_admission(self, thread_id: str, run_id: str, params: tuple) -> None:
+        try:
+            inserted = self._connection.execute(_INSERT_ADMISSION, params).rowcount
+            if inserted != 1:
+                raise sqlite3.IntegrityError("Admission was not inserted")
+        except sqlite3.IntegrityError as error:
+            conflict = self._admission_conflict(thread_id, run_id)
+            if conflict is not None:
+                raise conflict from error
+            raise
 
     def claim(self, record: AdmissionRecord, owner_id: str) -> bool:
         validate_identifier(owner_id, "owner_id")
