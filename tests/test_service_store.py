@@ -184,6 +184,69 @@ def test_admission_deduplicates_and_survives_reopen(tmp_path: Path) -> None:
         reopened.close()
 
 
+def test_admission_accepts_explicit_run_id_and_rejects_reuse(tmp_path):
+    store = _store(tmp_path / "service.sqlite3")
+    try:
+        record = store.admit(
+            "thread-1",
+            "request-1",
+            "hello",
+            "default",
+            run_id="run-explicit",
+        )
+        assert record.receipt.run_id == "run-explicit"
+        duplicate = store.admit(
+            "thread-1",
+            "request-1",
+            "hello",
+            "default",
+            run_id="run-explicit",
+        )
+        assert duplicate == record
+        assert store.admit("thread-1", "request-1", "hello", "default") == record
+        with pytest.raises(
+            ServiceConflictError, match="request_id identifies another run"
+        ):
+            store.admit(
+                "thread-1",
+                "request-1",
+                "hello",
+                "default",
+                run_id="other-run",
+            )
+        with pytest.raises(
+            ServiceConflictError, match="run_id identifies another admission"
+        ):
+            store.admit(
+                "thread-1",
+                "request-2",
+                "other",
+                "default",
+                run_id="run-explicit",
+            )
+        with pytest.raises(ValueError, match="run_id"):
+            store.admit(
+                "thread-1",
+                "request-2",
+                "other",
+                "default",
+                run_id="",
+            )
+        store.bind_thread(ServiceThread("thread-2", "agent-2"))
+        with pytest.raises(
+            ServiceConflictError, match="run_id identifies another admission"
+        ):
+            store.admit(
+                "thread-2",
+                "request-1",
+                "hello",
+                "default",
+                run_id="run-explicit",
+            )
+    finally:
+        store.close()
+
+
 def test_thread_binding_and_input_validation() -> None:
     store = SQLiteServiceStore()
     try:

@@ -293,6 +293,7 @@ def create_service_app(  # noqa: C901
             thread_id,
             data.prompt,
             request_id=data.request_id,
+            run_id=data.run_id,
             account_name=data.account_name,
         )
         return _response(receipt, 202)

@@ -24,6 +24,29 @@ def _replace_items(messages, items):
     messages["items"] = ChatMessages(items).to_items()
 
 
+def test_has_run_checks_existence_without_loading_state(checkpoint_store, monkeypatch):
+    store = checkpoint_store
+    messages = _message_state("run_1")
+    store.save_state(
+        "agent:test",
+        "session_1",
+        "run_1",
+        {"status": "completed", "messages": messages},
+    )
+    calls = []
+    original = store.load_state
+
+    def load_state(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(store, "load_state", load_state)
+    assert store.has_run("agent:test", "session_1", "run_1") is True
+    assert store.has_run("agent:test", "session_1", "missing") is False
+    assert store.has_run("agent:test", "other", "run_1") is False
+    assert calls == []
+
+
 def test_last_model_metadata_reads_actual_last_response(checkpoint_store):
     store = checkpoint_store
     first = _message_state("run_1")
