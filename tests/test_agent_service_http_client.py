@@ -51,6 +51,35 @@ async def test_open_thread_sends_host_workspace_path_and_decodes_binding():
 
 
 @pytest.mark.asyncio
+async def test_prompt_sends_optional_run_id_only_when_provided():
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        request_id = json.loads(request.content)["request_id"]
+        return _json_response(
+            request,
+            {
+                "thread_id": "t",
+                "request_id": request_id,
+                "run_id": "fixed-run",
+                "status": "accepted",
+                "error": None,
+                "version": 1,
+                "revision": 0,
+            },
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http:
+        client = AgentServiceClient("http://service", token="secret", client=http)
+        await client.prompt("t", "hello", request_id="req-1")
+        await client.prompt("t", "hello", request_id="req-2", run_id="fixed-run")
+
+    assert "run_id" not in seen[0]
+    assert seen[1]["run_id"] == "fixed-run"
+
+
+@pytest.mark.asyncio
 async def test_http_methods_encode_requests_and_decode_records():
     seen = []
 

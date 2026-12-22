@@ -250,6 +250,22 @@ Use a stable client-generated request ID for retries; correlation IDs are not
 implicitly idempotency keys. Claims and finalization compare a journal revision
 and owner, so a late finalization cannot replace a newer attempt.
 
+The service generates a fresh run ID by default. Pass an explicit `run_id` when
+an external protocol or caller already owns the durable execution identity. The
+same identity rules apply: repeating `(thread_id, request_id)` with the same
+input returns the existing receipt, while supplying a different explicit
+`run_id` conflicts. An explicit `run_id` must be unique across service
+admissions and must not already exist as a checkpoint in the target thread.
+
+```python
+receipt = await service.prompt(
+    thread_id,
+    "Run the tests",
+    request_id="tests-1",
+    run_id="tests-run-1",
+)
+```
+
 Admission also checks the latest checkpoint before scheduling new work. If a
 workspace command receipt has an uncertain outcome, `prompt()` raises
 `ServiceRecoveryRequiredError` with the reconciliation reason and does not

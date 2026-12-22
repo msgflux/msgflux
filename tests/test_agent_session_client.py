@@ -211,6 +211,24 @@ async def test_prompt_generates_request_id_and_watch_delegates():
 
 
 @pytest.mark.asyncio
+async def test_prompt_forwards_explicit_run_id():
+    client = Mock(spec=AgentServiceClient)
+    client.prompt = AsyncMock(return_value="receipt")
+    session = AgentSessionClient(client, ServiceThread("thread", "main"))
+
+    assert await session.prompt("hello", request_id="req", run_id="run-fixed") == (
+        "receipt"
+    )
+    client.prompt.assert_awaited_once_with(
+        "thread",
+        "hello",
+        request_id="req",
+        run_id="run-fixed",
+        account_name=None,
+    )
+
+
+@pytest.mark.asyncio
 async def test_latest_run_is_none_when_no_summaries():
     client = Mock(spec=AgentServiceClient)
     client.runs = AsyncMock(return_value=())
