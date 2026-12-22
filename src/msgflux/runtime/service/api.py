@@ -1158,7 +1158,7 @@ class AgentService:
         self._notify_before_write()
         existing = self.store._has_admission(thread_id, request_id)
         history = None
-        cancelled = None
+        state = None
         try:
             if not existing:
                 history = self._reserve_history(session)
@@ -1168,27 +1168,9 @@ class AgentService:
                 if state is not None:
                     # History validation may have yielded since session acquisition.
                     self._refresh_workspace_policy(thread_id, state)
-                if state is not None and state.current.revision == 0:
-                    saved, cancelled = await self._run_journal(
-                        self.store.update_workspace_policy,
-                        state.current,
-                        expected_revision=0,
-                    )
-                    state.current = saved
-            account = (
-                account_name or session._binding.account_name or self.default_account
+            record, cancelled = await self._persist_admission(
+                thread_id, request_id, prompt, session, account_name, state
             )
-            record, journal_cancel = await self._run_journal(
-                self.store.admit,
-                thread_id,
-                request_id,
-                prompt,
-                session.namespace,
-                account_name=account,
-                check_account=account_name is not None,
-            )
-            if journal_cancel is not None:
-                cancelled = journal_cancel
             if record.receipt.status == "accepted":
                 self._schedule(record, session, history=history)
             if cancelled is not None:
@@ -1197,6 +1179,47 @@ class AgentService:
         finally:
             if history is not None and self._pending_history is not history:
                 history.clear()
+
+    async def _persist_admission(
+        self,
+        thread_id: str,
+        request_id: str,
+        prompt: str,
+        session: AgentSession,
+        account_name: str | None,
+        state: WorkspacePolicyState | None,
+    ) -> tuple[AdmissionRecord, asyncio.CancelledError | None]:
+        args = (thread_id, request_id, prompt, session.namespace)
+        account = account_name or session._binding.account_name or self.default_account
+        check_account = account_name is not None
+        cancelled = None
+        if state is not None and state.current.revision == 0:
+            # The first policy and admission must both commit before publication.
+            if type(self.store) is SQLiteServiceStore:
+                (record, saved), cancelled = await self._run_journal(
+                    self.store._admit,
+                    *args,
+                    account_name=account,
+                    check_account=check_account,
+                    initial_policy=state.current,
+                )
+                if saved is not None and saved.revision > state.current.revision:
+                    state.current = saved
+                return record, cancelled
+            # Preserve custom stores' public write hooks.
+            saved, cancelled = await self._run_journal(
+                self.store.update_workspace_policy,
+                state.current,
+                expected_revision=0,
+            )
+            state.current = saved
+        record, journal_cancel = await self._run_journal(
+            self.store.admit,
+            *args,
+            account_name=account,
+            check_account=check_account,
+        )
+        return record, journal_cancel or cancelled
 
     def _require_no_maintenance(self, thread_id):
         if thread_id in self._maintenance_tasks:

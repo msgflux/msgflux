@@ -407,60 +407,70 @@ class SQLiteServiceStore:
             type(expected_revision) is not int or expected_revision < 0
         ):
             raise ValueError("expected_revision must be a non-negative integer or None")
-        permissions, resources, approval_policy = self._policy_values(policy)
+        values = self._policy_values(policy)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self.thread(policy.thread_id)
-            current = self._connection.execute(
-                "SELECT revision FROM service_workspace_policies WHERE thread_id=?",
-                (policy.thread_id,),
-            ).fetchone()
-            current_revision = current["revision"] if current is not None else 0
-            if expected_revision is not None and expected_revision != current_revision:
-                raise ServiceConflictError("Workspace policy changed")
-            revision = current_revision + 1
-            updated_at = utc_now_isoformat()
-            values = (
+            return self._write_policy_locked(policy, values, expected_revision)
+
+    def _write_policy_locked(
+        self,
+        policy: WorkspacePolicy,
+        encoded: tuple[str, str, str],
+        expected_revision: int | None,
+    ) -> WorkspacePolicy:
+        """Write the policy and its audit row in the caller's transaction."""
+        permissions, resources, approval_policy = encoded
+        current = self._connection.execute(
+            "SELECT revision FROM service_workspace_policies WHERE thread_id=?",
+            (policy.thread_id,),
+        ).fetchone()
+        current_revision = current["revision"] if current is not None else 0
+        if expected_revision is not None and expected_revision != current_revision:
+            raise ServiceConflictError("Workspace policy changed")
+        revision = current_revision + 1
+        updated_at = utc_now_isoformat()
+        values = (
+            permissions,
+            resources,
+            approval_policy,
+            revision,
+            updated_at,
+            policy.thread_id,
+        )
+        self._connection.execute(
+            """INSERT INTO service_workspace_policies
+            (permissions, resources, approval_policy, revision, updated_at,
+             thread_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(thread_id) DO UPDATE SET
+                permissions=excluded.permissions,
+                resources=excluded.resources,
+                approval_policy=excluded.approval_policy,
+                revision=excluded.revision,
+                updated_at=excluded.updated_at""",
+            values,
+        )
+        self._connection.execute(
+            """INSERT INTO service_workspace_policy_history
+            (thread_id, permissions, resources, approval_policy, revision,
+             updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                policy.thread_id,
                 permissions,
                 resources,
                 approval_policy,
                 revision,
                 updated_at,
-                policy.thread_id,
-            )
+            ),
+        )
+        return self._workspace_policy(
             self._connection.execute(
-                """INSERT INTO service_workspace_policies
-                (permissions, resources, approval_policy, revision, updated_at,
-                 thread_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(thread_id) DO UPDATE SET
-                    permissions=excluded.permissions,
-                    resources=excluded.resources,
-                    approval_policy=excluded.approval_policy,
-                    revision=excluded.revision,
-                    updated_at=excluded.updated_at""",
-                values,
-            )
-            self._connection.execute(
-                """INSERT INTO service_workspace_policy_history
-                (thread_id, permissions, resources, approval_policy, revision,
-                 updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    policy.thread_id,
-                    permissions,
-                    resources,
-                    approval_policy,
-                    revision,
-                    updated_at,
-                ),
-            )
-            return self._workspace_policy(
-                self._connection.execute(
-                    "SELECT * FROM service_workspace_policies WHERE thread_id=?",
-                    (policy.thread_id,),
-                ).fetchone()
-            )
+                "SELECT * FROM service_workspace_policies WHERE thread_id=?",
+                (policy.thread_id,),
+            ).fetchone()
+        )
 
     def workspace_policy_history(self, thread_id: str) -> tuple[WorkspacePolicy, ...]:
         """Return every recorded policy revision in revision order."""
@@ -655,6 +665,28 @@ class SQLiteServiceStore:
         *,
         check_account: bool = True,
     ) -> AdmissionRecord:
+        record, _ = self._admit(
+            thread_id,
+            request_id,
+            prompt,
+            namespace,
+            account_name,
+            check_account=check_account,
+            initial_policy=None,
+        )
+        return record
+
+    def _admit(
+        self,
+        thread_id: str,
+        request_id: str,
+        prompt: str,
+        namespace: str,
+        account_name: str | None,
+        *,
+        check_account: bool,
+        initial_policy: WorkspacePolicy | None,
+    ) -> tuple[AdmissionRecord, WorkspacePolicy | None]:
         validate_identifier(thread_id, "thread_id")
         validate_identifier(request_id, "request_id")
         validate_identifier(namespace, "namespace")
@@ -662,6 +694,13 @@ class SQLiteServiceStore:
             prompt = msgspec.convert(prompt, type=str, strict=True)
         except (msgspec.ValidationError, TypeError) as error:
             raise ValueError("`prompt` must be a string") from error
+        if initial_policy is not None and (
+            initial_policy.thread_id != thread_id or initial_policy.revision != 0
+        ):
+            raise ValueError("Expected an initial policy for the admitted thread")
+        encoded = (
+            self._policy_values(initial_policy) if initial_policy is not None else None
+        )
         fingerprint = _admission_fingerprint(namespace, prompt)
         with self._lock, self._connection:
             # Serialize admission across independent connections as well as callers.
@@ -676,13 +715,18 @@ class SQLiteServiceStore:
             ).fetchone()
             self._require_live_thread(row, thread_id)
             effort = row["thread_effort"]
+            saved = None
+            if initial_policy is not None and encoded is not None:
+                saved = self._write_policy_locked(
+                    initial_policy, encoded, expected_revision=0
+                )
             if row["request_id"] is not None:
                 existing = self._record(row)
                 if (existing.namespace, existing.prompt) != (namespace, prompt):
                     raise ServiceConflictError("request_id identifies another input")
                 if check_account and existing.account_name != account_name:
                     raise ServiceConflictError("request_id identifies another account")
-                return existing
+                return existing, saved
             run_id = new_run_id()
             params = (
                 thread_id,
@@ -714,13 +758,14 @@ class SQLiteServiceStore:
                         "The thread has unfinished admitted work"
                     ) from error
                 raise
-            return AdmissionRecord(
+            record = AdmissionRecord(
                 AdmissionReceipt(thread_id, request_id, run_id, "accepted"),
                 namespace,
                 prompt,
                 account_name=account_name,
                 reasoning_effort=effort,
             )
+            return record, saved
 
     def claim(self, record: AdmissionRecord, owner_id: str) -> bool:
         validate_identifier(owner_id, "owner_id")
