@@ -186,6 +186,49 @@ async def test_prompt_rejects_explicit_run_id_that_already_has_checkpoint():
 
 
 @pytest.mark.asyncio
+async def test_prompt_explicit_run_id_uses_checkpoint_existence_without_loading_state(
+    monkeypatch,
+):
+    checkpoints = InMemoryCheckpointStore()
+    agent = _agent("checkpoint-existence")
+    service = _service(
+        lambda _thread_id: AgentSession(agent, checkpoint_store=checkpoints)
+    )
+    service._execute = AsyncMock(return_value="completed")
+    thread = await service.open_thread("main", thread_id="checkpoint-existence")
+    loaded = []
+    original_load = checkpoints.load_state
+
+    def load_state(*args, **kwargs):
+        loaded.append(args)
+        return original_load(*args, **kwargs)
+
+    checked = []
+    original_has_run = checkpoints.has_run
+
+    def has_run(*args, **kwargs):
+        checked.append(args)
+        return original_has_run(*args, **kwargs)
+
+    monkeypatch.setattr(checkpoints, "load_state", load_state)
+    monkeypatch.setattr(checkpoints, "has_run", has_run)
+    try:
+        receipt = await service.prompt(
+            thread.thread_id,
+            "hello",
+            request_id="req-1",
+            run_id="new-run",
+        )
+        assert receipt.run_id == "new-run"
+        assert checked
+        assert loaded == []
+        settled = await service.wait(thread.thread_id, "req-1")
+        assert settled.status == "completed"
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 async def test_duplicate_request_returns_same_run_and_conflicting_prompt_fails():
     agent = _agent()
     service = _service(lambda _thread_id: AgentSession(agent))
