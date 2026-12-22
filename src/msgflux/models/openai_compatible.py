@@ -1122,6 +1122,29 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         if stop_reason is not None:
             metadata.stop_reason = stop_reason
 
+        self._set_output_limit_metadata(metadata)
+
+    @staticmethod
+    def _set_output_limit_metadata(metadata: dotdict) -> None:
+        provider_reason = metadata.get("provider_stop_reason")
+        finish_reason = metadata.get("finish_reason")
+        details = metadata.get("incomplete_details")
+        if isinstance(provider_reason, str):
+            reached_limit = provider_reason in {
+                "max_tokens",
+                "incomplete",
+                "budget_exceeded",
+            }
+        elif finish_reason == "incomplete":
+            reached_limit = (
+                isinstance(details, Mapping)
+                and details.get("reason") == "max_output_tokens"
+            )
+        else:
+            reached_limit = finish_reason == "length"
+        if reached_limit:
+            metadata.output_limit_reached = True
+
     def _extract_reasoning(self, message) -> Optional[str]:
         return self.reasoning_codec.extract_text(message)
 
@@ -1150,6 +1173,9 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
 
     def _build_completion_metadata(self, model_output, choice, message=None) -> dotdict:
         metadata = self._build_response_metadata(model_output)
+        provider_reason = getattr(model_output, "provider_stop_reason", None)
+        if isinstance(provider_reason, str):
+            metadata.provider_stop_reason = provider_reason
         self._set_stop_metadata(
             metadata, finish_reason=self._extract_finish_reason(choice)
         )
@@ -1790,6 +1816,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             response.metadata.incomplete_details = self._serialize_openai_value(
                 incomplete_details
             )
+            self._set_output_limit_metadata(response.metadata)
         if logprobs:
             response.metadata.logprobs = {"content": logprobs}
         if annotations:
@@ -2048,6 +2075,9 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                     fr = self._extract_finish_reason(choice)
                     if fr is not None:
                         finish_reason = fr
+                        provider_reason = getattr(chunk, "provider_stop_reason", None)
+                        if isinstance(provider_reason, str):
+                            metadata.provider_stop_reason = provider_reason
 
                     self._merge_stream_choice_metadata(metadata, chunk, choice, delta)
 
@@ -2172,6 +2202,9 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                     fr = self._extract_finish_reason(choice)
                     if fr is not None:
                         finish_reason = fr
+                        provider_reason = getattr(chunk, "provider_stop_reason", None)
+                        if isinstance(provider_reason, str):
+                            metadata.provider_stop_reason = provider_reason
 
                     self._merge_stream_choice_metadata(metadata, chunk, choice, delta)
 

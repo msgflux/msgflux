@@ -1,5 +1,6 @@
 """Tests for msgflux.models.providers.openai module."""
 
+import asyncio
 import os
 from types import SimpleNamespace
 from typing import Dict, List, Optional
@@ -954,6 +955,73 @@ class TestOpenAIChatCompletion:
         model("Repeat")
 
         assert mock_client.return_value.responses.create.call_count == 2
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("reason", "limited"), [("length", True), ("content_filter", False)]
+    )
+    def test_chat_completions_output_limit_metadata(
+        self, mock_openai_client, stream, reason, limited
+    ):
+        from msgflux.models.providers.openai import OpenAIChatCompletion
+
+        client, _ = mock_openai_client
+        text = SimpleNamespace(content="Partial", tool_calls=None, annotations=None)
+        payload = SimpleNamespace(
+            usage=None,
+            choices=[SimpleNamespace(finish_reason=reason, message=text, delta=text)],
+        )
+        client.return_value.chat.completions.create.return_value = (
+            iter([payload]) if stream else payload
+        )
+        model = OpenAIChatCompletion(model_id="gpt-4", api_mode="chat_completions")
+        result = model("Continue", stream=stream)
+        if stream:
+
+            async def consume():
+                return "".join([chunk async for chunk in result.consume()])
+
+            assert asyncio.run(consume()) == "Partial"
+        else:
+            assert result.consume() == "Partial"
+        assert result.metadata.finish_reason == reason
+        assert result.metadata.get("output_limit_reached", False) is limited
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize(
+        ("reason", "limited"),
+        [("max_output_tokens", True), ("content_filter", False)],
+    )
+    def test_responses_output_limit_metadata(
+        self, mock_openai_client, stream, reason, limited
+    ):
+        from msgflux.models.providers.openai import OpenAIChatCompletion
+        from msgflux.models.response import ModelStreamResponse
+
+        client, _ = mock_openai_client
+        terminal = {
+            "id": "resp_limited",
+            "status": "incomplete",
+            "incomplete_details": {"reason": reason},
+            "output": [],
+        }
+        model = OpenAIChatCompletion(model_id="gpt-5.6-luna")
+        if stream:
+            client.return_value.responses.create.return_value = iter(
+                [{"type": "response.incomplete", "response": terminal}]
+            )
+            response = ModelStreamResponse()
+            model._stream_responses_generate(
+                input=[{"role": "user", "content": "Continue"}],
+                model="gpt-5.6-luna",
+                stream=True,
+                stream_response=response,
+            )
+        else:
+            response = model._process_responses_model_output(terminal)
+        assert response.metadata.finish_reason == "incomplete"
+        assert response.metadata.incomplete_details == {"reason": reason}
+        assert response.metadata.get("output_limit_reached", False) is limited
 
     def test_responses_stream_reports_ttft_for_first_text_delta(
         self, mock_openai_client
