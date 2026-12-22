@@ -19,6 +19,10 @@ from msgflux.coding.config import (
     validate_model_path,
 )
 from msgflux.nn.extensions.discovery import AgentExtensionCatalog, ExtensionConfig
+from msgflux.runtime.service.extensions import (
+    ServiceExtensionCatalog,
+    ServiceExtensionConfig,
+)
 from msgflux.runtime.service.http.config import ServiceHTTPConfig
 from msgflux.runtime.service.store import validate_identifier
 from msgflux.utils.imports import load_factory, validate_factory_path
@@ -91,6 +95,9 @@ class _ServiceConfig(msgspec.Struct, forbid_unknown_fields=True):
     defaults: _DefaultsConfig
     agents: dict[str, _AgentConfig]
     extensions: dict[str, ExtensionConfig] = msgspec.field(default_factory=dict)
+    service_extensions: dict[str, ServiceExtensionConfig] = msgspec.field(
+        default_factory=dict
+    )
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
 
 
@@ -101,6 +108,7 @@ class ServiceManifest(msgspec.Struct, frozen=True):
     agents: dict[str, _AgentConfig]
     coding_catalog: CodingAgentCatalog
     extension_catalog: AgentExtensionCatalog
+    service_extension_catalog: ServiceExtensionCatalog
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
 
 
@@ -242,6 +250,9 @@ def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceMani
         raise ValueError("defaults.agent must reference a declared agent")
 
     extension_catalog = AgentExtensionCatalog(config.extensions)
+    service_extension_catalog = ServiceExtensionCatalog(config.service_extensions)
+    for name in service_extension_catalog.selected_names():
+        service_extension_catalog.resolve(name)
     for agent_id, agent in config.agents.items():
         validate_identifier(agent_id, "agent_id")
         _validate_agent(agent_id, agent, config.agents, manifest_path.parent)
@@ -262,6 +273,7 @@ def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceMani
         agents=config.agents,
         coding_catalog=coding_catalog,
         extension_catalog=extension_catalog,
+        service_extension_catalog=service_extension_catalog,
         http=config.http,
     )
 

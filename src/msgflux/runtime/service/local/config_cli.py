@@ -82,6 +82,7 @@ def _validate(args):
                 )
             )
         )
+        manifest.service_extension_catalog.validate()
     except (OSError, ValueError, TypeError) as error:
         result = _ValidationResult(False, str(selected), errors=(str(error),))
     else:

@@ -20,7 +20,8 @@ values for scalar query parameters and limits parsed queries to 64 fields.
 
 For a shared local process, [local discovery/startup](service-local.md) provides
 on-demand connection and a foreground command without creating another runtime
-when an existing instance is healthy.
+when an existing instance is healthy. Optional routes and lifecycle capabilities
+can be attached with [Service Extensions](service-extensions.md).
 
 ## Run A Server
 

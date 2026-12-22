@@ -45,6 +45,8 @@ Use this section when you need to answer questions like:
 - [Execution Event Streaming](execution-event-streaming.md): ordered model
   events, lifecycle adaptation, the process-local hub, and atomic thread
   watchers.
+- [Service Extensions](service-extensions.md): optional HTTP service routes,
+  header/response extension points, discovery, and lifecycle ownership.
 - [Logical vs Provider Schema](logical-vs-provider-schema.md): why msgFlux
   separates runtime shape from provider-facing schema.
 - [Dict Lowering and Restoration](dict-lowering-and-restoration.md): how

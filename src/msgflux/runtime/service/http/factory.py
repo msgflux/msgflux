@@ -1,8 +1,9 @@
 """Lazy loading of the optional AgentService server dependency."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from msgflux.runtime.service import AgentService
+from msgflux.runtime.service.extensions import ServiceExtension
 from msgflux.runtime.service.http.config import ServiceHTTPConfig
 
 
@@ -15,6 +16,7 @@ def create_service_app(
     event_buffer_limit: int | None = 1024,
     instance_id: str | None = None,
     on_shutdown: Callable[[], None] | None = None,
+    extensions: Sequence[ServiceExtension] = (),
 ):
     """Create the ASGI app; install msgflux[service] for server support."""
     try:
@@ -35,4 +37,5 @@ def create_service_app(
         event_buffer_limit=event_buffer_limit,
         instance_id=instance_id,
         on_shutdown=on_shutdown,
+        extensions=extensions,
     )

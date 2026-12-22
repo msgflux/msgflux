@@ -18,6 +18,7 @@ from uuid import uuid4
 import msgflux
 from msgflux.logger import logger
 from msgflux.runtime.service import AgentService, SQLiteServiceStore
+from msgflux.runtime.service.extensions import close_service_extensions
 from msgflux.runtime.service.local.agent_inspection import manifest_agent_configuration
 from msgflux.runtime.service.local.extension_factories import with_extensions
 from msgflux.runtime.service.local.files import (
@@ -138,6 +139,25 @@ def _make_manifest_service(
     return service, str(manifest.path), manifest.digest
 
 
+async def _make_manifest_extensions(manifest: ServiceManifest, cwd: Path):
+    created = []
+    try:
+        with _factory_import_root(cwd):
+            for name in manifest.service_extension_catalog.selected_names():
+                created.append(manifest.service_extension_catalog.create(name))
+    except BaseException as error:
+        if created:
+            try:
+                await close_service_extensions(created)
+            except Exception as cleanup_error:
+                error.add_note(
+                    "Service extension cleanup after factory failure also failed: "
+                    f"{cleanup_error}"
+                )
+        raise
+    return tuple(created)
+
+
 def _validated_cwd(cwd: Path | None) -> Path:
     current = Path.cwd().resolve()
     if cwd is None:
@@ -245,6 +265,7 @@ async def serve_local_service(  # noqa: C901
             raise RuntimeError("a local AgentService daemon already holds the lock")
 
         service: AgentService | None = None
+        service_extensions = ()
         server_task: asyncio.Task | None = None
         server = None
         listening_socket: socket.socket | None = None
@@ -271,6 +292,11 @@ async def serve_local_service(  # noqa: C901
                 )
 
                 service._owner_lease = LocalOwnerLease(service)
+
+            if manifest is not None:
+                service_extensions = await _make_manifest_extensions(
+                    manifest, working_directory
+                )
 
             import uvicorn  # noqa: PLC0415
 
@@ -307,14 +333,26 @@ async def serve_local_service(  # noqa: C901
                 if server is not None:
                     server.should_exit = True
 
-            app = create_service_app(
-                service,
-                token=auth_token,
-                http_config=http_config,
-                close_service=True,
-                instance_id=instance_id,
-                on_shutdown=request_shutdown,
-            )
+            try:
+                app = create_service_app(
+                    service,
+                    token=auth_token,
+                    http_config=http_config,
+                    close_service=True,
+                    instance_id=instance_id,
+                    on_shutdown=request_shutdown,
+                    extensions=service_extensions,
+                )
+            except BaseException as error:
+                if service_extensions:
+                    try:
+                        await close_service_extensions(service_extensions)
+                    except Exception as cleanup_error:
+                        error.add_note(
+                            "Service extension cleanup after app creation "
+                            f"failure also failed: {cleanup_error}"
+                        )
+                raise
 
             listening_socket = _service_socket()
             listening_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

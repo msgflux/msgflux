@@ -2,6 +2,14 @@
 
 from msgflux.runtime.service.api import AgentService, AgentSession
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
+from msgflux.runtime.service.extensions import (
+    ServiceExtension,
+    ServiceExtensionCatalog,
+    ServiceExtensionConfig,
+    ServiceExtensionInfo,
+    ServiceExtensionInstallation,
+    ServiceExtensionOption,
+)
 from msgflux.runtime.service.records import (
     AdmissionReceipt,
     AgentConfiguration,
@@ -30,6 +38,12 @@ __all__ = [
     "AgentConfiguration",
     "AgentInspection",
     "AgentSession",
+    "ServiceExtension",
+    "ServiceExtensionCatalog",
+    "ServiceExtensionConfig",
+    "ServiceExtensionInfo",
+    "ServiceExtensionInstallation",
+    "ServiceExtensionOption",
     "SessionLease",
     "SessionCachePolicy",
     "AdmissionReceipt",

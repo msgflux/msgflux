@@ -2,7 +2,7 @@
 
 import asyncio
 import inspect
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import aclosing
 from typing import get_type_hints
 from urllib.parse import parse_qs
@@ -21,23 +21,48 @@ _SSE_HEADERS = (
 )
 
 
+def _header_bytes(value: bytes | str) -> bytes:
+    return value.encode("latin-1") if isinstance(value, str) else value
+
+
+def _normalize_headers(
+    headers: Iterable[tuple[bytes | str, bytes | str]],
+) -> list[tuple[bytes, bytes]]:
+    return [
+        (_header_bytes(name).lower(), _header_bytes(value)) for name, value in headers
+    ]
+
+
+def _merge_headers(
+    defaults: Iterable[tuple[bytes, bytes]],
+    overrides: Iterable[tuple[bytes, bytes]],
+) -> list[tuple[bytes, bytes]]:
+    override_list = list(overrides)
+    overridden = {name.lower() for name, _ in override_list}
+    return [
+        (name, value) for name, value in defaults if name.lower() not in overridden
+    ] + override_list
+
+
 class Response(msgspec.Struct, frozen=True):
     content: bytes
     status_code: int = 200
     on_sent: Callable[[], None] | None = None
     allow: bytes | None = None
+    headers: tuple[tuple[bytes | str, bytes | str], ...] = ()
 
     async def send(self, _receive, send):
-        headers = []
+        defaults = []
         if self.status_code != 204:
-            headers = [
+            defaults = [
                 (b"content-type", b"application/json"),
                 (b"content-length", str(len(self.content)).encode()),
             ]
         if self.allow:
-            headers.append((b"allow", self.allow))
+            defaults.append((b"allow", self.allow))
         if self.status_code == 401:
-            headers.append((b"www-authenticate", b"Bearer"))
+            defaults.append((b"www-authenticate", b"Bearer"))
+        headers = _merge_headers(defaults, _normalize_headers(self.headers))
         await send(
             {
                 "type": "http.response.start",
@@ -61,14 +86,16 @@ async def _disconnected(receive):
 
 class EventStream(msgspec.Struct, frozen=True):
     iterator: AsyncGenerator[bytes, None]
+    headers: tuple[tuple[bytes | str, bytes | str], ...] = ()
 
     async def _write(self, send):
+        headers = _merge_headers(_SSE_HEADERS, _normalize_headers(self.headers))
         async with aclosing(self.iterator):
             await send(
                 {
                     "type": "http.response.start",
                     "status": 200,
-                    "headers": list(_SSE_HEADERS),
+                    "headers": headers,
                 }
             )
             async for chunk in self.iterator:
@@ -171,7 +198,7 @@ class _Route:
 
 
 class Router:
-    """Match literal segments first and never decode the ASGI path a second time."""
+    """Match literal segments first with full-path backtracking to parameters."""
 
     def __init__(self):
         self.children = {}
@@ -204,22 +231,73 @@ class Router:
         root = scope.get("root_path", "").rstrip("/")
         if root and path.startswith(root + "/"):
             path = path[len(root) :]
-        params = {}
-        node = self
-        for part in path.removesuffix("/").split("/")[1:]:
-            if part in node.children:
-                node = node.children[part]
-            elif node.parameter and part:
-                params[node.parameter] = part
-                node = node.children[None]
-            else:
-                return None, {}, ()
-        return node.methods.get(scope["method"]), params, node.methods.keys()
+        parts = path.removesuffix("/").split("/")[1:]
+        return self._match(parts, 0, {}, scope["method"])
+
+    def _match(self, parts, index, params, method):  # noqa: C901
+        if index == len(parts):
+            route = self.methods.get(method)
+            if route is not None:
+                return route, params, tuple(self.methods)
+            if self.methods:
+                return None, params, tuple(self.methods)
+            return None, {}, ()
+        part = parts[index]
+        fallback_methods = []
+        fallback_params = {}
+        literal = self.children.get(part)
+        if literal is not None:
+            route, matched_params, methods = literal._match(
+                parts, index + 1, params, method
+            )
+            if route is not None:
+                return route, matched_params, methods
+            if methods:
+                fallback_methods.extend(methods)
+                fallback_params = matched_params
+        if self.parameter and part:
+            parameter_node = self.children.get(None)
+            if parameter_node is not None:
+                route, matched_params, methods = parameter_node._match(
+                    parts,
+                    index + 1,
+                    {**params, self.parameter: part},
+                    method,
+                )
+                if route is not None:
+                    return route, matched_params, methods
+                if methods:
+                    fallback_methods.extend(methods)
+                    if not fallback_params:
+                        fallback_params = matched_params
+        if fallback_methods:
+            return None, fallback_params, tuple(dict.fromkeys(fallback_methods))
+        return None, {}, ()
 
 
-async def lifespan(receive, send, close):
+async def lifespan(receive, send, close, startup=None):
     if (await receive())["type"] != "lifespan.startup":
         raise RuntimeError("Expected ASGI lifespan.startup")
+    if startup is not None:
+        try:
+            await startup()
+        except BaseException as startup_error:
+            if close is not None:
+                try:
+                    await close()
+                except Exception as cleanup_error:
+                    startup_error.add_note(
+                        "Service cleanup after startup failure also failed: "
+                        f"{cleanup_error}"
+                    )
+            if isinstance(startup_error, Exception):
+                await send(
+                    {
+                        "type": "lifespan.startup.failed",
+                        "message": "Service startup failed",
+                    }
+                )
+            raise
     try:
         await send({"type": "lifespan.startup.complete"})
         if (await receive())["type"] != "lifespan.shutdown":

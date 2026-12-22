@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from uuid import uuid4
 
 import msgspec
@@ -15,6 +15,10 @@ from msgflux.runtime.approvals import ApprovalConflictError
 from msgflux.runtime.event_buffer import validate_event_buffer_limit
 from msgflux.runtime.permissions import PermissionSet
 from msgflux.runtime.service.api import AgentService
+from msgflux.runtime.service.extensions import (
+    ServiceExtension,
+    ServiceExtensionInstallation,
+)
 from msgflux.runtime.service.http.asgi import (
     EventStream,
     Response,
@@ -100,11 +104,14 @@ def create_service_app(  # noqa: C901
     event_buffer_limit: int | None = 1024,
     instance_id: str | None = None,
     on_shutdown: Callable[[], None] | None = None,
+    extensions: Sequence[ServiceExtension] = (),
 ):
     """Create an authenticated HTTP/SSE app around an existing service.
 
     The service is borrowed by default. Set ``close_service`` only when this
-    application owns its lifecycle.
+    application owns its lifecycle. Selected ``extensions`` are bound to the
+    service, may register HTTP routes, and own their asynchronous lifecycle for
+    the duration of the application.
     """
     validate_event_buffer_limit(event_buffer_limit)
     http_config = http_config if http_config is not None else ServiceHTTPConfig()
@@ -119,6 +126,7 @@ def create_service_app(  # noqa: C901
         raise ValueError("instance_id must be a non-empty string")
 
     router = Router()
+    installation = ServiceExtensionInstallation(extensions)
     expected = f"Bearer {token}".encode()
 
     @router.route("GET", "/v1/health")
@@ -411,6 +419,8 @@ def create_service_app(  # noqa: C901
     if on_shutdown is not None:
         router.route("POST", "/v1/shutdown")(shutdown)
 
+    installation.bind(service, router)
+
     def resolve(scope):
         route, params, methods = router.match(scope)
         if route:
@@ -461,11 +471,37 @@ def create_service_app(  # noqa: C901
         http = cors_middleware(http, http_config.cors_allow_origins)
     http = telemetry_middleware(http, instance_id)
 
+    async def close_resources() -> None:
+        errors: list[Exception] = []
+        try:
+            await installation.aclose()
+        except Exception as error:
+            errors.append(error)
+        if close_service:
+            try:
+                await service.aclose()
+            except Exception as error:
+                errors.append(error)
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup("Service cleanup failed", errors)
+
+    close_callback = (
+        close_resources if close_service or installation.extensions else None
+    )
+    startup_callback = installation.startup if installation.extensions else None
+
     async def app(scope, receive, send):
         if scope["type"] == "http":
             await http(scope, receive, send)
         elif scope["type"] == "lifespan":
-            await lifespan(receive, send, service.aclose if close_service else None)
+            await lifespan(
+                receive,
+                send,
+                close_callback,
+                startup=startup_callback,
+            )
         elif scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 1008})
         else:
