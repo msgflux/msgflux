@@ -6,7 +6,11 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from msgflux.runtime.permissions import ResourcePermission
-from msgflux.runtime.service.records import ServiceConflictError, ServiceThread
+from msgflux.runtime.service.records import (
+    ServiceBusyError,
+    ServiceConflictError,
+    ServiceThread,
+)
 from msgflux.runtime.service.store import SQLiteServiceStore
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 
@@ -38,6 +42,77 @@ def test_policy_read_is_empty_and_does_not_create_a_default(tmp_path):
         ).fetchone()[0]
         assert count == 0
     finally:
+        store.close()
+
+
+def test_initial_policy_and_admission_share_one_commit(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    store = _store(path)
+    observer = SQLiteServiceStore(path)
+    try:
+        statements = []
+        store._connection.set_trace_callback(statements.append)
+        record, saved = store._admit(
+            "thread-1",
+            "one",
+            "hello",
+            "main",
+            None,
+            check_account=False,
+            initial_policy=_policy(),
+        )
+        assert statements.count("COMMIT") == 1
+        assert saved.revision == 1
+        assert observer.workspace_policy_history("thread-1") == (saved,)
+        assert observer.get("thread-1", "one") == record
+        assert record.receipt.status == "accepted"
+        assert observer.claim(record, "worker")
+    finally:
+        observer.close()
+        store.close()
+
+
+def test_busy_admission_rolls_back_initial_policy_and_audit():
+    store = _store()
+    try:
+        store.admit("thread-1", "one", "already admitted", "main")
+        with pytest.raises(ServiceBusyError):
+            store._admit(
+                "thread-1",
+                "two",
+                "hello",
+                "main",
+                None,
+                check_account=False,
+                initial_policy=_policy(),
+            )
+        assert store.workspace_policy("thread-1") is None
+        assert store.workspace_policy_history("thread-1") == ()
+        assert store.get("thread-1", "two") is None
+    finally:
+        store.close()
+
+
+def test_initial_admission_does_not_replace_concurrent_policy(tmp_path):
+    path = tmp_path / "journal.sqlite3"
+    store = _store(path)
+    writer = SQLiteServiceStore(path)
+    try:
+        saved = writer.update_workspace_policy(_policy(), expected_revision=0)
+        with pytest.raises(ServiceConflictError):
+            store._admit(
+                "thread-1",
+                "one",
+                "hello",
+                "main",
+                None,
+                check_account=False,
+                initial_policy=_policy(),
+            )
+        assert store.get("thread-1", "one") is None
+        assert store.workspace_policy_history("thread-1") == (saved,)
+    finally:
+        writer.close()
         store.close()
 
 
