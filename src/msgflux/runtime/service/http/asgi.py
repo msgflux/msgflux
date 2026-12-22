@@ -198,7 +198,7 @@ class _Route:
 
 
 class Router:
-    """Match literal segments first and never decode the ASGI path a second time."""
+    """Match literal segments first with full-path backtracking to parameters."""
 
     def __init__(self):
         self.children = {}
@@ -231,17 +231,35 @@ class Router:
         root = scope.get("root_path", "").rstrip("/")
         if root and path.startswith(root + "/"):
             path = path[len(root) :]
-        params = {}
-        node = self
-        for part in path.removesuffix("/").split("/")[1:]:
-            if part in node.children:
-                node = node.children[part]
-            elif node.parameter and part:
-                params[node.parameter] = part
-                node = node.children[None]
-            else:
-                return None, {}, ()
-        return node.methods.get(scope["method"]), params, node.methods.keys()
+        parts = path.removesuffix("/").split("/")[1:]
+        return self._match(parts, 0, {}, scope["method"])
+
+    def _match(self, parts, index, params, method):
+        if index == len(parts):
+            route = self.methods.get(method)
+            if route is not None:
+                return route, params, self.methods.keys()
+            if self.methods:
+                return None, params, self.methods.keys()
+            return None, {}, ()
+        part = parts[index]
+        literal = self.children.get(part)
+        if literal is not None:
+            route, matched_params, methods = literal._match(
+                parts, index + 1, params, method
+            )
+            if route is not None or methods:
+                return route, matched_params, methods
+        if self.parameter and part:
+            parameter_node = self.children.get(None)
+            if parameter_node is not None:
+                return parameter_node._match(
+                    parts,
+                    index + 1,
+                    {**params, self.parameter: part},
+                    method,
+                )
+        return None, {}, ()
 
 
 async def lifespan(receive, send, close, startup=None):
@@ -250,7 +268,15 @@ async def lifespan(receive, send, close, startup=None):
     if startup is not None:
         try:
             await startup()
-        except Exception:
+        except Exception as startup_error:
+            if close is not None:
+                try:
+                    await close()
+                except Exception as cleanup_error:
+                    startup_error.add_note(
+                        "Service cleanup after startup failure also failed: "
+                        f"{cleanup_error}"
+                    )
             await send(
                 {
                     "type": "lifespan.startup.failed",

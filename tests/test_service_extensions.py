@@ -119,6 +119,31 @@ async def test_extension_can_return_custom_response_and_stream_headers():
 
 
 @pytest.mark.asyncio
+async def test_extension_literal_route_does_not_shadow_native_parameter_routes():
+    class ShadowExtension(ServiceExtension):
+        name = "shadow"
+
+        def register_http(self, router):
+            @router.route("GET", "/v1/threads/example/custom")
+            async def custom() -> Response:
+                return Response(b'{"custom":true}')
+
+    service = Mock(runs=AsyncMock(return_value=()))
+    app = create_service_app(service, token="secret", extensions=[ShadowExtension()])
+    async with asgi_client(app) as client:
+        custom = await client.get("/v1/threads/example/custom", headers=_AUTH)
+        native = await client.get("/v1/threads/example/runs", headers=_AUTH)
+        wrong_method = await client.post("/v1/threads/example/custom", headers=_AUTH)
+    assert custom.status_code == 200
+    assert custom.json() == {"custom": True}
+    assert native.status_code == 200
+    assert native.json() == {"runs": []}
+    service.runs.assert_awaited_once_with("example")
+    assert wrong_method.status_code == 405
+    assert wrong_method.headers["allow"] == "GET"
+
+
+@pytest.mark.asyncio
 async def test_response_and_event_stream_header_overrides():
     sent = []
 
@@ -194,7 +219,7 @@ async def test_extension_startup_failure_closes_extensions_and_reports_failure()
         await app({"type": "lifespan"}, receive, send)
     assert extension.startup_calls == 1
     assert extension.close_calls == 1
-    service.aclose.assert_not_awaited()
+    service.aclose.assert_awaited_once()
     assert send.await_args_list[-1].args[0] == {
         "type": "lifespan.startup.failed",
         "message": "Service startup failed",
@@ -318,7 +343,8 @@ def test_service_extension_config_is_strict():
         msgspec.convert({"unexpected": True}, type=ServiceExtensionConfig)
 
 
-def test_manifest_parses_selected_service_extensions_and_builds_factory(tmp_path):
+@pytest.mark.asyncio
+async def test_manifest_parses_selected_service_extensions_and_builds_factory(tmp_path):
     module = tmp_path / "demo_service_extension.py"
     module.write_text(
         "from msgflux.runtime.service.extensions import ServiceExtension\n"
@@ -347,10 +373,50 @@ def test_manifest_parses_selected_service_extensions_and_builds_factory(tmp_path
         manifest.service_extension_catalog.resolve("demo").factory
         == "demo_service_extension:build"
     )
-    extensions = _make_manifest_extensions(manifest, tmp_path)
+    extensions = await _make_manifest_extensions(manifest, tmp_path)
     assert len(extensions) == 1
     assert extensions[0].name == "demo"
     assert extensions[0].label == "configured"
+
+
+@pytest.mark.asyncio
+async def test_manifest_extension_factory_failure_closes_prior_extensions(tmp_path):
+    module = tmp_path / "failing_service_extensions.py"
+    module.write_text(
+        "from pathlib import Path\n"
+        "from msgflux.runtime.service.extensions import ServiceExtension\n"
+        "class Closing(ServiceExtension):\n"
+        "    def __init__(self, label):\n"
+        "        self.name = 'internal'\n"
+        "        self.label = label\n"
+        "    async def aclose(self):\n"
+        "        with Path(__file__).with_name('closed.txt').open('a') as stream:\n"
+        "            stream.write(self.label + '\\n')\n"
+        "def build(label):\n"
+        "    return Closing(label)\n"
+        "def fail():\n"
+        "    raise RuntimeError('factory failed')\n"
+    )
+    config = tmp_path / "config.toml"
+    config.write_text(
+        "[defaults]\nagent='worker'\n"
+        "[agents.worker]\n"
+        "factory='tests.test_local_service_runner:local_factory'\n"
+        "[service_extensions.a_first]\n"
+        "factory='failing_service_extensions:build'\n"
+        "[service_extensions.a_first.options]\n"
+        "label='first'\n"
+        "[service_extensions.b_second]\n"
+        "factory='failing_service_extensions:build'\n"
+        "[service_extensions.b_second.options]\n"
+        "label='second'\n"
+        "[service_extensions.c_fail]\n"
+        "factory='failing_service_extensions:fail'\n"
+    )
+    manifest = load_service_manifest(config, cwd=tmp_path)
+    with pytest.raises(ValueError, match="factory failed"):
+        await _make_manifest_extensions(manifest, tmp_path)
+    assert (tmp_path / "closed.txt").read_text().splitlines() == ["second", "first"]
 
 
 def test_manifest_rejects_unknown_service_extension_without_import(tmp_path):

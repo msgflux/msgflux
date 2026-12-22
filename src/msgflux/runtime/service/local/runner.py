@@ -139,12 +139,23 @@ def _make_manifest_service(
     return service, str(manifest.path), manifest.digest
 
 
-def _make_manifest_extensions(manifest: ServiceManifest, cwd: Path):
-    with _factory_import_root(cwd):
-        return tuple(
-            manifest.service_extension_catalog.create(name)
-            for name in manifest.service_extension_catalog.selected_names()
-        )
+async def _make_manifest_extensions(manifest: ServiceManifest, cwd: Path):
+    created = []
+    try:
+        with _factory_import_root(cwd):
+            for name in manifest.service_extension_catalog.selected_names():
+                created.append(manifest.service_extension_catalog.create(name))
+    except BaseException as error:
+        if created:
+            try:
+                await close_service_extensions(created)
+            except Exception as cleanup_error:
+                error.add_note(
+                    "Service extension cleanup after factory failure also failed: "
+                    f"{cleanup_error}"
+                )
+        raise
+    return tuple(created)
 
 
 def _validated_cwd(cwd: Path | None) -> Path:
@@ -283,7 +294,7 @@ async def serve_local_service(  # noqa: C901
                 service._owner_lease = LocalOwnerLease(service)
 
             if manifest is not None:
-                service_extensions = _make_manifest_extensions(
+                service_extensions = await _make_manifest_extensions(
                     manifest, working_directory
                 )
 
