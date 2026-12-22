@@ -19,6 +19,7 @@ from msgflux.runtime.service.store import (
     DeletedThreadError,
     SQLiteServiceStore,
     _enable_wal,
+    _INLINE_PROMPT_CHARS,
     _PROMPT_CHUNK_CHARS,
 )
 
@@ -92,7 +93,9 @@ def test_policy_lookup_distinguishes_missing_deleted_and_unconfigured(tmp_path):
         store.close()
 
 
-def test_large_admission_releases_bindings_without_extra_writes(tmp_path: Path) -> None:
+def test_large_admission_releases_bindings_and_writes_payload_once(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "service.sqlite3"
     store = _store(path)
     namespace = 'a"b'
@@ -104,7 +107,7 @@ def test_large_admission_releases_bindings_without_extra_writes(tmp_path: Path) 
         writes = []
 
         def trace(sql):
-            if sql.startswith("INSERT INTO service_admissions"):
+            if sql.startswith("INSERT INTO service_admission_prompts"):
                 writes.append("SELECT NULL" in sql)
 
         connection.set_trace_callback(trace)
@@ -115,8 +118,8 @@ def test_large_admission_releases_bindings_without_extra_writes(tmp_path: Path) 
         assert store.admit("thread-1", "one", prompt, namespace, "account") == record
         with pytest.raises(ServiceBusyError):
             store.admit("thread-1", "two", prompt, namespace)
-        assert writes == [False, True, False, True]
-        assert connection.total_changes == changes + 1
+        assert writes == [False, True]
+        assert connection.total_changes == changes + 2
         assert not connection.in_transaction
         assert store.get("thread-1", "two") is None
         (fingerprint,) = connection.execute(
@@ -133,6 +136,74 @@ def test_large_admission_releases_bindings_without_extra_writes(tmp_path: Path) 
         assert reopened.get("thread-1", "one") == record
     finally:
         reopened.close()
+
+
+def test_large_prompt_survives_claim_resume_and_reopen(tmp_path):
+    path = tmp_path / "service.sqlite3"
+    store = _store(path)
+    prompt = "🔥" * _INLINE_PROMPT_CHARS + "\0"
+    try:
+        first = store.admit("thread-1", "one", prompt, "main", run_id="large-run")
+        assert first.receipt.run_id == "large-run"
+        assert (
+            store.admit("thread-1", "one", prompt, "main", run_id="large-run") == first
+        )
+        with pytest.raises(ServiceConflictError, match="another run"):
+            store.admit("thread-1", "one", prompt, "main", run_id="other-run")
+        assert store._connection.execute(
+            "SELECT prompt, separate_prompt FROM service_admissions"
+        ).fetchone()[:] == ("", 1)
+        claimed = store._claim_receipt(first, "owner")
+        store.finish(claimed, "owner", "paused")
+        resumed = store.prepare_resume(store.latest_admission("thread-1"))
+        assert resumed.prompt == prompt
+    finally:
+        store.close()
+    reopened = SQLiteServiceStore(path)
+    try:
+        assert reopened.get_for_run("thread-1", first.receipt.run_id) == resumed
+        with pytest.raises(ServiceConflictError):
+            reopened.admit("thread-1", "one", "", "main")
+        with reopened._connection:
+            reopened._connection.execute("DELETE FROM service_admission_prompts")
+        with pytest.raises(sqlite3.DatabaseError, match="Missing admission prompt"):
+            reopened.get("thread-1", "one")
+    finally:
+        reopened.close()
+
+
+def test_prompt_storage_migration_preserves_inline_admissions(tmp_path):
+    path = tmp_path / "service.sqlite3"
+    store = _store(path)
+    try:
+        record = store.admit("thread-1", "one", "legacy", "main")
+        with store._connection:
+            store._connection.execute("DROP TABLE service_admission_prompts")
+            store._connection.execute(
+                "ALTER TABLE service_admissions DROP COLUMN separate_prompt"
+            )
+    finally:
+        store.close()
+    reopened = SQLiteServiceStore(path)
+    try:
+        assert reopened.get("thread-1", "one") == record
+    finally:
+        reopened.close()
+
+
+def test_prompt_insert_failure_rolls_back_admission(tmp_path):
+    store = _store(tmp_path / "service.sqlite3")
+    try:
+        store._connection.execute(
+            """CREATE TRIGGER reject_prompt BEFORE INSERT ON service_admission_prompts
+            BEGIN SELECT RAISE(IGNORE); END"""
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="prompt was not inserted"):
+            store.admit("thread-1", "one", "x" * (_INLINE_PROMPT_CHARS + 1), "main")
+        assert store.get("thread-1", "one") is None
+        assert not store._connection.in_transaction
+    finally:
+        store.close()
 
 
 def test_admission_rechecks_binding_and_keeps_original_effort(tmp_path: Path) -> None:
