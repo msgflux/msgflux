@@ -1111,11 +1111,19 @@ class AgentService:
         prompt: str,
         *,
         request_id: str,
+        run_id: str | None = None,
         account_name: str | None = None,
     ) -> AdmissionReceipt:
-        """Admit one input; duplicate identity returns the same run, never another."""
+        """Admit one input; duplicate identity returns the same run, never another.
+
+        ``run_id`` optionally selects the durable run identity before execution
+        starts. Omitting it generates a fresh identity. Reusing a ``request_id``
+        with a different explicit ``run_id`` conflicts.
+        """
         if account_name is not None:
             account_name = self._validate_account_name(account_name)
+        if run_id is not None:
+            validate_identifier(run_id, "run_id")
         async with self._use_session(thread_id) as session:
             proof = await self._prevalidate_history(session, thread_id, request_id)
             async with self._lock:
@@ -1124,6 +1132,7 @@ class AgentService:
                     thread_id,
                     prompt,
                     request_id,
+                    run_id=run_id,
                     account_name=account_name,
                     proof=proof,
                 )
@@ -1145,6 +1154,7 @@ class AgentService:
         prompt: str,
         request_id: str,
         *,
+        run_id: str | None = None,
         proof=None,
         account_name: str | None = None,
     ) -> AdmissionReceipt:
@@ -1164,12 +1174,33 @@ class AgentService:
                 history = self._reserve_history(session)
                 self._validate_new_input(session, thread_id, history, proof=proof)
                 session.bind_resources(thread_id, create=True)
+                if run_id is not None:
+                    checkpoint_store = session.checkpoint_store
+                    if checkpoint_store is not None:
+                        if hasattr(checkpoint_store, "aload_state"):
+                            checkpoint = await checkpoint_store.aload_state(
+                                session.namespace, thread_id, run_id
+                            )
+                        else:
+                            checkpoint = checkpoint_store.load_state(
+                                session.namespace, thread_id, run_id
+                            )
+                        if checkpoint is not None:
+                            raise ServiceConflictError(
+                                "run_id identifies an existing checkpoint"
+                            )
                 state = session.workspace_policy_state
                 if state is not None:
                     # History validation may have yielded since session acquisition.
                     self._refresh_workspace_policy(thread_id, state)
             record, cancelled = await self._persist_admission(
-                thread_id, request_id, prompt, session, account_name, state
+                thread_id,
+                request_id,
+                prompt,
+                session,
+                account_name,
+                state,
+                run_id=run_id,
             )
             if record.receipt.status == "accepted":
                 self._schedule(record, session, history=history)
@@ -1188,10 +1219,18 @@ class AgentService:
         session: AgentSession,
         account_name: str | None,
         state: WorkspacePolicyState | None,
+        *,
+        run_id: str | None = None,
     ) -> tuple[AdmissionRecord, asyncio.CancelledError | None]:
         args = (thread_id, request_id, prompt, session.namespace)
         account = account_name or session._binding.account_name or self.default_account
         check_account = account_name is not None
+        admission_options = {
+            "account_name": account,
+            "check_account": check_account,
+        }
+        if run_id is not None:
+            admission_options["run_id"] = run_id
         cancelled = None
         if state is not None and state.current.revision == 0:
             # The first policy and admission must both commit before publication.
@@ -1199,9 +1238,8 @@ class AgentService:
                 (record, saved), cancelled = await self._run_journal(
                     self.store._admit,
                     *args,
-                    account_name=account,
-                    check_account=check_account,
                     initial_policy=state.current,
+                    **admission_options,
                 )
                 if saved is not None and saved.revision > state.current.revision:
                     state.current = saved
@@ -1216,8 +1254,7 @@ class AgentService:
         record, journal_cancel = await self._run_journal(
             self.store.admit,
             *args,
-            account_name=account,
-            check_account=check_account,
+            **admission_options,
         )
         return record, journal_cancel or cancelled
 

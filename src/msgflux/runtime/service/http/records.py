@@ -69,6 +69,7 @@ class ThreadReasoningEffortRequest(
 class PromptRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     prompt: str
     request_id: Identifier
+    run_id: Identifier | None = None
     account_name: Identifier | None = None
 
 

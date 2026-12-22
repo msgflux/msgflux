@@ -103,6 +103,89 @@ def _service(factory, *, store=None):
 
 
 @pytest.mark.asyncio
+async def test_prompt_accepts_explicit_run_id_and_conflicts_on_reuse():
+    agent = _agent("explicit-run")
+    service = _service(lambda _thread_id: AgentSession(agent))
+    thread = await service.open_thread("main", thread_id="explicit-run")
+    try:
+        receipt = await service.prompt(
+            thread.thread_id,
+            "hello",
+            request_id="req-1",
+            run_id="run-fixed",
+        )
+        assert receipt.run_id == "run-fixed"
+        duplicate = await service.prompt(
+            thread.thread_id,
+            "hello",
+            request_id="req-1",
+            run_id="run-fixed",
+        )
+        assert duplicate.run_id == "run-fixed"
+        with pytest.raises(
+            ServiceConflictError, match="request_id identifies another run"
+        ):
+            await service.prompt(
+                thread.thread_id,
+                "hello",
+                request_id="req-1",
+                run_id="run-other",
+            )
+        settled = await service.wait(thread.thread_id, "req-1")
+        assert settled.run_id == "run-fixed"
+        assert agent.generator.aforward.await_count == 1
+        with pytest.raises(
+            ServiceConflictError, match="run_id identifies another admission"
+        ):
+            await service.prompt(
+                thread.thread_id,
+                "hello",
+                request_id="req-2",
+                run_id="run-fixed",
+            )
+        with pytest.raises(ValueError, match="run_id"):
+            await service.prompt(
+                thread.thread_id,
+                "hello",
+                request_id="req-3",
+                run_id="",
+            )
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_prompt_rejects_explicit_run_id_that_already_has_checkpoint():
+    checkpoints = InMemoryCheckpointStore()
+    agent = _agent("checkpoint-run")
+    agent.checkpoint_store = checkpoints
+    service = _service(
+        lambda _thread_id: AgentSession(agent, checkpoint_store=checkpoints)
+    )
+    thread = await service.open_thread("main", thread_id="checkpoint-run")
+    checkpoints.save_state(
+        agent.get_module_name(),
+        thread.thread_id,
+        "existing-run",
+        {"status": "completed", "messages": {"items": []}},
+    )
+    try:
+        with pytest.raises(
+            ServiceConflictError, match="run_id identifies an existing checkpoint"
+        ):
+            await service.prompt(
+                thread.thread_id,
+                "hello",
+                request_id="req-1",
+                run_id="existing-run",
+            )
+        assert service.store.get(thread.thread_id, "req-1") is None
+        assert agent.generator.aforward.await_count == 0
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
 async def test_duplicate_request_returns_same_run_and_conflicting_prompt_fails():
     agent = _agent()
     service = _service(lambda _thread_id: AgentSession(agent))

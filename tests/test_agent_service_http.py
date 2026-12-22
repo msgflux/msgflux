@@ -321,6 +321,54 @@ async def test_approval_routes_auth_validate_payload_and_forbid_unconfigured_rev
 
 
 @pytest.mark.asyncio
+async def test_prompt_accepts_explicit_run_id_and_rejects_conflict():
+    model = Mock()
+    model.model_type = "chat_completion"
+    agent = Agent(name="http-run-id-agent", model=model)
+    answer = ModelResponse()
+    answer.set_response_type("text_generation")
+    answer.add("ready")
+    answer.reasoning = None
+    agent.generator.aforward = AsyncMock(return_value=answer)
+
+    service = AgentService(store=SQLiteServiceStore())
+    service.register("agent", lambda _thread_id: AgentSession(agent))
+    thread = await service.open_thread("agent", thread_id="run-id-thread")
+    app = create_service_app(service, token="secret")
+
+    transport = httpx2.ASGITransport(app=app)
+    async with httpx2.AsyncClient(
+        transport=transport, base_url="http://testserver"
+    ) as client:
+        headers = {"Authorization": "Bearer secret"}
+        body = {
+            "prompt": "hello",
+            "request_id": "stable-id",
+            "run_id": "fixed-run",
+        }
+        first = await client.post(
+            f"/v1/threads/{thread.thread_id}/prompt", headers=headers, json=body
+        )
+        duplicate = await client.post(
+            f"/v1/threads/{thread.thread_id}/prompt", headers=headers, json=body
+        )
+        assert first.status_code == duplicate.status_code == 202
+        assert first.json()["run_id"] == duplicate.json()["run_id"] == "fixed-run"
+        conflict = await client.post(
+            f"/v1/threads/{thread.thread_id}/prompt",
+            headers=headers,
+            json={**body, "run_id": "other-run"},
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["code"] == "service_conflict"
+        settled = await service.wait(thread.thread_id, "stable-id")
+        assert settled.run_id == "fixed-run"
+        assert settled.status == "completed"
+    assert agent.generator.aforward.await_count == 1
+    await service.aclose()
+
+
+@pytest.mark.asyncio
 async def test_prompt_deduplicates_request_and_receipt_tracks_settled_run():
     model = Mock()
     model.model_type = "chat_completion"
@@ -378,6 +426,7 @@ async def test_invalid_prompt_payloads_do_not_instantiate_agent():
                     "workspace": "other-workspace",
                 },
                 {"prompt": "hello", "request_id": ""},
+                {"prompt": "hello", "request_id": "one", "run_id": ""},
             ):
                 response = await client.post(
                     f"/v1/threads/{thread.thread_id}/prompt",
