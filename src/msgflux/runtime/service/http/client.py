@@ -10,7 +10,6 @@ from urllib.parse import quote, urlencode
 import httpx2
 import msgspec
 
-from msgflux.runtime.approvals import ApprovalConflictError
 from msgflux.runtime.compaction import CompactionResult
 from msgflux.runtime.permissions import PermissionSet
 from msgflux.runtime.service import (
@@ -22,9 +21,6 @@ from msgflux.runtime.service import (
     RunResult,
     RunSummary,
     RunToolCalls,
-    ServiceBusyError,
-    ServiceConflictError,
-    ServiceRecoveryRequiredError,
     ServiceThread,
     ThreadSteerResult,
 )
@@ -60,38 +56,16 @@ from msgflux.runtime.service.records import (
     ThreadReasoningEffort,
     ThreadStatus,
 )
+from msgflux.runtime.service.remote import (
+    AgentServiceProtocolError,
+    AgentServiceRemoteError,
+    raise_remote_error,
+)
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 
 
-class AgentServiceHTTPError(RuntimeError):
+class AgentServiceHTTPError(AgentServiceRemoteError):
     """An HTTP or wire-protocol failure from a remote AgentService."""
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        code: str | None = None,
-        status_code: int | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.status_code = status_code
-
-
-class AgentServiceProtocolError(AgentServiceHTTPError):
-    """The server returned a malformed or incompatible response."""
-
-    def __init__(self, message: str, *, status_code: int | None = None) -> None:
-        super().__init__(message, code="protocol_error", status_code=status_code)
-
-
-_DOMAIN_ERRORS = {
-    "service_busy": ServiceBusyError,
-    "service_conflict": ServiceConflictError,
-    "recovery_required": ServiceRecoveryRequiredError,
-    "approval_conflict": ApprovalConflictError,
-    "forbidden": PermissionError,
-}
 
 
 def _raise_service_error(
@@ -100,10 +74,7 @@ def _raise_service_error(
     remote = AgentServiceHTTPError(
         error.message, code=error.code, status_code=status_code
     )
-    exception = _DOMAIN_ERRORS.get(error.code)
-    if exception is not None:
-        raise exception(error.message) from remote
-    raise remote
+    raise_remote_error(error, remote=remote)
 
 
 def _raise_sse_error(data: str) -> NoReturn:
