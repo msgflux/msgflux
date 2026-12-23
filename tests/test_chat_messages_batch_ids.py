@@ -405,6 +405,57 @@ def test_stream_copy_renormalizes_legacy_history_without_digest(item):
     assert cloned._prefix.saved is None
 
 
+def _reasoning(**extra):
+    return {
+        "type": "reasoning",
+        "item_id": "r",
+        "role": "assistant",
+        "text": "thinking",
+        **extra,
+    }
+
+
+def test_stream_copy_skips_recursive_comparison_of_canonical_reasoning(monkeypatch):
+    messages = _private_checkpoint([_reasoning(provider_state={"parts": [1, 2]})])
+
+    def unexpected(*args):
+        pytest.fail("Canonical reasoning should not require recursive comparison")
+
+    monkeypatch.setattr("msgflux.chat_messages.same_history_copy", unexpected)
+    cloned = messages._copy_for_stream()
+    assert cloned._to_state() == messages.copy()._to_state()
+    assert cloned._prefix.saved is messages._prefix.saved
+    cloned[0]["provider_state"]["parts"].clear()
+    assert messages[0]["provider_state"]["parts"] == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "legacy", ["content", "reasoning_content", "reasoning_text", "think"]
+)
+def test_stream_copy_removes_legacy_fields_even_with_canonical_text(legacy):
+    messages = _private_checkpoint([_reasoning(**{legacy: None})])
+    cloned = messages._copy_for_stream()
+    assert cloned._to_state() == messages.copy()._to_state()
+    assert cloned._prefix.saved is None
+    assert legacy not in cloned[0]
+
+
+@pytest.mark.parametrize(
+    "method", ["_extract_reasoning_content", "_normalize_detached_item"]
+)
+def test_stream_copy_honors_custom_reasoning_methods(monkeypatch, method):
+    messages = _private_checkpoint([_reasoning()])
+    if method == "_extract_reasoning_content":
+        monkeypatch.setattr(ChatMessages, method, lambda self, item: "changed")
+    else:
+        monkeypatch.setattr(
+            ChatMessages, method, lambda self, item: [dict(item, text="changed")]
+        )
+    cloned = messages._copy_for_stream()
+    assert cloned._prefix.saved is None
+    assert cloned[0]["text"] == "changed"
+
+
 def test_stream_copy_preserves_aliases_and_custom_copy():
     shared = ["text"]
     messages = _private_checkpoint(
