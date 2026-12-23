@@ -1072,3 +1072,63 @@ def test_suffix_access_retains_reference_when_prefix_detaches(negative):
     assert settled[-1] is suffix
     assert settled[-1]["content"] == "edited answer"
     assert messages._to_state() == baseline == original
+
+
+@pytest.mark.parametrize("batch", [list, tuple])
+def test_stream_reuses_ids_for_one_batch_and_repairs_collisions(batch, monkeypatch):
+    messages, _, _, _ = _private_stream_history()
+    settled, _ = _borrow_stream(messages)
+    assert messages._prefix.stream_ids is None
+    existing = settled._owned_items[0]["item_id"]
+    calls = []
+    original = settled._item_id_set
+
+    def scan():
+        calls.append(len(settled))
+        return original()
+
+    monkeypatch.setattr(settled, "_item_id_set", scan)
+    item = {"type": "message", "item_id": "explicit"}
+    settled.extend(
+        batch([{"type": "message"}, dict(item, item_id=existing), item, item])
+    )
+    assert not calls
+    assert settled._prefix.stream_ids is None
+    assert len({v["item_id"] for v in settled._owned_items}) == len(settled)
+    settled.extend([item])
+    assert calls == [len(settled) - 1]
+    assert settled._owned_items[-1]["item_id"] != "explicit"
+
+
+@pytest.mark.parametrize("case", ["edit", "iterator", "during", "empty", "invalid"])
+def test_stream_discards_one_shot_ids_on_exposure_or_failed_extend(case):
+    messages, _, _, _ = _private_stream_history()
+    settled, _ = _borrow_stream(messages)
+    assert settled._prefix.stream_ids is not None
+    item = {"type": "message", "item_id": "edited"}
+
+    def edits():
+        settled[0]["item_id"] = "edited"
+        yield item
+
+    if case == "edit":
+        settled[0]["item_id"] = "edited"
+        assert settled._prefix.stream_ids is None
+        settled.extend([item])
+    elif case == "iterator":
+        settled.extend(edits())
+    elif case == "during":
+
+        class Edit:
+            def __deepcopy__(self, memo):
+                settled[0]["item_id"] = "edited"
+                return None
+
+        settled.extend([{"type": "message"}, dict(item, metadata=Edit())])
+    elif case == "empty":
+        settled.extend([])
+    else:
+        with pytest.raises(TypeError):
+            settled.extend([None])
+    assert settled._prefix.stream_ids is None
+    assert len({v["item_id"] for v in settled._owned_items}) == len(settled)
