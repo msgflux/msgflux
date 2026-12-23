@@ -462,3 +462,53 @@ def test_tree_check_is_invalidated_by_annotation_and_replacement():
     assert messages._prefix.tree_size == 1
     messages._hydrate_state(state, take_ownership=True)
     assert messages._prefix.tree_size is None
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_tool_output_extends_verified_tree_without_rescanning(
+    batch, legacy, monkeypatch
+):
+    from msgflux._private import history_copy
+
+    messages = _private_checkpoint([_message("hello", item_id="a")])
+    messages._to_state()
+    original = history_copy._is_history_tree
+
+    def check(value, seen):
+        assert value is not messages._owned_items
+        return original(value, seen)
+
+    monkeypatch.setattr(history_copy, "_is_history_tree", check)
+    output = {"parts": ["result"]}
+    item = {"type": "function_call_output", "output": output, "item_id": "a"}
+    if legacy:
+        item = {"role": "tool", "tool_call_id": "call", "content": output}
+    if batch:
+        messages.extend([item, item])
+    else:
+        messages.append(item)
+    output["parts"].clear()
+    snapshot = messages._to_state()["items"]
+    assert len(snapshot) == (3 if batch else 2)
+    assert len({entry["item_id"] for entry in snapshot}) == len(snapshot)
+    assert snapshot[1]["output"]["parts"] == ["result"]
+    snapshot[1]["output"]["parts"].clear()
+    assert messages._to_state()["items"][-1]["output"]["parts"] == ["result"]
+    messages[0]["content"] = "edited"
+    assert messages._prefix.tree_size is None
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_tool_output_preserves_aliases_with_fallback_or_custom_normalizer(custom):
+    messages = _private_checkpoint([_message("hello", item_id="a")])
+    messages._to_state()
+    shared = ["result"]
+    item = {"type": "function_call_output", "output": [shared, shared]}
+    if custom:
+        messages._normalize_item = lambda _: [item]
+    messages.append(item)
+    assert messages._prefix.tree_size != len(messages)
+    left, right = messages._to_state()["items"][-1]["output"]
+    assert left is right
+    assert left is not shared
