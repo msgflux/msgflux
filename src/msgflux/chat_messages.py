@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mappin
 from msgflux._private.chat_items import legacy_item_id, new_item_id
 from msgflux._private.history_copy import (
     HistoryPrefix,
+    _history_scalar,
     copy_history,
     copy_history_tree,
     same_history_copy,
@@ -2090,6 +2091,10 @@ class ChatMessages:
     def _derive_turns(self, *, start: int = 0) -> List[dict[str, Any]]:
         turns: list[dict[str, Any]] = []
         by_id: dict[str, dict[str, Any]] = {}
+        detached = (
+            type(self) is ChatMessages
+            and self._safe_copy is ChatMessages._safe_copy_implementation
+        )
         status_by_event = {
             "pause": "paused",
             "complete": "completed",
@@ -2104,6 +2109,12 @@ class ChatMessages:
             event = item.get("event")
             if not isinstance(turn_id, str) or not isinstance(event, str):
                 continue
+            if event != "start" and turn_id not in by_id:
+                continue
+            copied = copy_history_tree(item) if detached else None
+            if copied is None:
+                detached = False
+                copied = self._safe_copy(item)
             if event == "start":
                 turn = {
                     "turn_id": turn_id,
@@ -2115,15 +2126,13 @@ class ChatMessages:
                     "status": "in_progress",
                     "start_item_index": item_index,
                     "end_item_index": None,
-                    "events": [self._safe_copy(item)],
+                    "events": [copied],
                 }
                 turns.append(turn)
                 by_id[turn_id] = turn
                 continue
-            turn = by_id.get(turn_id)
-            if turn is None:
-                continue
-            turn["events"].append(self._safe_copy(item))
+            turn = by_id[turn_id]
+            turn["events"].append(copied)
             if event == "resume":
                 turn["status"] = "in_progress"
                 turn["ended_at"] = None
@@ -2132,6 +2141,15 @@ class ChatMessages:
                 turn["status"] = status_by_event[event]
                 turn["ended_at"] = item.get("timestamp")
                 turn["end_item_index"] = item_index
+        # Only the event lists and turn dictionaries were built here. Legacy
+        # records may also have mutable timestamps, indices or scope fields.
+        if detached and all(
+            _history_scalar(value)
+            for turn in turns
+            for key, value in turn.items()
+            if key != "events"
+        ):
+            return turns
         return copy_history(turns)
 
     @staticmethod
