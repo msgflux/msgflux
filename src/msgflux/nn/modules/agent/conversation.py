@@ -52,7 +52,10 @@ from msgflux.models.types import reasoning_effort_from_history
 from msgflux.nn.hooks.events import (
     NotificationContext,
 )
-from msgflux.nn.modules.agent.lifecycle import _seal_terminal_steering
+from msgflux.nn.modules.agent.lifecycle import (
+    _can_transfer_store_history,
+    _seal_terminal_steering,
+)
 from msgflux.runtime.agent_inbox import (
     AgentInbox,
     AgentNotification,
@@ -227,12 +230,8 @@ def _checkpoint_message_state(state: Mapping[str, Any]) -> dict[str, Any]:
 
 def _can_transfer_history(store, agent) -> bool:
     """Require a reader that opts in and validators that do not retain state."""
-    # Look up the capability on the class so a delegating proxy cannot
-    # accidentally inherit a wrapped store's ownership guarantee.
-    transfer = getattr(type(store), "_can_transfer_history", None)
     return (
-        callable(transfer)
-        and transfer(store) is True
+        _can_transfer_store_history(store)
         and agent._validated_checkpoint_messages
         is AgentConversationMixin._validated_checkpoint_messages
         and agent._validate_checkpoint_command_receipts
