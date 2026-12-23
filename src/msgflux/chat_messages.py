@@ -31,6 +31,9 @@ if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
 
 
+_LEGACY_REASONING_FIELDS = frozenset(
+    {"reasoning_content", "reasoning_text", "think", "content"}
+)
 _PASSTHROUGH_ITEMS = frozenset(
     {
         "turn",
@@ -287,6 +290,12 @@ class ChatMessages:
     def _stream_items_unchanged(self, items: list) -> bool:
         # copy() repairs IDs and normalizes legacy representations. Only
         # transfer a fingerprint if neither operation would change a byte.
+        native_reasoning = (
+            getattr(self._normalize_detached_item, "__func__", None)
+            is ChatMessages._native_detached
+            and getattr(self._extract_reasoning_content, "__func__", None)
+            is ChatMessages._stream_extractor
+        )
         seen = set()
         for source, item in zip(self._owned_items, items):
             if type(item) is not dict:
@@ -297,6 +306,17 @@ class ChatMessages:
             seen.add(uid)
             kind = item.get("type")
             if kind in _PASSTHROUGH_ITEMS:
+                continue
+            # Native normalization keeps this text and role verbatim. No need
+            # to compare the already detached provider state recursively.
+            if (
+                kind == "reasoning"
+                and native_reasoning
+                and "role" in item
+                and type(item.get("text")) is str
+                and item["text"]
+                and _LEGACY_REASONING_FIELDS.isdisjoint(item)
+            ):
                 continue
             if kind not in ("reasoning", "model_configuration"):
                 return False
@@ -1901,7 +1921,7 @@ class ChatMessages:
             provider_state = normalized.get("provider_state")
             if text is None and summary is None and provider_state is None:
                 return []
-            for field in ("reasoning_content", "reasoning_text", "think", "content"):
+            for field in _LEGACY_REASONING_FIELDS:
                 normalized.pop(field, None)
             normalized["role"] = normalized.get("role", "assistant")
             if text is not None:
@@ -2021,6 +2041,8 @@ class ChatMessages:
                     return "".join(chunks)
 
         return None
+
+    _stream_extractor = _extract_reasoning_content
 
     def _derive_turns(self, *, start: int = 0) -> List[dict[str, Any]]:
         turns: list[dict[str, Any]] = []
