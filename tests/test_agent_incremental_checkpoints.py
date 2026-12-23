@@ -974,3 +974,101 @@ def test_incremental_stream_snapshot_releases_unpublished_baseline():
     messages._release_stream(RUN)
     assert messages._stream_baseline is None
     assert handoff.take(messages, saved) == messages._to_state()
+
+
+def _borrow_stream(messages):
+    from msgflux.nn.modules.agent.conversation import _StreamSnapshot
+
+    saved = messages._prefix.saved
+    handoff = _StreamSnapshot(saved=saved)
+    baseline = handoff.take(messages, saved)
+    assert handoff.borrowed
+    settled = messages._copy_for_stream()
+    settled._prefix.stream_count = len(messages)
+    return settled, baseline
+
+
+@pytest.mark.parametrize("edit_source", [True, False])
+@pytest.mark.parametrize("annotation", [True, False])
+def test_shared_stream_detaches_before_mutable_access(edit_source, annotation):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from msgflux._private.response_metadata import attach_response_metadata
+
+    messages, _, original, _ = _private_stream_history()
+    settled, baseline = _borrow_stream(messages)
+    assert settled._owned_items[1] is messages._owned_items[1]
+    edited, other = (messages, settled) if edit_source else (settled, messages)
+    with ThreadPoolExecutor(1) as pool:
+        if annotation:
+            pool.submit(
+                attach_response_metadata,
+                edited,
+                {"usage": {"output_tokens": 3}},
+                after_index=0,
+            ).result()
+        else:
+            item = pool.submit(edited.__getitem__, 1).result()
+            item["content"] = "changed"
+    assert edited._to_state() != original
+    assert other._to_state() == baseline == original
+
+
+@pytest.mark.parametrize("edit_source", [True, False])
+def test_shared_stream_retained_hook_isolated_after_publication(edit_source):
+    from msgflux._private.response_metadata import attach_response_metadata
+    from msgflux.nn.modules.agent.conversation import _publish_stream
+
+    messages, _, _, _ = _private_stream_history()
+    settled, baseline = _borrow_stream(messages)
+    start = len(settled)
+    settled.add_assistant("reply")
+    attach_response_metadata(
+        settled, {"usage": {"output_tokens": 2}}, after_index=start
+    )
+    assert settled._owned_items[1] is messages._owned_items[1]
+    messages._stream_baseline = None
+    _publish_stream(messages, settled, baseline, settled._prefix, borrowed=True)
+    assert messages._owned_items[-1] is not settled._owned_items[-1]
+    edited, other = (messages, settled) if edit_source else (settled, messages)
+    before = other._to_state()
+    edited[1]["content"] = "changed"
+    assert other._to_state() == before
+
+
+def test_second_stream_detaches_entire_borrowed_baseline():
+    from msgflux.data.stores._json import fingerprint_state
+    from msgflux.nn.modules.agent.conversation import _publish_stream
+
+    messages, _, _, _ = _private_stream_history()
+    first, baseline = _borrow_stream(messages)
+    first.add_assistant("reply")
+    messages._stream_baseline = None
+    _publish_stream(messages, first, baseline, first._prefix, borrowed=True)
+    messages.add_user("another question")
+    messages._prefix.saved = (
+        len(messages),
+        fingerprint_state(messages._owned_items, 0)[1],
+    )
+    second, baseline = _borrow_stream(messages)
+    assert second._owned_items[-1] is not messages._owned_items[-1]
+    messages[-1]["content"] = "edited during second stream"
+    assert baseline["items"][-1]["content"] == "another question"
+    with pytest.raises(RuntimeError, match="changed while"):
+        _publish_stream(messages, second, baseline, second._prefix, borrowed=True)
+
+
+@pytest.mark.parametrize("negative", [False, True])
+def test_suffix_access_retains_reference_when_prefix_detaches(negative):
+    messages, _, original, _ = _private_stream_history()
+    settled, baseline = _borrow_stream(messages)
+    settled.add_assistant("answer")
+    suffix = settled[-1 if negative else len(messages)]
+    assert settled._owned_items[1] is messages._owned_items[1]
+    assert not settled._prefix.exclusive
+    assert settled._prefix.saved is None
+    suffix["content"] = "edited answer"
+    settled[:2][1]["content"] = "edited prefix"
+    assert settled[-1] is suffix
+    assert settled[-1]["content"] == "edited answer"
+    assert messages._to_state() == baseline == original

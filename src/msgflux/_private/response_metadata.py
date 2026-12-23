@@ -65,7 +65,8 @@ def attach_response_metadata(
         ):
             continue
         with messages._runtime_lock:
-            messages._detach_stream_baseline()
+            messages._detach_stream_baseline(index)
+            item = messages._owned_items[index]
             messages._prefix.invalidate_item(index)
             item_metadata = item.setdefault("metadata", {})
             if not isinstance(item_metadata, dict):
