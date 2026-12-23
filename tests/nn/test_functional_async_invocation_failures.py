@@ -62,6 +62,7 @@ async def test_async_gather_captures_invocation_failure_and_completes_sibling(
         fail_on_bad=False,
         result_value="good",
     )
+    gc.collect()
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always", RuntimeWarning)
         if kind == "map":
@@ -119,6 +120,7 @@ async def test_synchronous_control_during_preparation_propagates_and_closes(
         result_value="good",
     )
 
+    gc.collect()
     with warnings.catch_warnings(record=True) as recorded:
         warnings.simplefilter("always", RuntimeWarning)
         with pytest.raises(type(control)) as raised:
