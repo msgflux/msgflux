@@ -207,11 +207,23 @@ class ChatMessages:
         # rescanning per item there preserves baseline collision and partial
         # failure semantics without eagerly consuming the iterator.
         batch_ids = type(items) in (list, tuple)
-        used_ids: set[str] | None = None
+        owner = self._prefix
+        stream_ids = owner.stream_ids if batch_ids else None
+        owner.stream_ids = None
+        used_ids = stream_ids
         for item in items:
             if not isinstance(item, Mapping):
                 raise TypeError(f"`item` must be Mapping, given `{type(item)}`")
             normalized = self._normalize_item(item)
+            # Normalization may expose or replace the timeline between items.
+            # Abandon the borrowed ID set before relying on stale membership.
+            if stream_ids is not None and (
+                self._prefix is not owner
+                or not owner.exclusive
+                or owner.saved is None
+                or len(stream_ids) != len(self)
+            ):
+                used_ids = stream_ids = None
             assigned = self._assign_item_ids(normalized, existing_ids=used_ids)
             self._extend_normalized(normalized)
             if batch_ids:
@@ -278,25 +290,31 @@ class ChatMessages:
             with self._runtime_lock:
                 # Only the incremental stream handoff has a private baseline.
                 # Neither side can expose these records before detaching them.
-                shared = (
+                shared_ids = None
+                if (
                     self._stream_baseline is not None
                     and self._prefix.saved is saved
                     and self._prefix.tree_size == len(self) == saved[0]
-                    and self._stream_items_unchanged(self._owned_items, sharing=True)
-                )
-                if shared:
+                ):
+                    shared_ids = self._validated_stream_ids(
+                        self._owned_items, sharing=True
+                    )
+                if shared_ids is not None:
                     items = self._owned_items.copy()
                     self._shared_count = len(items)
                 else:
                     items = copy_history_tree(self._owned_items, timeline=self._prefix)
-            if items is not None and (shared or self._stream_items_unchanged(items)):
+            if items is not None and (
+                shared_ids is not None or self._validated_stream_ids(items) is not None
+            ):
                 copied = ChatMessages(
                     thread_id=self.thread_id, namespace=self.namespace
                 )
                 copied._owned_items = items
                 copied.metadata = copy_history(self.metadata)
                 copied._prefix.saved = saved
-                if shared:
+                if shared_ids is not None:
+                    copied._prefix.stream_ids = shared_ids
                     copied._shared_count = copied._prefix.tree_size = len(items)
                 return copied
         # A custom copy or legacy normalization may still preserve the
@@ -315,7 +333,9 @@ class ChatMessages:
             copied._prefix.saved = saved
         return copied
 
-    def _stream_items_unchanged(self, items: list, *, sharing: bool = False) -> bool:
+    def _validated_stream_ids(
+        self, items: list, *, sharing: bool = False
+    ) -> set[str] | None:
         # copy() repairs IDs and normalizes legacy representations. Only
         # transfer a fingerprint if neither operation would change a byte.
         native_reasoning = (
@@ -327,10 +347,10 @@ class ChatMessages:
         seen = set()
         for source, item in zip(self._owned_items, items):
             if type(item) is not dict:
-                return False
+                return None
             uid = item.get("item_id")
             if type(uid) is not str or not uid or uid in seen:
-                return False
+                return None
             seen.add(uid)
             kind = item.get("type")
             if kind in _PASSTHROUGH_ITEMS:
@@ -348,11 +368,11 @@ class ChatMessages:
                 continue
             # Normalization below mutates its input. Only run it on a copy.
             if sharing or kind not in ("reasoning", "model_configuration"):
-                return False
+                return None
             normalized = self._normalize_detached_item(item)
             if len(normalized) != 1 or not same_history_copy(source, normalized[0]):
-                return False
-        return True
+                return None
+        return seen
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ChatMessages:
         copied = self.copy()
