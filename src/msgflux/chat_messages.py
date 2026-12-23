@@ -133,9 +133,31 @@ class ChatMessages:
     def append(self, item: Mapping[str, Any]) -> None:
         if not isinstance(item, Mapping):
             raise TypeError(f"`item` must be Mapping, given `{type(item)}`")
-        normalized_items = self._normalize_item(item)
-        self._assign_item_ids(normalized_items)
-        self._owned_items.extend(normalized_items)
+        normalized = self._normalize_item(item)
+        self._assign_item_ids(normalized)
+        self._extend_normalized(normalized)
+
+    def _extend_normalized(self, normalized: list[dict[str, Any]]) -> None:
+        owner = self._prefix
+        size = len(self._owned_items)
+        self._owned_items.extend(normalized)
+        # copy_history detached the input or exposed the owner on fallback.
+        # Native tool output normalization never shares a mutable value between
+        # fields, so appending it preserves a verified private tree.
+        if (
+            owner.tree_size == size
+            and owner.exclusive
+            and type(self) is ChatMessages
+            and len(normalized) == 1
+            and getattr(self._normalize_item, "__func__", None)
+            is ChatMessages._native_normalize
+            and getattr(self._normalize_detached_item, "__func__", None)
+            is ChatMessages._native_detached
+            and getattr(self._assign_item_ids, "__func__", None)
+            is ChatMessages._native_assign_ids
+            and normalized[0].get("type") == "function_call_output"
+        ):
+            owner.tree_size = size + 1
 
     def insert(self, index: int, item: Mapping[str, Any]) -> None:
         if not isinstance(item, Mapping):
@@ -173,11 +195,11 @@ class ChatMessages:
         for item in items:
             if not isinstance(item, Mapping):
                 raise TypeError(f"`item` must be Mapping, given `{type(item)}`")
-            normalized_items = self._normalize_item(item)
-            assigned = self._assign_item_ids(normalized_items, existing_ids=used_ids)
+            normalized = self._normalize_item(item)
+            assigned = self._assign_item_ids(normalized, existing_ids=used_ids)
+            self._extend_normalized(normalized)
             if batch_ids:
                 used_ids = assigned
-            self._owned_items.extend(normalized_items)
 
     def _item_id_set(self, *, exclude_index: int | None = None) -> set[str]:
         """Collect the occurrence ids currently in the timeline in one pass."""
@@ -1972,6 +1994,10 @@ class ChatMessages:
             ]
 
         return [normalized]
+
+    _native_normalize = _normalize_item
+    _native_detached = _normalize_detached_item
+    _native_assign_ids = _assign_item_ids
 
     def _extract_reasoning_content(self, item: Mapping[str, Any]) -> str | None:
         for field in ("text", "reasoning_content", "reasoning_text", "think"):
