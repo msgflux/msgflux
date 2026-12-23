@@ -33,6 +33,7 @@ from msgflux.runtime.workspace.process_capture import (
 )
 from msgflux.runtime.workspace.receipts import (
     MAX_RECEIPT_OUTPUT_BYTES,
+    CommandExecution,
     get_command_execution,
 )
 from msgflux.utils.errors import exception_message
@@ -58,6 +59,14 @@ def _command_environment(argv0: str, root: str):
     env["PATH"] = os.pathsep.join((str(bin_dir), host_path))
     env["VIRTUAL_ENV"] = str(venv)
     return launcher, env
+
+
+class _LocalCommandExecution(CommandExecution):
+    """A foreground reservation, including a completed check for delegation."""
+
+    def __init__(self, receipt, persist):
+        super().__init__(receipt, persist)
+        self.pending_cgroup = CommandCgroup.create()
 
 
 class LocalProcessExecutor(ProcessExecutor):
@@ -105,8 +114,12 @@ class LocalProcessExecutor(ProcessExecutor):
         cwd = os.path.join(filesystem.host_root, request.cwd.lstrip("/"))
         executable, env = _command_environment(request.argv[0], filesystem.host_root)
         execution = get_command_execution()
-        cgroup = CommandCgroup.create()
-        if cgroup is not None and execution is not None:
+        prepared = isinstance(execution, _LocalCommandExecution)
+        if prepared:
+            cgroup, execution.pending_cgroup = execution.pending_cgroup, None
+        else:
+            cgroup = CommandCgroup.create()
+        if not prepared and cgroup is not None and execution is not None:
             try:
                 await execution.update("intent", resource={"cgroup": cgroup.record()})
             except BaseException as error:

@@ -437,6 +437,81 @@ time.sleep(60)
 
 
 @pytest.mark.asyncio
+async def test_foreground_intent_checks_delegation_once_without_cgroup(
+    tmp_path, monkeypatch
+):
+    from msgflux.runtime.workspace.cgroups import CommandCgroup
+
+    checks = []
+
+    def unavailable():
+        checks.append(True)
+        return None
+
+    monkeypatch.setattr(CommandCgroup, "create", unavailable)
+    environment, _, scope, run = _local_setup(tmp_path)
+    receipts = []
+    with _scope_context(scope, run, receipts.append):
+        result = await environment.arun(ProcessRequest((sys.executable, "-V")))
+    assert result.returncode == 0
+    assert len(checks) == 1
+    assert [r.state for r in receipts] == ["intent", "launched", "completed"]
+    assert receipts[0].resource is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["completed", "rejected", "cancelled"])
+async def test_local_intent_precedes_launch_and_owns_cleanup(tmp_path, outcome):
+    from msgflux.runtime.workspace.cgroups import CommandCgroup
+
+    probe = CommandCgroup.create()
+    if probe is None:
+        pytest.skip("Delegated cgroup v2 required")
+    await probe.close()
+    environment, _, scope, run = _local_setup(tmp_path)
+    marker = tmp_path / "launched"
+    request = ProcessRequest(
+        (sys.executable, "-c", "import pathlib; pathlib.Path('launched').touch()")
+    )
+    receipts = []
+    entered = asyncio.Event()
+
+    async def persist(receipt):
+        receipts.append(receipt)
+        if receipt.state == "intent":
+            assert not marker.exists()
+            group = CommandCgroup.from_record(receipt.resource["cgroup"])
+            assert not group.populated()
+            if outcome == "rejected":
+                raise RuntimeError("intent write failed")
+            if outcome == "cancelled":
+                entered.set()
+                await asyncio.Event().wait()
+
+    with _scope_context(scope, run, persist):
+        if outcome == "cancelled":
+            task = asyncio.create_task(environment.arun(request))
+            await asyncio.wait_for(entered.wait(), 3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        elif outcome == "rejected":
+            with pytest.raises(RuntimeError, match="intent write failed"):
+                await environment.arun(request)
+        else:
+            assert (await environment.arun(request)).returncode == 0
+
+    assert marker.exists() == (outcome == "completed")
+    expected = (
+        ["intent", "launched", "completed"] if outcome == "completed" else ["intent"]
+    )
+    assert [r.state for r in receipts] == expected
+    resource = receipts[0].resource["cgroup"]
+    assert all(r.resource["cgroup"] == resource for r in receipts)
+    assert not os.path.exists(resource["path"])
+
+
+@pytest.mark.asyncio
 async def test_delegated_cgroup_reaps_setsid_descendant_and_settles_receipt(tmp_path):
     from msgflux.runtime.workspace.cgroups import CommandCgroup
     from msgflux.runtime.workspace.command_inspection import local_process_identity
