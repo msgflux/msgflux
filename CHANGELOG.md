@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.0rc6] - 2026-12-23
+
+Sixth release candidate, publishing the AgentService extension API and
+explicit prompt run IDs from `1.0.0rc5` after the release workflow trigger.
+
+### AgentService
+- Optional service extensions via the `msgflux.service_extensions` entry
+  point, with custom HTTP responses and startup/cancellation cleanup (#477).
+- Explicit prompt `run_id` support and lightweight run existence checks (#476).
+
 ## [1.0.0rc5] - 2026-12-23
 
 Fifth release candidate, including the optional AgentService extension API and
