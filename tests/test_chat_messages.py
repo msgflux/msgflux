@@ -989,3 +989,53 @@ def test_simple_projection_resets_after_owned_replacement():
     chat._replace_from(replacement)
     assert chat.to_chatml() == [{"role": "user", "content": "replacement"}]
     assert chat._prefix.simple_through is None
+
+
+def test_native_turns_detach_events_without_copying_the_result(monkeypatch):
+    import msgflux.chat_messages as history
+
+    chat = ChatMessages()
+    chat.begin_turn(metadata={"steps": [1]})
+    chat.end_turn(metadata={"steps": [2]})
+
+    def unexpected(value, **kwargs):
+        pytest.fail("A verified turn should not require a second copy")
+
+    monkeypatch.setattr(history, "copy_history", unexpected)
+    turn = chat.turns[0]
+    turn["events"][0]["metadata"]["steps"].clear()
+    turn["events"].pop()
+    assert [event["metadata"]["steps"] for event in chat.turns[0]["events"]] == [
+        [1],
+        [2],
+    ]
+
+
+def test_turns_detach_mutable_legacy_fields_and_preserve_aliases():
+    chat = ChatMessages()
+    chat.begin_turn()
+    shared = ["stamp"]
+    chat[0].update(timestamp=shared, index=shared)
+    turn = chat.get_active_turn()
+    assert turn["started_at"] is turn["index"]
+    assert turn["started_at"] is not turn["events"][0]["timestamp"]
+    turn["started_at"].clear()
+    turn["events"][0]["timestamp"].clear()
+    assert shared == ["stamp"]
+
+
+def test_turns_detach_custom_copy_result_and_ignore_orphan_events():
+    chat = ChatMessages()
+    chat.append({"type": "turn", "event": "complete", "turn_id": "unknown"})
+    chat.begin_turn(metadata={"steps": [1]})
+    calls = []
+
+    def borrowed(value):
+        calls.append(value)
+        return value
+
+    chat._safe_copy = borrowed
+    turn = chat.turns[0]
+    assert calls == [chat[1]]
+    turn["events"][0]["metadata"]["steps"].clear()
+    assert chat[1]["metadata"]["steps"] == [1]
