@@ -319,7 +319,7 @@ class _StreamSnapshot(msgspec.Struct):
         return messages._to_state()
 
 
-def _publish_stream(messages, settled, snapshot, owner):
+def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
     """Check for competing edits, then publish an independent timeline."""
     native = owner is not None and _native_messages(messages)
     if native and messages._prefix.exclusive:
@@ -344,7 +344,7 @@ def _publish_stream(messages, settled, snapshot, owner):
         and settled._prefix is owner
         and len(settled) >= owner.stream_count
     ):
-        # The detached snapshot is no longer needed for conflict detection.
+        # The snapshot is no longer needed for conflict detection.
         # Hooks can retain settled, so never lend its new mutable items.
         suffix = copy_history_tree(settled._owned_items[owner.stream_count :])
         if suffix is not None:
@@ -367,6 +367,9 @@ def _publish_stream(messages, settled, snapshot, owner):
             messages._hydrate_state(
                 settled._state_with_items(items), take_ownership=True
             )
+            if borrowed:
+                # A retained finalizer or an older hook can still own this prefix.
+                messages._shared_count = owner.stream_count
             if carry:
                 messages._prefix.saved = saved
             return
@@ -1373,7 +1376,9 @@ class AgentConversationMixin:
                     with messages._runtime_lock if borrowed else nullcontext():
                         if borrowed:
                             messages._stream_baseline = None
-                        _publish_stream(messages, settled, source_state, owner)
+                        _publish_stream(
+                            messages, settled, source_state, owner, borrowed=borrowed
+                        )
             finally:
                 if owner is not None:
                     owner.stream_count = 0
