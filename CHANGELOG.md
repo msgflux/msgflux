@@ -1,5 +1,22 @@
 # Changelog
 
+## [1.0.0rc8] - 2026-12-24
+
+Eighth release candidate, adding per-route authentication policies for service
+extensions.
+
+### AgentService
+- Add `Router.route(..., auth=policy)` with explicit `identity: AuthIdentity`
+  injection, the `RouteAuth` protocol, and `PUBLIC_ROUTE_AUTH` for explicit
+  public routes. Native AgentService routes continue to use the host bearer
+  token while extension routes authenticate independently before body/query
+  decoding (#493).
+- Reject identity path-parameter collisions, positional-only injection
+  signatures, and identity injection on public routes at registration. Reserve
+  query names only for active injections so typed handlers keep using
+  `query_string` without `raw_query=True`, and reject duplicate `Authorization`
+  headers before invoking custom route policies (#496).
+
 ## [1.0.0rc7] - 2026-12-24
 
 Seventh release candidate, adding explicit raw query access for service
