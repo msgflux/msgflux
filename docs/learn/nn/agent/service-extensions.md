@@ -69,6 +69,29 @@ class DiagnosticsExtension(ServiceExtension):
 override the defaults. For example, overriding `content-type` on `Response`
 replaces the default `application/json`.
 
+### Raw Query Strings
+
+Regular routes decode declared keyword-only query arguments with the host's
+typed conversion. When a protocol binding needs to preserve protocol-specific
+query syntax or duplicate names, opt in with `raw_query=True` and declare
+`query_string: bytes`:
+
+```python
+from msgflux.runtime.service.http import Response, parse_query_pairs
+
+
+@router.route("GET", "/ext/search", raw_query=True)
+async def search(query_string: bytes) -> Response:
+    pairs = parse_query_pairs(query_string)
+    return Response(b'{"received":true}')
+```
+
+`raw_query=True` passes the raw ASGI query bytes without the host's typed
+decoding. `parse_query_pairs()` enforces the host's 64-field limit by default
+and returns ordered `(name, value)` pairs with duplicates preserved; the route
+decides whether duplicate names are allowed and maps errors to its protocol
+envelope.
+
 ## Attach Extensions Programmatically
 
 Pass selected extension instances to `create_service_app`:

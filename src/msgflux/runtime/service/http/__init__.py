@@ -1,6 +1,12 @@
 """Native AgentService HTTP/SSE transport; server dependencies are optional."""
 
-from msgflux.runtime.service.http.asgi import EventStream, Response, Router
+from msgflux.runtime.service.http.asgi import (
+    MAX_QUERY_FIELDS,
+    EventStream,
+    Response,
+    Router,
+    parse_query_pairs,
+)
 from msgflux.runtime.service.http.client import (
     AgentServiceClient,
     AgentServiceHTTPError,
@@ -25,6 +31,8 @@ __all__ = [
     "AgentServiceHTTPError",
     "AgentServiceProtocolError",
     "EventStream",
+    "MAX_QUERY_FIELDS",
+    "parse_query_pairs",
     "RemoteThreadWatcher",
     "Response",
     "Router",

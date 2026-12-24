@@ -5,7 +5,7 @@ import inspect
 from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import aclosing
 from typing import get_type_hints
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, parse_qsl
 
 import msgspec
 
@@ -13,7 +13,7 @@ from msgflux.runtime.service.http.records import ErrorResponse
 from msgflux.runtime.service.http.serialization import encode_json
 
 _MAX_BODY_BYTES = 10_000_000
-_MAX_QUERY_FIELDS = 64
+MAX_QUERY_FIELDS = 64
 _SSE_HEADERS = (
     (b"content-type", b"text/event-stream"),
     (b"cache-control", b"no-cache"),
@@ -150,22 +150,60 @@ async def _body(receive, headers):
             return chunks
 
 
+def parse_query_pairs(
+    query_string: bytes,
+    *,
+    max_fields: int = MAX_QUERY_FIELDS,
+) -> list[tuple[str, str]]:
+    """Parse query string bytes into ordered ``(name, value)`` pairs.
+
+    Duplicate names are preserved. The parser enforces the same field limit as
+    the host router by default and raises ``ValueError`` for invalid encoding
+    or too many fields.
+    """
+    if not isinstance(query_string, bytes):
+        raise TypeError("query_string must be bytes")
+    if not query_string:
+        return []
+    try:
+        return parse_qsl(
+            query_string.decode(),
+            keep_blank_values=True,
+            errors="strict",
+            max_num_fields=max_fields,
+        )
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ValueError("Invalid query string") from error
+
+
 class _Route:
     """Compile typed body and keyword-only query arguments once at registration."""
 
-    def __init__(self, template, handler):
+    def __init__(self, template, handler, *, raw_query: bool = False):
         self.template = template
         self.handler = handler
+        self.raw_query = raw_query
         hints = get_type_hints(handler)
         self.decoder = msgspec.json.Decoder(hints["data"]) if "data" in hints else None
         self.include_headers = "headers" in hints
-        self.query = {
-            name: hints[name]
-            for name, param in inspect.signature(handler).parameters.items()
-            if param.kind == inspect.Parameter.KEYWORD_ONLY
-        }
+        if raw_query:
+            if "query_string" not in hints:
+                raise ValueError(
+                    "raw_query route handlers must declare `query_string: bytes`"
+                )
+            if hints["query_string"] is not bytes:
+                raise TypeError(
+                    "raw_query route handlers must annotate `query_string: bytes`"
+                )
+            self.query = {}
+        else:
+            self.query = {
+                name: hints[name]
+                for name, param in inspect.signature(handler).parameters.items()
+                if param.kind == inspect.Parameter.KEYWORD_ONLY
+            }
 
-    async def call(self, scope, receive, params):
+    async def call(self, scope, receive, params):  # noqa: C901
         try:
             if self.decoder is not None:
                 raw = await _body(receive, dict(scope["headers"]))
@@ -179,12 +217,14 @@ class _Route:
                 del raw
             if self.include_headers:
                 params["headers"] = dict(scope["headers"])
-            if self.query and scope.get("query_string"):
+            if self.raw_query:
+                params["query_string"] = scope.get("query_string", b"")
+            elif self.query and scope.get("query_string"):
                 values = parse_qs(
                     scope["query_string"].decode(),
                     keep_blank_values=True,
                     errors="strict",
-                    max_num_fields=_MAX_QUERY_FIELDS,
+                    max_num_fields=MAX_QUERY_FIELDS,
                 )
                 for name, kind in self.query.items():
                     if name in values:
@@ -205,7 +245,10 @@ class Router:
         self.parameter = None
         self.methods = {}
 
-    def route(self, method, template):
+    def route(self, method, template, *, raw_query: bool = False):
+        if not isinstance(raw_query, bool):
+            raise TypeError("`raw_query` must be a boolean")
+
         def register(handler):
             node = self
             for segment in template.split("/")[1:]:
@@ -221,7 +264,7 @@ class Router:
                 node = node.children[part]
             if method in node.methods:
                 raise ValueError(f"Duplicate route {method} {template}")
-            node.methods[method] = _Route(template, handler)
+            node.methods[method] = _Route(template, handler, raw_query=raw_query)
             return handler
 
         return register
