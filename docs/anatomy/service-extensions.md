@@ -34,6 +34,15 @@ reports `lifespan.startup.failed`. Cleanup is idempotent for an installation so
 lifespan shutdown and the runner's app-construction failure path cannot release
 an extension twice.
 
+## Route Authentication
+
+`Router.route(..., auth=policy)` accepts an object with an
+`authenticate(headers)` method returning `AuthIdentity` or `None`.
+`PUBLIC_ROUTE_AUTH` explicitly marks an unauthenticated route. Routes without a
+policy keep the host service bearer token, and the authenticated identity is
+available to handlers that declare an `identity` parameter. Authentication runs
+before request body/query decoding.
+
 ## Raw Query Access
 
 `Router.route(..., raw_query=True)` requires the handler to declare

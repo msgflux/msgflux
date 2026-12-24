@@ -17,6 +17,8 @@ from msgflux.runtime.service.extensions import (
 )
 from msgflux.runtime.service.http import (
     MAX_QUERY_FIELDS,
+    PUBLIC_ROUTE_AUTH,
+    AuthIdentity,
     EventStream,
     Response,
     Router,
@@ -204,6 +206,79 @@ def test_failed_route_registration_does_not_mutate_router_tree():
     assert route is not None
     assert params == {"task_id": "t1"}
     assert methods == ("GET",)
+
+
+@pytest.mark.asyncio
+async def test_route_auth_policy_identity_public_route_and_admin_isolation():
+    class HarnessAuth:
+        def __init__(self, tokens):
+            self.tokens = tokens
+
+        def authenticate(self, headers):
+            authorization = headers.get(b"authorization")
+            for token, harness_id in self.tokens.items():
+                if authorization == f"Bearer {token}".encode():
+                    return AuthIdentity(id=harness_id)
+            return None
+
+    class AuthExtension(ServiceExtension):
+        name = "auth"
+
+        def register_http(self, router):
+            @router.route(
+                "GET",
+                "/ext/protected",
+                auth=HarnessAuth({"harness-token": "harness-a"}),
+            )
+            async def protected(identity: AuthIdentity) -> Response:
+                return Response(msgspec.json.encode({"identity": identity.id}))
+
+            @router.route("GET", "/ext/public", auth=PUBLIC_ROUTE_AUTH)
+            async def public() -> Response:
+                return Response(b'{"public":true}')
+
+    service = Mock()
+    service.threads.return_value = ()
+    service.default_agent = "main"
+    app = create_service_app(
+        service,
+        token="admin-token",
+        extensions=[AuthExtension()],
+    )
+    async with asgi_client(app) as client:
+        public = await client.get("/ext/public")
+        admin_on_ext = await client.get(
+            "/ext/protected",
+            headers={"Authorization": "Bearer admin-token"},
+        )
+        ext_on_native = await client.get(
+            "/v1/health",
+            headers={"Authorization": "Bearer harness-token"},
+        )
+        protected = await client.get(
+            "/ext/protected",
+            headers={"Authorization": "Bearer harness-token"},
+        )
+        native = await client.get(
+            "/v1/health",
+            headers={"Authorization": "Bearer admin-token"},
+        )
+    assert public.status_code == 200
+    assert public.json() == {"public": True}
+    assert admin_on_ext.status_code == 401
+    assert ext_on_native.status_code == 401
+    assert protected.status_code == 200
+    assert protected.json() == {"identity": "harness-a"}
+    assert native.status_code == 200
+
+
+def test_route_auth_policy_must_be_callable_or_public():
+    router = Router()
+    with pytest.raises(TypeError, match="RouteAuth"):
+
+        @router.route("GET", "/ext/bad-auth", auth=object())
+        async def bad_auth() -> Response:
+            return Response(b"{}")
 
 
 @pytest.mark.asyncio

@@ -28,6 +28,12 @@ from msgflux.runtime.service.http.asgi import (
 from msgflux.runtime.service.http.asgi import (
     error as _error,
 )
+from msgflux.runtime.service.http.auth import (
+    AUTH_IDENTITY_SCOPE_KEY,
+    DEFAULT_ROUTE_AUTH,
+    PUBLIC_ROUTE_AUTH,
+    AuthIdentity,
+)
 from msgflux.runtime.service.http.compression import compression_middleware
 from msgflux.runtime.service.http.config import ServiceHTTPConfig
 from msgflux.runtime.service.http.cors import cors_middleware
@@ -455,15 +461,37 @@ def create_service_app(  # noqa: C901
     )
 
     async def authenticate(scope, receive, send):
-        credentials = [
-            value for key, value in scope["headers"] if key == b"authorization"
-        ]
-        if len(credentials) != 1 or not hmac.compare_digest(credentials[0], expected):
-            resolve(scope)
-            await _error("unauthorized", "Bearer token required", 401).send(
-                receive, send
-            )
+        route, _params, _methods = router.match(scope)
+        policy = DEFAULT_ROUTE_AUTH if route is None else route.auth
+        if policy is PUBLIC_ROUTE_AUTH:
+            await authorized(scope, receive, send)
             return
+        if policy is DEFAULT_ROUTE_AUTH:
+            credentials = [
+                value for key, value in scope["headers"] if key == b"authorization"
+            ]
+            if len(credentials) != 1 or not hmac.compare_digest(
+                credentials[0], expected
+            ):
+                resolve(scope)
+                await _error("unauthorized", "Bearer token required", 401).send(
+                    receive, send
+                )
+                return
+            identity = AuthIdentity(id="service", scheme="bearer")
+        else:
+            try:
+                identity = policy.authenticate(dict(scope["headers"]))
+            except Exception:
+                logger.exception("Route authentication failed")
+                identity = None
+            if not isinstance(identity, AuthIdentity):
+                resolve(scope)
+                await _error("unauthorized", "Bearer token required", 401).send(
+                    receive, send
+                )
+                return
+        scope[AUTH_IDENTITY_SCOPE_KEY] = identity
         await authorized(scope, receive, send)
 
     http = authenticate

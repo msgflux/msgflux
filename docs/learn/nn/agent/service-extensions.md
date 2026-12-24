@@ -93,6 +93,43 @@ host's 64-field limit by default and returns ordered `(name, value)` pairs with
 duplicates preserved; the route decides whether duplicate names are allowed
 and maps errors to its protocol envelope.
 
+### Route Authentication
+
+Extension routes inherit the service bearer token by default. Declare a route
+policy with `auth=` to authenticate extension traffic separately and receive an
+`AuthIdentity` in the handler:
+
+```python
+from msgflux.runtime.service.http import AuthIdentity, Response, PUBLIC_ROUTE_AUTH
+
+
+class HarnessAuth:
+    def __init__(self, tokens):
+        self.tokens = tokens
+
+    def authenticate(self, headers):
+        authorization = headers.get(b"authorization")
+        for token, harness_id in self.tokens.items():
+            if authorization == f"Bearer {token}".encode():
+                return AuthIdentity(id=harness_id)
+        return None
+
+
+@router.route("POST", "/a2a", auth=HarnessAuth({"secret": "harness-a"}))
+async def rpc(identity: AuthIdentity) -> Response:
+    return Response(b"{}")
+
+
+@router.route("GET", "/.well-known/agent-card.json", auth=PUBLIC_ROUTE_AUTH)
+async def card() -> Response:
+    return Response(b"{}")
+```
+
+Route policies only accept or reject requests for that route; the native
+AgentService API keeps using the service token. `PUBLIC_ROUTE_AUTH` explicitly
+allows unauthenticated access for a route such as a public Agent Card. A policy
+must return an `AuthIdentity` or `None`.
+
 ## Attach Extensions Programmatically
 
 Pass selected extension instances to `create_service_app`:
