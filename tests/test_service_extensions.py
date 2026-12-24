@@ -237,6 +237,16 @@ async def test_route_auth_policy_identity_public_route_and_admin_isolation():
             async def public() -> Response:
                 return Response(b'{"public":true}')
 
+            @router.route(
+                "POST",
+                "/ext/protected-body",
+                auth=HarnessAuth({"harness-token": "harness-a"}),
+            )
+            async def protected_body(data: dict, identity: AuthIdentity) -> Response:
+                return Response(
+                    msgspec.json.encode({"identity": identity.id, "data": data})
+                )
+
     service = Mock()
     service.threads.return_value = ()
     service.default_agent = "main"
@@ -263,6 +273,31 @@ async def test_route_auth_policy_identity_public_route_and_admin_isolation():
             "/v1/health",
             headers={"Authorization": "Bearer admin-token"},
         )
+        unauthenticated_invalid_body = await client.post(
+            "/ext/protected-body",
+            content=b"{not-json",
+            headers={"Content-Type": "application/json"},
+        )
+        authenticated_invalid_body = await client.post(
+            "/ext/protected-body",
+            content=b"{not-json",
+            headers={
+                "Authorization": "Bearer harness-token",
+                "Content-Type": "application/json",
+            },
+        )
+        protected_body = await client.post(
+            "/ext/protected-body",
+            json={"ok": True},
+            headers={"Authorization": "Bearer harness-token"},
+        )
+        duplicate_auth = await client.get(
+            "/ext/protected",
+            headers=[
+                ("Authorization", "Bearer harness-token"),
+                ("Authorization", "Bearer wrong-token"),
+            ],
+        )
     assert public.status_code == 200
     assert public.json() == {"public": True}
     assert admin_on_ext.status_code == 401
@@ -270,6 +305,11 @@ async def test_route_auth_policy_identity_public_route_and_admin_isolation():
     assert protected.status_code == 200
     assert protected.json() == {"identity": "harness-a"}
     assert native.status_code == 200
+    assert unauthenticated_invalid_body.status_code == 401
+    assert authenticated_invalid_body.status_code == 422
+    assert protected_body.status_code == 200
+    assert protected_body.json() == {"identity": "harness-a", "data": {"ok": True}}
+    assert duplicate_auth.status_code == 401
 
 
 def test_route_auth_policy_must_be_callable_or_public():

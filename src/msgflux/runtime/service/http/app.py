@@ -480,8 +480,14 @@ def create_service_app(  # noqa: C901
                 return
             identity = AuthIdentity(id="service", scheme="bearer")
         else:
+            headers: dict[bytes, bytes] = {}
+            for key, value in scope["headers"]:
+                if key in headers:
+                    headers[key] = headers[key] + b", " + value
+                else:
+                    headers[key] = value
             try:
-                identity = policy.authenticate(dict(scope["headers"]))
+                identity = policy.authenticate(headers)
             except Exception:
                 logger.exception("Route authentication failed")
                 identity = None
