@@ -42,6 +42,7 @@ import hashlib
 import sqlite3
 import sys
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
 from functools import partial, wraps
@@ -58,7 +59,6 @@ from typing import (
     Iterator,
     List,
     Literal,
-    Mapping,
     NamedTuple,
 )
 from uuid import uuid4
