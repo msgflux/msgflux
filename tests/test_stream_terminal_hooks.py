@@ -250,3 +250,30 @@ async def test_service_stream_precommit_control_matches_checkpoint(kind):
         await service.aclose()
         journal.close()
         await agent.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_end_observer_keeps_stream_unbuffered():
+    response = ModelStreamResponse(mode="async")
+    response.set_response_type("text_generation")
+    response.add("answer")
+    response.finish()
+    model = Mock(model_type="chat_completion", acall=AsyncMock(return_value=response))
+    seen = []
+
+    async def observe(ctx):
+        seen.append(ctx.outcome)
+        return replace(ctx, output="ignored")
+
+    agent = Agent(
+        name="agent",
+        model=model,
+        config={"stream": True},
+        hooks=[Hook(event="observe_run_end", handler=observe)],
+    )
+    events = [event async for event in agent.stream_events("question")]
+    assert seen == ["completed"]
+    assert [e.data["delta"] for e in events if e.type == "message.delta"] == ["answer"]
+    assert (
+        next(e for e in events if e.type == "message.end").data["content"] == "answer"
+    )
