@@ -260,6 +260,14 @@ class Router:
 
         def register(handler):
             segments = template.split("/")[1:]
+            if raw_query and any(
+                segment.startswith("{") and segment[1:-1] == "query_string"
+                for segment in segments
+            ):
+                raise ValueError(
+                    "Route path parameter `query_string` conflicts with "
+                    "raw_query injection"
+                )
             node = self
             for segment in segments:
                 part = segment

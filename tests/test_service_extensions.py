@@ -170,6 +170,24 @@ def test_raw_query_route_requires_bytes_query_string_parameter():
             return Response(b"{}")
 
 
+def test_raw_query_route_rejects_query_string_path_parameter():
+    router = Router()
+    with pytest.raises(ValueError, match="query_string"):
+
+        @router.route("GET", "/items/{query_string}", raw_query=True)
+        async def collision(query_string: bytes) -> Response:
+            return Response(b"{}")
+
+    @router.route("GET", "/items/{item_id}", raw_query=True)
+    async def valid(item_id: str, query_string: bytes) -> Response:
+        return Response(b"{}")
+
+    route, params, methods = router.match({"path": "/items/item-123", "method": "GET"})
+    assert route is not None
+    assert params == {"item_id": "item-123"}
+    assert methods == ("GET",)
+
+
 def test_failed_route_registration_does_not_mutate_router_tree():
     router = Router()
     with pytest.raises(TypeError, match="query_string: bytes"):

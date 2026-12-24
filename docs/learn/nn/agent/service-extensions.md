@@ -87,10 +87,11 @@ async def search(query_string: bytes) -> Response:
 ```
 
 `raw_query=True` passes the raw ASGI query bytes without the host's typed
-decoding. `parse_query_pairs()` enforces the host's 64-field limit by default
-and returns ordered `(name, value)` pairs with duplicates preserved; the route
-decides whether duplicate names are allowed and maps errors to its protocol
-envelope.
+decoding. `query_string` is reserved for this injection; using it as a path
+parameter is rejected at registration. `parse_query_pairs()` enforces the
+host's 64-field limit by default and returns ordered `(name, value)` pairs with
+duplicates preserved; the route decides whether duplicate names are allowed
+and maps errors to its protocol envelope.
 
 ## Attach Extensions Programmatically
 
