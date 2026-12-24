@@ -460,26 +460,30 @@ def create_service_app(  # noqa: C901
         compression_middleware(dispatch) if http_config.compression else dispatch
     )
 
+    async def reject_unauthorized(scope, receive, send):
+        resolve(scope)
+        await _error("unauthorized", "Bearer token required", 401).send(receive, send)
+
     async def authenticate(scope, receive, send):
         route, _params, _methods = router.match(scope)
         policy = DEFAULT_ROUTE_AUTH if route is None else route.auth
         if policy is PUBLIC_ROUTE_AUTH:
             await authorized(scope, receive, send)
             return
+        credentials = [
+            value for key, value in scope["headers"] if key == b"authorization"
+        ]
         if policy is DEFAULT_ROUTE_AUTH:
-            credentials = [
-                value for key, value in scope["headers"] if key == b"authorization"
-            ]
             if len(credentials) != 1 or not hmac.compare_digest(
                 credentials[0], expected
             ):
-                resolve(scope)
-                await _error("unauthorized", "Bearer token required", 401).send(
-                    receive, send
-                )
+                await reject_unauthorized(scope, receive, send)
                 return
             identity = AuthIdentity(id="service", scheme="bearer")
         else:
+            if len(credentials) > 1:
+                await reject_unauthorized(scope, receive, send)
+                return
             headers: dict[bytes, bytes] = {}
             for key, value in scope["headers"]:
                 if key in headers:
@@ -492,10 +496,7 @@ def create_service_app(  # noqa: C901
                 logger.exception("Route authentication failed")
                 identity = None
             if not isinstance(identity, AuthIdentity):
-                resolve(scope)
-                await _error("unauthorized", "Bearer token required", 401).send(
-                    receive, send
-                )
+                await reject_unauthorized(scope, receive, send)
                 return
         scope[AUTH_IDENTITY_SCOPE_KEY] = identity
         await authorized(scope, receive, send)

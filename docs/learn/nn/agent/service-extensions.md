@@ -96,8 +96,9 @@ and maps errors to its protocol envelope.
 ### Route Authentication
 
 Extension routes inherit the service bearer token by default. Declare a route
-policy with `auth=` to authenticate extension traffic separately and receive an
-`AuthIdentity` in the handler:
+policy with `auth=` to authenticate extension traffic separately. A handler
+receives an `AuthIdentity` only when it declares a keyword-callable parameter
+annotated explicitly as `identity: AuthIdentity`:
 
 ```python
 from msgflux.runtime.service.http import AuthIdentity, Response, PUBLIC_ROUTE_AUTH
@@ -128,7 +129,11 @@ async def card() -> Response:
 Route policies only accept or reject requests for that route; the native
 AgentService API keeps using the service token. `PUBLIC_ROUTE_AUTH` explicitly
 allows unauthenticated access for a route such as a public Agent Card. A policy
-must return an `AuthIdentity` or `None`.
+must return an `AuthIdentity` or `None`. Routes reject `identity` path-parameter
+collisions and positional-only injection signatures at registration. Query
+parameters cannot override injected values, while other names such as
+`query_string` remain available to typed handlers. Duplicate `Authorization`
+headers are rejected before a protected route policy is called.
 
 ## Attach Extensions Programmatically
 
