@@ -797,11 +797,9 @@ class AgentModelRuntimeMixin:
                 await self._await_thread_event_ready(event, abort_signal)
             else:
                 observe = None
-                if (
-                    _is_event_stream_root(self)
-                    and not model_response._streams_unclassified_text
-                    and not self._has_output_settlement_hooks()
-                ):
+                # Settlement hooks buffer assistant text. Only the leading
+                # reasoning entries can be consumed before classification.
+                if _is_event_stream_root(self):
                     observe = self._apublish_pending_reasoning(model_response)
                 await self._await_async_event_ready(
                     event, abort_signal, observe=observe

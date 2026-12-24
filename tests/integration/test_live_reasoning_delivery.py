@@ -7,11 +7,13 @@ import asyncio
 import os
 
 import pytest
+from msgspec.structs import replace
 
 from msgflux import Model
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores._json import fingerprint_items
 from msgflux.nn import Agent
+from msgflux.nn.hooks import Hook
 from msgflux.runtime.context import ExecutionScope
 from msgflux.runtime.events import EventType
 
@@ -23,8 +25,18 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.asyncio
-async def test_reasoning_arrives_before_classification_and_is_not_replayed(tmp_path):
+@pytest.mark.parametrize("hook_event", [None, "after_run_end", "transform_output"])
+async def test_reasoning_arrives_before_classification_and_is_not_replayed(
+    tmp_path, hook_event
+):
     responses = []
+    hooks = []
+    if hook_event == "transform_output":
+        hooks.append(
+            Hook(event=hook_event, handler=lambda ctx: replace(ctx, output="presented"))
+        )
+    elif hook_event:
+        hooks.append(Hook(event=hook_event, handler=lambda ctx: None))
 
     class ObservedAgent(Agent):
         async def _await_stream_response_type(self, model_response):
@@ -36,6 +48,7 @@ async def test_reasoning_arrives_before_classification_and_is_not_replayed(tmp_p
     try:
         agent = ObservedAgent(
             name="reasoning",
+            hooks=hooks,
             model=model,
             checkpoint_store=store,
             config={"stream": True},
@@ -43,15 +56,22 @@ async def test_reasoning_arrives_before_classification_and_is_not_replayed(tmp_p
         scope = ExecutionScope(namespace=agent.name, thread_id="live", run_id="first")
         received = []
         early = False
+        presented = []
         async with asyncio.timeout(120):
             async for event in agent.stream_events(
                 "Explain the difference between asyncio.shield and asyncio.wait_for. "
                 "Include a short runnable Python example.",
                 scope=scope,
             ):
+                if event.type == EventType.MESSAGE_END:
+                    presented.append(event.data["content"])
+                if hook_event:
+                    assert event.type != EventType.MESSAGE_DELTA
                 if event.type == EventType.REASONING_DELTA:
                     early |= not responses[0]._response_type_event.is_set()
                     received.append(event.data["delta"])
+        if hook_event == "transform_output":
+            assert presented == ["presented"]
         assert early, "Expected reasoning before the response type was known"
         assert received == [
             entry.data
