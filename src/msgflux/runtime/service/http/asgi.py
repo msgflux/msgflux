@@ -220,10 +220,11 @@ class _Route:
                 )
             self.query = {}
         else:
+            reserved = {"data", "headers", "identity", "query_string"}
             self.query = {
                 name: hints[name]
                 for name, param in parameters.items()
-                if param.kind == inspect.Parameter.KEYWORD_ONLY
+                if param.kind == inspect.Parameter.KEYWORD_ONLY and name not in reserved
             }
 
     async def call(self, scope, receive, params):  # noqa: C901

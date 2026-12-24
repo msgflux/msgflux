@@ -247,6 +247,14 @@ async def test_route_auth_policy_identity_public_route_and_admin_isolation():
                     msgspec.json.encode({"identity": identity.id, "data": data})
                 )
 
+            @router.route(
+                "GET",
+                "/ext/protected-query",
+                auth=HarnessAuth({"harness-token": "harness-a"}),
+            )
+            async def protected_query(*, identity: AuthIdentity) -> Response:
+                return Response(msgspec.json.encode({"identity": identity.id}))
+
     service = Mock()
     service.threads.return_value = ()
     service.default_agent = "main"
@@ -298,6 +306,10 @@ async def test_route_auth_policy_identity_public_route_and_admin_isolation():
                 ("Authorization", "Bearer wrong-token"),
             ],
         )
+        query_cannot_override_identity = await client.get(
+            "/ext/protected-query?identity=attacker",
+            headers={"Authorization": "Bearer harness-token"},
+        )
     assert public.status_code == 200
     assert public.json() == {"public": True}
     assert admin_on_ext.status_code == 401
@@ -310,6 +322,8 @@ async def test_route_auth_policy_identity_public_route_and_admin_isolation():
     assert protected_body.status_code == 200
     assert protected_body.json() == {"identity": "harness-a", "data": {"ok": True}}
     assert duplicate_auth.status_code == 401
+    assert query_cannot_override_identity.status_code == 200
+    assert query_cannot_override_identity.json() == {"identity": "harness-a"}
 
 
 def test_route_auth_policy_must_be_callable_or_public():
