@@ -15,7 +15,14 @@ from msgflux.runtime.service.extensions import (
     ServiceExtensionCatalog,
     ServiceExtensionConfig,
 )
-from msgflux.runtime.service.http import EventStream, Response, create_service_app
+from msgflux.runtime.service.http import (
+    MAX_QUERY_FIELDS,
+    EventStream,
+    Response,
+    Router,
+    create_service_app,
+    parse_query_pairs,
+)
 from msgflux.runtime.service.http.config import ServiceHTTPConfig
 from msgflux.runtime.service.local.manifest import load_service_manifest
 from msgflux.runtime.service.local.runner import _make_manifest_extensions
@@ -81,6 +88,80 @@ async def test_extension_route_is_absent_until_selected_and_supports_headers():
     assert response.headers["content-type"] == "application/json"
     assert response.headers["x-extension"] == "yes"
     assert extension.service is service
+
+
+@pytest.mark.asyncio
+async def test_raw_query_route_receives_query_string_bytes_without_host_parsing():
+    class RawQueryExtension(ServiceExtension):
+        name = "raw_query"
+
+        def register_http(self, router):
+            @router.route("GET", "/ext/raw-query", raw_query=True)
+            async def raw_query(query_string: bytes) -> Response:
+                return Response(msgspec.json.encode({"query": query_string.decode()}))
+
+            @router.route("GET", "/ext/raw-query-parsed", raw_query=True)
+            async def parsed_query(query_string: bytes) -> Response:
+                return Response(
+                    msgspec.json.encode({"pairs": parse_query_pairs(query_string)})
+                )
+
+    app = create_service_app(
+        Mock(),
+        token="secret",
+        extensions=[RawQueryExtension()],
+    )
+    async with asgi_client(app) as client:
+        raw = await client.get(
+            "/ext/raw-query?tag=a&tag=b&empty=",
+            headers=_AUTH,
+        )
+        parsed = await client.get(
+            "/ext/raw-query-parsed?tag=a&tag=b&empty=",
+            headers=_AUTH,
+        )
+    assert raw.status_code == 200
+    assert raw.json() == {"query": "tag=a&tag=b&empty="}
+    assert parsed.status_code == 200
+    assert parsed.json() == {"pairs": [["tag", "a"], ["tag", "b"], ["empty", ""]]}
+
+
+def test_parse_query_pairs_preserves_duplicates_and_enforces_field_limit():
+    assert parse_query_pairs(b"tag=a&tag=b&empty=&plus=a+b") == [
+        ("tag", "a"),
+        ("tag", "b"),
+        ("empty", ""),
+        ("plus", "a b"),
+    ]
+    fields = [f"k{index}=v{index}" for index in range(MAX_QUERY_FIELDS)]
+    assert len(parse_query_pairs("&".join(fields).encode())) == MAX_QUERY_FIELDS
+    with pytest.raises(ValueError, match="Invalid query string"):
+        parse_query_pairs("&".join([*fields, "extra=1"]).encode())
+    with pytest.raises(ValueError, match="Invalid query string"):
+        parse_query_pairs(b"x=%FF")
+    with pytest.raises(TypeError, match="bytes"):
+        parse_query_pairs("tag=a")  # type: ignore[arg-type]
+
+
+def test_raw_query_route_requires_bytes_query_string_parameter():
+    router = Router()
+    with pytest.raises(ValueError, match="query_string"):
+
+        @router.route("GET", "/ext/missing-query-string", raw_query=True)
+        async def missing() -> Response:
+            return Response(b"{}")
+
+    with pytest.raises(TypeError, match="query_string: bytes"):
+
+        @router.route("GET", "/ext/wrong-query-string", raw_query=True)
+        async def wrong(query_string: str) -> Response:
+            return Response(b"{}")
+
+    with pytest.raises(TypeError, match="raw_query"):
+
+        @router.route("GET", "/ext/bad-raw-flag", raw_query=1)  # type: ignore[arg-type]
+        async def bad_flag() -> Response:
+            return Response(b"{}")
 
 
 @pytest.mark.asyncio

@@ -34,6 +34,15 @@ reports `lifespan.startup.failed`. Cleanup is idempotent for an installation so
 lifespan shutdown and the runner's app-construction failure path cannot release
 an extension twice.
 
+## Raw Query Access
+
+`Router.route(..., raw_query=True)` requires the handler to declare
+`query_string: bytes` and skips host typed query decoding for that route.
+`parse_query_pairs(query_string)` centralizes the host's 64-field limit and
+returns ordered pairs without collapsing duplicates, so a protocol binding can
+apply its own uniqueness and error-envelope rules. Raw request-body access is
+not part of this hook.
+
 ## Responses And Headers
 
 The ASGI primitives support custom headers on `Response` and `EventStream`.
