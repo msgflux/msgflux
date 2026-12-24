@@ -143,7 +143,12 @@ def canonical_control_bytes(normalized: Mapping[str, Any]) -> bytes:
 
 def item_payload_ref(payload: Any) -> str:
     """Content address of one item payload (canonical sorted JSON)."""
-    return "item_" + hashlib.sha256(encode_item_bytes(payload)).hexdigest()[:32]
+    return item_ref_from_bytes(encode_item_bytes(payload))
+
+
+def item_ref_from_bytes(encoded: bytes) -> str:
+    """Address an already canonicalized payload."""
+    return "item_" + hashlib.sha256(encoded).hexdigest()[:32]
 
 
 def validate_append_items(items: list[Mapping[str, Any]]) -> None:

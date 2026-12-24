@@ -76,13 +76,16 @@ from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
 from msgflux.data.stores._json import (
+    _hash_item,
     decode_json_text,
+    encode_canonical_json,
     encode_json_text,
     extend_fingerprint,
     fingerprint_state,
 )
 from msgflux.data.stores._manifest import (
     MANIFEST_PAGE_SIZE,
+    _build_pages,
     append_manifest,
     appended_orphan_head,
     build_manifest,
@@ -108,6 +111,7 @@ from msgflux.data.stores.incremental import (
     append_control_state,
     compose_append_state,
     item_payload_ref,
+    item_ref_from_bytes,
     migrate_inline_entries,
     optional_snapshot_base,
     recover_tail,
@@ -210,6 +214,17 @@ class _CommittedHistory(msgspec.Struct, frozen=True):
 
 # Limit retention even if a caller uses arbitrary text as an occurrence ID.
 _MAX_VERIFIED_ID_LENGTH = 128
+
+
+class _RestoredManifest(msgspec.Struct, frozen=True):
+    """One completed private read, without retaining decoded messages."""
+
+    namespace: str
+    thread_id: str
+    manifest: dict[str, Any]
+    schema_version: int
+    changes: int
+    data_version: int
 
 
 class _VerifiedArchive(msgspec.Struct, frozen=True):
@@ -895,15 +910,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         if not track_archive:
             return prior, old_item_ids, None
+        return prior, [], self._archive_window(old_id_set, incoming_ids)
+
+    @staticmethod
+    def _archive_window(old_ids, incoming_ids):
         # A previous process may have generated IDs above the current
         # process's entire counter range. Keep the next occupied ID as
         # an exclusive upper bound, without retaining the full ID set.
-        if incoming_ids:
-            lower = max(incoming_ids)
-            upper = min((key for key in old_item_ids if key > lower), default=None)
+        lower = max(incoming_ids, default=None)
+        if lower is not None:
+            upper = min((key for key in old_ids if key > lower), default=None)
         else:
-            lower, upper = max(old_item_ids, default=""), None
-        return prior, [], (lower, upper)
+            lower, upper = max(old_ids, default=""), None
+        return lower, upper
 
     def _append_in_transaction(  # noqa: C901 - validation, staging and CAS
         self, cur: Any, job: _AppendJob
@@ -1215,6 +1234,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self._base_cache: Dict[tuple[str, str, str], tuple[bytes, CheckpointBase]] = {}
         self._history_positions = HistoryPositions()
         self._head_cache: Dict[str, Dict[str, Any]] = {}
+        self._restored_manifest: _RestoredManifest | None = None
         self._last_history: _CommittedHistory | None = None
         self._verified_archive: _VerifiedArchive | None = None
         self._group_commit = bool(group_commit)
@@ -1284,10 +1304,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         """Qualify a fresh run against the last durable segmented prefix."""
         messages = state.get("messages")
         if type(self) is not SQLiteCheckpointStore or type(messages) is not dict:
-            return None, None
+            return None, None, None
         items = messages.get("items")
         if type(items) is not list or len(items) <= MANIFEST_PAGE_SIZE:
-            return None, None
+            return None, None, None
 
         previous = self._last_history
         count = previous.base.item_count if previous is not None else 0
@@ -1297,7 +1317,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             or not item["item_id"]
             for item in items
         ):
-            return None, None
+            return None, None, None
+        restored = self._restored_manifest
+        self._restored_manifest = None
         candidate = (
             previous is not None
             and previous.base.namespace == namespace
@@ -1314,11 +1336,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         ):
             extended = self._extend_history_hash(previous.base, items[count:])
             if extended is not None:
-                return previous.manifest, extended
+                return (
+                    previous.manifest,
+                    extended,
+                    self._reused_archive_window(previous.manifest, state),
+                )
 
         # Public histories are mutable, including nested tool arguments. IDs
         # alone cannot prove the old payloads are still correct.
         try:
+            if previous is None and restored is not None:
+                plan = self._plan_restored_prefix(restored, namespace, thread_id, items)
+                if plan is not None:
+                    return plan
             prefix, hash_state = fingerprint_state(items, count)
         except (
             TypeError,
@@ -1327,14 +1357,53 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             OverflowError,
             msgspec.EncodeError,
         ):
-            return None, None
+            return None, None, None
         if (
             candidate
             and previous.hash_state.hexdigest() == prefix
             and self._history_is_current(previous)
         ):
-            return previous.manifest, hash_state
-        return None, hash_state
+            return (
+                previous.manifest,
+                hash_state,
+                self._reused_archive_window(previous.manifest, state),
+            )
+        return None, hash_state, None
+
+    def _plan_restored_prefix(self, restored, namespace, thread_id, items):
+        """Reproduce the restored descriptor before the first write."""
+        count = restored.manifest["count"]
+        if (
+            restored.namespace != namespace
+            or restored.thread_id != thread_id
+            or count > len(items)
+            or not self._owns_snapshot_write()
+            or not self._can_track_archive()
+            or restored.schema_version != self._schema_version()
+            or restored.changes != self._conn.total_changes
+            or restored.data_version != self._data_version()
+        ):
+            return None
+
+        digest = hashlib.sha256()
+        ids = set()
+
+        def occurrences():
+            for item in islice(items, count):
+                # Hash the whole occurrence first. Use its validated, transient
+                # text for the payload address without touching the original.
+                payload = _hash_item(digest, item).copy()
+                key = payload.pop("item_id")
+                ids.add(key)
+                ref = item_ref_from_bytes(encode_canonical_json(payload))
+                yield {"item_ref": ref, "item_id": key}
+
+        manifest = _build_pages(occurrences(), None)
+        if manifest != restored.manifest or len(ids) != count:
+            return None
+        extend_fingerprint(digest, islice(items, count, None))
+        suffix = (item["item_id"] for item in islice(items, count, None))
+        return manifest, digest, self._archive_window(ids, suffix)
 
     def _reused_archive_window(self, prefix, committed):
         # A matching hash alone says nothing about the stored payloads.
@@ -1583,8 +1652,28 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             and self._history_is_current(history)
         ):
             self._committed_history_digest(history.base, owner=prefix)
+        elif prefix is not None and history is None:
+            self._remember_restored_manifest(namespace, thread_id, normalized_messages)
         state["messages"] = {**message_state, "items": restored}
         yield state
+
+    def _remember_restored_manifest(self, namespace, thread_id, messages):
+        manifest = messages.get("manifest")
+        if (
+            manifest is not None
+            and manifest["count"] > MANIFEST_PAGE_SIZE
+            and manifest.keys() == {"format", "count", "head"}
+            and self._owns_snapshot_write()
+            and self._can_track_archive()
+        ):
+            self._restored_manifest = _RestoredManifest(
+                namespace,
+                thread_id,
+                manifest,
+                self._schema_version(),
+                self._conn.total_changes,
+                self._data_version(),
+            )
 
     def _validate_history_pages(
         self, namespace, thread_id, state_text, entries, capture
@@ -2327,15 +2416,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 copy_state=copy_state,
                 extension_state=extension_state,
             )
-            prefix, hash_state = (
+            prefix, hash_state, window = (
                 self._plan_history_reuse(namespace, thread_id, committed, saved=saved)
                 if row is None
-                else (None, None)
-            )
-            window = (
-                self._reused_archive_window(prefix, committed)
-                if prefix is not None
-                else None
+                else (None, None, None)
             )
             normalized = self._normalize_state(
                 namespace,

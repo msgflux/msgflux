@@ -162,12 +162,14 @@ def _apply_patches(value, patches):
 
 
 def _hash_item(digest, item, *, transient: bool = True):
+    """Update the digest and lend the validated input for immediate encoding."""
     prepared = _prepare(item, transient=transient)
     if prepared is _UNSUPPORTED:
         raise ValueError("Automatic checkpoint hashing requires plain JSON items")
     encoded = encode_canonical_json(prepared)
     digest.update(len(encoded).to_bytes(8, "big"))
     digest.update(encoded)
+    return prepared
 
 
 def fingerprint_items(
