@@ -184,6 +184,7 @@ class _Route:
         self.handler = handler
         self.raw_query = raw_query
         hints = get_type_hints(handler)
+        parameters = inspect.signature(handler).parameters
         self.decoder = msgspec.json.Decoder(hints["data"]) if "data" in hints else None
         self.include_headers = "headers" in hints
         if raw_query:
@@ -195,11 +196,19 @@ class _Route:
                 raise TypeError(
                     "raw_query route handlers must annotate `query_string: bytes`"
                 )
+            query_parameter = parameters.get("query_string")
+            if query_parameter is None or query_parameter.kind not in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            ):
+                raise TypeError(
+                    "raw_query route handlers must accept `query_string` by keyword"
+                )
             self.query = {}
         else:
             self.query = {
                 name: hints[name]
-                for name, param in inspect.signature(handler).parameters.items()
+                for name, param in parameters.items()
                 if param.kind == inspect.Parameter.KEYWORD_ONLY
             }
 
@@ -245,26 +254,38 @@ class Router:
         self.parameter = None
         self.methods = {}
 
-    def route(self, method, template, *, raw_query: bool = False):
+    def route(self, method, template, *, raw_query: bool = False):  # noqa: C901
         if not isinstance(raw_query, bool):
             raise TypeError("`raw_query` must be a boolean")
 
         def register(handler):
+            segments = template.split("/")[1:]
             node = self
-            for segment in template.split("/")[1:]:
+            for segment in segments:
                 part = segment
                 if part.startswith("{"):
                     name = part[1:-1]
                     if node.parameter not in (None, name):
                         raise ValueError(f"Conflicting path parameters in {template}")
-                    node.parameter = name
+                    node = node.children.get(None)
+                else:
+                    node = node.children.get(part)
+                if node is None:
+                    break
+            else:
+                if method in node.methods:
+                    raise ValueError(f"Duplicate route {method} {template}")
+            route = _Route(template, handler, raw_query=raw_query)
+            node = self
+            for segment in segments:
+                part = segment
+                if part.startswith("{"):
+                    node.parameter = part[1:-1]
                     part = None
                 if part not in node.children:
                     node.children[part] = Router()
                 node = node.children[part]
-            if method in node.methods:
-                raise ValueError(f"Duplicate route {method} {template}")
-            node.methods[method] = _Route(template, handler, raw_query=raw_query)
+            node.methods[method] = route
             return handler
 
         return register
