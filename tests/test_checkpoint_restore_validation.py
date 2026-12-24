@@ -415,3 +415,34 @@ async def test_sqlite_borrowed_snapshot_remains_isolated(
         assert borrowed == expected
     finally:
         await agent.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("borrowed", [False, True])
+async def test_observation_only_takes_ownership_of_fresh_history(
+    sqlite_history, monkeypatch, borrowed
+):
+    store = sqlite_history
+    agent = Agent(name="agent", model=_CountingModel(), checkpoint_store=store)
+    state = store.load_latest_run("agent", "thread")
+    expected = deepcopy(state)
+    if borrowed:
+        monkeypatch.setattr(store, "load_latest_run", Mock(return_value=state))
+    hydrate = ChatMessages._hydrate_state
+    sources = []
+
+    def track(self, data, **kwargs):
+        sources.append(data)
+        hydrate(self, data, **kwargs)
+
+    monkeypatch.setattr(ChatMessages, "_hydrate_state", track)
+    try:
+        history = agent._load_observation_messages("thread", None)
+        (source,) = sources
+        assert (history._items is source["items"]) is not borrowed
+        assert (history.metadata is source["metadata"]) is not borrowed
+        _mutate_restored_history(history)
+        assert state == expected
+        assert store.load_latest_run("agent", "thread") == expected
+    finally:
+        await agent.aclose()

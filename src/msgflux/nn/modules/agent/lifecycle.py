@@ -70,6 +70,13 @@ def _note_terminal_hook_failure(primary_error: BaseException, hook_error: Except
     )
 
 
+def _can_transfer_store_history(store) -> bool:
+    # Look up the capability on the class so a delegating proxy cannot
+    # accidentally inherit a wrapped store's ownership guarantee.
+    transfer = getattr(type(store), "_can_transfer_history", None)
+    return callable(transfer) and transfer(store) is True
+
+
 def _seal_terminal_steering(agent, messages, primary_error: BaseException) -> None:
     """Close steering admission before settling a run, preserving its failure."""
     try:
@@ -842,6 +849,7 @@ class AgentLifecycleMixin:
             return checkpoint_store.load_history_page(
                 namespace, thread_id, limit=limit, at_item_id=at_item_id
             )
+        owned = _can_transfer_store_history(checkpoint_store)
         state = checkpoint_store.load_latest_run(namespace, thread_id)
         if not isinstance(state, Mapping):
             return None
@@ -849,7 +857,7 @@ class AgentLifecycleMixin:
         if not isinstance(messages_state, Mapping):
             return None
         messages = ChatMessages()
-        messages._hydrate_state(messages_state)
+        messages._hydrate_state(messages_state, take_ownership=owned)
         return messages
 
     def watch(
