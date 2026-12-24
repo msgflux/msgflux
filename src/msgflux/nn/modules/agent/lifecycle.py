@@ -103,6 +103,18 @@ def _seal_terminal_steering(agent, messages, primary_error: BaseException) -> No
         ) from None
 
 
+@contextmanager
+def _warn_after_commit(event, outcome):
+    try:
+        yield
+    except (Exception, asyncio.CancelledError) as hook_error:
+        warnings.warn(
+            f"{event} hook failed after {outcome} run commit: {hook_error}",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
 class AgentLifecycleMixin:
     """Agent extension, lifecycle-hook, event-stream, and watch behavior."""
 
@@ -597,32 +609,30 @@ class AgentLifecycleMixin:
         transformed = await self._arun_lifecycle_hooks(event, context)
         return _require_lifecycle_payload(event, transformed, RunEndContext)
 
+    def _run_end_observers(self):
+        # Snapshot registrations like lifecycle dispatch, but never thread a
+        # handler's return value into the next observer or the settled output.
+        hooks = self._lifecycle_hooks.get("observe_run_end")
+        return tuple(hooks.values()) if hooks else ()
+
     def _run_after_run_end_hook(self, context: RunEndContext) -> RunEndContext:
-        try:
-            return self._run_run_end_hook("after_run_end", context)
-        except (Exception, asyncio.CancelledError) as hook_error:
-            warnings.warn(
-                f"after_run_end hook failed after {context.outcome} run commit: "
-                f"{hook_error}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return context
+        with _warn_after_commit("after_run_end", context.outcome):
+            context = self._run_run_end_hook("after_run_end", context)
+        for observer in self._run_end_observers():
+            with _warn_after_commit("observe_run_end", context.outcome):
+                observer.handle(context)
+        return context
 
     async def _arun_after_run_end_hook(
         self,
         context: RunEndContext,
     ) -> RunEndContext:
-        try:
-            return await self._arun_run_end_hook("after_run_end", context)
-        except (Exception, asyncio.CancelledError) as hook_error:
-            warnings.warn(
-                f"after_run_end hook failed after {context.outcome} run commit: "
-                f"{hook_error}",
-                RuntimeWarning,
-                stacklevel=2,
-            )
-            return context
+        with _warn_after_commit("after_run_end", context.outcome):
+            context = await self._arun_run_end_hook("after_run_end", context)
+        for observer in self._run_end_observers():
+            with _warn_after_commit("observe_run_end", context.outcome):
+                await observer.ahandle(context)
+        return context
 
     def _stage_terminal_checkpoint_history(self, messages):
         staged = self._stage_checkpoint_history(messages)

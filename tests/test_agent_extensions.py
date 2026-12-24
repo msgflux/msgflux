@@ -1346,3 +1346,46 @@ def test_hook_context_keeps_keyword_only_fields_and_isolated_defaults():
     assert changed.stream and not context.stream
     assert changed.scope is scope
     assert changed.to_parameters()["stream"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("failure", [RuntimeError, asyncio.CancelledError])
+async def test_run_end_observers_preserve_settled_output(asynchronous, failure):
+    store = InMemoryCheckpointStore()
+    scope = ExecutionScope(namespace="agent", thread_id="thread", run_id="run")
+    seen = []
+
+    def observe(ctx):
+        state = store.load_state("agent", "thread", "run")
+        seen.append((ctx.output, state["status"]))
+        return replace(ctx, output="ignored")
+
+    def fail(ctx):
+        raise failure("observer failed")
+
+    agent = Agent(
+        name="agent",
+        model=_RecordingModel(),
+        checkpoint_store=store,
+        hooks=[
+            Hook(event="observe_run_end", handler=observe),
+            Hook(event="observe_run_end", handler=fail),
+            Hook(event="observe_run_end", handler=observe),
+            Hook(
+                event="after_run_end", handler=lambda ctx: replace(ctx, output="final")
+            ),
+        ],
+    )
+    try:
+        with pytest.warns(RuntimeWarning, match="observe_run_end hook failed"):
+            if asynchronous:
+                result = await agent.acall(
+                    "hello", messages=ChatMessages(), scope=scope
+                )
+            else:
+                result = agent("hello", messages=ChatMessages(), scope=scope)
+        assert result == "final"
+        assert seen == [("final", "completed")] * 2
+    finally:
+        await agent.aclose()

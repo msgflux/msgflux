@@ -57,7 +57,8 @@ The Agent currently exposes these lifecycle boundaries:
 | `transform_tool_output` | `AfterTool` | Transform the final tool payload after ordinary `after_tool` hooks, before `tool.end`. Failures clear the result and report a processing error. |
 | `resolve_tool_feedback` | `ToolFeedbackContext` | May continue the model loop or return an Agent result after a batch of tool outcomes. The first return decision stops this hook chain. |
 | `before_run_end` | `RunEndContext` | May inspect or replace the terminal outcome immediately before the final checkpoint. |
-| `after_run_end` | `RunEndContext` | Runs after the final checkpoint is committed. |
+| `after_run_end` | `RunEndContext` | May replace the caller's output after the final checkpoint. |
+| `observe_run_end` | `RunEndContext` | Observes the outcome after `after_run_end`. Return values are ignored. |
 | `transform_output` | `OutputContext` for Agents; settled value for other Modules | May replace only the value presented to the caller. |
 
 `before_compaction` is inactive unless an extension or application hook is
@@ -80,6 +81,35 @@ Cancellation delivered while `after_run_end` is running also stops that
 observer and produces a warning; the caller receives the already committed
 output or original run error. Cancellation before the commit still interrupts
 the run.
+
+Use `observe_run_end` for metrics or logging that should keep streaming text
+live. Registering this event alone leaves assistant deltas enabled. Other hooks
+that transform output still control buffering.
+
+```python
+from msgflux.nn.hooks import Hook
+
+outcomes = []
+
+async def record_outcome(ctx):
+    outcomes.append(ctx.outcome)
+
+handle = Hook(event="observe_run_end", handler=record_outcome).register(agent)
+try:
+    async for event in agent.stream_events("Explain SQLite transactions."):
+        if event.type == "message.delta":
+            print(event.data["delta"], end="")
+finally:
+    handle.remove()
+```
+
+This example uses an existing streaming Agent. It prints text as it arrives
+and records the outcome before the run ends. Use a synchronous handler for
+synchronous calls. Observers run in registration order and completion waits for
+them. Keep them short and treat the shared context and its nested objects as
+read-only. Each observer receives the same context even if a previous observer
+returns a replacement. Exceptions and cancellation during an observer produce
+a runtime warning and leave the settled result intact.
 
 Import typed payloads from `msgflux.nn.hooks`. Dataclass replacement keeps a
 handler explicit and preserves fields added to the contract later:
