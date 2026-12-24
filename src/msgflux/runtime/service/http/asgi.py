@@ -13,6 +13,7 @@ from msgflux.runtime.service.http.auth import (
     AUTH_IDENTITY_SCOPE_KEY,
     DEFAULT_ROUTE_AUTH,
     PUBLIC_ROUTE_AUTH,
+    AuthIdentity,
 )
 from msgflux.runtime.service.http.records import ErrorResponse
 from msgflux.runtime.service.http.serialization import encode_json
@@ -181,6 +182,29 @@ def parse_query_pairs(
         raise ValueError("Invalid query string") from error
 
 
+def _uses_identity_injection(template, auth, parameters, hints) -> bool:
+    if hints.get("identity") is not AuthIdentity:
+        return False
+    if auth is PUBLIC_ROUTE_AUTH:
+        raise ValueError("Public routes cannot inject an AuthIdentity handler argument")
+    if any(
+        segment.startswith("{") and segment[1:-1] == "identity"
+        for segment in template.split("/")[1:]
+    ):
+        raise ValueError(
+            "Route path parameter `identity` conflicts with AuthIdentity injection"
+        )
+    identity_parameter = parameters.get("identity")
+    if identity_parameter is None or identity_parameter.kind not in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        raise TypeError(
+            "AuthIdentity-injected handlers must accept `identity` by keyword"
+        )
+    return True
+
+
 class _Route:
     """Compile typed body and keyword-only query arguments once at registration."""
 
@@ -200,7 +224,9 @@ class _Route:
         parameters = inspect.signature(handler).parameters
         self.decoder = msgspec.json.Decoder(hints["data"]) if "data" in hints else None
         self.include_headers = "headers" in hints
-        self.include_identity = "identity" in hints
+        self.include_identity = _uses_identity_injection(
+            template, auth, parameters, hints
+        )
         if raw_query:
             if "query_string" not in hints:
                 raise ValueError(
@@ -220,11 +246,17 @@ class _Route:
                 )
             self.query = {}
         else:
-            reserved = {"data", "headers", "identity", "query_string"}
+            injected = set()
+            if self.decoder is not None:
+                injected.add("data")
+            if self.include_headers:
+                injected.add("headers")
+            if self.include_identity:
+                injected.add("identity")
             self.query = {
                 name: hints[name]
                 for name, param in parameters.items()
-                if param.kind == inspect.Parameter.KEYWORD_ONLY and name not in reserved
+                if param.kind == inspect.Parameter.KEYWORD_ONLY and name not in injected
             }
 
     async def call(self, scope, receive, params):  # noqa: C901

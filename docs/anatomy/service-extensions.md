@@ -40,8 +40,14 @@ an extension twice.
 `authenticate(headers)` method returning `AuthIdentity` or `None`.
 `PUBLIC_ROUTE_AUTH` explicitly marks an unauthenticated route. Routes without a
 policy keep the host service bearer token, and the authenticated identity is
-available to handlers that declare an `identity` parameter. Authentication runs
-before request body/query decoding.
+injected into handlers that declare a keyword-callable parameter annotated
+exactly as `identity: AuthIdentity`. Registration rejects path-parameter
+collisions, positional-only injection signatures, and identity injection on
+public routes. Query names are excluded from query parsing only when that name
+is actually injected, so typed handlers can still use `query_string` without
+`raw_query=True`. Protected routes reject duplicate `Authorization` headers
+before invoking a custom policy. Authentication runs before request body/query
+decoding.
 
 ## Raw Query Access
 

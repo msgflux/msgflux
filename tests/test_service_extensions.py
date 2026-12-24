@@ -4,6 +4,7 @@ import asyncio
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import httpx2
 import msgspec
 import pytest
 
@@ -324,6 +325,128 @@ async def test_route_auth_policy_identity_public_route_and_admin_isolation():
     assert duplicate_auth.status_code == 401
     assert query_cannot_override_identity.status_code == 200
     assert query_cannot_override_identity.json() == {"identity": "harness-a"}
+
+
+@pytest.mark.asyncio
+async def test_identity_injection_is_explicit_and_typed_query_names_work():
+    class HarnessAuth:
+        def authenticate(self, headers):
+            if headers.get(b"authorization") == b"Bearer harness-token":
+                return AuthIdentity(id="harness-a")
+            return None
+
+    class TypedExtension(ServiceExtension):
+        name = "typed"
+
+        def register_http(self, router):
+            @router.route("GET", "/ext/items/{identity}")
+            async def item(identity: str) -> Response:
+                return Response(msgspec.json.encode({"identity": identity}))
+
+            @router.route("GET", "/ext/typed-query")
+            async def typed_query(*, query_string: str) -> Response:
+                return Response(msgspec.json.encode({"query_string": query_string}))
+
+            @router.route(
+                "GET",
+                "/ext/typed-identity-query",
+                auth=HarnessAuth(),
+            )
+            async def typed_identity_query(*, identity: str) -> Response:
+                return Response(msgspec.json.encode({"identity": identity}))
+
+    service = Mock()
+    service.threads.return_value = ()
+    service.default_agent = "main"
+    app = create_service_app(
+        service,
+        token="admin-token",
+        extensions=[TypedExtension()],
+    )
+    async with asgi_client(app) as client:
+        path_identity = await client.get(
+            "/ext/items/item-1",
+            headers={"Authorization": "Bearer admin-token"},
+        )
+        typed_query_string = await client.get(
+            "/ext/typed-query?query_string=hello",
+            headers={"Authorization": "Bearer admin-token"},
+        )
+        typed_identity_query = await client.get(
+            "/ext/typed-identity-query?identity=from-query",
+            headers={"Authorization": "Bearer harness-token"},
+        )
+    assert path_identity.status_code == 200
+    assert path_identity.json() == {"identity": "item-1"}
+    assert typed_query_string.status_code == 200
+    assert typed_query_string.json() == {"query_string": "hello"}
+    assert typed_identity_query.status_code == 200
+    assert typed_identity_query.json() == {"identity": "from-query"}
+
+
+@pytest.mark.asyncio
+async def test_duplicate_authorization_rejected_before_custom_policy():
+    calls = []
+
+    class AcceptingAuth:
+        def authenticate(self, headers):
+            calls.append(headers)
+            return AuthIdentity(id="accepted")
+
+    class AcceptExtension(ServiceExtension):
+        name = "accept-auth"
+
+        def register_http(self, router):
+            @router.route("GET", "/ext/accept", auth=AcceptingAuth())
+            async def accept(identity: AuthIdentity) -> Response:
+                return Response(msgspec.json.encode({"identity": identity.id}))
+
+    service = Mock()
+    service.threads.return_value = ()
+    service.default_agent = "main"
+    app = create_service_app(
+        service,
+        token="admin-token",
+        extensions=[AcceptExtension()],
+    )
+    duplicate_headers = httpx2.Headers(
+        [
+            ("Authorization", "Bearer one-token"),
+            ("Authorization", "Bearer another-token"),
+        ]
+    )
+    async with asgi_client(app) as client:
+        duplicate = await client.get("/ext/accept", headers=duplicate_headers)
+        accepted = await client.get(
+            "/ext/accept",
+            headers={"Authorization": "Bearer one-token"},
+        )
+    assert duplicate.status_code == 401
+    assert len(calls) == 1
+    assert accepted.status_code == 200
+    assert accepted.json() == {"identity": "accepted"}
+
+
+def test_identity_injection_contract_is_validated_at_registration():
+    router = Router()
+
+    with pytest.raises(ValueError, match="identity"):
+
+        @router.route("GET", "/items/{identity}")
+        async def path_collision(identity: AuthIdentity) -> Response:
+            return Response(b"{}")
+
+    with pytest.raises(TypeError, match="identity"):
+
+        @router.route("GET", "/ext/positional-identity")
+        async def positional_identity(identity: AuthIdentity, /) -> Response:
+            return Response(b"{}")
+
+    with pytest.raises(ValueError, match="Public routes"):
+
+        @router.route("GET", "/ext/public-identity", auth=PUBLIC_ROUTE_AUTH)
+        async def public_identity(identity: AuthIdentity) -> Response:
+            return Response(b"{}")
 
 
 def test_route_auth_policy_must_be_callable_or_public():
