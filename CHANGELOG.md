@@ -1,5 +1,15 @@
 # Changelog
 
+## [1.0.0rc7] - 2026-12-24
+
+Seventh release candidate, adding explicit raw query access for service
+extension routes.
+
+### AgentService
+- Add opt-in `Router.route(..., raw_query=True)` with `query_string: bytes`
+  handlers and public `parse_query_pairs()` preserving duplicates while
+  enforcing the 64-field query limit (#490).
+
 ## [1.0.0rc6] - 2026-12-23
 
 Sixth release candidate, publishing the AgentService extension API and
