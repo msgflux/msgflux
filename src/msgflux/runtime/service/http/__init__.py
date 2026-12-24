@@ -7,6 +7,11 @@ from msgflux.runtime.service.http.asgi import (
     Router,
     parse_query_pairs,
 )
+from msgflux.runtime.service.http.auth import (
+    PUBLIC_ROUTE_AUTH,
+    AuthIdentity,
+    RouteAuth,
+)
 from msgflux.runtime.service.http.client import (
     AgentServiceClient,
     AgentServiceHTTPError,
@@ -30,11 +35,14 @@ __all__ = [
     "AgentSessionClient",
     "AgentServiceHTTPError",
     "AgentServiceProtocolError",
+    "AuthIdentity",
     "EventStream",
+    "PUBLIC_ROUTE_AUTH",
     "MAX_QUERY_FIELDS",
     "parse_query_pairs",
     "RemoteThreadWatcher",
     "Response",
+    "RouteAuth",
     "Router",
     "create_service_app",
     "ServiceHTTPConfig",

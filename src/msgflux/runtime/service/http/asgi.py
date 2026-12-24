@@ -9,6 +9,11 @@ from urllib.parse import parse_qs, parse_qsl
 
 import msgspec
 
+from msgflux.runtime.service.http.auth import (
+    AUTH_IDENTITY_SCOPE_KEY,
+    DEFAULT_ROUTE_AUTH,
+    PUBLIC_ROUTE_AUTH,
+)
 from msgflux.runtime.service.http.records import ErrorResponse
 from msgflux.runtime.service.http.serialization import encode_json
 
@@ -179,14 +184,23 @@ def parse_query_pairs(
 class _Route:
     """Compile typed body and keyword-only query arguments once at registration."""
 
-    def __init__(self, template, handler, *, raw_query: bool = False):
+    def __init__(
+        self,
+        template,
+        handler,
+        *,
+        raw_query: bool = False,
+        auth=DEFAULT_ROUTE_AUTH,
+    ):
         self.template = template
         self.handler = handler
         self.raw_query = raw_query
+        self.auth = auth
         hints = get_type_hints(handler)
         parameters = inspect.signature(handler).parameters
         self.decoder = msgspec.json.Decoder(hints["data"]) if "data" in hints else None
         self.include_headers = "headers" in hints
+        self.include_identity = "identity" in hints
         if raw_query:
             if "query_string" not in hints:
                 raise ValueError(
@@ -206,10 +220,11 @@ class _Route:
                 )
             self.query = {}
         else:
+            reserved = {"data", "headers", "identity", "query_string"}
             self.query = {
                 name: hints[name]
                 for name, param in parameters.items()
-                if param.kind == inspect.Parameter.KEYWORD_ONLY
+                if param.kind == inspect.Parameter.KEYWORD_ONLY and name not in reserved
             }
 
     async def call(self, scope, receive, params):  # noqa: C901
@@ -226,6 +241,8 @@ class _Route:
                 del raw
             if self.include_headers:
                 params["headers"] = dict(scope["headers"])
+            if self.include_identity:
+                params["identity"] = scope.get(AUTH_IDENTITY_SCOPE_KEY)
             if self.raw_query:
                 params["query_string"] = scope.get("query_string", b"")
             elif self.query and scope.get("query_string"):
@@ -254,9 +271,22 @@ class Router:
         self.parameter = None
         self.methods = {}
 
-    def route(self, method, template, *, raw_query: bool = False):  # noqa: C901
+    def route(  # noqa: C901
+        self,
+        method,
+        template,
+        *,
+        raw_query: bool = False,
+        auth=DEFAULT_ROUTE_AUTH,
+    ):
         if not isinstance(raw_query, bool):
             raise TypeError("`raw_query` must be a boolean")
+        if (
+            auth is not DEFAULT_ROUTE_AUTH
+            and auth is not PUBLIC_ROUTE_AUTH
+            and not callable(getattr(auth, "authenticate", None))
+        ):
+            raise TypeError("`auth` must be a RouteAuth policy or PUBLIC_ROUTE_AUTH")
 
         def register(handler):
             segments = template.split("/")[1:]
@@ -283,7 +313,7 @@ class Router:
             else:
                 if method in node.methods:
                     raise ValueError(f"Duplicate route {method} {template}")
-            route = _Route(template, handler, raw_query=raw_query)
+            route = _Route(template, handler, raw_query=raw_query, auth=auth)
             node = self
             for segment in segments:
                 part = segment
