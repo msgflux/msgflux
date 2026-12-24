@@ -125,11 +125,18 @@ def build_manifest(
     if not callable(write_page):
         raise TypeError("write_page must be callable")
 
+    return _build_pages(
+        (_copy_entry(entry, index) for index, entry in enumerate(entries)), write_page
+    )
+
+
+def _build_pages(entries: Iterable[Dict[str, Any]], write_page: WritePage | None):
+    """Consume owned entries. Only native, prevalidated pairs may omit the writer."""
     parent: str | None = None
     count = 0
     chunk: List[Dict[str, Any]] = []
-    for index, entry in enumerate(entries):
-        chunk.append(_copy_entry(entry, index))
+    for entry in entries:
+        chunk.append(entry)
         if len(chunk) == MANIFEST_PAGE_SIZE:
             parent = _write_page(parent, count + len(chunk), chunk, write_page)
             count += len(chunk)
@@ -224,6 +231,8 @@ def append_manifest(
     and re-validate its partial head on every append. The new head is
     recorded back into the cache.
     """
+    if not callable(write_page):
+        raise TypeError("write_page must be callable")
     head, count = _parse_descriptor(descriptor)
     parent = head
     chunk: List[Dict[str, Any]] = []
@@ -350,10 +359,12 @@ def _write_page(
     parent: str | None,
     count: int,
     entries: List[Dict[str, Any]],
-    write_page: WritePage,
+    write_page: WritePage | None,
 ) -> str:
-    """Encode, address and write one page, returning its reference."""
+    """Encode and address one page, optionally publishing its bytes."""
     page = {"parent": parent, "count": count, "entries": entries}
+    if write_page is None:
+        return _ref_for(encode_canonical_json(page))
     data = _canonical_json(page)
     ref = _ref_for(data)
     write_page(ref, data)

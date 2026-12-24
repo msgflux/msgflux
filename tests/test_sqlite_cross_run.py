@@ -1,5 +1,6 @@
 """Fresh runs may share a proven SQLite prefix without sharing mutable items."""
 
+from contextlib import closing
 import hashlib
 import sqlite3
 from copy import deepcopy
@@ -8,6 +9,7 @@ from unittest.mock import Mock
 import pytest
 
 from msgflux._private import checkpoint_write
+from msgflux._private.history_copy import HistoryPrefix
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores._json import fingerprint_items
 from msgflux.data.stores._manifest import MANIFEST_PAGE_SIZE, _canonical_json
@@ -287,3 +289,84 @@ def test_reused_archive_cannot_publish_corrupt_suffix_or_advance_on_rollback(sto
         _commit(store, [*items, suffix], "failed")
     assert store._verified_archive is proof
     assert store.load_state("ns", "thread", "failed") is None
+
+
+async def _restore_after_restart(store, items):
+    with closing(SQLiteCheckpointStore(store.path)) as writer:
+        _commit(writer, items)
+    state = await store._aload_checkpoint("ns", "thread", prefix=HistoryPrefix())
+    assert store._restored_manifest is not None
+    return state["messages"]["items"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("length", [129, 256, 257])
+async def test_restored_manifest_only_writes_suffix(store, monkeypatch, length):
+    items = _items(length)
+    items[0]["text"] = "histórico" * 100
+    items[-1]["item_id"] = "z"
+    restored = await _restore_after_restart(store, items)
+    restored.append(_item("a"))
+    writes = _count_writes(store, monkeypatch)
+    commit = _commit(store, restored, "next")
+    assert writes.call_count == 1
+    assert store._restored_manifest is None
+    assert (
+        store._last_history.hash_state.hexdigest() == fingerprint_items(restored, 0)[1]
+    )
+    rows = Mock(wraps=store._item_rows)
+    monkeypatch.setattr(store, "_item_rows", rows)
+    tail = store.append_state("ns", "thread", "next", [_item("b")], base=commit.base)
+    rows.assert_not_called()
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        store.append_state("ns", "thread", "next", [_item("z")], base=tail.base)
+    assert store.delete_run("ns", "thread", "first")
+    assert store.load_state("ns", "thread", "next")["messages"]["items"] == [
+        *restored,
+        _item("b"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["nested", "order", "external", "local", "schema"])
+async def test_changed_restored_manifest_falls_back(store, monkeypatch, change):
+    items = await _restore_after_restart(store, _items())
+    if change == "nested":
+        items[1]["tool_calls"][0]["arguments"]["value"] = "edited"
+    elif change == "order":
+        items.reverse()
+    elif change == "schema":
+        store._conn.execute("CREATE TABLE changed (value INTEGER)")
+    else:
+        connection = (
+            sqlite3.connect(store.path) if change == "external" else store._conn
+        )
+        try:
+            with connection:
+                connection.execute("DELETE FROM checkpoint_message_items")
+        finally:
+            if connection is not store._conn:
+                connection.close()
+    writes = _count_writes(store, monkeypatch)
+    _commit(store, items, "next")
+    assert writes.call_count == len(items)
+    assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
+
+
+@pytest.mark.asyncio
+async def test_restored_manifest_rejects_duplicate_suffix(store):
+    items = await _restore_after_restart(store, _items())
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        _commit(store, [*items, items[0]], "next")
+    assert store.load_state("ns", "thread", "next") is None
+
+
+@pytest.mark.asyncio
+async def test_restored_archive_checks_external_corruption_before_append(store):
+    items = await _restore_after_restart(store, _items())
+    commit = _commit(store, items, "next")
+    assert store._verified_archive is not None
+    with closing(sqlite3.connect(store.path)) as other, other:
+        other.execute("UPDATE checkpoint_message_items SET item='[]'")
+    with pytest.raises(ValueError, match="missing or corrupted"):
+        store.append_state("ns", "thread", "next", [_item("x")], base=commit.base)

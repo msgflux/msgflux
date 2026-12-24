@@ -386,6 +386,14 @@ The SQLite writer keeps per-save CPU and I/O low:
   on each append attempt. These repeated checks let CPython cache UTF-8
   on the original strings to avoid converting the same text on every save.
   Both writers derive the same content addresses from canonical JSON.
+- After a private asynchronous restore on a newly opened SQLite store, the
+  reader can retain one segmented manifest descriptor and database change
+  counters. The first fresh run checks those counters under `BEGIN IMMEDIATE`.
+  It reconstructs the descriptor from the incoming items while fingerprinting
+  them. A match lets it write only the suffix. The check still takes linear
+  time and temporarily collects occurrence IDs to detect duplicates. The
+  store retains neither the messages nor the ID set for this optimization.
+  An edited prefix or a changed database falls back to a full snapshot.
 - A new item row is inserted without reading it back; only a conflicting ref
   is re-read and compared.
 - No index duplicates a primary key, and `checkpoint_commits` is a
