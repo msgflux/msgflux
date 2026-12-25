@@ -384,6 +384,32 @@ async def test_sqlite_transfers_fresh_history_without_aliasing(
 
 
 @pytest.mark.asyncio
+async def test_sqlite_stream_snapshot_shares_only_private_restored_items(
+    sqlite_history,
+):
+    agent = Agent(name="agent", model=_CountingModel(), checkpoint_store=sqlite_history)
+    try:
+        messages = await _restore_history(agent, resume=False, asynchronous=True)
+        count = len(messages)
+        messages.add_user("next")
+        snapshot = messages._share_checkpoint_items()
+        assert snapshot is not None
+        assert snapshot is not messages._owned_items
+        assert messages._shared_count == count
+        assert snapshot[1] is messages._owned_items[1]
+        assert snapshot[-1] is not messages._owned_items[-1]
+        expected = deepcopy(snapshot)
+        suffix = messages[-1]
+        suffix["content"] = "new suffix"
+        _mutate_restored_history(messages)
+        assert snapshot == expected
+        assert messages[-1] is suffix
+        assert messages._share_checkpoint_items() is None
+    finally:
+        await agent.aclose()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["instance", "class", "async", "validator"])
 async def test_sqlite_borrowed_snapshot_remains_isolated(
     sqlite_history, monkeypatch, source

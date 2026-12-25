@@ -119,37 +119,46 @@ async def test_admission_does_not_hold_service_lock_during_page_walk(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("handoff", [False, True])
 @pytest.mark.parametrize("rollback", [False, True])
 async def test_async_full_commit_joins_writer_and_tracks_result(
-    store, monkeypatch, rollback
+    store, monkeypatch, rollback, handoff
 ):
     manual = _ManualRun(store)
     started = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
     thread_id = threading.get_ident()
-    normalize = store._normalize_state
+    method = "_prepare_revision_state" if handoff else "_normalize_state"
+    original_method = getattr(store, method)
 
     def hanging(*args, **kwargs):
         assert threading.get_ident() != thread_id
         loop.call_soon_threadsafe(started.set)
         assert release.wait(5)
-        result = normalize(*args, **kwargs)
+        result = original_method(*args, **kwargs)
         if rollback:
             raise ValueError("rollback")
         return result
 
-    monkeypatch.setattr(store, "_normalize_state", hanging)
+    monkeypatch.setattr(store, method, hanging)
     original = manual.messages._to_state()
+    options = manual.agent._stream_snapshot_options(manual.messages) if handoff else {}
     manual.run.set_extension("flag", "before")
 
     async def save():
         with execution_context(scope=manual.scope), agent_run_context(manual.run):
-            await manual.agent._acheckpoint_save(manual.messages, {})
+            await manual.agent._acheckpoint_save(
+                manual.messages,
+                {},
+                status="streaming" if handoff else "running",
+                **options,
+            )
 
     task = asyncio.create_task(save())
     try:
         await asyncio.wait_for(started.wait(), 3)
+        assert manual.messages._shared_count == (len(manual.messages) if handoff else 0)
         manual.messages[-1]["content"] = "changed"
         manual.run.set_extension("flag", "after")
         if not rollback:
@@ -174,7 +183,7 @@ async def test_async_full_commit_joins_writer_and_tracks_result(
     assert not store._conn.in_transaction
 
 
-@pytest.mark.parametrize("status", ["running", "streaming"])
+@pytest.mark.parametrize("status", ["running", "streaming", "handoff"])
 @pytest.mark.parametrize(
     "change", ["none", "annotation", "nested", "replace", "append"]
 )
@@ -188,8 +197,13 @@ async def test_snapshot_verification_during_sqlite_write(
 
     manual = _ManualRun(store)
     messages = manual.messages
+    handoff = status == "handoff"
+    status = "streaming" if handoff else status
+    messages._to_state()  # Certify only the existing prefix.
+    prefix_size = len(messages)
     messages.add_assistant("answer")
-    before = messages._to_state()
+    before = messages.copy()._to_state() if handoff else messages._to_state()
+    options = manual.agent._stream_snapshot_options(messages) if handoff else {}
     started = asyncio.Event()
     release = threading.Event()
     loop = asyncio.get_running_loop()
@@ -207,13 +221,14 @@ async def test_snapshot_verification_during_sqlite_write(
 
     async def save():
         with execution_context(scope=manual.scope), agent_run_context(manual.run):
-            await manual.agent._acheckpoint_save(messages, {}, status=status)
+            await manual.agent._acheckpoint_save(messages, {}, status=status, **options)
 
     monkeypatch.setattr(checkpoint_write, "same_history_copy", observe)
     store._conn.set_trace_callback(observe_transaction)
     task = asyncio.create_task(save())
     try:
         await asyncio.wait_for(started.wait(), 3)
+        assert messages._shared_count == (prefix_size if handoff else 0)
         if change == "annotation":
             attach_response_metadata(
                 messages, {"usage": {"output_tokens": 5}}, after_index=0
@@ -222,6 +237,7 @@ async def test_snapshot_verification_during_sqlite_write(
             messages._to_state()
         elif change == "nested":
             messages[1]["content"] = "edited"
+            messages[-1]["content"] = "edited suffix"
         elif change == "replace":
             newer = messages._to_state()
             newer["items"][1]["content"] = "replacement"

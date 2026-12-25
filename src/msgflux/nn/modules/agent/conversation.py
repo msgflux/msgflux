@@ -309,7 +309,7 @@ class _StreamSnapshot(msgspec.Struct):
                     and messages._prefix.saved is saved
                     and len(messages) == saved[0]
                 ):
-                    # A successful append has no detached full snapshot. Own
+                    # Without a detached snapshot (append or shared prefix), own
                     # the list now and detach its contents on mutable access.
                     baseline = messages._state_with_items(messages._owned_items.copy())
                     self.borrowed = True
@@ -1637,6 +1637,7 @@ class AgentConversationMixin:
         run_id: str,
         status: str,
         task_result: Any = _TASK_RESULT_UNSET,
+        shared_items: list | None = None,
     ):
         """Plan against the observed revision before any write or await.
 
@@ -1645,9 +1646,12 @@ class AgentConversationMixin:
         """
         build = self._build_checkpoint_state
         borrow = tracker is not None and _native_snapshot(messages, build)
-        if borrow:
+        if borrow or shared_items is not None:
             state = build(
-                messages, status=status, task_result=task_result, _borrow_items=True
+                messages,
+                status=status,
+                task_result=task_result,
+                _snapshot_items=messages._owned_items if borrow else shared_items,
             )
         else:
             state = build(messages, status=status, task_result=task_result)
@@ -1804,10 +1808,19 @@ class AgentConversationMixin:
                 checkpoint_store, "supports_atomic_commit", False
             )
             # Capture before building the copy. An edit while the executor
-            # owns the detached state must not seed the live digest.
+            # owns the snapshot must not seed the live digest.
             stamp = (
                 self._snapshot_stamp(checkpoint_store, messages, status)
                 if atomic and expected_tracker is None
+                else None
+            )
+            shared_items = (
+                messages._share_checkpoint_items()
+                if stamp is not None
+                and status == "streaming"
+                and _stream_snapshot is not None
+                and not hasattr(checkpoint_store, "acommit_state")
+                and not checkpoint_store._lock._is_owned()
                 else None
             )
             state, plan = self._prepare_checkpoint_write(
@@ -1821,6 +1834,7 @@ class AgentConversationMixin:
                 run_id=run_id,
                 status=status,
                 task_result=task_result,
+                **({"shared_items": shared_items} if shared_items is not None else {}),
             )
             if atomic:
                 if plan is not None:
@@ -1882,10 +1896,11 @@ class AgentConversationMixin:
                         and committed.state["messages"] is state["messages"]
                         and messages._prefix.saved is not before
                     ):
-                        # The native writer consumed a detached full snapshot.
-                        # Only a matching live copy receives a fresh digest.
+                        # Shared items need the same protected handoff as an append.
                         _stream_snapshot.saved = messages._prefix.saved
-                        _stream_snapshot.items = state["messages"]["items"]
+                        _stream_snapshot.items = (
+                            state["messages"]["items"] if shared_items is None else None
+                        )
             elif hasattr(checkpoint_store, "asave_state"):
                 invalidate_tracker(run, expected_tracker)
                 await checkpoint_store.asave_state(
@@ -2028,7 +2043,7 @@ class AgentConversationMixin:
         *,
         status: str,
         task_result: Any = _TASK_RESULT_UNSET,
-        _borrow_items: bool = False,
+        _snapshot_items: list | None = None,
     ) -> Mapping[str, Any]:
         run = get_agent_run()
         context = (_CURRENT_AGENT_CONTEXT.get() or {}).get(id(self), {})
@@ -2083,8 +2098,8 @@ class AgentConversationMixin:
             ),
             "status": status,
             "messages": (
-                messages._state_with_items(messages._owned_items)
-                if _borrow_items
+                messages._state_with_items(_snapshot_items)
+                if _snapshot_items is not None
                 else messages._to_state()
             ),
             "runtime": runtime_state,
@@ -2227,12 +2242,13 @@ class AgentConversationMixin:
         restored = result[0]
         if (
             prefix is not None
-            and prefix.saved is not None
             and restored._prefix.exclusive
             and restored._owned_items is latest["messages"]["items"]
-            and len(restored) == prefix.saved[0]
         ):
-            restored._prefix.saved = prefix.saved
+            # SQLite decodes each occurrence into independent containers.
+            restored._prefix.tree_size = len(restored)
+            if prefix.saved is not None and len(restored) == prefix.saved[0]:
+                restored._prefix.saved = prefix.saved
         return result
 
     def _restore_thread_history(

@@ -276,6 +276,28 @@ class ChatMessages:
 
     _copy_implementation = copy
 
+    def _share_checkpoint_items(self) -> list | None:
+        """Protect the private prefix until either side needs mutable access."""
+        with self._runtime_lock:
+            owner = self._prefix
+            count = owner.tree_size
+            if (
+                not owner.exclusive
+                or not count
+                or count > len(self._owned_items)
+                or self._stream_owner is not None
+                or self._stream_baseline is not None
+            ):
+                return None
+            suffix = copy_history_tree(self._owned_items[count:])
+            if suffix is None:
+                return None
+            items = self._owned_items[:count]
+            items.extend(suffix)
+            self._shared_count = max(self._shared_count, count)
+            owner.tree_size = len(items)
+            return items
+
     def _copy_for_stream(self) -> ChatMessages:
         """Clone a proven timeline in bulk, preserving copy() normalization."""
         saved = self._prefix.saved
@@ -288,7 +310,7 @@ class ChatMessages:
             and saved[0] == len(self)
         ):
             with self._runtime_lock:
-                # Only the incremental stream handoff has a private baseline.
+                # A borrowed stream handoff has a private baseline.
                 # Neither side can expose these records before detaching them.
                 shared_ids = None
                 if (
