@@ -143,7 +143,7 @@ class Predictor(Module, metaclass=AutoParams):
     def _prepare_inputs(self, message: Union[Any, Message], **kwargs) -> Dict[str, Any]:
         inputs = dotdict()
 
-        if isinstance(message, dotdict):
+        if self._is_message_envelope(message):
             data = self._extract_message_values(self.task, message)
         else:
             data = message
@@ -151,7 +151,7 @@ class Predictor(Module, metaclass=AutoParams):
         inputs.data = data
 
         model_preference = kwargs.pop("model_preference", None)
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         if model_preference:

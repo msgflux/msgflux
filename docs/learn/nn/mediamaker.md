@@ -244,18 +244,18 @@ Chain an `Agent` (prompt engineer) and a `MediaMaker` (image generator) using `I
     import msgflux.nn as nn
 
     class StoryToPrompt(nn.Agent):
-        model = mf.Model.chat_completion("openai/gpt-4.1-mini")
-        instructions = """
+        model = mf.Model.chat_completion("openai/gpt-6-luna")
+        system_prompt = """
         Create a detailed image generation prompt from the story scene.
         Focus on visual elements, lighting, style, and composition.
         """
         message_fields = {"task": "scene"}
-        response_mode = "prompt"
+        response_mode = "prompt:"
 
     class ImageGenerator(nn.MediaMaker):
         model = mf.Model.text_to_image("openai/gpt-image-1")
         message_fields = {"task": "prompt"}
-        response_mode = "illustration"
+        response_mode = "illustration:"
 
     prompter = StoryToPrompt()
     generator = ImageGenerator()
@@ -265,15 +265,15 @@ Chain an `Agent` (prompt engineer) and a `MediaMaker` (image generator) using `I
         {"prompter": prompter, "generator": generator},
     )
 
-    msg = mf.dotdict(scene="""
-    Chapter 3: The hero stood at the edge of the cliff,
-    watching the dragon descend from the storm clouds.
-    Lightning illuminated the ancient castle behind them.
-    """)
-
-    pipeline(msg)
-    print(msg.prompt)       # Detailed image prompt
-    # msg.illustration contains the base64 string
+    state = pipeline({
+        "scene": """
+        Chapter 3: The hero stood at the edge of the cliff,
+        watching the dragon descend from the storm clouds.
+        Lightning illuminated the ancient castle behind them.
+        """,
+    })
+    print(state["prompt"])       # Detailed image prompt
+    # state["illustration"] contains the base64 string
     ```
 
 ---

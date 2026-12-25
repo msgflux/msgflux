@@ -15,6 +15,7 @@ from typing import (
     Dict,
     Iterator,
     List,
+    Mapping,
     Optional,
     Set,
     Tuple,
@@ -58,7 +59,11 @@ from msgflux.nn.hooks import Hook, RemovableHandle
 from msgflux.nn.hooks.events import RunEndContext
 from msgflux.nn.parameter import Parameter
 from msgflux.runtime.abort import await_with_abort
-from msgflux.runtime.context import execution_context, get_execution_context
+from msgflux.runtime.context import (
+    execution_context,
+    get_execution_context,
+    is_inline_state_context,
+)
 from msgflux.runtime.events import (
     EventType,
     ExecutionEvent,
@@ -523,23 +528,61 @@ class Module:
         mermaid = self._get_mermaid(title, orientation, remove_self)
         return plot_mermaid(mermaid)
 
-    def _get_content_from_or_input(self, path: str, message: Message) -> Any:
+    @staticmethod
+    def _read_message_path(message: Mapping[str, Any], path: str) -> Any:
+        if isinstance(message, dotdict):
+            return message.get(path)
+        current: Any = message
+        for key in str(path).split("."):
+            if isinstance(current, Mapping):
+                if key not in current:
+                    return None
+                current = current[key]
+            elif isinstance(current, (list, tuple)):
+                try:
+                    index = int(key)
+                except (ValueError, TypeError):
+                    return None
+                if index < 0 or index >= len(current):
+                    return None
+                current = current[index]
+            else:
+                return None
+        return current
+
+    def _is_message_envelope(self, message: Any) -> bool:
+        if isinstance(message, dotdict):
+            return True
+        if not isinstance(message, Mapping) or not is_inline_state_context():
+            return False
+        return any(
+            getattr(self, field, None) is not None
+            for field in (
+                "task",
+                "task_multimodal",
+                "task_context",
+                "messages",
+                "vars",
+                "model_preference",
+                "tool_filter",
+            )
+        )
+
+    def _get_content_from_or_input(self, path: tuple, message: Mapping) -> Any:
         """Returns the first valid content from OR input."""
         content = None
         for single_path in path:
-            content = message.get(single_path)
+            content = self._read_message_path(message, single_path)
             if content is not None:
                 break
         return content
 
     def _get_content_from_message(self, path: str, message: Message):
-        content = None
-        if isinstance(message, dotdict):
-            if isinstance(path, tuple):  # OR inputs
-                content = self._get_content_from_or_input(path, message)
-            else:
-                content = message.get(path)
-        return content
+        if not isinstance(message, Mapping):
+            return None
+        if isinstance(path, tuple):  # OR inputs
+            return self._get_content_from_or_input(path, message)
+        return self._read_message_path(message, path)
 
     def _extract_message_values(
         self, paths: Union[str, List[str], Dict[str, str]], message: Message
@@ -550,18 +593,14 @@ class Module:
         if isinstance(paths, (str, tuple)):  # tuple = OR inputs
             return self._get_content_from_message(paths, message)
         elif isinstance(paths, dict):
-            return dotdict(
-                {
-                    key: self._get_content_from_message(path, message)
-                    for key, path in paths.items()
-                }
-            )
+            extracted = {
+                key: self._get_content_from_message(path, message)
+                for key, path in paths.items()
+            }
+            return dotdict(extracted) if isinstance(message, dotdict) else extracted
         elif isinstance(paths, list):
-            return [
-                self._get_content_from_message(path, message)
-                for path in paths
-                if self._get_content_from_message(path, message) is not None
-            ]
+            values = [self._get_content_from_message(path, message) for path in paths]
+            return [value for value in values if value is not None]
         return None
 
     def _format_task_template(self, content: Union[str, Dict[str, Any]]) -> str:
@@ -816,10 +855,13 @@ class Module:
         self.templates = templates.copy()
 
     def get_model_preference_from_message(self, message: Message) -> Optional[str]:
-        if isinstance(message, dotdict) and isinstance(self.model_preference, str):
-            return message.get(self.model_preference)
-        else:
-            return None
+        if (
+            isinstance(message, Mapping)
+            and isinstance(self.model_preference, str)
+            and (isinstance(message, dotdict) or self._is_message_envelope(message))
+        ):
+            return self._read_message_path(message, self.model_preference)
+        return None
 
     def set_description(self, description: Optional[str] = None):
         if isinstance(description, str) or description is None:
@@ -2647,10 +2689,10 @@ class Module:
         for module_prefix, module in modules:
             members = get_members_fn(module)
             for k, v in members:
-                if v is None or v in memo:
+                if v is None or id(v) in memo:
                     continue
                 if remove_duplicate:
-                    memo.add(v)
+                    memo.add(id(v))
                 name = module_prefix + ("." if module_prefix else "") + k
                 yield name, v
 
@@ -2791,8 +2833,8 @@ class Module:
         """
         memo = set()
         for name, module in self._modules.items():
-            if module is not None and module not in memo:
-                memo.add(module)
+            if module is not None and id(module) not in memo:
+                memo.add(id(module))
                 yield name, module
 
     def modules(self) -> Iterator["Module"]:
@@ -2844,9 +2886,10 @@ class Module:
         """
         if memo is None:
             memo = set()
-        if self not in memo:
+        marker = id(self)
+        if marker not in memo:
             if remove_duplicate:
-                memo.add(self)
+                memo.add(marker)
             yield prefix, self
             for name, module in self._modules.items():
                 if module is None:

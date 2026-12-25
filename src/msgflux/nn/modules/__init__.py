@@ -2,6 +2,7 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from msgflux.dsl.inline import Inline
     from msgflux.nn.modules.agent import Agent
     from msgflux.nn.modules.container import ModuleDict, ModuleList, Sequential
     from msgflux.nn.modules.embedder import Embedder
@@ -24,6 +25,7 @@ __all__ = [
     "Agent",
     "Embedder",
     "Generator",
+    "Inline",
     "LocalTool",
     "MCPTool",
     "MediaMaker",
@@ -44,6 +46,7 @@ _LAZY_IMPORTS = {
     "Agent": ("msgflux.nn.modules.agent", "Agent"),
     "Embedder": ("msgflux.nn.modules.embedder", "Embedder"),
     "Generator": ("msgflux.nn.modules.generator", "Generator"),
+    "Inline": ("msgflux.dsl.inline", "Inline"),
     "LocalTool": ("msgflux.nn.modules.tool", "LocalTool"),
     "MCPTool": ("msgflux.nn.modules.tool", "MCPTool"),
     "MediaMaker": ("msgflux.nn.modules.mediamaker", "MediaMaker"),

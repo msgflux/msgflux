@@ -199,7 +199,7 @@ class Transcriber(Module, metaclass=AutoParams):
         data = self._process_task_multimodal(message)
 
         model_preference = kwargs.pop("model_preference", None)
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         return {"data": data, "model_preference": model_preference}
@@ -218,7 +218,7 @@ class Transcriber(Module, metaclass=AutoParams):
     def _process_task_multimodal(
         self, message: Union[bytes, str, Dict[str, str], Message]
     ) -> bytes:
-        if isinstance(message, dotdict):
+        if self._is_message_envelope(message):
             audio_content = self._extract_message_values(self.task_multimodal, message)
         else:
             audio_content = message
