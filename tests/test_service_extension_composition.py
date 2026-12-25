@@ -6,6 +6,7 @@ import pytest
 
 from msgflux.nn import Agent, AgentExtension
 from msgflux.runtime.service import AgentSession
+from msgflux.runtime.service.local import build_manifest_service
 from msgflux.runtime.service.local.runner import _make_manifest_service
 
 _instances = []
@@ -105,6 +106,41 @@ async def test_custom_factory_extensions_lazy_isolated_and_closed(tmp_path, fact
         await service.aclose()
         service.store.close()
     assert len([item for item in _closed if item[0] == "extension"]) == 6
+
+
+@pytest.mark.asyncio
+async def test_public_manifest_builder_registers_lazy_service(tmp_path):
+    runtime_dir = tmp_path / "fresh" / "runtime"
+    service = build_manifest_service(
+        _config(tmp_path),
+        runtime_dir,
+        tmp_path,
+    )
+    try:
+        assert runtime_dir.is_dir()
+        assert service.default_agent == "custom"
+        assert not _instances
+        await service.open_thread("custom", thread_id="one")
+        lease = await service.acquire_session("one")
+        try:
+            assert [extension.name for extension in _instances] == [
+                "first",
+                "second",
+            ]
+        finally:
+            await lease.aclose()
+    finally:
+        await service.aclose()
+        service.store.close()
+
+
+def test_public_manifest_builder_rejects_symlink_runtime_dir(tmp_path):
+    target = tmp_path / "real-runtime"
+    target.mkdir()
+    link = tmp_path / "runtime-link"
+    link.symlink_to(target, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        build_manifest_service(_config(tmp_path), link, tmp_path)
 
 
 @pytest.mark.asyncio
