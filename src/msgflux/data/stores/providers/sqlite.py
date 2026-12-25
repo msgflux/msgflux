@@ -904,20 +904,26 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         old_id_set = set(old_item_ids)
         if len(old_id_set) != len(old_item_ids):
             raise ValueError("Checkpoint archive contains duplicate item IDs")
-        for item_id in incoming_ids:
-            if item_id in old_id_set:
-                raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
-
+        window = self._check_archive_ids(
+            old_id_set, incoming_ids, track_archive=track_archive
+        )
         if not track_archive:
             return prior, old_item_ids, None
-        return prior, [], self._archive_window(old_id_set, incoming_ids)
+        return prior, [], window
 
     @staticmethod
-    def _archive_window(old_ids, incoming_ids):
+    def _check_archive_ids(old_ids, incoming_ids, *, track_archive=True):
         # A previous process may have generated IDs above the current
         # process's entire counter range. Keep the next occupied ID as
         # an exclusive upper bound, without retaining the full ID set.
-        lower = max(incoming_ids, default=None)
+        lower = None
+        for item_id in incoming_ids:
+            if item_id in old_ids:
+                raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
+            if track_archive and (lower is None or item_id > lower):
+                lower = item_id
+        if not track_archive:
+            return None
         if lower is not None:
             upper = min((key for key in old_ids if key > lower), default=None)
         else:
@@ -1311,13 +1317,6 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         previous = self._last_history
         count = previous.base.item_count if previous is not None else 0
-        if any(
-            type(item) is not dict
-            or type(item.get("item_id")) is not str
-            or not item["item_id"]
-            for item in items
-        ):
-            return None, None, None
         restored = self._restored_manifest
         self._restored_manifest = None
         candidate = (
@@ -1328,13 +1327,24 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         )
         # A private restore can prove the old bytes. Recheck the database
         # under BEGIN IMMEDIATE before extending that digest with the suffix.
-        if (
+        trusted = (
             candidate
             and saved is not None
             and saved[0] == count
             and saved[1].digest() == previous.hash_state.digest()
+        )
+        # The matching private prefix was already validated when committed.
+        # Index the list directly: islice would still traverse the prefix.
+        incoming = items[count:] if trusted else items
+        if any(
+            type(item) is not dict
+            or type(item.get("item_id")) is not str
+            or not item["item_id"]
+            for item in incoming
         ):
-            extended = self._extend_history_hash(previous.base, items[count:])
+            return None, None, None
+        if trusted:
+            extended = self._extend_history_hash(previous.base, incoming)
             if extended is not None:
                 return (
                     previous.manifest,
@@ -1401,9 +1411,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         manifest = _build_pages(occurrences(), None)
         if manifest != restored.manifest or len(ids) != count:
             return None
-        extend_fingerprint(digest, islice(items, count, None))
-        suffix = (item["item_id"] for item in islice(items, count, None))
-        return manifest, digest, self._archive_window(ids, suffix)
+        extend_fingerprint(digest, (items[i] for i in range(count, len(items))))
+        suffix = (items[i]["item_id"] for i in range(count, len(items)))
+        return manifest, digest, self._check_archive_ids(ids, suffix)
 
     def _reused_archive_window(self, prefix, committed):
         # A matching hash alone says nothing about the stored payloads.
@@ -1425,11 +1435,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def _data_version(self) -> int:
         return self._conn.execute("PRAGMA data_version").fetchone()[0]
 
-    def _store_message_entries(self, namespace, thread_id, items, start, now, target):
+    def _store_message_entries(
+        self, namespace, thread_id, items, start, now, target, *, verified_ids=False
+    ):
         """Store the changed suffix after an already proven prefix."""
         item_entries = []
         item_ids: set[str] = set()
-        incoming = islice(items, start, None) if start else items
+        incoming = (items[i] for i in range(start, len(items))) if start else items
         for index, item in enumerate(incoming, start):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
@@ -1468,9 +1480,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     ),
                 )
 
-        # The proven prefix was already checked for uniqueness. Keep only
-        # the incoming IDs while checking for collisions with older items.
-        if start and item_ids:
+        # A verified window excludes collisions with the prefix. The suffix
+        # itself always goes through the duplicate check above.
+        if start and item_ids and not verified_ids:
             for item in islice(items, start):
                 if item["item_id"] in item_ids:
                     raise ValueError(
@@ -1488,6 +1500,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         executor: Any | None = None,
         *,
         prefix: Mapping[str, Any] | None = None,
+        verified_ids: bool = False,
     ) -> Dict[str, Any]:
         normalized = dict(state)
         messages = normalized.pop("messages", None)
@@ -1501,7 +1514,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         target = executor or self._conn
         start = prefix["count"] if prefix is not None else 0
         item_entries = self._store_message_entries(
-            namespace, thread_id, items, start, now, target
+            namespace,
+            thread_id,
+            items,
+            start,
+            now,
+            target,
+            **({"verified_ids": True} if verified_ids else {}),
         )
         message_state = dict(messages)
         message_state.pop("items", None)
@@ -2428,6 +2447,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 now,
                 executor=cur,
                 **({"prefix": prefix} if prefix is not None else {}),
+                **({"verified_ids": True} if window is not None else {}),
             )
             gc_segments = row is not None and replacement_needs_segment_gc(
                 self._deserialize(row[0]), normalized

@@ -370,3 +370,53 @@ async def test_restored_archive_checks_external_corruption_before_append(store):
         other.execute("UPDATE checkpoint_message_items SET item='[]'")
     with pytest.raises(ValueError, match="missing or corrupted"):
         store.append_state("ns", "thread", "next", [_item("x")], base=commit.base)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("suffix", "scan_prefix"),
+    [([], False), ([_item("x2")], False), ([_item("a")], True)],
+)
+async def test_private_history_reuses_only_verified_id_ranges(
+    store, monkeypatch, suffix, scan_prefix
+):
+    from msgflux.data.stores.providers import sqlite
+
+    items = _verified_history(store)
+    owner = HistoryPrefix()
+    store._committed_history_digest(store._last_history.base, owner=owner)
+    scans = []
+    timeline = items + suffix
+    original = sqlite.islice
+
+    def observe(source, *args):
+        if source is timeline:
+            scans.append(args)
+        return original(source, *args)
+
+    monkeypatch.setattr(sqlite, "islice", observe)
+    result = await store._acommit_snapshot(
+        "ns",
+        "thread",
+        "second",
+        {"messages": {"items": timeline}},
+        expected_revision=0,
+        branch_id=None,
+        head_item_id=None,
+        extension_state=None,
+        event=None,
+        saved=owner.saved,
+    )
+    assert scans == ([(len(items),)] if scan_prefix else [])
+    assert (
+        store._last_history.hash_state.hexdigest() == fingerprint_items(timeline, 0)[1]
+    )
+    assert store.load_state("ns", "thread", "second") == result.state
+
+
+@pytest.mark.parametrize("suffix", [[_item("0")], [_item("x2"), _item("x2")]])
+def test_verified_archive_rejects_duplicate_ids_in_fresh_run(store, suffix):
+    items = _verified_history(store)
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        _commit(store, items + suffix, "second")
+    assert store.load_state("ns", "thread", "second") is None
