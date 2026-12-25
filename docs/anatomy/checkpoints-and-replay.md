@@ -394,6 +394,12 @@ The SQLite writer keeps per-save CPU and I/O low:
   time and temporarily collects occurrence IDs to detect duplicates. The
   store retains neither the messages nor the ID set for this optimization.
   An edited prefix or a changed database falls back to a full snapshot.
+- On subsequent runs, a matching private fingerprint lets the writer check
+  item shapes only in the suffix. It also skips comparing suffix IDs with
+  every old ID when they fall inside a verified empty interval. IDs are still
+  checked for duplicates within the suffix. An out-of-order ID outside the
+  interval triggers a prefix scan. Mutable histories still require hashing
+  the full prefix.
 - A new item row is inserted without reading it back; only a conflicting ref
   is re-read and compared.
 - No index duplicates a primary key, and `checkpoint_commits` is a
