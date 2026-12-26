@@ -67,6 +67,10 @@ from msgflux.runtime.service.records import (
     ThreadReasoningEffort,
     ThreadStatus,
 )
+from msgflux.runtime.service.subscriptions import (
+    SubscribeRequest,
+    ThreadSubscription,
+)
 from msgflux.runtime.workspace.policy import WorkspacePolicy
 
 
@@ -119,6 +123,12 @@ def _raise_sse_error(data: str) -> NoReturn:
     except msgspec.DecodeError as exc:
         raise AgentServiceProtocolError("Invalid SSE error record") from exc
     _raise_service_error(error)
+
+
+class _ThreadSubscriptionsResponse(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True
+):
+    subscriptions: tuple[ThreadSubscription, ...]
 
 
 class RemoteThreadWatcher:
@@ -415,6 +425,59 @@ class AgentServiceClient:
     async def delete_thread(self, thread_id: str) -> None:
         """Remove an idle thread from service listings and admission."""
         await self._request("DELETE", self._thread_path(thread_id))
+
+    async def subscribe_thread(
+        self,
+        thread_id: str,
+        *,
+        server: str,
+        event: str,
+        source: str = "mcp",
+        arguments: dict | None = None,
+        filters: dict | None = None,
+        once: bool = False,
+        expires_at: float | None = None,
+        event_ttl: float | None = None,
+        min_interval: float = 0.0,
+    ) -> ThreadSubscription:
+        """Create a durable thread event subscription."""
+        request = SubscribeRequest(
+            server=server,
+            event=event,
+            source=source,
+            arguments=arguments,
+            filters=filters,
+            once=once,
+            expires_at=expires_at,
+            event_ttl=event_ttl,
+            min_interval=min_interval,
+        )
+        return await self._json(
+            "POST",
+            self._thread_path(thread_id) + "/subscriptions",
+            ThreadSubscription,
+            request,
+        )
+
+    async def list_thread_subscriptions(
+        self, thread_id: str
+    ) -> tuple[ThreadSubscription, ...]:
+        """List durable subscriptions attached to a thread."""
+        result = await self._json(
+            "GET",
+            self._thread_path(thread_id) + "/subscriptions",
+            _ThreadSubscriptionsResponse,
+        )
+        return result.subscriptions
+
+    async def unsubscribe_thread(self, thread_id: str, subscription_id: str) -> None:
+        """Delete one thread subscription by its opaque ID."""
+        await self._request(
+            "DELETE",
+            self._thread_path(thread_id)
+            + "/subscriptions/"
+            + _segment(subscription_id),
+        )
 
     async def compact(
         self, thread_id: str, *, run_id: str | None = None

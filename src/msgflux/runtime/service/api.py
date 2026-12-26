@@ -103,6 +103,11 @@ from msgflux.runtime.service.store import (
     SQLiteServiceStore,
     validate_identifier,
 )
+from msgflux.runtime.service.subscriptions import (
+    EventSource,
+    SubscriptionManager,
+    ThreadSubscription,
+)
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 from msgflux.runtime.workspace.policy import WorkspacePolicy, WorkspacePolicyState
 from msgflux.telemetry.service import (
@@ -307,6 +312,7 @@ class AgentService:
         self._shutdown_task: asyncio.Task | None = None
         self._before_write = None
         self._deliveries = DeliveryDispatcher(self)
+        self._subscriptions = SubscriptionManager(self)
 
     def _notify_before_write(self) -> None:
         """Let a facade persist its journal before the service changes it."""
@@ -546,8 +552,12 @@ class AgentService:
             ):
                 raise ServiceBusyError("The thread still has an active run")
             self._notify_before_write()
+            subscriptions = [
+                row["subscription_id"] for row in self.store._subscriptions(thread_id)
+            ]
             self.store.delete_thread(thread_id)
             watchers = tuple(w for w in self._watchers if w.thread_id == thread_id)
+        await self._subscriptions.stop(subscriptions)
         for watcher in watchers:
             await watcher.aclose()
 
@@ -1842,6 +1852,7 @@ class AgentService:
         self._require_open()
         await self.mcp_registry.start()
         self._deliveries.start()
+        self.start_subscriptions()
 
     async def schedule_thread(
         self, thread_id: str, content: str, schedule: str
@@ -1904,6 +1915,65 @@ class AgentService:
         result = self.store.enqueue_delivery(item, deduplication_key)
         self._deliveries.start()
         return result
+
+    def register_event_source(self, name: str, source: EventSource) -> None:
+        """Register a trusted host adapter before restoring subscriptions."""
+        self._require_open()
+        validate_identifier(name, "name")
+        if not callable(source):
+            raise TypeError("source must be callable")
+        if name in self._subscriptions.sources:
+            raise ServiceConflictError("Event source already registered")
+        self._subscriptions.sources[name] = source
+
+    def start_subscriptions(self) -> None:
+        """Restore persisted listeners after registering event sources."""
+        self._require_open()
+        self._subscriptions.start()
+
+    async def subscribe_thread(
+        self,
+        thread_id: str,
+        *,
+        server: str,
+        event: str,
+        source: str = "mcp",
+        arguments: dict | None = None,
+        filters: dict | None = None,
+        once: bool = False,
+        expires_at: float | None = None,
+        event_ttl: float | None = None,
+        min_interval: float = 0.0,
+    ) -> ThreadSubscription:
+        """Persist a listener without loading the target agent."""
+        self._require_open()
+        return self._subscriptions.subscribe(
+            thread_id,
+            server=server,
+            event=event,
+            source=source,
+            arguments=arguments,
+            filters=filters,
+            once=once,
+            expires_at=expires_at,
+            event_ttl=event_ttl,
+            min_interval=min_interval,
+        )
+
+    async def list_thread_subscriptions(
+        self, thread_id: str
+    ) -> tuple[ThreadSubscription, ...]:
+        """Return active and retrying listeners for this thread."""
+        self._require_open()
+        return self._subscriptions.list(thread_id)
+
+    async def unsubscribe_thread(self, thread_id: str, subscription_id: str) -> None:
+        """Stop future intake without retracting already accepted deliveries."""
+        self._require_open()
+        self._notify_before_write()
+        if not self.store._remove_subscription(thread_id, subscription_id):
+            raise KeyError(subscription_id)
+        await self._subscriptions.stop((subscription_id,))
 
     async def steer_thread(self, thread_id: str, content: str) -> ThreadSteerResult:
         """Queue into a live run or admit a new prompt on a genuinely idle thread.
@@ -2160,6 +2230,7 @@ class AgentService:
 
     async def _shutdown(self) -> None:
         await self._deliveries.close()
+        await self._subscriptions.stop(tuple(self._subscriptions.tasks))
         maintenance = tuple(self._maintenance_tasks.values())
         for task in maintenance:
             task.cancel()

@@ -130,6 +130,18 @@ class SQLiteServiceStore:
                     ON service_deliveries(next_attempt)
                     WHERE status IN ('pending','dispatching')"""
                 )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_subscriptions (
+                    subscription_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES service_threads(thread_id)
+                        ON DELETE CASCADE,
+                    config BLOB NOT NULL, cursor TEXT, last_sent REAL
+                    )"""
+                )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_subscription_thread
+                    ON service_subscriptions(thread_id)"""
+                )
                 columns = {
                     row["name"]
                     for row in self._connection.execute(
@@ -349,10 +361,48 @@ class SQLiteServiceStore:
                 "UPDATE service_threads SET deleted_at=? WHERE thread_id=?",
                 (utc_now_isoformat(), thread_id),
             )
+            self._connection.execute(
+                "DELETE FROM service_subscriptions WHERE thread_id=?", (thread_id,)
+            )
 
             self._connection.execute(
                 "DELETE FROM service_deliveries WHERE thread_id=?", (thread_id,)
             )
+
+    def _subscriptions(self, thread_id=None):
+        query = "SELECT * FROM service_subscriptions"
+        with self._lock:
+            if thread_id is None:
+                return self._connection.execute(query).fetchall()
+            return self._connection.execute(
+                query + " WHERE thread_id=?", (thread_id,)
+            ).fetchall()
+
+    def _add_subscription(self, thread_id, subscription_id, config):
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self.thread(thread_id)
+            self._connection.execute(
+                """INSERT INTO service_subscriptions
+                (thread_id, subscription_id, config) VALUES (?, ?, ?)""",
+                (thread_id, subscription_id, config),
+            )
+
+    def _remove_subscription(self, thread_id, subscription_id):
+        with self._lock, self._connection:
+            return self._connection.execute(
+                "DELETE FROM service_subscriptions "
+                "WHERE thread_id=? AND subscription_id=?",
+                (thread_id, subscription_id),
+            ).rowcount
+
+    def _advance_subscription(self, subscription_id, cursor, last_sent):
+        with self._lock, self._connection:
+            return self._connection.execute(
+                """UPDATE service_subscriptions SET cursor=?, last_sent=?
+                WHERE subscription_id=?""",
+                (cursor, last_sent, subscription_id),
+            ).rowcount
 
     @staticmethod
     def _delivery(row):
