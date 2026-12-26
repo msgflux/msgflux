@@ -61,3 +61,36 @@ class MCPToolResult:
     resultType: str = "complete"
     inputRequests: Optional[Dict[str, Any]] = None
     requestState: Any = None
+
+
+@dataclass(slots=True)
+class MCPEventType:
+    """An event descriptor advertised by events/list."""
+
+    name: str
+    delivery: list[str]
+    inputSchema: dict[str, Any]
+    payloadSchema: dict[str, Any]
+    description: str | None = None
+    title: str | None = None
+
+
+@dataclass(slots=True)
+class MCPEvent:
+    """One event occurrence. Its identity is scoped to a subscription."""
+
+    eventId: str
+    name: str
+    timestamp: str
+    data: dict[str, Any]
+
+
+@dataclass(slots=True)
+class MCPEventPage:
+    """Poll response with a watermark covering all events on this page."""
+
+    events: list[MCPEvent]
+    truncated: bool
+    hasMore: bool
+    nextPollMs: int
+    cursor: str | None = None

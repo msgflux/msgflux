@@ -111,6 +111,7 @@ class HTTPTransport(BaseTransport):
         self.auth = auth
         self._http_client: Optional[httpx2.AsyncClient] = None
         self._session_id: Optional[str] = None
+        self._event_schemas: Dict[str, Dict[str, Any]] = {}
         self._tool_schemas: Dict[str, Dict[str, Any]] = {}
         self._lifecycle_lock = asyncio.Lock()
         super().__init__()
@@ -144,6 +145,7 @@ class HTTPTransport(BaseTransport):
                 self._http_client = None
             self._session_id = None
             self._tool_schemas.clear()
+            self._event_schemas.clear()
 
     def set_session_id(self, session_id: str):
         """Set session ID for subsequent requests."""
@@ -207,18 +209,25 @@ class HTTPTransport(BaseTransport):
 
     def register_tool_schemas(self, tools: list) -> list:
         """Keep HTTP-valid tools for parameter header mirroring."""
+        return self._register_schemas(tools, self._tool_schemas, "tool")
+
+    def register_event_schemas(self, events: list) -> list:
+        """Keep event header mappings separate from same-named tools."""
+        return self._register_schemas(events, self._event_schemas, "event")
+
+    def _register_schemas(self, items: list, schemas: dict, kind: str) -> list:
         valid = []
-        self._tool_schemas.clear()
-        for tool in tools:
+        schemas.clear()
+        for item in items:
             try:
-                self._tool_header_paths(tool.inputSchema)
+                paths = self._tool_header_paths(item.inputSchema)
             except ValueError:
                 logger.warning(
-                    f"Ignoring MCP tool with invalid x-mcp-header: {tool.name}"
+                    f"Ignoring MCP {kind} with invalid x-mcp-header: {item.name}"
                 )
                 continue
-            self._tool_schemas[tool.name] = tool.inputSchema
-            valid.append(tool)
+            schemas[item.name] = paths
+            valid.append(item)
         return valid
 
     def _request_headers(  # noqa: C901
@@ -233,15 +242,14 @@ class HTTPTransport(BaseTransport):
         headers["Mcp-Method"] = method
         name = (params or {}).get("name") or (params or {}).get("uri")
         if (
-            method in {"tools/call", "resources/read", "prompts/get"}
+            method in {"tools/call", "resources/read", "prompts/get", "events/poll"}
             and name is not None
         ):
             headers["Mcp-Name"] = self._header_value(str(name))
-        if method == "tools/call" and name in self._tool_schemas:
+        schemas = self._event_schemas if method == "events/poll" else self._tool_schemas
+        if method in {"tools/call", "events/poll"} and name in schemas:
             arguments = (params or {}).get("arguments", {})
-            for header, path in self._tool_header_paths(
-                self._tool_schemas[name]
-            ).items():
+            for header, path in schemas[name].items():
                 value = arguments
                 for part in path:
                     if not isinstance(value, dict) or part not in value:
