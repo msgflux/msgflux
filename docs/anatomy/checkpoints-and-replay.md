@@ -457,7 +457,10 @@ The SQLite writer keeps per-save CPU and I/O low:
   store retains neither the messages nor the ID set for this optimization.
   An edited prefix or a changed database falls back to a full snapshot.
   When a private restore falls back, the native writer still computes every
-  payload reference and checks all occurrence IDs. Within the transaction,
+  payload reference and checks all occurrence IDs. If the private receipt
+  has expired, the writer can validate each JSON item once for both hashes.
+  The history fingerprint includes the occurrence ID. The payload address
+  excludes it so repeated content still shares a row. Within the transaction,
   it looks up existing keys in batches of up to 128 and encodes only the
   missing payloads. This preserves the existing conflict policy. Stores
   with triggers keep the ordinary insert path.

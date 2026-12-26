@@ -431,6 +431,77 @@ async def test_stale_restore_encodes_only_missing_payloads(store, monkeypatch, c
     assert store.load_state("ns", "other", "first")["messages"]["items"] == original
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("codec", ["json", "msgpack"])
+async def test_stale_restore_reuses_validated_hash_inputs(tmp_path, monkeypatch, codec):
+    path = tmp_path / "hashes.db"
+    items = _items()
+    items[0]["text"] = "ação 模型 " * 1024
+    items[1]["details"] = {"z": [True, None, 1e-7, -0.0], "a": "🦉"}
+    items.append({**items[0], "item_id": "repeated"})
+    with closing(SQLiteCheckpointStore(path, item_codec=codec)) as writer:
+        _commit(writer, items)
+    with closing(SQLiteCheckpointStore(path, item_codec=codec)) as store:
+        owner = HistoryPrefix()
+        restored = await store._aload_checkpoint("ns", "thread", prefix=owner)
+        timeline = restored["messages"]["items"]
+        timeline.append(_item("new"))
+        expected = fingerprint_items(timeline, 0)[1]
+        with store._conn:
+            store._conn.execute("UPDATE checkpoint_message_items SET updated_at=0")
+
+        def redundant(*args, **kwargs):
+            pytest.fail("a private full rebuild should prepare hash inputs only once")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                "msgflux.data.stores.providers.sqlite.fingerprint_state", redundant
+            )
+            patch.setattr(
+                "msgflux.data.stores.providers.sqlite.item_payload_ref", redundant
+            )
+            await _commit_restored(store, timeline, owner)
+        assert store._last_history.hash_state.hexdigest() == expected
+        expected_refs = {store._item_ref(item_payload(item)) for item in timeline}
+        assert {
+            row[0]
+            for row in store._conn.execute(
+                "SELECT item_ref FROM checkpoint_message_items"
+            )
+        } == expected_refs
+        assert store.load_state("ns", "thread", "next")["messages"]["items"] == timeline
+
+
+@pytest.mark.asyncio
+async def test_stale_restore_discards_partial_digest_for_legacy_values(store):
+    with closing(SQLiteCheckpointStore(store.path)) as writer:
+        _commit(writer, _items())
+    owner = HistoryPrefix()
+    state = await store._aload_checkpoint("ns", "thread", prefix=owner)
+    with store._conn:
+        store._conn.execute("UPDATE checkpoint_message_items SET updated_at=0")
+    items = state["messages"]["items"]
+    items[-1]["legacy"] = ("one", "two")
+    await _commit_restored(store, items, owner)
+    assert store._last_history is None
+    saved = store.load_state("ns", "thread", "next")
+    assert saved["messages"]["items"][-1]["legacy"] == ["one", "two"]
+
+
+@pytest.mark.asyncio
+async def test_stale_restore_rejects_duplicate_before_publication(store):
+    with closing(SQLiteCheckpointStore(store.path)) as writer:
+        _commit(writer, _items())
+    owner = HistoryPrefix()
+    state = await store._aload_checkpoint("ns", "thread", prefix=owner)
+    with store._conn:
+        store._conn.execute("UPDATE checkpoint_message_items SET updated_at=0")
+    items = state["messages"]["items"]
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        await _commit_restored(store, [*items, items[0]], owner)
+    assert store.load_state("ns", "thread", "next") is None
+
+
 async def _restore_after_restart(store, items):
     with closing(SQLiteCheckpointStore(store.path)) as writer:
         _commit(writer, items)

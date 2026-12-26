@@ -235,6 +235,15 @@ _MAX_VERIFIED_ID_LENGTH = 128
 _HISTORY_PROOF_LENGTH = hashlib.sha256().digest_size * 2
 
 
+class _SnapshotPlan(msgspec.Struct, frozen=True):
+    """Reuse a stored prefix or supply newly addressed entries, never both."""
+
+    prefix: dict[str, Any] | None = None
+    digest: Any = None
+    window: tuple[str, str | None] | None = None
+    entries: list[dict[str, str]] | None = None
+
+
 class _RestoreToken(msgspec.Struct, frozen=True, weakref=True, eq=False):
     """Opaque identity held only by the private timeline and its pending write."""
 
@@ -1409,10 +1418,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         """Qualify a fresh run against the last durable segmented prefix."""
         messages = state.get("messages")
         if type(self) is not SQLiteCheckpointStore or type(messages) is not dict:
-            return None, None, None
+            return _SnapshotPlan()
         items = messages.get("items")
         if type(items) is not list or len(items) <= MANIFEST_PAGE_SIZE:
-            return None, None, None
+            return _SnapshotPlan()
 
         previous = self._history_for_thread(namespace, thread_id)
         count = previous.base.item_count if previous is not None else 0
@@ -1437,11 +1446,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             or not item["item_id"]
             for item in incoming
         ):
-            return None, None, None
+            return _SnapshotPlan()
         if trusted:
             extended = self._extend_history_hash(previous.base, incoming)
             if extended is not None:
-                return (
+                return _SnapshotPlan(
                     previous.manifest,
                     extended,
                     self._reused_archive_window(previous.manifest, state),
@@ -1451,7 +1460,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         # alone cannot prove the old payloads are still correct.
         try:
             if previous is None and restored is not None:
-                plan = self._plan_restored_prefix(
+                plan = self._plan_restored_snapshot(
                     restored, namespace, thread_id, items, private=private
                 )
                 if plan is not None:
@@ -1464,18 +1473,57 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             OverflowError,
             msgspec.EncodeError,
         ):
-            return None, None, None
+            return _SnapshotPlan()
         if (
             candidate
             and previous.hash_state.hexdigest() == prefix
             and self._history_is_current(previous)
         ):
-            return (
+            return _SnapshotPlan(
                 previous.manifest,
                 hash_state,
                 self._reused_archive_window(previous.manifest, state),
             )
-        return None, hash_state, None
+        return _SnapshotPlan(digest=hash_state)
+
+    def _plan_restored_snapshot(
+        self, restored, namespace, thread_id, items, *, private
+    ):
+        plan = self._plan_restored_prefix(
+            restored, namespace, thread_id, items, private=private
+        )
+        if plan is not None:
+            return _SnapshotPlan(*plan)
+        if not (
+            private
+            and self._item_ref is SQLiteCheckpointStore._native_item_ref
+            and self._owns_snapshot_write()
+            and self._can_track_archive()
+        ):
+            return None
+
+        # The stale receipt proves nothing. Rebuild every reference and
+        # check all IDs while computing the new history fingerprint.
+        digest = hashlib.sha256()
+        ids = set()
+        entries = list(self._fingerprinted_entries(items, digest, ids))
+        if len(ids) != len(entries):
+            # Let the ordinary writer report the first duplicate.
+            return _SnapshotPlan()
+        return _SnapshotPlan(digest=digest, entries=entries)
+
+    @staticmethod
+    def _fingerprinted_entries(items, digest, ids):
+        for item in items:
+            # The timeline includes item_id, the payload does not. Reuse the
+            # validated temporary text without retaining it beyond this item.
+            payload = _hash_item(digest, item).copy()
+            del payload["item_id"]
+            key = item["item_id"]
+            ids.add(key)
+            ref = item_ref_from_bytes(encode_canonical_json(payload))
+            del payload
+            yield {"item_ref": ref, "item_id": key}
 
     def _plan_restored_prefix(self, restored, namespace, thread_id, items, *, private):
         """Reproduce the restored descriptor before the first write."""
@@ -1495,16 +1543,6 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         digest = hashlib.sha256()
         ids = set()
 
-        def occurrences():
-            for item in islice(items, count):
-                # Hash the whole occurrence first. Use its validated, transient
-                # text for the payload address without touching the original.
-                payload = _hash_item(digest, item).copy()
-                key = payload.pop("item_id")
-                ids.add(key)
-                ref = item_ref_from_bytes(encode_canonical_json(payload))
-                yield {"item_ref": ref, "item_id": key}
-
         # Only an unchanged private read may use the persisted proof. A
         # detached caller could have repaired a damaged payload in memory.
         if private and restored.proof is not None:
@@ -1515,7 +1553,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             if _manifest_proof(manifest, digest) != restored.proof:
                 return None
         else:
-            manifest = _build_pages(occurrences(), None)
+            entries = self._fingerprinted_entries(islice(items, count), digest, ids)
+            manifest = _build_pages(entries, None)
         if manifest != restored.manifest or len(ids) != count:
             return None
         extend_fingerprint(digest, (items[i] for i in range(count, len(items))))
@@ -1572,9 +1611,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         target,
         *,
         verified_ids=False,
-        check_existing=False,
+        defer_inserts=False,
     ):
-        """Store the changed suffix after an already proven prefix."""
+        """Build occurrence entries, deferring inserts for a batched lookup."""
         item_entries = []
         item_ids: set[str] = set()
         incoming = (items[i] for i in range(start, len(items))) if start else items
@@ -1603,7 +1642,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     now,
                     executor=target,
                 )
-            elif not check_existing:
+            elif not defer_inserts:
                 target.execute(
                     _UPSERT_MESSAGE_ITEM,
                     (
@@ -1615,11 +1654,6 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                         now,
                     ),
                 )
-
-        if check_existing and not start:
-            self._insert_missing_items(
-                target, namespace, thread_id, items, item_entries, now
-            )
 
         # A verified window excludes collisions with the prefix. The suffix
         # itself always goes through the duplicate check above.
@@ -1643,6 +1677,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         prefix: Mapping[str, Any] | None = None,
         verified_ids: bool = False,
         check_existing: bool = False,
+        prepared_entries=None,
     ) -> Dict[str, Any]:
         normalized = dict(state)
         messages = normalized.pop("messages", None)
@@ -1655,16 +1690,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         target = executor or self._conn
         start = prefix["count"] if prefix is not None else 0
-        item_entries = self._store_message_entries(
-            namespace,
-            thread_id,
-            items,
-            start,
-            now,
-            target,
-            **({"verified_ids": True} if verified_ids else {}),
-            **({"check_existing": True} if check_existing else {}),
-        )
+        item_entries = prepared_entries
+        if item_entries is None:
+            item_entries = self._store_message_entries(
+                namespace,
+                thread_id,
+                items,
+                start,
+                now,
+                target,
+                **({"verified_ids": True} if verified_ids else {}),
+                **({"defer_inserts": True} if check_existing else {}),
+            )
+        if check_existing or prepared_entries is not None:
+            self._insert_missing_items(
+                target, namespace, thread_id, items, item_entries, now
+            )
         message_state = dict(messages)
         message_state.pop("items", None)
         if prefix is None and len(item_entries) <= MANIFEST_PAGE_SIZE:
@@ -2234,6 +2275,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def _item_ref(item: Any) -> str:
         return item_payload_ref(item)
 
+    _native_item_ref = _item_ref
+
     def _list_live_refs(
         self, namespace: str, thread_id: str
     ) -> tuple[set[str], set[str]]:
@@ -2648,7 +2691,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 copy_state=copy_state,
                 extension_state=extension_state,
             )
-            prefix, hash_state, window = (
+            plan = (
                 self._plan_history_reuse(
                     namespace,
                     thread_id,
@@ -2657,12 +2700,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     restore_token=restore_token,
                 )
                 if row is None
-                else (None, None, None)
+                else _SnapshotPlan()
             )
+            prefix, hash_state, window = plan.prefix, plan.digest, plan.window
             # A stale restore must rebuild the manifest and check every ID.
             # Existing payloads would only hit ON CONFLICT DO NOTHING.
             check_existing = (
                 prefix is None
+                and plan.entries is None
                 and hash_state is not None
                 and type(restore_token) is _RestoreToken
                 and self._owns_snapshot_write()
@@ -2676,8 +2721,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 executor=cur,
                 **({"prefix": prefix} if prefix is not None else {}),
                 **({"verified_ids": True} if window is not None else {}),
+                **(
+                    {"prepared_entries": plan.entries}
+                    if plan.entries is not None
+                    else {}
+                ),
                 **({"check_existing": True} if check_existing else {}),
             )
+            del plan  # Release full manifest entries before writing the run record.
             _record_manifest_proof(normalized, hash_state)
             gc_segments = row is not None and replacement_needs_segment_gc(
                 self._deserialize(row[0]), normalized
