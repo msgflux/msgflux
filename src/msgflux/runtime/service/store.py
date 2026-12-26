@@ -401,6 +401,34 @@ class SQLiteServiceStore:
                 ).fetchone()
             )
 
+    def list_schedules(self, thread_id: str) -> tuple[ThreadDelivery, ...]:
+        with self._lock:
+            self.thread(thread_id)
+            return tuple(
+                self._delivery(row)
+                for row in self._connection.execute(
+                    """SELECT * FROM service_deliveries
+                WHERE thread_id=? AND source='schedule'
+                AND status IN ('pending','dispatching')
+                ORDER BY available_at,delivery_id""",
+                    (thread_id,),
+                )
+            )
+
+    def cancel_schedule(self, thread_id: str, delivery_id: str) -> ThreadDelivery:
+        validate_identifier(delivery_id, "delivery_id")
+        with self._lock, self._connection:
+            self.thread(thread_id)
+            row = self._connection.execute(
+                """UPDATE service_deliveries SET status='cancelled'
+                WHERE thread_id=? AND delivery_id=? AND source='schedule'
+                AND status='pending' RETURNING *""",
+                (thread_id, delivery_id),
+            ).fetchone()
+            if row is None:
+                raise KeyError(delivery_id)
+            return self._delivery(row)
+
     def claim_delivery(self, now: float) -> tuple[ThreadDelivery | None, float]:
         """Fence concurrent dispatchers; reclaim abandoned attempts after a lease."""
         with self._lock, self._connection:

@@ -6,6 +6,7 @@ import msgspec
 
 from msgflux.runtime.approvals.records import MAX_APPROVAL_FEEDBACK_LENGTH
 from msgflux.runtime.permissions import ResourcePermission
+from msgflux.runtime.service.delivery import ThreadDelivery
 from msgflux.runtime.service.http.config import ServiceHTTPConfig
 from msgflux.runtime.service.records import (
     AdmissionReceipt,
@@ -37,6 +38,8 @@ __all__ = [
     "PromptRequest",
     "ResourcePermission",
     "ResumeRequest",
+    "ScheduleRequest",
+    "SchedulesResponse",
     "RunSummary",
     "RunResult",
     "RunsResponse",
@@ -79,6 +82,16 @@ class PromptRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 class SteerRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     content: str
+    schedule: str | None = None
+
+
+class ScheduleRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    content: str
+    schedule: str
+
+
+class SchedulesResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    schedules: tuple[ThreadDelivery, ...]
 
 
 class CompactRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

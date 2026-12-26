@@ -46,7 +46,11 @@ from msgflux.runtime.service.activity import (
 )
 from msgflux.runtime.service.approvals import project, review_record
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
-from msgflux.runtime.service.delivery import DeliveryDispatcher, ThreadDelivery
+from msgflux.runtime.service.delivery import (
+    DeliveryDispatcher,
+    ThreadDelivery,
+    parse_schedule,
+)
 from msgflux.runtime.service.inspection import (
     admission_evidence,
     approval_evidence,
@@ -1838,6 +1842,29 @@ class AgentService:
         self._require_open()
         await self.mcp_registry.start()
         self._deliveries.start()
+
+    async def schedule_thread(
+        self, thread_id: str, content: str, schedule: str
+    ) -> ThreadDelivery:
+        """Schedule a one-shot steer using a duration or an offset-aware ISO time."""
+        return await self.enqueue_delivery(
+            thread_id,
+            content,
+            source="schedule",
+            deduplication_key=uuid4().hex,
+            available_at=parse_schedule(schedule),
+        )
+
+    async def list_schedules(self, thread_id: str) -> tuple[ThreadDelivery, ...]:
+        """Return outstanding schedules in chronological order."""
+        self._require_open()
+        return self.store.list_schedules(thread_id)
+
+    async def cancel_schedule(self, thread_id: str, delivery_id: str) -> ThreadDelivery:
+        """Cancel a pending schedule before the dispatcher claims it."""
+        self._require_open()
+        self._notify_before_write()
+        return self.store.cancel_schedule(thread_id, delivery_id)
 
     async def enqueue_delivery(
         self,

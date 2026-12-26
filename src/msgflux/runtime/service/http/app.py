@@ -54,6 +54,8 @@ from msgflux.runtime.service.http.records import (
     PromptRequest,
     ResumeRequest,
     RunsResponse,
+    ScheduleRequest,
+    SchedulesResponse,
     ServiceInspection,
     ShutdownRequest,
     ShutdownResponse,
@@ -501,7 +503,32 @@ def create_service_app(  # noqa: C901
     @router.route("POST", "/v1/threads/{thread_id}/steer")
     async def steer_thread(thread_id: str, data: SteerRequest) -> Response:
         # A live run queues into its inbox; an idle thread admits a new prompt.
+        if data.schedule is not None:
+            return _response(
+                await service.schedule_thread(thread_id, data.content, data.schedule),
+                202,
+            )
         return _response(await service.steer_thread(thread_id, data.content), 202)
+
+    @router.route("POST", "/v1/threads/{thread_id}/schedules")
+    async def schedule_thread(thread_id: str, data: ScheduleRequest) -> Response:
+        return _response(
+            await service.schedule_thread(thread_id, data.content, data.schedule),
+            202,
+        )
+
+    @router.route("GET", "/v1/threads/{thread_id}/schedules")
+    async def list_schedules(thread_id: str) -> Response:
+        schedules = await service.list_schedules(thread_id)
+        return _response(SchedulesResponse(schedules=tuple(schedules)))
+
+    @router.route("DELETE", "/v1/threads/{thread_id}/schedules/{delivery_id}")
+    async def cancel_schedule(thread_id: str, delivery_id: str) -> Response:
+        return _response(await service.cancel_schedule(thread_id, delivery_id))
+
+    @router.route("POST", "/v1/threads/{thread_id}/schedules/{delivery_id}/cancel")
+    async def cancel_schedule_post(thread_id: str, delivery_id: str) -> Response:
+        return _response(await service.cancel_schedule(thread_id, delivery_id))
 
     @router.route("POST", "/v1/threads/{thread_id}/runs/{run_id}/steer")
     async def steer(thread_id: str, run_id: str, data: SteerRequest) -> Response:

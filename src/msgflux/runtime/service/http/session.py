@@ -176,6 +176,18 @@ class AgentSessionClient:
         """Send a steering message to the explicitly selected live run."""
         return await self._client.steer(self.thread_id, run_id, content)
 
+    async def schedule_thread(self, content: str, schedule: str):
+        """Schedule steering content for this thread."""
+        return await self._client.schedule_thread(self.thread_id, content, schedule)
+
+    async def list_schedules(self):
+        """List pending schedules for this thread."""
+        return await self._client.list_schedules(self.thread_id)
+
+    async def cancel_schedule(self, delivery_id: str):
+        """Cancel a pending schedule for this thread."""
+        return await self._client.cancel_schedule(self.thread_id, delivery_id)
+
     async def resume(self, run_id: str) -> AdmissionReceipt:
         """Ask the service to resume a saved run through trusted recovery checks."""
         return await self._client.resume_checkpoint(self.thread_id, run_id)

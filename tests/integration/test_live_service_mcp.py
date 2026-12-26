@@ -60,12 +60,17 @@ async def test_filesystem_through_service(tmp_path):
                 path = tmp_path / "probe.txt"
                 path.write_text(marker)
                 await service.open_thread("reader", thread_id=thread)
-                await service.prompt(
-                    thread,
-                    f"Read the file {path} with your read_text_file tool. Return only its exact contents.",
-                    request_id="probe",
-                )
-                receipt = await asyncio.wait_for(service.wait(thread, "probe"), 120)
+                prompt = f"Read the file {path} with your read_text_file tool. Return only its exact contents."
+                if thread == "first":
+                    await service.prompt(thread, prompt, request_id="probe")
+                    request = "probe"
+                else:
+                    delivery = await client.schedule_thread(thread, prompt, "1s")
+                    request = delivery.delivery_id
+                    async with asyncio.timeout(30):
+                        while await client.list_schedules(thread):
+                            await asyncio.sleep(0.1)
+                receipt = await asyncio.wait_for(service.wait(thread, request), 120)
                 result = await service.run_result(thread, receipt.run_id)
                 assert marker in (result.output or ""), (receipt, result)
                 assert await service.release_session(thread)
