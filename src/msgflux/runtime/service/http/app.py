@@ -695,9 +695,8 @@ def create_service_app(  # noqa: C901
     )
 
     async def startup_callback():
+        await installation.startup()
         await service.start()
-        if installation.extensions:
-            await installation.startup()
 
     async def app(scope, receive, send):
         if scope["type"] == "http":
