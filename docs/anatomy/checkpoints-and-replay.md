@@ -386,6 +386,11 @@ The SQLite writer keeps per-save CPU and I/O low:
   on each append attempt. These repeated checks let CPython cache UTF-8
   on the original strings to avoid converting the same text on every save.
   Both writers derive the same content addresses from canonical JSON.
+- When streaming resumes from a private SQLite history, the first asynchronous
+  checkpoint copies the item list and new records. It shares the decoded
+  prefix with the writer. Mutable access detaches those records before an
+  edit can reach the pending write. Custom serializers and exposed histories
+  keep the full snapshot path.
 - After a private asynchronous restore on a newly opened SQLite store, the
   reader can retain one segmented manifest descriptor and database change
   counters. The first fresh run checks those counters under `BEGIN IMMEDIATE`.
