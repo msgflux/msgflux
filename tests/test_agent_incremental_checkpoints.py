@@ -1132,3 +1132,54 @@ def test_stream_discards_one_shot_ids_on_exposure_or_failed_extend(case):
             settled.extend([None])
     assert settled._prefix.stream_ids is None
     assert len({v["item_id"] for v in settled._owned_items}) == len(settled)
+
+
+@pytest.mark.parametrize(
+    "change", ["none", "stale", "exposed", "appended", "custom", "duplicate"]
+)
+def test_stream_publication_uses_only_current_sqlite_ids(tmp_path, monkeypatch, change):
+    from msgflux.nn.modules.agent.conversation import _publish_stream
+
+    store = SQLiteCheckpointStore(tmp_path / "stream.db")
+    try:
+        manual = _ManualRun(store, asynchronous=True)
+        source = manual.messages
+        for _ in range(130):
+            source.add_assistant("earlier")
+        manual.save("streaming")
+        settled, baseline = _borrow_stream(source)
+        owner = settled._prefix
+        settled.add_assistant("reply")
+        manual.messages = settled
+        if change == "stale":
+            store._last_history = None
+        manual.save("completed")
+        assert owner.saved is not None
+        assert (owner.stream_verified is owner.saved) == (change != "stale")
+        if change == "duplicate":
+            settled[-1]["item_id"] = settled[1]["item_id"]
+            source._stream_baseline = None
+            with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+                _publish_stream(source, settled, baseline, owner, borrowed=True)
+            return
+        if change == "exposed":
+            settled[-1]["content"] = "edited"
+        elif change == "appended":
+            settled.add_assistant("later")
+
+        calls = []
+        restore = ChatMessages._restore_item_ids
+
+        def observe(self, items):
+            calls.append(len(items))
+            return restore(self, items)
+
+        monkeypatch.setattr(ChatMessages, "_restore_item_ids", observe)
+        if change != "custom":
+            monkeypatch.setattr(ChatMessages, "_native_restore_ids", observe)
+        source._stream_baseline = None
+        _publish_stream(source, settled, baseline, owner, borrowed=True)
+        assert calls == ([] if change == "none" else [len(settled)])
+        assert source._to_state() == settled._to_state()
+    finally:
+        store.close()
