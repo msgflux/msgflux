@@ -38,6 +38,8 @@ class HistoryPrefix(msgspec.Struct):
 
     exclusive: bool = True
     saved: tuple[int, Any] | None = None
+    # Identity of a single private SQLite read, never a reference to its items.
+    restore_token: object | None = None
     text: WeakKeyDictionary | None = None
     simple_through: int | None = 0
     reasoning_through: int | None = 0
@@ -54,6 +56,7 @@ class HistoryPrefix(msgspec.Struct):
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""
         self.edits += 1
+        self.restore_token = None
         self.stream_ids = None
         if self.tree_size is not None and index < self.tree_size:
             self.tree_size = None
@@ -65,6 +68,7 @@ class HistoryPrefix(msgspec.Struct):
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
         self.exclusive = False
+        self.restore_token = None
         self.stream_ids = None
         self.saved = None
         self.stream_count = 0

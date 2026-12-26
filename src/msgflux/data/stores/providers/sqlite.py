@@ -184,6 +184,17 @@ _MAX_APPEND_BATCH = 64
 _READ_RETRY_SECONDS = 0.001
 
 
+def _manifest_proof(manifest, digest):
+    """Bind the occurrence fingerprint to the exact content-addressed chain."""
+    return hashlib.sha256(encode_canonical_json(manifest) + digest.digest()).hexdigest()
+
+
+def _record_manifest_proof(normalized, digest):
+    messages = normalized.get("_messages")
+    if digest is not None and isinstance(messages, dict) and "manifest" in messages:
+        messages["history_proof"] = _manifest_proof(messages["manifest"], digest)
+
+
 def _text_digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode("utf-8"), digest_size=16).digest()
 
@@ -214,6 +225,7 @@ class _CommittedHistory(msgspec.Struct, frozen=True):
 
 # Limit retention even if a caller uses arbitrary text as an occurrence ID.
 _MAX_VERIFIED_ID_LENGTH = 128
+_HISTORY_PROOF_LENGTH = hashlib.sha256().digest_size * 2
 
 
 class _RestoredManifest(msgspec.Struct, frozen=True):
@@ -225,6 +237,8 @@ class _RestoredManifest(msgspec.Struct, frozen=True):
     schema_version: int
     changes: int
     data_version: int
+    proof: str | None
+    token: object
 
 
 class _VerifiedArchive(msgspec.Struct, frozen=True):
@@ -1058,6 +1072,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 while len(head_cache) > _HEAD_CACHE_SIZE:
                     head_cache.pop(next(iter(head_cache)))
 
+        _record_manifest_proof(normalized, hash_state)
         # Validate raw control metadata before SQLite's legacy default=str
         # serializer could erase a type distinction in the incremental API.
         new_base = snapshot_base(
@@ -1306,7 +1321,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return history.hash_state.hexdigest()
         return None
 
-    def _plan_history_reuse(self, namespace, thread_id, state, *, saved=None):
+    def _plan_history_reuse(
+        self, namespace, thread_id, state, *, saved=None, restore_token=None
+    ):
         """Qualify a fresh run against the last durable segmented prefix."""
         messages = state.get("messages")
         if type(self) is not SQLiteCheckpointStore or type(messages) is not dict:
@@ -1356,7 +1373,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         # alone cannot prove the old payloads are still correct.
         try:
             if previous is None and restored is not None:
-                plan = self._plan_restored_prefix(restored, namespace, thread_id, items)
+                plan = self._plan_restored_prefix(
+                    restored, namespace, thread_id, items, restore_token
+                )
                 if plan is not None:
                     return plan
             prefix, hash_state = fingerprint_state(items, count)
@@ -1380,7 +1399,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             )
         return None, hash_state, None
 
-    def _plan_restored_prefix(self, restored, namespace, thread_id, items):
+    def _plan_restored_prefix(
+        self, restored, namespace, thread_id, items, restore_token
+    ):
         """Reproduce the restored descriptor before the first write."""
         count = restored.manifest["count"]
         if (
@@ -1408,7 +1429,17 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 ref = item_ref_from_bytes(encode_canonical_json(payload))
                 yield {"item_ref": ref, "item_id": key}
 
-        manifest = _build_pages(occurrences(), None)
+        # Only an unchanged private read may use the persisted proof. A
+        # detached caller could have repaired a damaged payload in memory.
+        if restore_token is restored.token and restored.proof is not None:
+            manifest = restored.manifest
+            for item in islice(items, count):
+                _hash_item(digest, item)
+                ids.add(item["item_id"])
+            if _manifest_proof(manifest, digest) != restored.proof:
+                return None
+        else:
+            manifest = _build_pages(occurrences(), None)
         if manifest != restored.manifest or len(ids) != count:
             return None
         extend_fingerprint(digest, (items[i] for i in range(count, len(items))))
@@ -1672,7 +1703,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         ):
             self._committed_history_digest(history.base, owner=prefix)
         elif prefix is not None and history is None:
-            self._remember_restored_manifest(namespace, thread_id, normalized_messages)
+            prefix.restore_token = self._remember_restored_manifest(
+                namespace, thread_id, normalized_messages
+            )
         state["messages"] = {**message_state, "items": restored}
         yield state
 
@@ -1685,6 +1718,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             and self._owns_snapshot_write()
             and self._can_track_archive()
         ):
+            proof = messages.get("history_proof")
+            if type(proof) is not str or len(proof) != _HISTORY_PROOF_LENGTH:
+                proof = None
             self._restored_manifest = _RestoredManifest(
                 namespace,
                 thread_id,
@@ -1692,7 +1728,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 self._schema_version(),
                 self._conn.total_changes,
                 self._data_version(),
+                proof,
+                object(),
             )
+            return self._restored_manifest.token
+        return None
 
     def _validate_history_pages(
         self, namespace, thread_id, state_text, entries, capture
@@ -2417,6 +2457,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         extension_state,
         copy_state: bool,
         saved=None,
+        restore_token=None,
     ) -> CheckpointCommit:
         now = time.time()
         cur = self._conn.cursor()
@@ -2436,7 +2477,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 extension_state=extension_state,
             )
             prefix, hash_state, window = (
-                self._plan_history_reuse(namespace, thread_id, committed, saved=saved)
+                self._plan_history_reuse(
+                    namespace,
+                    thread_id,
+                    committed,
+                    saved=saved,
+                    restore_token=restore_token,
+                )
                 if row is None
                 else (None, None, None)
             )
@@ -2449,6 +2496,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 **({"prefix": prefix} if prefix is not None else {}),
                 **({"verified_ids": True} if window is not None else {}),
             )
+            _record_manifest_proof(normalized, hash_state)
             gc_segments = row is not None and replacement_needs_segment_gc(
                 self._deserialize(row[0]), normalized
             )
