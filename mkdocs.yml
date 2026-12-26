@@ -180,6 +180,7 @@ nav:
         - learn/nn/agent/service-extensions.md
         - learn/nn/agent/service-mcp-registry.md
         - learn/nn/agent/service-mcp.md
+        - learn/nn/agent/autonomy-tools.md
         - learn/nn/agent/coding-cli.md
         - learn/nn/agent/accounts.md
         - learn/nn/agent/coding-session.md

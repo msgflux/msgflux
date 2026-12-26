@@ -12,7 +12,9 @@ import contextvars
 import inspect
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable, Iterator, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
+
+from msgflux.runtime._loop import _await_on_loop
 
 
 def _tool_names(value: Sequence[str] | None, field: str) -> tuple[str, ...] | None:
@@ -138,25 +140,6 @@ def mcp_registry_context(
 
 def get_mcp_registry_context() -> MCPRegistryContext | None:
     return _CURRENT_MCP_REGISTRY.get()
-
-
-async def _await_on_loop(loop: asyncio.AbstractEventLoop, factory: Callable[[], Any]):
-    """Run an async callable on ``loop`` without blocking either caller loop."""
-    try:
-        current = asyncio.get_running_loop()
-    except RuntimeError:
-        current = None
-    if current is loop:
-        return await factory()
-    if loop.is_closed():
-        raise RuntimeError("The MCP registry event loop is closed")
-    coroutine = factory()
-    try:
-        future = asyncio.run_coroutine_threadsafe(coroutine, loop)
-    except BaseException:
-        coroutine.close()
-        raise
-    return await asyncio.wrap_future(future)
 
 
 class _LeaseHandle:

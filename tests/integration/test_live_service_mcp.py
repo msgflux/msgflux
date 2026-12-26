@@ -12,6 +12,7 @@ from msgflux.data.stores import InMemoryCheckpointStore
 from msgflux.accounts import Accounts
 from msgflux.nn import Agent, MCPServerRef
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
+from msgflux.runtime.service.autonomy import autonomy_tools
 from msgflux.runtime.service.http import AgentServiceClient, create_service_app
 
 pytestmark = [
@@ -36,6 +37,7 @@ async def test_filesystem_through_service(tmp_path):
         lambda thread: AgentSession(
             Agent(
                 name="reader",
+                tools=list(autonomy_tools(service, thread.thread_id, servers={})),
                 model=model,
                 checkpoint_store=InMemoryCheckpointStore(),
                 mcp_servers=[MCPServerRef("files", include_tools=["read_text_file"])],
@@ -73,6 +75,16 @@ async def test_filesystem_through_service(tmp_path):
                 receipt = await asyncio.wait_for(service.wait(thread, request), 120)
                 result = await service.run_result(thread, receipt.run_id)
                 assert marker in (result.output or ""), (receipt, result)
+                if thread == "first":
+                    await service.prompt(
+                        thread,
+                        "Call schedule_thread once with content 'follow up' and schedule '10m'. Then stop.",
+                        request_id="schedule",
+                    )
+                    await asyncio.wait_for(service.wait(thread, "schedule"), 120)
+                    (scheduled,) = await client.list_schedules(thread)
+                    assert scheduled.content == "follow up"
+                    await client.cancel_schedule(thread, scheduled.delivery_id)
                 assert await service.release_session(thread)
                 assert (await client.mcp_server("files"))["status"] == "connected"
             await client.disconnect_mcp_server("files")
@@ -121,11 +133,13 @@ async def test_one_shot_event_wakes_idle_thread():
         async with asyncio.timeout(30):
             while await service.list_thread_subscriptions("ticks"):
                 await asyncio.sleep(0.1)
-            row = store._connection.execute(
-                "SELECT * FROM service_deliveries WHERE thread_id='ticks'"
-            ).fetchone()
-            delivery = store._delivery(row)
-            while not store._get_receipt("ticks", delivery.delivery_id):
+            while True:
+                row = store._connection.execute(
+                    "SELECT * FROM service_deliveries WHERE thread_id='ticks' AND status='delivered'"
+                ).fetchone()
+                if row is not None:
+                    delivery = store._delivery(row)
+                    break
                 await asyncio.sleep(0.1)
         receipt = await asyncio.wait_for(
             service.wait("ticks", delivery.delivery_id), 120
