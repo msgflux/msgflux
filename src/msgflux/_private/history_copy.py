@@ -8,6 +8,8 @@ from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import msgspec
 
+IDWindow = tuple[str, str | None]
+
 _HISTORY_BATCH = 256
 _REQUEST_HISTORY = ContextVar("msgflux_request_history", default=None)
 
@@ -48,7 +50,7 @@ class HistoryPrefix(msgspec.Struct):
     # Identity of the saved fingerprint whose IDs SQLite accepted on append.
     stream_verified: tuple[int, Any] | None = None
     # The stream clone can consume its verified IDs once on the next batch.
-    stream_ids: set[str] | None = None
+    stream_ids: set[str] | IDWindow | None = None
     # Exact size of a private timeline checked for repeated mutable containers.
     tree_size: int | None = None
     # Appends change the length and hydration replaces this owner. In-place

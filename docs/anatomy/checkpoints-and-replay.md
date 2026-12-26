@@ -391,6 +391,12 @@ The SQLite writer keeps per-save CPU and I/O low:
   prefix with the writer. Mutable access detaches those records before an
   edit can reach the pending write. Custom serializers and exposed histories
   keep the full snapshot path.
+- While a stream is active, a matching SQLite receipt can supply an open
+  interval known to contain no IDs from the private history. The stream
+  retains those two bounds instead of a set of every previous ID. Its first
+  batch checks collisions within the batch. An ID on or outside either
+  bound, or an edit during normalization, restores full collision checking.
+  SQLite independently validates the append inside its transaction.
 - When an asynchronous SQLite append validates occurrence IDs, the stream
   finalizer can publish the same private history without building a second
   ID set. It requires the exact commit receipt, a matching fingerprint and

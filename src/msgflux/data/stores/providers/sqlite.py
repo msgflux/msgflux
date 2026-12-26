@@ -865,6 +865,21 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             is None
         )
 
+    def _committed_id_window(self, base, digest):
+        """Return bounds for the acknowledged in-memory history only.
+
+        Later database writes cannot change this snapshot. A future SQLite
+        append still checks the archive counters inside its transaction.
+        """
+        archive = self._verified_archive
+        if (
+            archive is not None
+            and archive.base is base
+            and self._committed_history_digest(base) == digest
+        ):
+            return archive.lower, archive.upper
+        return None
+
     def _verified_window(self, base, incoming_ids):
         # BEGIN IMMEDIATE pins the database while we compare both connection
         # counters. The caller already validated the envelope and exact base.
