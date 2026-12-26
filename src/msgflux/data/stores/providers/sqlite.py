@@ -1113,26 +1113,18 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 )
         else:
             updated_manifest = (
-                append_manifest(
+                self._append_manifest(
+                    namespace,
+                    thread_id,
                     manifest,
                     new_entries,
-                    lambda segment_ref: self._read_manifest_segment(
-                        namespace, thread_id, segment_ref
-                    ),
                     write_page,
-                    head_cache=self._head_cache,
+                    verified=True,
                 )
                 if new_entries
                 else dict(manifest)
             )
             normalized = compose_append_state(committed, manifest=updated_manifest)
-            if new_entries:
-                head_cache = self._head_cache
-                old_head = manifest.get("head")
-                if old_head != updated_manifest["head"]:
-                    head_cache.pop(old_head, None)
-                while len(head_cache) > _HEAD_CACHE_SIZE:
-                    head_cache.pop(next(iter(head_cache)))
 
         _record_manifest_proof(normalized, hash_state)
         # Validate raw control metadata before SQLite's legacy default=str
@@ -1684,6 +1676,27 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         return item_entries
 
+    def _append_manifest(
+        self, namespace, thread_id, prefix, entries, write_page, *, verified
+    ):
+        # Incremental writes validate the prior archive. A fresh run may use
+        # the same partial page only with an unchanged archive receipt.
+        cache = self._head_cache if verified else None
+        manifest = append_manifest(
+            prefix,
+            entries,
+            lambda ref: self._read_manifest_segment(namespace, thread_id, ref),
+            write_page,
+            head_cache=cache,
+        )
+        if cache is not None:
+            old_head = prefix.get("head")
+            if old_head != manifest["head"]:
+                cache.pop(old_head, None)
+            while len(cache) > _HEAD_CACHE_SIZE:
+                cache.pop(next(iter(cache)))
+        return manifest
+
     def _normalize_state(
         self,
         namespace: str,
@@ -1750,11 +1763,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         elif prefix is None:
             manifest = build_manifest(item_entries, write_page)
         else:
-            manifest = append_manifest(
+            manifest = self._append_manifest(
+                namespace,
+                thread_id,
                 prefix,
                 item_entries,
-                lambda ref: self._read_manifest_segment(namespace, thread_id, ref),
                 write_page,
+                verified=verified_ids,
             )
         normalized["_messages"] = {"state": message_state, "manifest": manifest}
         return normalized
