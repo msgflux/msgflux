@@ -394,8 +394,12 @@ The SQLite writer keeps per-save CPU and I/O low:
 - After a private asynchronous restore on a newly opened SQLite store, the
   reader can retain one segmented manifest descriptor and database change
   counters. The first fresh run checks those counters under `BEGIN IMMEDIATE`.
-  It reconstructs the descriptor from the incoming items while fingerprinting
-  them. A match lets it write only the suffix. The check still takes linear
+  For segmented histories with an available fingerprint, SQLite stores a
+  checksum binding the descriptor to that fingerprint in the same transaction.
+  The writer fingerprints the incoming prefix and verifies the checksum only
+  for the same private read. Exposing or editing the history invalidates the
+  read token. Other reads and older records reconstruct the descriptor from
+  the items. A match lets the writer save only the suffix. The check takes linear
   time and temporarily collects occurrence IDs to detect duplicates. The
   store retains neither the messages nor the ID set for this optimization.
   An edited prefix or a changed database falls back to a full snapshot.

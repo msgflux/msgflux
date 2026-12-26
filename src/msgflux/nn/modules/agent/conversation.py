@@ -1985,6 +1985,8 @@ class AgentConversationMixin:
             state = {**state, "model_preference": deepcopy(state["model_preference"])}
             if messages._prefix.exclusive:
                 params["saved"] = messages._prefix.saved
+                if messages._prefix.restore_token is not None:
+                    params["restore_token"] = messages._prefix.restore_token
             return await checkpoint_store._acommit_snapshot(
                 namespace, thread_id, run_id, state, **params
             )
@@ -2247,6 +2249,7 @@ class AgentConversationMixin:
         ):
             # SQLite decodes each occurrence into independent containers.
             restored._prefix.tree_size = len(restored)
+            restored._prefix.restore_token = prefix.restore_token
             if prefix.saved is not None and len(restored) == prefix.saved[0]:
                 restored._prefix.saved = prefix.saved
         return result

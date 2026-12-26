@@ -420,3 +420,62 @@ def test_verified_archive_rejects_duplicate_ids_in_fresh_run(store, suffix):
     with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
         _commit(store, items + suffix, "second")
     assert store.load_state("ns", "thread", "second") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "change",
+    ["none", "edited", "legacy", "payload", "other_read", "malformed", "exposed"],
+)
+async def test_private_manifest_proof_after_restart(store, monkeypatch, change):
+    from msgflux.data.stores.providers import sqlite as provider
+
+    with closing(SQLiteCheckpointStore(store.path)) as writer:
+        _commit(writer, _items())
+    with store._conn:
+        if change == "legacy":
+            store._conn.execute(
+                "UPDATE checkpoints SET state=json_remove(state, '$._messages.history_proof')"
+            )
+        elif change == "malformed":
+            store._conn.execute(
+                "UPDATE checkpoints SET state=json_set(state, '$._messages.history_proof', 42)"
+            )
+        elif change == "payload":
+            # Valid JSON at an incorrect content address must not qualify.
+            store._conn.execute(
+                """UPDATE checkpoint_message_items SET item='{"role":"assistant"}'
+                   WHERE rowid=1"""
+            )
+
+    owner = HistoryPrefix()
+    state = await store._aload_checkpoint("ns", "thread", prefix=owner)
+    items = state["messages"]["items"]
+    if change == "edited":
+        items[0]["role"] = "user"
+    elif change == "exposed":
+        owner.expose()
+    elif change == "other_read":
+        await store._aload_checkpoint("ns", "thread", prefix=HistoryPrefix())
+    items.append(_item("new"))
+    rebuild = Mock(wraps=provider._build_pages)
+    monkeypatch.setattr(provider, "_build_pages", rebuild)
+    writes = _count_writes(store, monkeypatch)
+    await store._acommit_snapshot(
+        "ns",
+        "thread",
+        "next",
+        {"status": "streaming", "messages": {"items": items}},
+        expected_revision=0,
+        event=None,
+        branch_id=None,
+        head_item_id=None,
+        extension_state=None,
+        restore_token=owner.restore_token,
+    )
+    assert rebuild.call_count == int(
+        change in {"legacy", "other_read", "malformed", "exposed"}
+    )
+    assert writes.call_count == (len(items) if change in {"edited", "payload"} else 1)
+    assert store.load_state("ns", "thread", "next")["messages"]["items"] == items
+    assert store._last_history.hash_state.hexdigest() == fingerprint_items(items, 0)[1]
