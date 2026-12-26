@@ -63,14 +63,11 @@ async def _make_service(
     return service
 
 
-def _make_manifest_service(
-    config_path: Path,
+def _build_manifest_service(
+    manifest: ServiceManifest,
     runtime_dir: Path,
     cwd: Path,
-    *,
-    manifest: ServiceManifest | None = None,
-) -> tuple[AgentService, str, str]:
-    manifest = manifest or load_service_manifest(config_path, cwd=cwd)
+) -> AgentService:
     coding_builder = None
     from msgflux.accounts.store import Accounts  # noqa: PLC0415
 
@@ -136,7 +133,32 @@ def _make_manifest_service(
     except BaseException:
         store.close()
         raise
-    return service, str(manifest.path), manifest.digest
+    return service
+
+
+def build_manifest_service(
+    config_path: Path,
+    runtime_dir: Path,
+    cwd: Path,
+    *,
+    manifest: ServiceManifest | None = None,
+) -> AgentService:
+    """Build an AgentService from a service manifest without starting HTTP."""
+    resolved = manifest or load_service_manifest(config_path, cwd=cwd)
+    prepared_runtime = prepare_runtime_dir(runtime_dir)
+    return _build_manifest_service(resolved, prepared_runtime, cwd)
+
+
+def _make_manifest_service(
+    config_path: Path,
+    runtime_dir: Path,
+    cwd: Path,
+    *,
+    manifest: ServiceManifest | None = None,
+) -> tuple[AgentService, str, str]:
+    resolved = manifest or load_service_manifest(config_path, cwd=cwd)
+    service = _build_manifest_service(resolved, runtime_dir, cwd)
+    return service, str(resolved.path), resolved.digest
 
 
 async def _make_manifest_extensions(manifest: ServiceManifest, cwd: Path):

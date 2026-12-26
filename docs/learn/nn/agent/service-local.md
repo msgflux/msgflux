@@ -1144,6 +1144,35 @@ only public configuration, never secrets. The account name and default-agent
 flag come from the service itself. Omitting `configuration` preserves lazy
 registration and reports null metadata.
 
+### Build A Manifest-Backed Service Without HTTP
+
+Transports such as stdio servers can reuse the TOML manifest composition
+without starting the local daemon:
+
+```python
+from pathlib import Path
+from msgflux.runtime.service.local import build_manifest_service
+
+service = build_manifest_service(
+    Path("service.toml"),
+    Path("~/.msgflux/runtime").expanduser(),
+    Path.cwd(),
+)
+try:
+    thread = await service.open_thread("coding", thread_id="thread-1")
+    print(thread.agent_id)
+finally:
+    await service.aclose()
+    service.store.close()
+```
+
+`build_manifest_service()` loads the manifest, resolves coding factories,
+accounts, agent state, and configured agent extensions, and returns a registered
+`AgentService` backed by `runtime_dir/service.sqlite3`. It creates or secures
+`runtime_dir` as an owner-only directory and does not create HTTP listeners,
+discovery records, or locks. The caller owns `service.aclose()` and
+`service.store.close()`.
+
 ## Inspect The Daemon
 
 Inspect the local service without starting it:
