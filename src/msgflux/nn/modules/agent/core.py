@@ -59,6 +59,7 @@ from msgflux.runtime.approvals.agent import (
 from msgflux.runtime.context import (
     execution_context,
 )
+from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.runtime.skills import SkillsConfig
 from msgflux.runtime.workspace.api import AgentWorkspace
 from msgflux.tools.policy import ToolFilterPolicy, bind_tool_filter_policy
@@ -148,7 +149,7 @@ class Agent(
         extensions: Optional[
             Union[List[AgentExtension], Mapping[str, AgentExtension]]
         ] = None,
-        mcp_servers: Optional[List[Mapping[str, Any]]] = None,
+        mcp_servers: Optional[List[Union[Mapping[str, Any], MCPServerRef]]] = None,
         signature: Optional[Union[str, Signature]] = None,
         description: Optional[str] = None,
         annotations: Optional[Mapping[str, type]] = None,
@@ -273,6 +274,8 @@ class Agent(
             - For stdio: command, args, cwd, env
             - For http: base_url, headers
             - Optional: include_tools, exclude_tools, tool_config
+            Use ``MCPServerRef`` entries to borrow service-managed servers
+            through ``AgentService.mcp_registry``.
             !!! example
                 mcp_servers=[{
                     "name": "fs",

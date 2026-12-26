@@ -33,6 +33,11 @@ from msgflux.runtime.approvals.records import normalize_feedback
 from msgflux.runtime.compaction import CompactionResult
 from msgflux.runtime.context import ExecutionScope, execution_context, new_thread_id
 from msgflux.runtime.events import EventType, _hub_event_sink
+from msgflux.runtime.mcp_refs import (
+    bind_managed_mcp_servers,
+    mcp_registry_context,
+    wrap_session_mcp_cleanup,
+)
 from msgflux.runtime.service.activity import (
     RunActivityTracker,
     _ActivitySettings,
@@ -584,39 +589,48 @@ class AgentService:
         self._require_open()
         thread = self.store.thread(thread_id)
         factory = self._factories[thread.agent_id]
-        session = factory(thread)
-        if inspect.isawaitable(session):
-            session = await session
-        if not isinstance(session, AgentSession):
-            raise TypeError("factory must return AgentSession")
-        if self._agent_is_loaded(session):
-            raise ServiceConflictError("Factories must isolate Agents by thread")
-        try:
-            scope = session.scope(thread_id)
-            stored = self.store.workspace_policy(thread_id)
-            selected = stored or initial_policy(thread_id, scope.workspace)
-            session.workspace_policy_state = (
-                WorkspacePolicyState(
-                    scope.workspace, clipped_policy(selected, scope.workspace)
-                )
-                if scope.workspace is not None
-                else None
-            )
-        except BaseException as initialization_error:
-            if session.on_close is not None:
-                try:
-                    closed = session.on_close()
-                    if inspect.isawaitable(closed):
-                        await closed
-                except BaseException as cleanup_error:
-                    failure = BaseExceptionGroup(
-                        "Session initialization and cleanup failed",
-                        [initialization_error, cleanup_error],
+        registry = self.mcp_registry
+        with mcp_registry_context(registry, thread_id=thread_id) as mcp_context:
+            session = factory(thread)
+            if inspect.isawaitable(session):
+                session = await session
+            if not isinstance(session, AgentSession):
+                raise TypeError("factory must return AgentSession")
+            if self._agent_is_loaded(session):
+                raise ServiceConflictError("Factories must isolate Agents by thread")
+            try:
+                scope = session.scope(thread_id)
+                stored = self.store.workspace_policy(thread_id)
+                selected = stored or initial_policy(thread_id, scope.workspace)
+                session.workspace_policy_state = (
+                    WorkspacePolicyState(
+                        scope.workspace, clipped_policy(selected, scope.workspace)
                     )
-                    raise _SessionLoadCleanupError(session, failure) from failure
-            raise
-        session._binding = thread
-        return session
+                    if scope.workspace is not None
+                    else None
+                )
+                wrap_session_mcp_cleanup(session)
+                workspace = getattr(session.agent, "workspace", None)
+                await bind_managed_mcp_servers(
+                    session.agent,
+                    mcp_context,
+                    workspace_id=getattr(workspace, "workspace_id", None) or thread.cwd,
+                )
+            except BaseException as initialization_error:
+                if session.on_close is not None:
+                    try:
+                        closed = session.on_close()
+                        if inspect.isawaitable(closed):
+                            await closed
+                    except BaseException as cleanup_error:
+                        failure = BaseExceptionGroup(
+                            "Session initialization and cleanup failed",
+                            [initialization_error, cleanup_error],
+                        )
+                        raise _SessionLoadCleanupError(session, failure) from failure
+                raise
+            session._binding = thread
+            return session
 
     @property
     def _sessions(self):
