@@ -17,6 +17,7 @@ def create_service_app(
     instance_id: str | None = None,
     on_shutdown: Callable[[], None] | None = None,
     extensions: Sequence[ServiceExtension] = (),
+    mcp_admin: bool = False,
 ):
     """Create the ASGI app; install msgflux[service] for server support."""
     try:
@@ -38,4 +39,5 @@ def create_service_app(
         instance_id=instance_id,
         on_shutdown=on_shutdown,
         extensions=extensions,
+        mcp_admin=mcp_admin,
     )

@@ -41,6 +41,10 @@ from msgflux.runtime.service.http.records import (
     EventRecord,
     HealthRecord,
     InterruptResponse,
+    MCPAddServerRequest,
+    MCPServerRecord,
+    MCPServersResponse,
+    MCPToolsResponse,
     OpenThreadRequest,
     PromptRequest,
     ResumeRequest,
@@ -585,6 +589,61 @@ class AgentServiceClient:
         )
         return await self._json("POST", path, ApprovalReview, request)
 
+    async def mcp_servers(self) -> list[dict]:
+        """List sanitized MCP server status records."""
+        result = await self._json("GET", "/v1/mcp/servers", MCPServersResponse)
+        return [msgspec.to_builtins(item) for item in result.servers]
+
+    async def list_mcp_servers(self) -> list[dict]:
+        """Alias for :meth:`mcp_servers`."""
+        return await self.mcp_servers()
+
+    async def mcp_server(self, name: str) -> dict:
+        """Return one sanitized MCP server status record."""
+        path = "/v1/mcp/servers/" + _segment(name)
+        result = await self._json("GET", path, MCPServerRecord)
+        return msgspec.to_builtins(result)
+
+    async def add_mcp_server(self, config: dict) -> None:
+        """Add a trusted MCP server configuration through the admin route."""
+        request = msgspec.convert(config, type=MCPAddServerRequest, strict=True)
+        await self._request(
+            "POST", "/v1/mcp/servers", json=msgspec.to_builtins(request)
+        )
+
+    async def remove_mcp_server(self, name: str) -> None:
+        await self._request("DELETE", "/v1/mcp/servers/" + _segment(name))
+
+    async def connect_mcp_server(self, name: str) -> None:
+        await self._request("POST", "/v1/mcp/servers/" + _segment(name) + "/connect")
+
+    async def disconnect_mcp_server(self, name: str) -> None:
+        await self._request("POST", "/v1/mcp/servers/" + _segment(name) + "/disconnect")
+
+    async def mcp_server_tools(
+        self,
+        name: str,
+        *,
+        workspace_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> list[dict]:
+        """Lease one MCP server briefly and return its tool metadata."""
+        params = {
+            key: value
+            for key, value in (
+                ("workspace_id", workspace_id),
+                ("thread_id", thread_id),
+            )
+            if value is not None
+        }
+        result = await self._json(
+            "GET",
+            "/v1/mcp/servers/" + _segment(name) + "/tools",
+            MCPToolsResponse,
+            params=params,
+        )
+        return [dict(tool) for tool in result.tools]
+
     @asynccontextmanager
     async def watch(self, thread_id: str, *, limit: int | None = None):
         """Connect and yield a watcher after receiving its atomic first snapshot.
@@ -641,9 +700,9 @@ class AgentServiceClient:
                     await events.aclose()
                 raise
 
-    async def _json(self, method: str, path: str, result_type, body=None):
+    async def _json(self, method: str, path: str, result_type, body=None, **kwargs):
         payload = msgspec.to_builtins(body) if body is not None else None
-        response = await self._request(method, path, json=payload)
+        response = await self._request(method, path, json=payload, **kwargs)
         try:
             return msgspec.json.decode(response.content, type=result_type)
         except (msgspec.DecodeError, TypeError, ValueError) as exc:

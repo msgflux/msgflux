@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import hmac
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from uuid import uuid4
 
 import msgspec
@@ -46,6 +46,10 @@ from msgflux.runtime.service.http.records import (
     ErrorResponse,
     HealthRecord,
     InterruptResponse,
+    MCPAddServerRequest,
+    MCPServerRecord,
+    MCPServersResponse,
+    MCPToolsResponse,
     OpenThreadRequest,
     PromptRequest,
     ResumeRequest,
@@ -75,6 +79,98 @@ from msgflux.runtime.service.records import (
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
 _SSE_BATCH = 32
+_MCP_SERVER_FIELDS = (
+    "name",
+    "scope",
+    "startup",
+    "transport",
+    "status",
+    "tool_count",
+)
+_MCP_TOOL_FIELDS = (
+    "name",
+    "description",
+    "inputSchema",
+    "outputSchema",
+    "annotations",
+    "title",
+    "icons",
+)
+
+
+def _mcp_registry(service):
+    return getattr(service, "mcp_registry", None)
+
+
+def _mcp_unavailable() -> Response:
+    return _error("mcp_unavailable", "MCP registry is not configured", 503)
+
+
+def _mcp_server_record(item) -> MCPServerRecord:
+    if not isinstance(item, Mapping) or any(
+        field not in item for field in _MCP_SERVER_FIELDS
+    ):
+        raise RuntimeError("MCP registry returned malformed server metadata")
+    return msgspec.convert(
+        {field: item[field] for field in _MCP_SERVER_FIELDS},
+        type=MCPServerRecord,
+        strict=True,
+    )
+
+
+def _mcp_tool_payload(tool) -> dict:
+    if isinstance(tool, Mapping):
+        payload = {
+            field: tool[field]
+            for field in _MCP_TOOL_FIELDS
+            if field in tool and tool[field] is not None
+        }
+    else:
+        payload = {}
+        for field in _MCP_TOOL_FIELDS:
+            value = getattr(tool, field, None)
+            if value is not None:
+                payload[field] = value
+    if not isinstance(payload.get("name"), str) or not payload["name"].strip():
+        raise RuntimeError("MCP tool metadata is missing a name")
+    return payload
+
+
+def _require_mcp_admin(*, enabled: bool) -> None:
+    if not enabled:
+        raise PermissionError("MCP server administration is disabled")
+
+
+def _mcp_add_config(data: MCPAddServerRequest) -> dict:  # noqa: C901
+    if not data.name.strip():
+        raise ValueError("MCP server name must be non-empty")
+    config = {
+        "name": data.name,
+        "transport": data.transport,
+        "scope": data.scope,
+        "startup": data.startup,
+    }
+    if data.command is not None:
+        if not data.command.strip():
+            raise ValueError("MCP stdio command must be non-empty")
+        config["command"] = data.command
+    if data.args is not None:
+        config["args"] = data.args
+    if data.base_url is not None:
+        if not data.base_url.strip():
+            raise ValueError("MCP HTTP base_url must be non-empty")
+        config["base_url"] = data.base_url
+    if data.transport == "stdio":
+        if "command" not in config:
+            raise ValueError("MCP stdio transport requires command")
+        if "base_url" in config:
+            raise ValueError("MCP stdio transport does not accept base_url")
+    else:
+        if "base_url" not in config:
+            raise ValueError("MCP HTTP transport requires base_url")
+        if "command" in config or "args" in config:
+            raise ValueError("MCP HTTP transport does not accept command or args")
+    return config
 
 
 def _sse_frame(event: bytes, data: bytes) -> bytes:
@@ -111,6 +207,7 @@ def create_service_app(  # noqa: C901
     instance_id: str | None = None,
     on_shutdown: Callable[[], None] | None = None,
     extensions: Sequence[ServiceExtension] = (),
+    mcp_admin: bool = False,
 ):
     """Create an authenticated HTTP/SSE app around an existing service.
 
@@ -125,6 +222,8 @@ def create_service_app(  # noqa: C901
         raise TypeError("http_config must be a ServiceHTTPConfig")
     if not isinstance(token, str) or not token:
         raise ValueError("token must be a non-empty string")
+    if not isinstance(mcp_admin, bool):
+        raise TypeError("mcp_admin must be a bool")
 
     if instance_id is None:
         instance_id = uuid4().hex
@@ -169,6 +268,75 @@ def create_service_app(  # noqa: C901
                 "agent_not_found", f"Agent {agent_id!r} is not registered", 404
             )
         return _response(result)
+
+    @router.route("GET", "/v1/mcp/servers")
+    async def list_mcp_servers() -> Response:
+        registry = _mcp_registry(service)
+        if registry is None:
+            return _mcp_unavailable()
+        records = tuple(_mcp_server_record(item) for item in registry.list())
+        return _response(MCPServersResponse(records))
+
+    @router.route("GET", "/v1/mcp/servers/{name}")
+    async def get_mcp_server(name: str) -> Response:
+        registry = _mcp_registry(service)
+        if registry is None:
+            return _mcp_unavailable()
+        for item in registry.list():
+            record = _mcp_server_record(item)
+            if record.name == name:
+                return _response(record)
+        return _error("not_found", f"MCP server {name!r} is not registered", 404)
+
+    @router.route("GET", "/v1/mcp/servers/{name}/tools")
+    async def mcp_server_tools(
+        name: str,
+        *,
+        workspace_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> Response:
+        registry = _mcp_registry(service)
+        if registry is None:
+            return _mcp_unavailable()
+        async with registry.lease(
+            name, workspace_id=workspace_id, thread_id=thread_id
+        ) as binding:
+            tools = tuple(_mcp_tool_payload(tool) for tool in binding.tools)
+        return _response(MCPToolsResponse(name, tools))
+
+    @router.route("POST", "/v1/mcp/servers")
+    async def add_mcp_server(data: MCPAddServerRequest) -> Response:
+        _require_mcp_admin(enabled=mcp_admin)
+        registry = _mcp_registry(service)
+        if registry is None:
+            return _mcp_unavailable()
+        await registry.add(_mcp_add_config(data))
+        return Response(b"", 204)
+
+    @router.route("DELETE", "/v1/mcp/servers/{name}")
+    async def remove_mcp_server(name: str) -> Response:
+        _require_mcp_admin(enabled=mcp_admin)
+        registry = _mcp_registry(service)
+        if registry is None:
+            return _mcp_unavailable()
+        await registry.remove(name)
+        return Response(b"", 204)
+
+    @router.route("POST", "/v1/mcp/servers/{name}/connect")
+    async def connect_mcp_server(name: str) -> Response:
+        registry = _mcp_registry(service)
+        if registry is None:
+            return _mcp_unavailable()
+        await registry.connect(name)
+        return Response(b"", 204)
+
+    @router.route("POST", "/v1/mcp/servers/{name}/disconnect")
+    async def disconnect_mcp_server(name: str) -> Response:
+        registry = _mcp_registry(service)
+        if registry is None:
+            return _mcp_unavailable()
+        await registry.disconnect(name)
+        return Response(b"", 204)
 
     @router.route("GET", "/v1/runs/active")
     async def active_runs() -> Response:

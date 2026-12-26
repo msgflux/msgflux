@@ -91,6 +91,10 @@ class _AgentConfig(msgspec.Struct, forbid_unknown_fields=True):
         return _CODING_HARNESS if self.preset is not None else None
 
 
+class _MCPConfig(msgspec.Struct, forbid_unknown_fields=True):
+    admin: bool = False
+
+
 class _ServiceConfig(msgspec.Struct, forbid_unknown_fields=True):
     defaults: _DefaultsConfig
     agents: dict[str, _AgentConfig]
@@ -99,6 +103,7 @@ class _ServiceConfig(msgspec.Struct, forbid_unknown_fields=True):
         default_factory=dict
     )
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
+    mcp: _MCPConfig | None = None
 
 
 class ServiceManifest(msgspec.Struct, frozen=True):
@@ -110,6 +115,7 @@ class ServiceManifest(msgspec.Struct, frozen=True):
     extension_catalog: AgentExtensionCatalog
     service_extension_catalog: ServiceExtensionCatalog
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
+    mcp_admin: bool = False
 
 
 def default_service_config_path() -> Path:
@@ -275,6 +281,7 @@ def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceMani
         extension_catalog=extension_catalog,
         service_extension_catalog=service_extension_catalog,
         http=config.http,
+        mcp_admin=config.mcp.admin if config.mcp is not None else False,
     )
 
 
