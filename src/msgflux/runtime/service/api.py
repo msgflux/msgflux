@@ -45,6 +45,7 @@ from msgflux.runtime.service.inspection import (
     checkpoint_reasons,
     thread_model_status,
 )
+from msgflux.runtime.service.mcp_registry import MCPRegistry
 from msgflux.runtime.service.policies import (
     approval_review_context,
     clipped_policy,
@@ -267,6 +268,7 @@ class AgentService:
         self._activity_settings = _ActivitySettings.from_environment()
         self.default_account = self._validate_account_name(default_account)
         self.store = store
+        self.mcp_registry = MCPRegistry(store=store)
         self._accounts = accounts if accounts is not None else Accounts()
         self.default_agent = default_agent
         self._owner_id = uuid4().hex
@@ -292,6 +294,11 @@ class AgentService:
         self._closed = False
         self._shutdown_task: asyncio.Task | None = None
         self._before_write = None
+
+    async def start(self) -> None:
+        """Start configured background resources, also called by ASGI lifespan."""
+        self._require_open()
+        await self.mcp_registry.start()
 
     def _notify_before_write(self) -> None:
         """Let a facade persist its journal before the service changes it."""
@@ -2047,5 +2054,9 @@ class AgentService:
             await watcher.aclose()
         self._watchers.clear()
         errors.extend(await self._cache.close_all())
+        try:
+            await self.mcp_registry.aclose()
+        except Exception as error:
+            errors.append(error)
         if errors:
             raise ExceptionGroup("AgentService shutdown failed", errors)

@@ -227,6 +227,11 @@ class SQLiteServiceStore:
                         SELECT RAISE(ABORT, 'workspace policy history is append-only');
                     END"""
                 )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_mcp_servers (
+                        name TEXT PRIMARY KEY, config BLOB NOT NULL
+                    )"""
+                )
                 self._connection.commit()
                 if str(path) != ":memory:":
                     _enable_wal(self._connection)
@@ -242,6 +247,29 @@ class SQLiteServiceStore:
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+
+    def _mcp_servers(self) -> list[dict]:
+        with self._lock:
+            return [
+                msgspec.json.decode(row[0], type=dict)
+                for row in self._connection.execute(
+                    "SELECT config FROM service_mcp_servers ORDER BY name"
+                )
+            ]
+
+    def _add_mcp_server(self, config: dict) -> None:
+        data = msgspec.json.encode(config)
+        with self._lock, self._connection:
+            self._connection.execute(
+                "INSERT INTO service_mcp_servers (name, config) VALUES (?, ?)",
+                (config["name"], data),
+            )
+
+    def _remove_mcp_server(self, name: str) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "DELETE FROM service_mcp_servers WHERE name = ?", (name,)
+            )
 
     def bind_thread(self, thread: ServiceThread) -> ServiceThread:
         try:
