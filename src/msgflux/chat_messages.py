@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mappin
 from msgflux._private.chat_items import legacy_item_id, new_item_id
 from msgflux._private.history_copy import (
     HistoryPrefix,
+    IDWindow,
     _history_scalar,
     copy_history,
     copy_history_tree,
@@ -45,6 +46,17 @@ _PASSTHROUGH_ITEMS = frozenset(
         "tool_search_output",
     }
 )
+
+
+def _ids_in_window(items, window: IDWindow) -> bool:
+    lower, upper = window
+    for item in items:
+        key = item.get("item_id")
+        if key is not None and (
+            type(key) is not str or key <= lower or (upper is not None and key >= upper)
+        ):
+            return False
+    return True
 
 
 def _history_for_read(messages):
@@ -210,7 +222,15 @@ class ChatMessages:
         owner = self._prefix
         stream_ids = owner.stream_ids if batch_ids else None
         owner.stream_ids = None
-        used_ids = stream_ids
+        # The interval excludes old IDs. Track only this batch until a
+        # supplied ID leaves the interval or normalization changes the prefix.
+        if isinstance(stream_ids, tuple):
+            window = stream_ids
+            used_ids = set()
+        else:
+            window = None
+            used_ids = stream_ids
+        saved = owner.saved
         for item in items:
             if not isinstance(item, Mapping):
                 raise TypeError(f"`item` must be Mapping, given `{type(item)}`")
@@ -220,10 +240,12 @@ class ChatMessages:
             if stream_ids is not None and (
                 self._prefix is not owner
                 or not owner.exclusive
-                or owner.saved is None
-                or len(stream_ids) != len(self)
+                or saved is None
+                or owner.saved is not saved
+                or len(used_ids) + (saved[0] if window else 0) != len(self)
+                or (window and not _ids_in_window(normalized, window))
             ):
-                used_ids = stream_ids = None
+                used_ids = stream_ids = window = None
             assigned = self._assign_item_ids(normalized, existing_ids=used_ids)
             self._extend_normalized(normalized)
             if batch_ids:
@@ -298,7 +320,9 @@ class ChatMessages:
             owner.tree_size = len(items)
             return items
 
-    def _copy_for_stream(self) -> ChatMessages:
+    def _copy_for_stream(
+        self, *, id_window: tuple[tuple[int, Any], IDWindow] | None = None
+    ) -> ChatMessages:
         """Clone a proven timeline in bulk, preserving copy() normalization."""
         saved = self._prefix.saved
         if (
@@ -319,7 +343,11 @@ class ChatMessages:
                     and self._prefix.tree_size == len(self) == saved[0]
                 ):
                     shared_ids = self._validated_stream_ids(
-                        self._owned_items, sharing=True
+                        self._owned_items,
+                        sharing=True,
+                        window=id_window[1]
+                        if id_window is not None and id_window[0] is saved
+                        else None,
                     )
                 if shared_ids is not None:
                     items = self._owned_items.copy()
@@ -356,8 +384,8 @@ class ChatMessages:
         return copied
 
     def _validated_stream_ids(
-        self, items: list, *, sharing: bool = False
-    ) -> set[str] | None:
+        self, items: list, *, sharing: bool = False, window: IDWindow | None = None
+    ) -> set[str] | IDWindow | None:
         # copy() repairs IDs and normalizes legacy representations. Only
         # transfer a fingerprint if neither operation would change a byte.
         native_reasoning = (
@@ -366,14 +394,15 @@ class ChatMessages:
             and getattr(self._extract_reasoning_content, "__func__", None)
             is ChatMessages._stream_extractor
         )
-        seen = set()
+        seen = set() if window is None else None
         for source, item in zip(self._owned_items, items):
             if type(item) is not dict:
                 return None
-            uid = item.get("item_id")
-            if type(uid) is not str or not uid or uid in seen:
-                return None
-            seen.add(uid)
+            if seen is not None:
+                uid = item.get("item_id")
+                if type(uid) is not str or not uid or uid in seen:
+                    return None
+                seen.add(uid)
             kind = item.get("type")
             if kind in _PASSTHROUGH_ITEMS:
                 continue
@@ -394,7 +423,7 @@ class ChatMessages:
             normalized = self._normalize_detached_item(item)
             if len(normalized) != 1 or not same_history_copy(source, normalized[0]):
                 return None
-        return seen
+        return window if seen is None else seen
 
     def __deepcopy__(self, memo: dict[int, Any]) -> ChatMessages:
         copied = self.copy()

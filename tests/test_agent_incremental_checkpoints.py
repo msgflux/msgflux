@@ -1183,3 +1183,59 @@ def test_stream_publication_uses_only_current_sqlite_ids(tmp_path, monkeypatch, 
         assert source._to_state() == settled._to_state()
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    "case", ["inside", "lower", "upper", "stale", "edit", "extra", "during"]
+)
+def test_stream_uses_sqlite_id_window_once(tmp_path, monkeypatch, case):
+    from msgflux.nn.modules.agent.conversation import _StreamSnapshot
+
+    store = SQLiteCheckpointStore(tmp_path / "window.db")
+    try:
+        manual = _ManualRun(store, asynchronous=True)
+        source = manual.messages
+        for _ in range(130):
+            source.add_assistant("earlier")
+        source.append({"type": "message", "item_id": "zz"})
+        manual.save()
+        source.append({"type": "message", "item_id": "k"})
+        source._to_state()  # Certify the newly appended record for sharing.
+        snapshot = _StreamSnapshot()
+        manual.save("streaming", _stream_snapshot=snapshot)
+        saved = source._prefix.saved
+        assert snapshot.id_window == ("k", "zz")
+        snapshot.take(source, saved)
+        assert snapshot.borrowed
+        proof = ((saved[0], saved[1]) if case == "stale" else saved, snapshot.id_window)
+        settled = source._copy_for_stream(id_window=proof)
+        if case == "stale":
+            assert isinstance(settled._prefix.stream_ids, set)
+        else:
+            assert settled._prefix.stream_ids == ("k", "zz")
+        scan = Mock(wraps=settled._item_id_set)
+        monkeypatch.setattr(settled, "_item_id_set", scan)
+        if case == "edit":
+            settled[1]["item_id"] = "m"
+        elif case == "extra":
+            settled.append({"type": "message", "item_id": "m"})
+            scan.reset_mock()
+        key = {"lower": "k", "upper": "zz"}.get(case, "m")
+        item = {"type": "message", "item_id": key}
+        first = item
+        if case == "during":
+
+            class Edit:
+                def __deepcopy__(self, memo):
+                    settled[1]["item_id"] = key
+                    return None
+
+            first = dict(item, metadata=Edit())
+        settled.extend([{"type": "message"}, first, item])
+        assert settled._prefix.stream_ids is None
+        assert scan.call_count == int(case not in {"inside", "stale"})
+        ids = [entry["item_id"] for entry in settled._owned_items]
+        assert len(ids) == len(set(ids))
+        assert (ids[-2] == key) == (case in {"inside", "stale"})
+    finally:
+        store.close()

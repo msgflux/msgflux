@@ -29,7 +29,7 @@ from msgflux._private.checkpoint_write import (
     tracker_from_commit,
     tracker_snapshot,
 )
-from msgflux._private.history_copy import HistoryPrefix, copy_history_tree
+from msgflux._private.history_copy import HistoryPrefix, IDWindow, copy_history_tree
 from msgflux._private.model_metadata import (
     last_model_configuration,
     last_model_metadata,
@@ -286,8 +286,18 @@ class _StreamSnapshot(msgspec.Struct):
     items: list | None = None
     saved: tuple[int, Any] | None = None
     borrowed: bool = False
+    id_window: IDWindow | None = None
+
+    def record(self, store, tracker, saved):
+        self.saved = saved if _matches_saved(tracker, saved) else None
+        self.id_window = (
+            store._committed_id_window(tracker.base, tracker.digest)
+            if self.saved is not None
+            else None
+        )
 
     def take(self, messages, saved):
+        self.borrowed = False
         items, self.items = self.items, None
         expected, self.saved = self.saved, None
         if (
@@ -318,24 +328,24 @@ class _StreamSnapshot(msgspec.Struct):
         return messages._to_state()
 
 
+def _matches_saved(tracker, saved):
+    return (
+        saved is not None
+        and saved[0] == tracker.count
+        and saved[1].hexdigest() == tracker.digest
+    )
+
+
 def _record_stream_append(messages, store, tracker, snapshot):
     owner = messages._prefix
     saved = owner.saved
-    if (
-        (snapshot is None and not owner.stream_count)
-        or saved is None
-        or saved[0] != tracker.count
-        or saved[1].hexdigest() != tracker.digest
-    ):
-        return
     if snapshot is not None:
-        snapshot.saved = saved
+        snapshot.record(store, tracker, saved)
+    if not owner.stream_count or not _matches_saved(tracker, saved):
+        return
     # A planned digest alone does not prove the append passed the store's
     # duplicate-ID check. Require the exact receipt from the native writer.
-    if (
-        owner.stream_count
-        and store._committed_history_digest(tracker.base) == tracker.digest
-    ):
+    if store._committed_history_digest(tracker.base) == tracker.digest:
         owner.stream_verified = saved
 
 
@@ -1312,9 +1322,14 @@ class AgentConversationMixin:
             )
         borrowed = _stream_snapshot is not None and _stream_snapshot.borrowed
         try:
-            stream_messages = (
-                messages._copy_for_stream() if tracked else deepcopy(messages)
-            )
+            if borrowed and _stream_snapshot.id_window is not None:
+                stream_messages = messages._copy_for_stream(
+                    id_window=(saved, _stream_snapshot.id_window)
+                )
+            else:
+                stream_messages = (
+                    messages._copy_for_stream() if tracked else deepcopy(messages)
+                )
             owner = None
             run_id = None
             if tracked:
@@ -1919,7 +1934,9 @@ class AgentConversationMixin:
                         and messages._prefix.saved is not before
                     ):
                         # Shared items need the same protected handoff as an append.
-                        _stream_snapshot.saved = messages._prefix.saved
+                        _stream_snapshot.record(
+                            checkpoint_store, replacement, messages._prefix.saved
+                        )
                         _stream_snapshot.items = (
                             state["messages"]["items"] if shared_items is None else None
                         )
