@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.0rc9] - 2026-12-25
+
+Ninth release candidate, exposing a reusable manifest service builder for
+non-HTTP transports.
+
+### AgentService
+- Add `build_manifest_service(config_path, runtime_dir, cwd)` to
+  `msgflux.runtime.service.local`, reusing manifest coding/account/extension
+  composition without HTTP listeners, discovery records, or locks, and securing
+  the runtime directory as owner-only. Used by the new `msgflux-acp` package
+  (#501).
+
 ## [1.0.0rc8] - 2026-12-24
 
 Eighth release candidate, adding per-route authentication policies for service
