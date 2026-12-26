@@ -318,6 +318,27 @@ class _StreamSnapshot(msgspec.Struct):
         return messages._to_state()
 
 
+def _record_stream_append(messages, store, tracker, snapshot):
+    owner = messages._prefix
+    saved = owner.saved
+    if (
+        (snapshot is None and not owner.stream_count)
+        or saved is None
+        or saved[0] != tracker.count
+        or saved[1].hexdigest() != tracker.digest
+    ):
+        return
+    if snapshot is not None:
+        snapshot.saved = saved
+    # A planned digest alone does not prove the append passed the store's
+    # duplicate-ID check. Require the exact receipt from the native writer.
+    if (
+        owner.stream_count
+        and store._committed_history_digest(tracker.base) == tracker.digest
+    ):
+        owner.stream_verified = saved
+
+
 def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
     """Check for competing edits, then publish an independent timeline."""
     native = owner is not None and _native_messages(messages)
@@ -364,7 +385,9 @@ def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
                 )
             )
             messages._hydrate_state(
-                settled._state_with_items(items), take_ownership=True
+                settled._state_with_items(items),
+                take_ownership=True,
+                _verified_ids=carry and saved is owner.stream_verified,
             )
             if borrowed:
                 # A retained finalizer or an older hook can still own this prefix.
@@ -1381,6 +1404,7 @@ class AgentConversationMixin:
             finally:
                 if owner is not None:
                     owner.stream_count = 0
+                    owner.stream_verified = None
                 messages._release_stream(run_id)
 
         def finalize_stream(final_state):
@@ -1849,14 +1873,12 @@ class AgentConversationMixin:
                     )
                     replacement = accept_append(plan, tail)
                     if (
-                        _stream_snapshot is not None
-                        and replacement is not None
+                        replacement is not None
                         and type(checkpoint_store) is SQLiteCheckpointStore
-                        and messages._prefix.saved is not None
-                        and messages._prefix.saved[0] == replacement.count
-                        and messages._prefix.saved[1].hexdigest() == replacement.digest
                     ):
-                        _stream_snapshot.saved = messages._prefix.saved
+                        _record_stream_append(
+                            messages, checkpoint_store, replacement, _stream_snapshot
+                        )
                     commit_tracker(
                         run, expected_tracker, replacement, tail.base.revision
                     )

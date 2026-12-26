@@ -391,6 +391,11 @@ The SQLite writer keeps per-save CPU and I/O low:
   prefix with the writer. Mutable access detaches those records before an
   edit can reach the pending write. Custom serializers and exposed histories
   keep the full snapshot path.
+- When an asynchronous SQLite append validates occurrence IDs, the stream
+  finalizer can publish the same private history without building a second
+  ID set. It requires the exact commit receipt, a matching fingerprint and
+  an unchanged item count. An edit, a stale receipt or a custom ID restorer
+  keeps the ordinary validation path.
 - After a private asynchronous restore on a newly opened SQLite store, the
   reader can retain one segmented manifest descriptor and database change
   counters. The first fresh run checks those counters under `BEGIN IMMEDIATE`.

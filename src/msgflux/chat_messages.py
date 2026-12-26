@@ -1666,7 +1666,11 @@ class ChatMessages:
             self._hydrate_state(source._to_state())
 
     def _hydrate_state(
-        self, state: Mapping[str, Any], *, take_ownership: bool = False
+        self,
+        state: Mapping[str, Any],
+        *,
+        take_ownership: bool = False,
+        _verified_ids: bool = False,
     ) -> None:
         """Restore a timeline, copying borrowed state by default.
 
@@ -1698,7 +1702,13 @@ class ChatMessages:
             self.namespace = persisted_namespace
 
         if isinstance(items, list):
-            self._restore_item_ids(restored_items)
+            if (
+                not _verified_ids
+                or not take_ownership
+                or getattr(self._restore_item_ids, "__func__", None)
+                is not ChatMessages._native_restore_ids
+            ):
+                self._restore_item_ids(restored_items)
             # A transferred store snapshot has no live borrowers. A custom
             # copy operation, in contrast, may have preserved caller aliases.
             self._prefix = HistoryPrefix(
@@ -1728,6 +1738,8 @@ class ChatMessages:
             if item_id in seen_ids:
                 raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
             seen_ids.add(item_id)
+
+    _native_restore_ids = _restore_item_ids
 
     def _chatml_message_to_response(self, message: Mapping[str, Any]) -> dict[str, Any]:
         role = message.get("role")

@@ -45,6 +45,8 @@ class HistoryPrefix(msgspec.Struct):
     reasoning_through: int | None = 0
     # Prefix shared by value with the finalizer's detached conflict snapshot.
     stream_count: int = 0
+    # Identity of the saved fingerprint whose IDs SQLite accepted on append.
+    stream_verified: tuple[int, Any] | None = None
     # The stream clone can consume its verified IDs once on the next batch.
     stream_ids: set[str] | None = None
     # Exact size of a private timeline checked for repeated mutable containers.
@@ -56,6 +58,7 @@ class HistoryPrefix(msgspec.Struct):
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""
         self.edits += 1
+        self.stream_verified = None
         self.restore_token = None
         self.stream_ids = None
         if self.tree_size is not None and index < self.tree_size:
@@ -68,6 +71,7 @@ class HistoryPrefix(msgspec.Struct):
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
         self.exclusive = False
+        self.stream_verified = None
         self.restore_token = None
         self.stream_ids = None
         self.saved = None
