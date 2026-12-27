@@ -118,3 +118,38 @@ async def test_scoped_leases_cancel_one_waiter_and_release_on_last_use(monkeypat
     binding.client.disconnect.assert_awaited_once()
     assert len(clients) == 2
     await registry.aclose()
+
+
+@pytest.mark.asyncio
+async def test_failed_eager_server_can_be_repaired_after_restart(tmp_path, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from msgflux.runtime.service import mcp_registry
+
+    path = tmp_path / "service.db"
+    client = AsyncMock()
+    client.connect.side_effect = [OSError("offline"), OSError("offline"), None]
+    client.list_tools.return_value = []
+    monkeypatch.setattr(mcp_registry, "create_mcp_client", lambda _: client)
+    store = SQLiteServiceStore(path)
+    service = AgentService(store=store)
+    try:
+        with pytest.raises(OSError):
+            await service.mcp_registry.add(
+                {"name": "remote", "command": "unused", "startup": "eager"}
+            )
+    finally:
+        await service.aclose()
+        store.close()
+
+    store = SQLiteServiceStore(path)
+    service = AgentService(store=store)
+    try:
+        await service.start()
+        assert service.mcp_registry.list()[0]["status"] == "failed"
+        await service.mcp_registry.connect("remote")
+        assert service.mcp_registry.list()[0]["status"] == "connected"
+    finally:
+        await service.aclose()
+        store.close()
+    assert client.disconnect.await_count == 3
