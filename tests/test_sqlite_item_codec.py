@@ -405,3 +405,31 @@ def test_capture_manifest_order_budget_and_repeated_refs(tmp_path, monkeypatch, 
         assert str(error.value).endswith(repr(refs[1]))
     finally:
         store.close()
+
+
+def test_restore_binds_decoder_once_and_detaches_deep_repeated_payloads(
+    tmp_path, monkeypatch
+):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "deep.db")
+    try:
+        content = {"nested": [[[[[[["value"]]]]]]]}
+        items = [_message(i, content) for i in range(132)]
+        store.commit_state(*_RUN, {"messages": {"items": items}})
+        assert len(_rows(store)) == 1
+        decoder = sqlite.typed_item_decoder
+        calls = []
+
+        def bind():
+            calls.append(True)
+            return decoder()
+
+        monkeypatch.setattr(sqlite, "typed_item_decoder", bind)
+        restored = store.load_state(*_RUN)["messages"]["items"]
+        assert calls == [True]
+        assert restored == items
+        restored[0]["content"]["nested"].clear()
+        assert restored[1]["content"] == content
+    finally:
+        store.close()

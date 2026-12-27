@@ -38,7 +38,7 @@ decode_validated_frame = _DECODER.decode
 
 
 @cache
-def _typed_decoder():
+def typed_item_decoder():
     # Validate common message shapes in the decoder itself. Deeper tool
     # arguments can still take the recursive path without a format limit.
     limit = sys.float_info.max
@@ -92,13 +92,15 @@ def verified_item_frame(data: str | bytes) -> bool:
 def decode_item_blob(data: bytes) -> dict[str, Any]:
     """Validate the tagged binary row and reject values outside the JSON domain."""
     try:
-        return _typed_decoder().decode(data).payload
+        return typed_item_decoder().decode(data).payload
     except msgspec.ValidationError:
-        # A valid tool argument may be deeper than the fast schema. This
-        # decoder still enforces the envelope, version and payload shape.
-        item = _DECODER.decode(data).payload
-        if not _json.is_plain_json(item):
-            raise ValueError(
-                "Checkpoint message item contains a non-JSON value"
-            ) from None
-        return item
+        return decode_extended_item(data)
+
+
+def decode_extended_item(data: bytes) -> dict[str, Any]:
+    # A valid tool argument may be deeper than the fast schema. This
+    # decoder still enforces the envelope, version and payload shape.
+    item = _DECODER.decode(data).payload
+    if not _json.is_plain_json(item):
+        raise ValueError("Checkpoint message item contains a non-JSON value") from None
+    return item

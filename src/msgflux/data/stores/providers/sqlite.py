@@ -81,9 +81,11 @@ from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import (
     capture_indexed_items,
+    decode_extended_item,
     decode_item_blob,
     decode_validated_frame,
     encode_msgpack_item,
+    typed_item_decoder,
     validate_indexed_items,
     verified_item_frame,
 )
@@ -2117,6 +2119,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         timeline is accumulated.
         """
         owned = self._owns_decoded_items()
+        decode_frame = None
         for batch in self._item_batches(item_entries, batch_size):
             refs = self._batch_item_refs(namespace, thread_id, batch)
             indexed = (
@@ -2130,10 +2133,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 indexed = [item_text[entry["item_ref"]] for entry in batch]
                 del item_text
             for index, entry in enumerate(batch):
-                payload = self._decode_item_payload(
-                    namespace, thread_id, entry["item_ref"], indexed[index]
-                )
+                data = indexed[index]
+                if owned and type(data) is bytes:
+                    # The typed frame guarantees a fresh mapping. Bind lazily
+                    # so JSON-only reads never build the MessagePack schema.
+                    if decode_frame is None:
+                        decode_frame = typed_item_decoder().decode
+                    try:
+                        payload = decode_frame(data).payload
+                    except msgspec.ValidationError:
+                        payload = decode_extended_item(data)
+                else:
+                    payload = self._decode_item_payload(
+                        namespace, thread_id, entry["item_ref"], data
+                    )
                 indexed[index] = None
+                del data
                 yield restore_item_occurrence(payload, entry, owned=owned)
 
     def _indexed_texts(self, namespace, thread_id, refs):
