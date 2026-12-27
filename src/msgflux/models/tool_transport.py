@@ -10,6 +10,11 @@ _ADAPTERS: tuple[ToolTransportAdapter, ...] = (
     OpenAIShellAdapter(),
     OpenAIApplyPatchAdapter(),
 )
+_HISTORY_ADAPTERS = {
+    kind: adapter
+    for adapter in _ADAPTERS
+    for kind in (adapter.item_type, adapter.output_type)
+}
 
 
 def native_item_types(*, output=False):
@@ -37,16 +42,13 @@ def pending_tool_calls(items) -> dict[str, Mapping]:
 
 
 def history_adapter(item) -> ToolTransportAdapter | None:
-    for adapter in _ADAPTERS:
-        if item.get("type") in {adapter.item_type, adapter.output_type}:
-            metadata = item.get("metadata", {}).get("tool_transport")
-            if (
-                metadata is not None
-                and transport_adapter(metadata).codec != adapter.codec
-            ):
-                raise ValueError("History item does not match tool transport")
-            return adapter
-    return None
+    adapter = _HISTORY_ADAPTERS.get(item.get("type"))
+    if adapter is None:
+        return None
+    metadata = item.get("metadata", {}).get("tool_transport")
+    if metadata is not None and transport_adapter(metadata).codec != adapter.codec:
+        raise ValueError("History item does not match tool transport")
+    return adapter
 
 
 def transport_adapter(metadata) -> ToolTransportAdapter:
