@@ -10,6 +10,11 @@ from msgflux.runtime.event_hub import ThreadSnapshot
 from msgflux.runtime.events import ExecutionEvent
 from msgflux.runtime.service.records import EventRecord, SnapshotRecord
 
+try:
+    from msgspec_ext.json_guard import eligible as _native_eligible
+except ImportError:
+    _native_eligible = None
+
 
 def _encode_custom(value: Any) -> Any:
     if isinstance(value, ChatMessages):
@@ -42,11 +47,16 @@ def snapshot_record(snapshot: ThreadSnapshot) -> SnapshotRecord:
     """Project an in-process thread snapshot into its portable record."""
     history = snapshot.messages
     cursor = history.at_item_id if isinstance(history, HistoryPage) else None
-    messages = _portable(
-        _encode_snapshot_value(history)
-        if isinstance(history, HistoryPage)
-        else history,
-        enc_hook=_encode_snapshot_value,
+    if isinstance(history, HistoryPage) or (
+        _native_eligible is not None and isinstance(history, ChatMessages)
+    ):
+        history = _encode_snapshot_value(history)
+    # An empty exclusion range allows text of any length. Keep the JSON
+    # round trip for special values and when the native guard is unavailable.
+    messages = (
+        msgspec.to_builtins(history)
+        if _native_eligible is not None and _native_eligible(history, 1, 0)
+        else _portable(history, enc_hook=_encode_snapshot_value)
     )
     return SnapshotRecord(
         thread_id=snapshot.thread_id,
