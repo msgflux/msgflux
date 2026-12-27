@@ -82,7 +82,7 @@ from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import (
     capture_indexed_items,
     decode_item_blob,
-    decode_validated_item,
+    decode_validated_frame,
     encode_msgpack_item,
     validate_indexed_items,
     verified_item_frame,
@@ -1825,7 +1825,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         while rows:
             text, item_id, validated = rows.pop()
             item = (
-                decode_validated_item(text)
+                decode_validated_frame(text).payload
                 if native and validated and type(text) is bytes
                 else self._deserialize_item(text)
             )
