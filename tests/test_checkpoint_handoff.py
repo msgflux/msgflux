@@ -72,6 +72,21 @@ def test_one_shot_reuse_preserves_order_and_mutation_isolation(history, monkeypa
     assert fetch.called
 
 
+def test_partial_restore_cannot_be_reused_after_decoder_error(history, monkeypatch):
+    from msgflux.data.stores.providers import sqlite
+
+    expected = history.load_latest_run("service-test", "t")
+    transfer = _capture(history)
+    first = sqlite.decode_validated_frame(transfer.rows[-1][0])
+    decode = Mock(side_effect=[first, ValueError("decode failed")])
+    monkeypatch.setattr(sqlite, "decode_validated_frame", decode)
+    with pytest.raises(ValueError, match="decode failed"):
+        _read(history, transfer)
+    assert not transfer.rows and transfer.stamp is None
+    assert _read(history, transfer) == expected
+    assert decode.call_count == 2
+
+
 @pytest.mark.parametrize("other_connection", [True, False])
 def test_corruption_after_admission_cannot_be_masked(
     history, tmp_path, other_connection
@@ -517,9 +532,9 @@ def test_admitted_msgpack_reuses_only_native_validation(history, monkeypatch, cu
         monkeypatch.setattr(
             history, "_deserialize_item", Mock(wraps=history._deserialize_item)
         )
-    fast = Mock(wraps=sqlite.decode_validated_item)
+    fast = Mock(wraps=sqlite.decode_validated_frame)
     full = Mock(wraps=sqlite.decode_item_blob)
-    monkeypatch.setattr(sqlite, "decode_validated_item", fast)
+    monkeypatch.setattr(sqlite, "decode_validated_frame", fast)
     monkeypatch.setattr(sqlite, "decode_item_blob", full)
     assert _read(history, transfer) == expected
     count = len(expected["messages"]["items"])
@@ -540,8 +555,8 @@ def test_admitted_json_keeps_text_decoder(tmp_path, monkeypatch):
         expected = store.load_latest_run("service-test", "t")
         transfer = _capture(store)
         assert transfer.rows
-        fast = Mock(wraps=sqlite.decode_validated_item)
-        monkeypatch.setattr(sqlite, "decode_validated_item", fast)
+        fast = Mock(wraps=sqlite.decode_validated_frame)
+        monkeypatch.setattr(sqlite, "decode_validated_frame", fast)
         assert _read(store, transfer) == expected
         fast.assert_not_called()
     finally:

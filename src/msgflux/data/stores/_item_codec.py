@@ -33,6 +33,8 @@ class _ItemV1(
 
 _ENCODER = msgspec.msgpack.Encoder()
 _DECODER = msgspec.msgpack.Decoder(_ItemV1[Any])
+# Admission has already checked the JSON domain of these immutable rows.
+decode_validated_frame = _DECODER.decode
 
 
 @cache
@@ -85,11 +87,6 @@ else:
 def verified_item_frame(data: str | bytes) -> bool:
     """Recognize a subset of V1 rows without materializing their payload."""
     return _msgpack_map is not None and _msgpack_map(data, _ITEM_TAG)
-
-
-def decode_validated_item(data: bytes) -> dict[str, Any]:
-    """Decode an immutable row whose JSON domain was checked at admission."""
-    return _DECODER.decode(data).payload
 
 
 def decode_item_blob(data: bytes) -> dict[str, Any]:
