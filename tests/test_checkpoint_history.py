@@ -239,3 +239,129 @@ def test_seek_bypasses_writable_blob_connections(segmented_history):
     reads.clear()
     store.load_history_page("agent", "thread", limit=1, at_item_id="60")
     assert len(reads) == 8
+
+
+@pytest.mark.parametrize("codec", ["json", "msgpack"])
+def test_large_page_stops_before_missing_payload_and_detaches_repeated_tools(
+    tmp_path, codec
+):
+    store = SQLiteCheckpointStore(tmp_path / "bounded.db", item_codec=codec)
+    try:
+        older = {"item_id": "older", "role": "user", "content": "unavailable"}
+        recent = []
+        for i in range(40):
+            recent.extend(
+                [
+                    {"item_id": f"u{i}", "role": "user", "content": str(i)},
+                    {
+                        "item_id": f"tool{i}",
+                        "type": "function_call_output",
+                        "call_id": "same",
+                        "output": {"data": [1]},
+                    },
+                    {"item_id": f"a{i}", "role": "assistant", "content": "answer"},
+                    {"item_id": f"t{i}", "type": "turn", "event": "complete"},
+                ]
+            )
+        store.commit_state(
+            "agent", "thread", "run", {"messages": {"items": [older, *recent]}}
+        )
+        with store._conn:
+            deleted = store._conn.execute(
+                "DELETE FROM checkpoint_message_items WHERE item_ref=?",
+                (store._item_ref(item_payload(older)),),
+            )
+            assert deleted.rowcount == 1
+        page = store.load_history_page("agent", "thread", limit=40)
+        assert page.items == tuple(recent)
+        assert page.at_item_id == "u0"
+        page.items[1]["output"]["data"].clear()
+        assert page.items[5]["output"]["data"] == [1]
+        with pytest.raises(ValueError, match="missing or corrupted"):
+            store.load_history_page(
+                "agent", "thread", limit=40, at_item_id=page.at_item_id
+            )
+    finally:
+        store.close()
+
+
+def test_large_page_batches_without_crossing_cursor(segmented_history, monkeypatch):
+    store, items, _ = segmented_history
+    queries = []
+    store._conn.set_trace_callback(
+        lambda sql: queries.append(sql) if "FROM json_each(" in sql else None
+    )
+    try:
+        page = store.load_history_page("agent", "thread", limit=32, at_item_id="144")
+    finally:
+        store._conn.set_trace_callback(None)
+    assert page.items == tuple(items[112:144])
+    assert page.at_item_id == "112"
+    if store._has_json_each:
+        assert len(queries) == 1
+    restored = []
+    original = store._restore_history_item
+
+    def custom(namespace, thread_id, entry):
+        restored.append(entry["item_id"])
+        return original(namespace, thread_id, entry)
+
+    monkeypatch.setattr(store, "_restore_history_item", custom)
+    earlier = store.load_history_page(
+        "agent", "thread", limit=32, at_item_id=page.at_item_id
+    )
+    assert earlier.items == tuple(items[80:112])
+    assert restored == [str(i) for i in range(111, 79, -1)]
+
+
+def test_large_page_fetches_oversized_blob_separately(tmp_path):
+    from msgflux.data.stores.providers.sqlite import _HISTORY_BATCH_BLOB_BYTES
+
+    store = SQLiteCheckpointStore(tmp_path / "large.db", item_codec="msgpack")
+    try:
+        items = [
+            {"item_id": str(i), "role": "user", "content": str(i)} for i in range(32)
+        ]
+        items[8]["content"] = "x" * _HISTORY_BATCH_BLOB_BYTES
+        store.commit_state("agent", "thread", "run", {"messages": {"items": items}})
+        queries = []
+        store._conn.set_trace_callback(queries.append)
+        try:
+            page = store.load_history_page("agent", "thread", limit=32)
+        finally:
+            store._conn.set_trace_callback(None)
+        assert page.items == tuple(items)
+        if store._has_json_each:
+            assert (
+                sum(
+                    "SELECT item FROM checkpoint_message_items" in sql
+                    for sql in queries
+                )
+                == 1
+            )
+    finally:
+        store.close()
+
+
+def test_large_page_falls_back_on_reordered_or_missing_rows(
+    segmented_history, monkeypatch
+):
+    store, items, _ = segmented_history
+    query = store._json_batch_rows
+
+    def backwards(*args):
+        rows = query(*args)
+        return reversed(list(rows)) if rows is not None else None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_json_batch_rows", backwards)
+        assert store.load_history_page("agent", "thread", limit=32).items == tuple(
+            items[-32:]
+        )
+    with store._conn:
+        store._conn.execute(
+            "DELETE FROM checkpoint_message_items WHERE item_ref=?",
+            (store._item_ref(item_payload(items[-3])),),
+        )
+    with pytest.raises(ValueError, match="missing or corrupted"):
+        store.load_history_page("agent", "thread", limit=32)

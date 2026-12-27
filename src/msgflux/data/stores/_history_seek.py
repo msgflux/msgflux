@@ -45,7 +45,15 @@ class HistoryPositions(msgspec.Struct):
         self._positions[key] = (monotonic() + _POSITION_TTL_SECONDS, *position)
 
     def read(
-        self, stamp, manifest, read_page, restore, limit, at_item_id
+        self,
+        stamp,
+        manifest,
+        read_page,
+        restore,
+        limit,
+        at_item_id,
+        *,
+        restore_batch=None,
     ) -> HistoryPage:
         """Resume at a validated segment, then recheck its contents and cursor."""
         start = self._start(stamp, at_item_id, manifest)
@@ -66,9 +74,20 @@ class HistoryPositions(msgspec.Struct):
             boundary = current
             return restore(entry)
 
+        def restore_group(batch):
+            nonlocal boundary
+            # The cursor can only be reached at the last entry of a group.
+            boundary = current
+            return restore_batch(batch)
+
         older = history_before(entries(), at_item_id)
         requested = current
-        page = recent_history(older, limit, restore=restore_item)
+        page = recent_history(
+            older,
+            limit,
+            restore=restore_item,
+            restore_batch=restore_group if restore_batch is not None else None,
+        )
         self._remember(stamp, at_item_id, requested)
         self._remember(stamp, page.at_item_id, boundary)
         return page
