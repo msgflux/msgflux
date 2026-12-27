@@ -8,6 +8,12 @@ import msgspec
 
 from msgflux.data.stores import _json
 
+try:
+    from msgspec_ext.json_guard import msgpack_map as _msgpack_map
+except ImportError:
+    _msgpack_map = None
+
+_ITEM_TAG = 1
 _Value = TypeVar("_Value")
 _FAST_DEPTH = 5
 
@@ -16,7 +22,7 @@ class _ItemV1(
     msgspec.Struct,
     Generic[_Value],
     array_like=True,
-    tag=1,
+    tag=_ITEM_TAG,
     frozen=True,
     forbid_unknown_fields=True,
 ):
@@ -51,6 +57,11 @@ def encode_msgpack_item(payload: dict[str, Any]) -> str | bytes:
         except (OverflowError, UnicodeEncodeError, msgspec.EncodeError):
             pass
     return _json.encode_json_text(payload)
+
+
+def verified_item_frame(data: str | bytes) -> bool:
+    """Recognize a subset of V1 rows without materializing their payload."""
+    return _msgpack_map is not None and _msgpack_map(data, _ITEM_TAG)
 
 
 def decode_item_blob(data: bytes) -> dict[str, Any]:

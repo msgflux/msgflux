@@ -75,7 +75,11 @@ from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
 from msgflux._private.history_copy import StreamFormat, copy_history
 from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
-from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
+from msgflux.data.stores._item_codec import (
+    decode_item_blob,
+    encode_msgpack_item,
+    verified_item_frame,
+)
 from msgflux.data.stores._json import (
     _hash_item,
     _projected_payload,
@@ -2194,13 +2198,17 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self, namespace, thread_id, batch, refs, capture: HistoryHandoff | None = None
     ) -> None:
         """Check each distinct payload once without rebuilding occurrences."""
+        native = self._owns_decoded_items()
         found = set()
         remaining = capture.remaining if capture is not None else 0
         pending = {}
         # Let the loop replace text on the next fetch. Dropping it sooner can
         # make glibc release and reacquire the same large pages on every row.
         for ref, text in self._item_rows(namespace, thread_id, refs):
-            self._decode_item_payload(namespace, thread_id, ref, text)
+            # Validation discards the decoded object. Keep the regular decoder
+            # for custom readers and any row the native guard cannot prove.
+            if not native or not verified_item_frame(text):
+                self._decode_item_payload(namespace, thread_id, ref, text)
             found.add(ref)
             if capture is not None and remaining:
                 # SQL order can differ from the manifest. Bound temporary rows

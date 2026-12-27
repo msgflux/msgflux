@@ -73,6 +73,42 @@ def test_nested_unicode_and_numeric_boundaries():
     assert decode_item_blob(encode_msgpack_item(item)) == item
 
 
+def test_native_validation_only_skips_proven_frames(tmp_path, monkeypatch):
+    from msgflux.data.stores import _item_codec
+    from msgflux.data.stores.providers import sqlite
+
+    if _item_codec._msgpack_map is None:
+        pytest.skip("Requires the optional MessagePack guard")
+    store = SQLiteCheckpointStore(tmp_path / "frames.db")
+    try:
+        _seed(store, text="plain")
+        refs = [
+            row[0]
+            for row in store._conn.execute(
+                "SELECT item_ref FROM checkpoint_message_items"
+            )
+        ]
+        assert refs
+        seen = []
+
+        def observe(data):
+            seen.append(data)
+            return decode_item_blob(data)
+
+        monkeypatch.setattr(sqlite, "decode_item_blob", observe)
+        store._validate_item_batch("service-test", "t", [], refs)
+        assert not seen
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=?",
+                (encode_msgpack_item({"text": "ação"}),),
+            )
+        store._validate_item_batch("service-test", "t", [], refs)
+        assert len(seen) == len(refs)
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(
     "bad",
     [
