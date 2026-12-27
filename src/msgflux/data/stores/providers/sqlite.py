@@ -2091,15 +2091,35 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         owned = self._owns_decoded_items()
         for batch in self._item_batches(item_entries, batch_size):
             refs = self._batch_item_refs(namespace, thread_id, batch)
-            item_text = self._fetch_item_texts(namespace, thread_id, refs)
-            self._ensure_batch_refs_present(namespace, thread_id, refs, item_text)
-            for entry in batch:
-                item_ref = entry["item_ref"]
+            indexed = (
+                self._indexed_texts(namespace, thread_id, refs)
+                if len(refs) == len(batch) and len(refs) > 1
+                else None
+            )
+            if indexed is None:
+                item_text = self._fetch_item_texts(namespace, thread_id, refs)
+                self._ensure_batch_refs_present(namespace, thread_id, refs, item_text)
+                indexed = [item_text[entry["item_ref"]] for entry in batch]
+                del item_text
+            for index, entry in enumerate(batch):
                 payload = self._decode_item_payload(
-                    namespace, thread_id, item_ref, item_text[item_ref]
+                    namespace, thread_id, entry["item_ref"], indexed[index]
                 )
+                indexed[index] = None
                 yield restore_item_occurrence(payload, entry, owned=owned)
-            del item_text  # Release this batch before fetching the next.
+
+    def _indexed_texts(self, namespace, thread_id, refs):
+        rows = self._item_rows(namespace, thread_id, refs, indexed=True)
+        if rows is None:
+            return None
+        # SQL rows can arrive out of order. Check for gaps before decoding.
+        texts = [None] * len(refs)
+        for index, data in rows:
+            texts[index] = data
+        if None in texts:
+            present = {ref for ref, data in zip(refs, texts) if data is not None}
+            self._ensure_batch_refs_present(namespace, thread_id, refs, present)
+        return texts
 
     _native_items = _iter_message_items
 
@@ -2148,10 +2168,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     self._has_json_each = False
         return None
 
-    def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
+    def _item_rows(
+        self, namespace: str, thread_id: str, refs: List[str], *, indexed=False
+    ):
         rows = self._json_batch_rows(
             self._conn, _SELECT_ITEM_BATCH, namespace, thread_id, refs
         )
+        if indexed:
+            return rows
         if rows is not None:
             # json_each returns the original array index even across missing
             # rows. Reuse the manifest string instead of decoding it again.
