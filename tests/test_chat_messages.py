@@ -1039,3 +1039,26 @@ def test_turns_detach_custom_copy_result_and_ignore_orphan_events():
     assert calls == [chat[1]]
     turn["events"][0]["metadata"]["steps"].clear()
     assert chat[1]["metadata"]["steps"] == [1]
+
+
+def test_flat_history_copy_preserves_identity_aliases_and_timeline_proofs(monkeypatch):
+    from msgflux._private import history_copy as hc
+
+    values = {"text": "ação", "count": 2**100, "data": b"data", "score": -0.0}
+    original = hc._copy_flat
+    for helper in (original, None):
+        monkeypatch.setattr(hc, "_copy_flat", helper)
+        copied = hc.copy_history(values)
+        assert copied is not values
+        assert all(copied[key] is value for key, value in values.items())
+        copied.clear()
+        assert len(values) == 4
+
+        shared = [values]
+        nested = hc.copy_history({"a": shared, "b": shared})
+        assert nested["a"] is nested["b"] and nested["a"] is not shared
+        assert nested["a"][0] is not values
+
+        prefix = hc.HistoryPrefix()
+        assert hc.copy_history([], timeline=prefix) == []
+        assert prefix.tree_size == 0

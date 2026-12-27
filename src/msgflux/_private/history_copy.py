@@ -8,6 +8,11 @@ from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import msgspec
 
+try:
+    from msgspec_ext.json_guard import copy_flat as _copy_flat
+except ImportError:
+    _copy_flat = None
+
 IDWindow = tuple[str, str | None]
 
 _HISTORY_BATCH = 256
@@ -193,6 +198,11 @@ def copy_history(
     """Copy ordinary history containers in C without a serialization buffer."""
     if type(value) is not list and type(value) is not dict:
         return value if _history_scalar(value) else deepcopy(value)
+    # Timeline copies still need the ownership proof maintained below.
+    if timeline is None and _copy_flat is not None:
+        flat = _copy_flat(value)
+        if flat is not None:
+            return flat
     copied = copy_history_tree(value, timeline=timeline)
     if copied is not None:
         return copied
