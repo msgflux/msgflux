@@ -16,6 +16,11 @@ import msgspec
 
 from msgflux._private.history_copy import HistoryPrefix
 
+try:
+    from msgspec_ext.json_guard import eligible as _native_eligible
+except ImportError:  # Universal wheels and older msgspec-ext releases.
+    _native_eligible = None
+
 _PAYLOAD_ENCODER = msgspec.json.Encoder()
 _SORTED_PAYLOAD_ENCODER = msgspec.json.Encoder(order="sorted")
 
@@ -93,8 +98,13 @@ def is_plain_json(value: Any) -> bool:
 
 
 def _prepare(value: Any, *, transient: bool) -> Any:
+    remaining = _MAX_TRANSIENT_CHARS if transient else 0
+    if _native_eligible is not None and _native_eligible(
+        value, _MIN_TRANSIENT_CHARS, remaining
+    ):
+        return value
     try:
-        return _JSONInput(_MAX_TRANSIENT_CHARS if transient else 0).prepare(value)
+        return _JSONInput(remaining).prepare(value)
     except RecursionError:
         return _UNSUPPORTED
 

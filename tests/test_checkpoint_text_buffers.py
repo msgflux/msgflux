@@ -113,3 +113,20 @@ def test_hash_validation_never_runs_opaque_key_hooks():
     for transient in (True, False):
         with pytest.raises(ValueError, match="plain JSON"):
             _json.fingerprint_items([item], 1, transient=transient)
+
+
+def test_optional_guard_matches_python(monkeypatch):
+    eligible = _json._native_eligible
+    if eligible is None:
+        pytest.skip("Requires a native msgspec-ext wheel")
+    shared = ["hello", None, True, 1.5]
+    payload = {"a": shared, "b": shared}
+    assert eligible(payload, 512, 262144)
+    assert _json._prepare(payload, transient=True) is payload
+    text = "é" * 512
+    assert _json._prepare(text, transient=False) is text
+    assert _json._prepare(text, transient=True) is not text
+    values = [payload, {"text": text}, {"x": float("inf")}, {1: "legacy"}]
+    encoded = [_json.encode_item_bytes(value) for value in values]
+    monkeypatch.setattr(_json, "_native_eligible", None)
+    assert encoded == [_json.encode_item_bytes(value) for value in values]
