@@ -397,7 +397,11 @@ async def test_restore_identity_is_local_to_store(store, tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["deleted", "edited", "trigger"])
-async def test_stale_restore_encodes_only_missing_payloads(store, monkeypatch, change):
+@pytest.mark.parametrize("json_each", [True, False])
+async def test_stale_restore_encodes_only_missing_payloads(
+    store, monkeypatch, change, json_each
+):
+    store._has_json_each = json_each
     original = _items(2 * MANIFEST_PAGE_SIZE + 1)
     with closing(SQLiteCheckpointStore(store.path)) as writer:
         _commit(writer, original)

@@ -179,6 +179,14 @@ CROSS JOIN checkpoint_message_items AS m
 WHERE m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
 """
 
+_SELECT_MISSING_REFS = """\
+SELECT refs.value FROM json_each(?) AS refs
+WHERE NOT EXISTS (
+    SELECT 1 FROM checkpoint_message_items AS m
+    WHERE m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
+)
+"""
+
 _SELECT_MANIFEST_SEGMENT = """\
 SELECT data FROM checkpoint_manifest_segments
 WHERE namespace=? AND thread_id=? AND segment_ref=?
@@ -1585,14 +1593,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             pending = {}
             for index, entry in batch:
                 pending.setdefault(entry["item_ref"], index)
-            placeholders = ",".join("?" * len(pending))
-            rows = target.execute(
-                "SELECT item_ref FROM checkpoint_message_items "  # noqa: S608 - bound keys
-                f"WHERE namespace=? AND thread_id=? AND item_ref IN ({placeholders})",
-                (namespace, thread_id, *pending),
+            rows = self._json_batch_rows(
+                target, _SELECT_MISSING_REFS, namespace, thread_id, list(pending)
             )
-            for (ref,) in rows:
-                del pending[ref]
+            if rows is not None:
+                # Exhaust the lookup before writing through the same cursor.
+                pending = {ref: pending[ref] for (ref,) in rows}
+            else:
+                placeholders = ",".join("?" * len(pending))
+                rows = target.execute(
+                    "SELECT item_ref FROM checkpoint_message_items "  # noqa: S608 - bound keys
+                    "WHERE namespace=? AND thread_id=? "
+                    f"AND item_ref IN ({placeholders})",
+                    (namespace, thread_id, *pending),
+                )
+                for (ref,) in rows:
+                    del pending[ref]
             for ref, index in pending.items():
                 data = self._encode_item(item_payload(items[index]))
                 self._write_message_item(
@@ -2095,7 +2111,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> Dict[str, str | bytes]:
         return dict(self._item_rows(namespace, thread_id, refs))
 
-    def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
+    def _json_batch_rows(self, target, query, namespace, thread_id, refs):
         # Drive indexed lookups from the already distinct keys. IN builds
         # another temporary index for multiple bound parameters.
         if len(refs) > 1 and self._has_json_each:
@@ -2103,13 +2119,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             # Older SQLite JSON readers can truncate strings at embedded NULs.
             if r"\u0000" not in keys:
                 try:
-                    return self._conn.execute(
-                        _SELECT_ITEM_BATCH, (keys, namespace, thread_id)
-                    )
+                    return target.execute(query, (keys, namespace, thread_id))
                 except sqlite3.OperationalError as exc:
                     if str(exc) != "no such table: json_each":
                         raise
                     self._has_json_each = False
+        return None
+
+    def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
+        rows = self._json_batch_rows(
+            self._conn, _SELECT_ITEM_BATCH, namespace, thread_id, refs
+        )
+        if rows is not None:
+            return rows
         placeholders = ",".join("?" * len(refs))
         return self._conn.execute(
             "SELECT item_ref, item FROM checkpoint_message_items "  # noqa: S608 - only `?` placeholders
