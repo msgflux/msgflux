@@ -78,6 +78,7 @@ from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
 from msgflux.data.stores._json import (
     _hash_item,
+    _projected_payload,
     decode_json_text,
     encode_canonical_json,
     encode_json_text,
@@ -1514,15 +1515,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
     @staticmethod
     def _fingerprinted_entries(items, digest, ids):
+        # One private buffer per traversal. Only immutable refs escape.
+        scratch = bytearray()
         for item in items:
-            # The timeline includes item_id, the payload does not. Reuse the
-            # validated temporary text without retaining it beyond this item.
-            payload = _hash_item(digest, item).copy()
-            del payload["item_id"]
+            ref = item_ref_from_bytes(_projected_payload(digest, item, scratch))
             key = item["item_id"]
             ids.add(key)
-            ref = item_ref_from_bytes(encode_canonical_json(payload))
-            del payload
             yield {"item_ref": ref, "item_id": key}
 
     def _plan_restored_prefix(self, restored, namespace, thread_id, items, *, private):

@@ -21,6 +21,11 @@ try:
 except ImportError:  # Universal wheels and older msgspec-ext releases.
     _native_eligible = None
 
+try:
+    from msgspec_ext.json_guard import omit_string as _omit_string
+except ImportError:
+    _omit_string = None
+
 _PAYLOAD_ENCODER = msgspec.json.Encoder()
 _SORTED_PAYLOAD_ENCODER = msgspec.json.Encoder(order="sorted")
 
@@ -171,15 +176,29 @@ def _apply_patches(value, patches):
     return result
 
 
-def _hash_item(digest, item, *, transient: bool = True):
+def _hash_item(digest, item, *, transient: bool = True, scratch=None):
     """Update the digest and lend the validated input for immediate encoding."""
     prepared = _prepare(item, transient=transient)
     if prepared is _UNSUPPORTED:
         raise ValueError("Automatic checkpoint hashing requires plain JSON items")
-    encoded = encode_canonical_json(prepared)
+    if scratch is None:
+        encoded = encode_canonical_json(prepared)
+    else:
+        _SORTED_PAYLOAD_ENCODER.encode_into(prepared, scratch)
+        encoded = scratch
     digest.update(len(encoded).to_bytes(8, "big"))
     digest.update(encoded)
     return prepared
+
+
+def _projected_payload(digest, item, scratch: bytearray) -> bytes | bytearray:
+    """Hash the occurrence before projecting its payload into private scratch."""
+    prepared = _hash_item(digest, item, scratch=scratch if _omit_string else None)
+    if _omit_string is not None and _omit_string(scratch, b'"item_id"'):
+        return scratch
+    payload = prepared.copy()
+    del payload["item_id"]
+    return encode_canonical_json(payload)
 
 
 def fingerprint_items(
