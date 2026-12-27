@@ -1890,14 +1890,18 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             entries = self._reverse_history_entries(
                 namespace, thread_id, normalized_messages
             )
-            items = self._iter_message_items(
-                namespace, thread_id, entries, batch_size=MANIFEST_PAGE_SIZE
+            items = iter(
+                self._iter_message_items(
+                    namespace, thread_id, entries, batch_size=MANIFEST_PAGE_SIZE
+                )
             )
             restored = []
-            for index, item in enumerate(items, 1):
-                restored.append(item)
-                if index % MANIFEST_PAGE_SIZE == 0:
-                    yield None
+            while True:
+                start = len(restored)
+                restored.extend(islice(items, MANIFEST_PAGE_SIZE))
+                if len(restored) - start < MANIFEST_PAGE_SIZE:
+                    break
+                yield None
             restored.reverse()
         # Only publish after the last page. A restarted read must never
         # inherit a digest from a discarded partial timeline.
