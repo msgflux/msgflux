@@ -77,6 +77,7 @@ class ConversationContext(AgentContext, frozen=True, kw_only=True):
     """Conversation prepared for one model request."""
 
     messages: Any
+    model_preference: str | None = None
 
 
 class NotificationContext(AgentContext, frozen=True, kw_only=True):
@@ -91,6 +92,7 @@ class ToolCatalogContext(AgentContext, frozen=True, kw_only=True):
 
     catalog: ToolCatalogView
     messages: Any = None
+    model_preference: str | None = None
 
 
 class ModelContext(AgentContext, frozen=True, kw_only=True):
