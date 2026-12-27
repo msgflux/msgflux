@@ -30,6 +30,11 @@ from msgflux.runtime.context_scopes import pack_context_anchors, unpack_context_
 from msgflux.utils.msgspec import msgspec_dumps
 from msgflux.utils.time import utc_now_isoformat
 
+try:
+    from msgspec_ext.json_guard import unique_strings as _unique_strings
+except ImportError:
+    _unique_strings = None
+
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
 
@@ -1783,6 +1788,8 @@ class ChatMessages:
 
     def _restore_item_ids(self, items: list[dict[str, Any]]) -> None:
         """Assign deterministic legacy IDs and reject duplicated occurrences."""
+        if _unique_strings is not None and _unique_strings(items, "item_id"):
+            return
         seen_ids: set[str] = set()
         for index, item in enumerate(items):
             if not isinstance(item, dict):
