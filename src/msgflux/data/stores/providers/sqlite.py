@@ -3270,6 +3270,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         rows = self._json_batch_rows(
             self._conn, _SELECT_HISTORY_BATCH, namespace, thread_id, refs
         )
+        decode_frame = None
         for index, entry in enumerate(batch):
             if rows is not None:
                 position, data = next(rows, (None, None))
@@ -3278,9 +3279,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     # lookups from this point, in manifest order.
                     rows = None
                 elif data is not None:
-                    payload = self._decode_item_payload(
-                        namespace, thread_id, refs[index], data
-                    )
+                    # Batch admission requires the unmodified native decoder.
+                    # Bind once per cursor, and only for binary rows.
+                    if type(data) is bytes:
+                        if decode_frame is None:
+                            decode_frame = typed_item_decoder().decode
+                        try:
+                            payload = decode_frame(data).payload
+                        except msgspec.ValidationError:
+                            payload = decode_extended_item(data)
+                    else:
+                        payload = self._decode_item_payload(
+                            namespace, thread_id, refs[index], data
+                        )
                     del data
                     yield restore_item_occurrence(payload, entry, owned=True)
                     continue

@@ -431,5 +431,13 @@ def test_restore_binds_decoder_once_and_detaches_deep_repeated_payloads(
         assert restored == items
         restored[0]["content"]["nested"].clear()
         assert restored[1]["content"] == content
+
+        calls.clear()
+        page = store.load_history_page(*_RUN[:2], limit=32)
+        if store._has_json_each:
+            assert calls == [True]
+        assert page.items == tuple(items[-32:])
+        page.items[0]["content"]["nested"].clear()
+        assert page.items[1]["content"] == content
     finally:
         store.close()
