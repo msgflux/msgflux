@@ -98,10 +98,14 @@ def test_native_validation_only_skips_proven_frames(tmp_path, monkeypatch):
         monkeypatch.setattr(sqlite, "decode_item_blob", observe)
         store._validate_item_batch("service-test", "t", [], refs)
         assert not seen
+        # A valid array16 envelope is outside the compact guard regardless
+        # of whether the installed guard supports Unicode strings.
+        frame = b"\xdc\x00\x02" + msgspec.msgpack.encode([1, {"text": "ação"}])[1:]
+        assert decode_item_blob(frame) == {"text": "ação"}
         with store._conn:
             store._conn.execute(
                 "UPDATE checkpoint_message_items SET item=?",
-                (encode_msgpack_item({"text": "ação"}),),
+                (frame,),
             )
         store._validate_item_batch("service-test", "t", [], refs)
         assert len(seen) == len(refs)
