@@ -130,3 +130,29 @@ def test_optional_guard_matches_python(monkeypatch):
     encoded = [_json.encode_item_bytes(value) for value in values]
     monkeypatch.setattr(_json, "_native_eligible", None)
     assert encoded == [_json.encode_item_bytes(value) for value in values]
+
+
+def test_projected_payload_hashes_full_occurrence_and_reuses_private_buffer(
+    monkeypatch,
+):
+    items = [
+        {"item_id": 'a"b', "content": "🦉" * 8192, "meta": {"item_id": "nested"}},
+        {"item_id": "c", "text": "short"},
+        {"a": "last", "item_id": "d"},
+    ]
+    scratch = bytearray()
+    expected = hashlib.sha256()
+    for item in items:
+        encoded = _json.encode_canonical_json(item)
+        expected.update(len(encoded).to_bytes(8, "big"))
+        expected.update(encoded)
+    for omit in (_json._omit_string, None):
+        monkeypatch.setattr(_json, "_omit_string", omit)
+        digest = hashlib.sha256()
+        for item in items:
+            result = _json._projected_payload(digest, item, scratch)
+            assert (result is scratch) == (omit is not None)
+            assert result == _json.encode_canonical_json(
+                {k: v for k, v in item.items() if k != "item_id"}
+            )
+        assert digest.digest() == expected.digest()
