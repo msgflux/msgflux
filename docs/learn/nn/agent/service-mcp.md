@@ -23,7 +23,7 @@ JSON routes:
 | `remove_mcp_server(name)` | `DELETE /v1/mcp/servers/{name}` | Removes a server when admin is enabled; returns `None`. |
 
 All routes keep the normal `Authorization: Bearer <token>` requirement.
-Mutations return `403` when the host has not enabled MCP administration, and
+Configuration mutations return `403` when the host has not enabled MCP administration, and
 all responses omit server commands, arguments, URLs, headers, and environment
 variables. The routes require the host to attach `service.mcp_registry`; when
 it is absent they return `503 mcp_unavailable`.
@@ -88,7 +88,7 @@ host.
 ```bash
 # Add a trusted stdio server (requires admin enabled on the daemon).
 msgflux mcp add filesystem --transport stdio \
-  --command npx --arg -y --arg @modelcontextprotocol/server-filesystem --arg /tmp
+  --command npx --arg=-y --arg @modelcontextprotocol/server-filesystem --arg /tmp
 
 # Add an HTTP server (requires admin enabled on the daemon).
 msgflux mcp add docs --transport http --base-url https://mcp.example.test/mcp
