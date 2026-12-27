@@ -43,6 +43,11 @@ def _portable(value: Any, *, enc_hook=_encode_custom) -> Any:
     return msgspec.json.decode(msgspec.json.encode(value, enc_hook=enc_hook))
 
 
+def _plain_payload(value: Any) -> bool:
+    # Empty exclusion range allows strings of any length.
+    return _native_eligible is not None and _native_eligible(value, 1, 0)
+
+
 def snapshot_record(snapshot: ThreadSnapshot) -> SnapshotRecord:
     """Project an in-process thread snapshot into its portable record."""
     history = snapshot.messages
@@ -51,11 +56,9 @@ def snapshot_record(snapshot: ThreadSnapshot) -> SnapshotRecord:
         _native_eligible is not None and isinstance(history, ChatMessages)
     ):
         history = _encode_snapshot_value(history)
-    # An empty exclusion range allows text of any length. Keep the JSON
-    # round trip for special values and when the native guard is unavailable.
     messages = (
         msgspec.to_builtins(history)
-        if _native_eligible is not None and _native_eligible(history, 1, 0)
+        if _plain_payload(history)
         else _portable(history, enc_hook=_encode_snapshot_value)
     )
     return SnapshotRecord(
@@ -93,10 +96,22 @@ def encode_snapshot(snapshot: ThreadSnapshot) -> bytes:
 
 def event_record(event: ExecutionEvent) -> EventRecord:
     """Project an in-process execution event into its portable record."""
+    return _event_record(event, _portable(event.data))
+
+
+def _encode_event(event: ExecutionEvent) -> bytes:
+    """Borrow plain event data only for the duration of synchronous encoding."""
+    data = event.data
+    return encode_json(
+        _event_record(event, data if _plain_payload(data) else _portable(data))
+    )
+
+
+def _event_record(event: ExecutionEvent, data: Any) -> EventRecord:
     return EventRecord(
         type=event.type,
         timestamp=event.timestamp,
-        data=_portable(event.data),
+        data=data,
         run_id=event.run_id,
         source_path=event.source_path,
     )

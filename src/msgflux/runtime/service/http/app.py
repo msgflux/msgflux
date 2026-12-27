@@ -57,11 +57,6 @@ from msgflux.runtime.service.http.records import (
     ThreadReasoningEffortRequest,
     WorkspacePolicyRequest,
 )
-from msgflux.runtime.service.http.serialization import (
-    encode_json,
-    encode_snapshot,
-    event_record,
-)
 from msgflux.runtime.service.http.telemetry import (
     annotate_http_result,
     annotate_http_route,
@@ -71,6 +66,11 @@ from msgflux.runtime.service.records import (
     ServiceBusyError,
     ServiceConflictError,
     ServiceRecoveryRequiredError,
+)
+from msgflux.runtime.service.serialization import (
+    _encode_event,
+    encode_json,
+    encode_snapshot,
 )
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
@@ -402,12 +402,15 @@ def create_service_app(  # noqa: C901
                 try:
                     async for event in watcher:
                         # Send immediately, amortizing ASGI writes only on backlog.
-                        batch = [event, *watcher._take_ready(_SSE_BATCH - 1)]
+                        ready = watcher._take_ready(_SSE_BATCH - 1)
+                        if not ready:
+                            yield _sse_frame(b"event", _encode_event(event))
+                            continue
                         yield b"".join(
-                            _sse_frame(b"event", encode_json(event_record(item)))
-                            for item in batch
+                            _sse_frame(b"event", _encode_event(item))
+                            for item in (event, *ready)
                         )
-                        del batch
+                        del ready
                 except EventBufferOverflowError:
                     yield _sse_frame(
                         b"error",
