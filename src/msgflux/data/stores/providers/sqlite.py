@@ -79,6 +79,7 @@ from msgflux.data.stores._item_codec import (
     decode_item_blob,
     decode_validated_item,
     encode_msgpack_item,
+    validate_indexed_items,
     verified_item_frame,
 )
 from msgflux.data.stores._json import (
@@ -444,6 +445,13 @@ def _locked(method):
             return method(self, *args, **kwargs)
 
     return wrapped
+
+
+def _missing_item_error(namespace, thread_id, item_ref):
+    return ValueError(
+        "Checkpoint message item is missing or corrupted: "
+        f"{namespace}/{thread_id}/{item_ref!r}"
+    )
 
 
 @register_store()
@@ -2144,10 +2152,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             raise ValueError("Checkpoint message entry is corrupted")
         item_ref = entry.get("item_ref")
         if not isinstance(item_ref, str) or not item_ref:
-            raise ValueError(
-                "Checkpoint message item is missing or corrupted: "
-                f"{namespace}/{thread_id}/{item_ref!r}"
-            )
+            raise _missing_item_error(namespace, thread_id, item_ref)
         return item_ref
 
     _native_entry_ref = _entry_ref
@@ -2211,6 +2216,29 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             (namespace, thread_id, *refs),
         )
 
+    _native_item_rows = _item_rows
+
+    def _validate_indexed_batch(self, namespace, thread_id, refs):
+        if (
+            validate_indexed_items is None
+            or self._conn.row_factory is not None
+            or getattr(self._item_rows, "__func__", None)
+            is not SQLiteCheckpointStore._native_item_rows
+        ):
+            return False
+        rows = self._item_rows(namespace, thread_id, refs, indexed=True)
+        if rows is None:
+            return False
+
+        def validate(index, data):
+            self._decode_item_payload(namespace, thread_id, refs[index], data)
+            return True
+
+        missing = validate_indexed_items(rows, len(refs), validate)
+        if missing is not None:
+            raise _missing_item_error(namespace, thread_id, refs[missing])
+        return True
+
     @staticmethod
     def _ensure_batch_refs_present(
         namespace: str,
@@ -2223,10 +2251,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return
         for item_ref in refs:
             if item_ref not in item_text:
-                raise ValueError(
-                    "Checkpoint message item is missing or corrupted: "
-                    f"{namespace}/{thread_id}/{item_ref!r}"
-                )
+                raise _missing_item_error(namespace, thread_id, item_ref)
 
     def _decode_item_payload(
         self,
@@ -2237,10 +2262,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> Dict[str, Any]:
         payload = self._deserialize_item(text) if text is not None else None
         if type(payload) is not dict and not isinstance(payload, Mapping):
-            raise ValueError(
-                "Checkpoint message item is missing or corrupted: "
-                f"{namespace}/{thread_id}/{item_ref!r}"
-            )
+            raise _missing_item_error(namespace, thread_id, item_ref)
         return payload
 
     _native_payload = _decode_item_payload
@@ -2264,8 +2286,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> None:
         """Check each distinct payload once without rebuilding occurrences."""
         native = self._owns_decoded_items()
-        found = set()
         remaining = capture.remaining if capture is not None else 0
+        if (
+            native
+            and not remaining
+            and self._validate_indexed_batch(namespace, thread_id, refs)
+        ):
+            return
+        found = set()
         pending = {}
         direct_limit = len(refs) if remaining and len(refs) == len(batch) else 0
         captured = 0
