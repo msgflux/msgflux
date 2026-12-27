@@ -178,7 +178,7 @@ WHERE namespace=? AND thread_id=? AND item_ref=?
 """
 
 _SELECT_ITEM_BATCH = """\
-SELECT refs.value, m.item FROM json_each(?) AS refs
+SELECT refs.key, m.item FROM json_each(?) AS refs
 CROSS JOIN checkpoint_message_items AS m
 WHERE m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
 """
@@ -2153,7 +2153,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             self._conn, _SELECT_ITEM_BATCH, namespace, thread_id, refs
         )
         if rows is not None:
-            return rows
+            # json_each returns the original array index even across missing
+            # rows. Reuse the manifest string instead of decoding it again.
+            return ((refs[index], data) for index, data in rows)
         placeholders = ",".join("?" * len(refs))
         return self._conn.execute(
             "SELECT item_ref, item FROM checkpoint_message_items "  # noqa: S608 - only `?` placeholders
