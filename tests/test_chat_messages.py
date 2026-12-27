@@ -1187,3 +1187,34 @@ def test_compaction_lookup_preserves_custom_predicate(monkeypatch):
     assert chat.latest_compaction() is None
     monkeypatch.setattr(chat, "_is_compaction_operation", lambda item: True)
     assert chat.latest_compaction()["content"] == "first"
+
+
+def test_compaction_boundary_lookup_rechecks_ids_and_drops_exposed_positions():
+    chat = ChatMessages()
+    first = _completed_turn(chat, "one", "first")
+    index = len(chat) - 1
+    chat.add_compaction(
+        compacted_through_item_id=first,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    second = _completed_turn(chat, "two", "second")
+    assert chat.to_chatml()[0]["content"] == "summary"
+    assert chat._prefix.last_item_index == index
+    assert len(chat.through_item(second)) == len(chat)
+    assert chat._prefix.last_item_index == len(chat) - 1
+    assert len(chat.through_item(first)) == index + 1
+    chat._prefix.invalidate_item(index + 1)
+    assert chat._prefix.last_item_index == index
+    chat._prefix.invalidate_item(index)
+    assert chat._prefix.last_item_index is None
+    assert chat.to_chatml()[0]["content"] == "summary"
+    boundary = chat[index]
+    assert chat._prefix.last_item_index is None
+    boundary["item_id"] = "replaced"
+    with pytest.raises(ValueError, match="Unknown ChatMessages item_id"):
+        chat.to_chatml()
+    boundary["item_id"] = first
+    assert chat.to_chatml()[0]["content"] == "summary"
+    assert chat._prefix.last_item_index is None

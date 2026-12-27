@@ -993,8 +993,20 @@ class ChatMessages:
         )
 
     def _item_index(self, item_id: str) -> int:
-        for index, item in enumerate(self._owned_items):
+        # Compaction repeatedly resolves the same boundary across appends.
+        # Keep just its position and check the requested ID on every hit.
+        prefix = self._prefix
+        items = self._owned_items
+        private = (
+            type(self) is ChatMessages and prefix.exclusive and type(item_id) is str
+        )
+        cached = prefix.last_item_index
+        if private and cached is not None and items[cached].get("item_id") == item_id:
+            return cached
+        for index, item in enumerate(items):
             if item.get("item_id") == item_id:
+                if private:
+                    prefix.last_item_index = index
                 return index
         raise ValueError(f"Unknown ChatMessages item_id `{item_id}`")
 

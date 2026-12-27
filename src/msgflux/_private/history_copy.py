@@ -63,6 +63,7 @@ class HistoryPrefix(msgspec.Struct):
     reasoning_through: int | None = 0
     # Checked length and latest operation index, never a provider view or item.
     compaction: tuple[int, int | None] = (0, None)
+    last_item_index: int | None = None
     # Prefix shared by value with the finalizer's detached conflict snapshot.
     stream_count: int = 0
     # Identity of the saved fingerprint whose IDs SQLite accepted on append.
@@ -78,6 +79,8 @@ class HistoryPrefix(msgspec.Struct):
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""
         self.edits += 1
+        if self.last_item_index is not None and index <= self.last_item_index:
+            self.last_item_index = None
         if index < self.compaction[0]:
             self.compaction = (0, None)
         self.stream_verified = None
@@ -94,6 +97,7 @@ class HistoryPrefix(msgspec.Struct):
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
         self.exclusive = False
+        self.last_item_index = None
         self.stream_verified = None
         self.restore_token = None
         self.restored_counts = None
