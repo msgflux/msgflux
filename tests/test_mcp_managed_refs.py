@@ -26,15 +26,14 @@ from msgflux.runtime.workspace.api import AgentWorkspace
 class FakeClient:
     def __init__(self):
         self.calls = []
-        self.call_events = []
+        self.called = asyncio.Event()
         self.disconnect_count = 0
 
     async def call_tool(self, name, arguments=None, *args, **kwargs):
         loop = asyncio.get_running_loop()
         thread = threading.get_ident()
         self.calls.append((name, arguments, loop, thread))
-        event = asyncio.Event()
-        self.call_events.append(event)
+        self.called.set()
         if getattr(self, "gate", None) is not None:
             await self.gate.wait()
         return MCPToolResult(
@@ -231,10 +230,7 @@ async def test_borrowed_client_proxies_other_loops_without_blocking_service_loop
             asyncio.run(invoke())
 
         worker = asyncio.create_task(asyncio.to_thread(call_from_thread))
-        for _ in range(100):
-            if client.call_events:
-                break
-            await asyncio.sleep(0)
+        await asyncio.wait_for(client.called.wait(), timeout=5)
 
         # The service loop must stay responsive while the worker call waits.
         ticks = 0
