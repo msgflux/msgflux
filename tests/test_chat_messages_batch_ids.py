@@ -613,3 +613,23 @@ def test_shared_stream_only_inspects_unverified_suffix(monkeypatch):
     assert checked == ["message"]
     assert proof.through == len(messages)
     assert cloned._shared_count == len(messages)
+
+
+def test_restore_ids_declined_guard_keeps_legacy_and_duplicate_handling(monkeypatch):
+    import msgflux.chat_messages as chat
+
+    calls = []
+
+    def decline(rows, field):
+        calls.append((rows, field))
+        return False
+
+    monkeypatch.setattr(chat, "_unique_strings", decline)
+    rows = [_message("old"), _message("current", item_id="explicit")]
+    messages = ChatMessages()
+    messages._restore_item_ids(rows)
+    assert calls == [(rows, "item_id")]
+    assert rows[0]["item_id"]
+    assert rows[1]["item_id"] == "explicit"
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        messages._restore_item_ids([*rows, rows[0].copy()])
