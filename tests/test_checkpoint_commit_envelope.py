@@ -647,3 +647,37 @@ def test_sqlite_revision_reads_each_segment_once_and_keeps_id_order(
         assert _commit_count(store) == 1
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("use_json", [False, True])
+def test_sqlite_restore_in_manifest_order_with_gaps_and_aliases(
+    tmp_path, monkeypatch, use_json
+):
+    store = SQLiteCheckpointStore(str(tmp_path / "restore.db"))
+    try:
+        _first_commit(store, state=_state(count=3))
+        entries = _stored_state(store)["_messages"]["item_entries"]
+        store._has_json_each = use_json
+        query = store._json_batch_rows
+
+        def reversed_rows(*args):
+            rows = query(*args)
+            return None if rows is None else reversed(list(rows))
+
+        monkeypatch.setattr(store, "_json_batch_rows", reversed_rows)
+        restored = list(store._iter_message_items(NAMESPACE, THREAD, entries))
+        assert [item["content"] for item in restored] == [
+            "hello-0",
+            "hello-1",
+            "hello-2",
+        ]
+        gap = [entries[0], {"item_ref": "missing"}, entries[2]]
+        with pytest.raises(ValueError, match=r"missing or corrupted.*'missing'"):
+            next(store._iter_message_items(NAMESPACE, THREAD, gap))
+        repeated = list(
+            store._iter_message_items(NAMESPACE, THREAD, [*entries, entries[0]])
+        )
+        assert repeated[0] == repeated[-1]
+        assert repeated[0] is not repeated[-1]
+    finally:
+        store.close()
