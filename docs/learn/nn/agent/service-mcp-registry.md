@@ -51,3 +51,8 @@ hosts should call it after registering their factories.
     arguments, environment and headers, in plaintext. Protect this database
     like the executable configuration of the service. Prefer credentials
     resolved by the server process. Never load a journal from an untrusted user.
+
+An eager registration persists before connecting. If connection fails, the
+caller receives the error and the definition stays registered. During restart
+a failed connection appears as `failed` in the status list. Other servers
+remain available. Retry with `connect` or remove the failed definition.
