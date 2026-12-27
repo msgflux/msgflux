@@ -1264,3 +1264,27 @@ def test_custom_restore_cannot_authorize_reverse_lookup(monkeypatch):
         {"items": [{"item_id": "dup"}, {"item_id": "dup"}]}, take_ownership=True
     )
     assert chat._item_index("dup") == 0
+
+
+@pytest.mark.parametrize("provider", [None, "openai", "other"])
+def test_chatml_message_projection_keeps_matching_provider_fields(provider):
+    chat = ChatMessages()
+    chat.add_user("question")
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "answer",
+            "provider_state": {
+                "provider": "openai",
+                "data": {"content": "stale", "extra": {"values": [1]}},
+            },
+        }
+    )
+    answer = {"role": "assistant", "content": "answer"}
+    if provider == "openai":
+        answer["extra"] = {"values": [1]}
+    assert chat.to_chatml(provider=provider) == [
+        {"role": "user", "content": "question"},
+        answer,
+    ]
