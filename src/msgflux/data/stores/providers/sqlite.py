@@ -1723,7 +1723,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 executor=target,
             )
 
-        if prefix is None:
+        if prepared_entries is not None:
+            # _fingerprinted_entries owns these validated string pairs.
+            # Keep the normal page writer and its corruption check.
+            manifest = _build_pages(prepared_entries, write_page)
+        elif prefix is None:
             manifest = build_manifest(item_entries, write_page)
         else:
             manifest = append_manifest(
