@@ -536,7 +536,7 @@ async def test_extension_startup_cancellation_closes_owned_service():
             raise asyncio.CancelledError
 
     extension = CancellingExtension()
-    service = Mock(aclose=AsyncMock())
+    service = Mock(start=AsyncMock(), aclose=AsyncMock())
     app = create_service_app(
         service, token="secret", close_service=True, extensions=[extension]
     )
@@ -590,7 +590,7 @@ async def test_response_and_event_stream_header_overrides():
 @pytest.mark.asyncio
 async def test_extension_lifecycle_runs_with_app_lifespan():
     extension = _DummyExtension()
-    service = Mock(aclose=AsyncMock())
+    service = Mock(start=AsyncMock(), aclose=AsyncMock())
     app = create_service_app(
         service, token="secret", close_service=True, extensions=[extension]
     )
@@ -601,6 +601,7 @@ async def test_extension_lifecycle_runs_with_app_lifespan():
     await app({"type": "lifespan"}, receive, send)
     assert extension.startup_calls == 1
     assert extension.close_calls == 1
+    service.start.assert_awaited_once()
     service.aclose.assert_awaited_once()
     assert [call.args[0]["type"] for call in send.await_args_list] == [
         "lifespan.startup.complete",
@@ -616,7 +617,7 @@ async def test_extension_startup_failure_closes_extensions_and_reports_failure()
             raise RuntimeError("startup failed")
 
     extension = FailingExtension()
-    service = Mock(aclose=AsyncMock())
+    service = Mock(start=AsyncMock(), aclose=AsyncMock())
     app = create_service_app(
         service, token="secret", close_service=True, extensions=[extension]
     )
