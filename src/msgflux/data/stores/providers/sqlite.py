@@ -211,6 +211,8 @@ WHERE namespace=? AND thread_id=? AND segment_ref=?
 """
 
 _ITEM_BATCH_SIZE = 500
+# For small pages individual lookups avoid JSON encoding and cursor setup.
+_HISTORY_BATCH_THRESHOLD = 20
 _BASE_CACHE_SIZE = 1024
 _HEAD_CACHE_SIZE = 256
 _MAX_APPEND_BATCH = 64
@@ -3220,6 +3222,20 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 namespace, thread_id, limit=limit, at_item_id=at_item_id
             )
         restore = partial(self._restore_history_item, namespace, thread_id)
+        restore_batch = None
+        if (
+            limit >= _HISTORY_BATCH_THRESHOLD
+            and self._has_json_each
+            and self._conn.row_factory is None
+            and self._owns_decoded_items()
+            and getattr(self._item_rows, "__func__", None)
+            is SQLiteCheckpointStore._native_item_rows
+            and getattr(self._restore_history_item, "__func__", None)
+            is SQLiteCheckpointStore._native_history_item
+            and getattr(self._iter_message_items, "__func__", None)
+            is SQLiteCheckpointStore._native_items
+        ):
+            restore_batch = partial(self._iter_message_items, namespace, thread_id)
         if reusable and "manifest" in messages:
             _, manifest = resolve_manifest_layout(messages)
             return self._history_positions.read(
@@ -3229,9 +3245,15 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 restore,
                 limit,
                 at_item_id,
+                restore_batch=restore_batch,
             )
         refs = self._reverse_history_entries(namespace, thread_id, messages)
-        return recent_history(history_before(refs, at_item_id), limit, restore=restore)
+        return recent_history(
+            history_before(refs, at_item_id),
+            limit,
+            restore=restore,
+            restore_batch=restore_batch,
+        )
 
     def _restore_history_item(self, namespace, thread_id, entry):
         # A turn may contain one item or many large tool results. Look up
@@ -3244,6 +3266,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             namespace, thread_id, ref, row[0] if row is not None else None
         )
         return restore_item_occurrence(payload, entry)
+
+    _native_history_item = _restore_history_item
 
     def _reverse_history_entries(self, namespace, thread_id, messages):
         inline, manifest = resolve_manifest_layout(messages)
