@@ -18,7 +18,7 @@ from msgflux._private.history_copy import (
 )
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
-from msgflux.models.reasoning import _can_stream_replay
+from msgflux.models.reasoning import _can_stream_replay, _ignores_chat_reasoning
 from msgflux.models.tool_transport import history_adapter, pending_tool_calls
 from msgflux.runtime.context import (
     _CURRENT_NAMESPACE,
@@ -888,19 +888,25 @@ class ChatMessages:
             is ChatMessages._materializer
         )
 
-    def _projection_items(self, provider, api_mode, reasoning_codec):
+    def _projection_items(self, provider, api_mode, reasoning_codec, *, chatml=False):
         """Select a conversion path before exposing any private item."""
         if not self._can_borrow_projection(reasoning_codec):
             # Preserve snapshot and copy-hook ordering for mutable borrowers,
             # opaque values and overrides.
             return False, self._materialized_items(provider=provider, api_mode=api_mode)
 
-        simple = self._simple_projection()
+        # Standalone ChatML and Responses have different replay contracts.
+        skip_reasoning = (
+            chatml and provider is not None and _ignores_chat_reasoning(reasoning_codec)
+        )
+        simple = self._simple_projection(allow_reasoning=skip_reasoning)
         if simple is not None:
             return True, simple
-        return False, self._project_context(provider, api_mode)
+        return False, self._project_context(
+            provider, api_mode, skip_reasoning=skip_reasoning
+        )
 
-    def _project_context(self, provider, api_mode):
+    def _project_context(self, provider, api_mode, *, skip_reasoning=False):
         view, start = self._context_view(provider, api_mode)
         items = self._owned_items
         stop = len(items)
@@ -911,6 +917,8 @@ class ChatMessages:
             item = items[index]
             kind = item.get("type")
             if kind == "turn" or self._is_compaction_operation(item):
+                continue
+            if skip_reasoning and kind == "reasoning":
                 continue
             if kind == "message" and self._can_project_text(item):
                 yield item
@@ -1307,7 +1315,7 @@ class ChatMessages:
         pending_reasoning: list[Mapping[str, Any]] = []
         pending_tool_commentary = False
         simple, items = (
-            self._projection_items(provider, api_mode, reasoning_codec)
+            self._projection_items(provider, api_mode, reasoning_codec, chatml=True)
             if _observer_items is None
             else (False, _observer_items)
         )
@@ -1326,7 +1334,8 @@ class ChatMessages:
             if item_type == "model_configuration":
                 continue
             if item_type == "reasoning":
-                pending_reasoning.append(item)
+                if not simple:
+                    pending_reasoning.append(item)
                 continue
             if item_type == "function_call":
                 call_id = item.get("call_id") or item.get("id")
