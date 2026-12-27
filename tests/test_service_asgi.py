@@ -126,7 +126,9 @@ async def test_mount_and_external_middleware_with_combined_vary():
 
 @pytest.mark.asyncio
 async def test_lifespan_reports_cleanup_failure_and_redacts_errors():
-    service = Mock(aclose=AsyncMock(side_effect=RuntimeError("private")))
+    service = Mock(
+        start=AsyncMock(), aclose=AsyncMock(side_effect=RuntimeError("private"))
+    )
     app = create_service_app(service, token="secret", close_service=True)
     receive = AsyncMock(
         side_effect=[{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}]
