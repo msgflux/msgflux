@@ -191,11 +191,22 @@ SELECT item FROM checkpoint_message_items
 WHERE namespace=? AND thread_id=? AND item_ref=?
 """
 
-_SELECT_ITEM_BATCH = """\
-SELECT refs.key, m.item FROM json_each(?) AS refs
+_ITEM_BATCH_FROM = """\
+FROM json_each(?) AS refs
 CROSS JOIN checkpoint_message_items AS m
 WHERE m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
 """
+
+_SELECT_ITEM_BATCH = "SELECT refs.key, m.item " + _ITEM_BATCH_FROM
+
+# SQLite can read a BLOB length without loading the payload. Large tool
+# results are cheaper to fetch individually than through the JSON join.
+_HISTORY_BATCH_BLOB_BYTES = 128 * 1024
+_SELECT_HISTORY_BATCH = (
+    "SELECT refs.key, CASE WHEN typeof(m.item)='blob' "
+    f"AND length(m.item)>{_HISTORY_BATCH_BLOB_BYTES} THEN NULL ELSE m.item END "
+    + _ITEM_BATCH_FROM
+)
 
 _SELECT_MISSING_REFS = """\
 SELECT refs.value FROM json_each(?) AS refs
@@ -2205,7 +2216,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         return dict(self._item_rows(namespace, thread_id, refs))
 
     def _json_batch_rows(self, target, query, namespace, thread_id, refs):
-        # Drive indexed lookups from the already distinct keys. IN builds
+        # Drive indexed lookups from the supplied positions. IN builds
         # another temporary index for multiple bound parameters.
         if len(refs) > 1 and self._has_json_each:
             keys = msgspec.json.encode(refs).decode()
@@ -3228,14 +3239,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             and self._has_json_each
             and self._conn.row_factory is None
             and self._owns_decoded_items()
-            and getattr(self._item_rows, "__func__", None)
-            is SQLiteCheckpointStore._native_item_rows
             and getattr(self._restore_history_item, "__func__", None)
             is SQLiteCheckpointStore._native_history_item
-            and getattr(self._iter_message_items, "__func__", None)
-            is SQLiteCheckpointStore._native_items
+            and self._entry_ref is SQLiteCheckpointStore._native_entry_ref
         ):
-            restore_batch = partial(self._iter_message_items, namespace, thread_id)
+            restore_batch = partial(self._restore_history_batch, namespace, thread_id)
         if reusable and "manifest" in messages:
             _, manifest = resolve_manifest_layout(messages)
             return self._history_positions.read(
@@ -3254,6 +3262,29 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             restore=restore,
             restore_batch=restore_batch,
         )
+
+    def _restore_history_batch(self, namespace, thread_id, batch):
+        # Preserve occurrences, including repeated references. Consume the
+        # cursor directly instead of buffering all the raw payloads.
+        refs = [self._entry_ref(namespace, thread_id, entry) for entry in batch]
+        rows = self._json_batch_rows(
+            self._conn, _SELECT_HISTORY_BATCH, namespace, thread_id, refs
+        )
+        for index, entry in enumerate(batch):
+            if rows is not None:
+                position, data = next(rows, (None, None))
+                if position != index:
+                    # A gap or different query order requires individual
+                    # lookups from this point, in manifest order.
+                    rows = None
+                elif data is not None:
+                    payload = self._decode_item_payload(
+                        namespace, thread_id, refs[index], data
+                    )
+                    del data
+                    yield restore_item_occurrence(payload, entry, owned=True)
+                    continue
+            yield self._restore_history_item(namespace, thread_id, entry)
 
     def _restore_history_item(self, namespace, thread_id, entry):
         # A turn may contain one item or many large tool results. Look up

@@ -312,3 +312,56 @@ def test_large_page_batches_without_crossing_cursor(segmented_history, monkeypat
     )
     assert earlier.items == tuple(items[80:112])
     assert restored == [str(i) for i in range(111, 79, -1)]
+
+
+def test_large_page_fetches_oversized_blob_separately(tmp_path):
+    from msgflux.data.stores.providers.sqlite import _HISTORY_BATCH_BLOB_BYTES
+
+    store = SQLiteCheckpointStore(tmp_path / "large.db", item_codec="msgpack")
+    try:
+        items = [
+            {"item_id": str(i), "role": "user", "content": str(i)} for i in range(32)
+        ]
+        items[8]["content"] = "x" * _HISTORY_BATCH_BLOB_BYTES
+        store.commit_state("agent", "thread", "run", {"messages": {"items": items}})
+        queries = []
+        store._conn.set_trace_callback(queries.append)
+        try:
+            page = store.load_history_page("agent", "thread", limit=32)
+        finally:
+            store._conn.set_trace_callback(None)
+        assert page.items == tuple(items)
+        if store._has_json_each:
+            assert (
+                sum(
+                    "SELECT item FROM checkpoint_message_items" in sql
+                    for sql in queries
+                )
+                == 1
+            )
+    finally:
+        store.close()
+
+
+def test_large_page_falls_back_on_reordered_or_missing_rows(
+    segmented_history, monkeypatch
+):
+    store, items, _ = segmented_history
+    query = store._json_batch_rows
+
+    def backwards(*args):
+        rows = query(*args)
+        return reversed(list(rows)) if rows is not None else None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_json_batch_rows", backwards)
+        assert store.load_history_page("agent", "thread", limit=32).items == tuple(
+            items[-32:]
+        )
+    with store._conn:
+        store._conn.execute(
+            "DELETE FROM checkpoint_message_items WHERE item_ref=?",
+            (store._item_ref(item_payload(items[-3])),),
+        )
+    with pytest.raises(ValueError, match="missing or corrupted"):
+        store.load_history_page("agent", "thread", limit=32)
