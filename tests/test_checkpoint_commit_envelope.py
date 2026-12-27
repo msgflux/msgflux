@@ -681,3 +681,27 @@ def test_sqlite_restore_in_manifest_order_with_gaps_and_aliases(
         assert repeated[0] is not repeated[-1]
     finally:
         store.close()
+
+
+def test_batch_refs_keep_order_validation_and_custom_readers(tmp_path, monkeypatch):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(str(tmp_path / "refs.db"))
+    try:
+        batch = [{"item_ref": ref} for ref in ("ação", "a", "ação")]
+        assert store._batch_item_refs(NAMESPACE, THREAD, batch) == ["ação", "a"]
+        with pytest.raises(ValueError, match="Checkpoint message entry is corrupted"):
+            store._batch_item_refs(NAMESPACE, THREAD, [*batch, None])
+        with pytest.raises(ValueError, match="missing or corrupted"):
+            store._batch_item_refs(NAMESPACE, THREAD, [*batch, {"item_ref": ""}])
+
+        def unexpected(*_args):
+            raise AssertionError("Custom readers must handle every entry")
+
+        monkeypatch.setattr(sqlite, "_distinct_strings", unexpected)
+        monkeypatch.setattr(
+            store, "_entry_ref", lambda _ns, _tid, entry: entry["item_ref"].upper()
+        )
+        assert store._batch_item_refs(NAMESPACE, THREAD, batch) == ["AÇÃO", "A"]
+    finally:
+        store.close()
