@@ -64,6 +64,11 @@ def verified_item_frame(data: str | bytes) -> bool:
     return _msgpack_map is not None and _msgpack_map(data, _ITEM_TAG)
 
 
+def decode_validated_item(data: bytes) -> dict[str, Any]:
+    """Decode an immutable row whose JSON domain was checked at admission."""
+    return _DECODER.decode(data).payload
+
+
 def decode_item_blob(data: bytes) -> dict[str, Any]:
     """Validate the tagged binary row and reject values outside the JSON domain."""
     try:

@@ -495,3 +495,54 @@ def test_missing_reference_in_repeated_batch_reports_first_missing_key(verified)
     with pytest.raises(ValueError, match="missing or corrupted") as error:
         list(verified._iter_message_items("service-test", "t", batch))
     assert str(error.value).endswith(repr(second))
+
+
+@pytest.mark.parametrize("custom", ["none", "capture", "consume", "python"])
+def test_admitted_msgpack_reuses_only_native_validation(history, monkeypatch, custom):
+    from msgflux.data.stores import _item_codec
+    from msgflux.data.stores.providers import sqlite
+
+    if custom == "python":
+        monkeypatch.setattr(_item_codec, "_msgpack_map", None)
+    expected = history.load_latest_run("service-test", "t")
+    with monkeypatch.context() as patch:
+        if custom == "capture":
+            patch.setattr(
+                history,
+                "_decode_item_payload",
+                Mock(wraps=history._decode_item_payload),
+            )
+        transfer = _capture(history)
+    if custom == "consume":
+        monkeypatch.setattr(
+            history, "_deserialize_item", Mock(wraps=history._deserialize_item)
+        )
+    fast = Mock(wraps=sqlite.decode_validated_item)
+    full = Mock(wraps=sqlite.decode_item_blob)
+    monkeypatch.setattr(sqlite, "decode_validated_item", fast)
+    monkeypatch.setattr(sqlite, "decode_item_blob", full)
+    assert _read(history, transfer) == expected
+    count = len(expected["messages"]["items"])
+    if custom in {"none", "python"}:
+        assert fast.call_count == count
+        full.assert_not_called()
+    else:
+        fast.assert_not_called()
+        assert full.call_count == count
+
+
+def test_admitted_json_keeps_text_decoder(tmp_path, monkeypatch):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "text.db", item_codec="json")
+    try:
+        _seed(store, count=3)
+        expected = store.load_latest_run("service-test", "t")
+        transfer = _capture(store)
+        assert transfer.rows
+        fast = Mock(wraps=sqlite.decode_validated_item)
+        monkeypatch.setattr(sqlite, "decode_validated_item", fast)
+        assert _read(store, transfer) == expected
+        fast.assert_not_called()
+    finally:
+        store.close()

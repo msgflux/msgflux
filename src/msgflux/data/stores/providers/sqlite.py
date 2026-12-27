@@ -77,6 +77,7 @@ from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import (
     decode_item_blob,
+    decode_validated_item,
     encode_msgpack_item,
     verified_item_frame,
 )
@@ -1802,9 +1803,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         # The same payload may occur more than once. Decode each occurrence into
         # its own mutable item and release the raw rows as we go.
         restored = []
+        native = self._owns_decoded_items()
         while rows:
-            text, item_id = rows.pop()
-            item = self._deserialize_item(text)
+            text, item_id, validated = rows.pop()
+            item = (
+                decode_validated_item(text)
+                if native and validated and type(text) is bytes
+                else self._deserialize_item(text)
+            )
             item["item_id"] = item_id
             restored.append(item)
         return restored
@@ -2268,7 +2274,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self._ensure_batch_refs_present(namespace, thread_id, refs, found)
         if capture is not None and pending:
             for entry in batch:
-                capture.add(pending[entry["item_ref"]], entry.get("item_id"))
+                capture.add(
+                    pending[entry["item_ref"]], entry.get("item_id"), validated=native
+                )
                 if not capture.remaining:
                     break
 
