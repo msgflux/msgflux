@@ -130,6 +130,11 @@ from msgflux.data.stores.observation import make_page, validate_read
 from msgflux.data.stores.registry import register_store
 from msgflux.data.stores.types import CheckpointStoreType
 
+try:
+    from msgspec_ext.json_guard import distinct_strings as _distinct_strings
+except ImportError:
+    _distinct_strings = None
+
 _UPSERT_STATE = """\
 INSERT INTO checkpoints
     (namespace, thread_id, run_id, status, state, created_at, updated_at)
@@ -2145,6 +2150,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             )
         return item_ref
 
+    _native_entry_ref = _entry_ref
+
     def _batch_item_refs(
         self,
         namespace: str,
@@ -2153,6 +2160,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> List[str]:
         # Deduplicate in first occurrence order before materializing the list.
         entry_ref = self._entry_ref
+        if (
+            _distinct_strings is not None
+            and entry_ref is SQLiteCheckpointStore._native_entry_ref
+        ):
+            refs = _distinct_strings(batch, "item_ref")
+            if refs is not None:
+                return refs
         return list({entry_ref(namespace, thread_id, entry): None for entry in batch})
 
     def _fetch_item_texts(
