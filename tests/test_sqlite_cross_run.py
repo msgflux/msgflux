@@ -460,6 +460,9 @@ async def test_stale_restore_reuses_validated_hash_inputs(tmp_path, monkeypatch,
             patch.setattr(
                 "msgflux.data.stores.providers.sqlite.item_payload_ref", redundant
             )
+            patch.setattr(
+                "msgflux.data.stores.providers.sqlite.build_manifest", redundant
+            )
             await _commit_restored(store, timeline, owner)
         assert store._last_history.hash_state.hexdigest() == expected
         expected_refs = {store._item_ref(item_payload(item)) for item in timeline}
