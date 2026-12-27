@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import re
+from functools import partial
 from typing import (
     Annotated,
     Any,
@@ -70,6 +71,9 @@ class _Segment(TypedDict):
 
 
 _SEGMENT_DECODER = msgspec.json.Decoder(_Segment)
+# A cursor can resume in the last segment or its already checked parent.
+_MAX_CURSOR_SEGMENTS = 2
+_MAX_CURSOR_SEGMENT_BYTES = 24 * 1024
 
 
 def resolve_manifest_layout(
@@ -272,6 +276,8 @@ def append_manifest(
 def _walk_pages(
     descriptor: Mapping[str, Any],
     read_page: ReadPage,
+    *,
+    cache=None,
 ) -> Iterator[Tuple[str, Dict[str, Any]]]:
     """Validate and yield pages head-to-parent without retaining the chain."""
     head, count = _parse_descriptor(descriptor)
@@ -281,7 +287,8 @@ def _walk_pages(
     if head is None:  # _parse_descriptor guarantees a head when count > 0
         raise ValueError("Checkpoint manifest is missing a head page")
     ref = head
-    page = _read_page(ref, read_page)
+    load = _read_page if cache is None else partial(_read_page, cache=cache)
+    page = load(ref, read_page)
     if page["count"] != count:
         raise ValueError(
             "Checkpoint manifest head count does not match descriptor: "
@@ -307,7 +314,7 @@ def _walk_pages(
                 f"Checkpoint manifest page chain is cyclic at {parent_ref!r}"
             )
 
-        parent = _read_page(parent_ref, read_page)
+        parent = load(parent_ref, read_page)
         expected = parent["count"] + len(page["entries"])
         if page["count"] != expected:
             raise ValueError(
@@ -396,7 +403,7 @@ def _validate_ref(ref: Any) -> str:
     return ref
 
 
-def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
+def _read_page(ref: str, read_page: ReadPage, *, cache=None) -> Dict[str, Any]:
     """Read, address-check, decode and validate one page."""
     try:
         data = read_page(ref)
@@ -408,6 +415,16 @@ def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
             f"Checkpoint manifest page {ref!r} is not bytes: {type(data).__name__}"
         )
     raw = bytes(data)
+    # Only native cursor reads borrow decoded occurrences. Still fetch every
+    # segment so a changed or missing row cannot be masked by a cached ref.
+    if cache is not None:
+        hit = cache.get(ref)
+        if hit is not None and hit[0] == raw:
+            return hit[1]
+    return _decode_page(ref, raw, cache)
+
+
+def _decode_page(ref: str, raw: bytes, cache) -> Dict[str, Any]:
     actual = _ref_for(raw)
     if actual != ref:
         raise ValueError(
@@ -430,6 +447,10 @@ def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
         if raw.count(b":") == required or msgspec.json.encode(segment) == raw:
             if segment["parent"] is not None:
                 _validate_ref(segment["parent"])
+            if cache is not None and len(raw) <= _MAX_CURSOR_SEGMENT_BYTES:
+                if len(cache) >= _MAX_CURSOR_SEGMENTS:
+                    del cache[next(iter(cache))]
+                cache[ref] = raw, segment
             return segment
         del segment  # Release the partial page before decoding extension fields.
 

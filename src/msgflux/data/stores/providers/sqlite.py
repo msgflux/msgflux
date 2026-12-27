@@ -3234,15 +3234,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             )
         restore = partial(self._restore_history_item, namespace, thread_id)
         restore_batch = None
-        if (
-            limit >= _HISTORY_BATCH_THRESHOLD
-            and self._has_json_each
-            and self._conn.row_factory is None
+        native = (
+            self._conn.row_factory is None
             and self._owns_decoded_items()
             and getattr(self._restore_history_item, "__func__", None)
             is SQLiteCheckpointStore._native_history_item
             and self._entry_ref is SQLiteCheckpointStore._native_entry_ref
-        ):
+        )
+        if native and limit >= _HISTORY_BATCH_THRESHOLD and self._has_json_each:
             restore_batch = partial(self._restore_history_batch, namespace, thread_id)
         if reusable and "manifest" in messages:
             _, manifest = resolve_manifest_layout(messages)
@@ -3254,6 +3253,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 limit,
                 at_item_id,
                 restore_batch=restore_batch,
+                reuse_segments=(
+                    native
+                    and getattr(self._restore_history_batch, "__func__", None)
+                    is SQLiteCheckpointStore._native_history_batch
+                ),
             )
         refs = self._reverse_history_entries(namespace, thread_id, messages)
         return recent_history(
@@ -3296,6 +3300,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     yield restore_item_occurrence(payload, entry, owned=True)
                     continue
             yield self._restore_history_item(namespace, thread_id, entry)
+
+    _native_history_batch = _restore_history_batch
 
     def _restore_history_item(self, namespace, thread_id, entry):
         # A turn may contain one item or many large tool results. Look up

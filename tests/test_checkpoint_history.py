@@ -365,3 +365,57 @@ def test_large_page_falls_back_on_reordered_or_missing_rows(
         )
     with pytest.raises(ValueError, match="missing or corrupted"):
         store.load_history_page("agent", "thread", limit=32)
+
+
+def test_cursor_reuses_only_verified_segment_bytes(segmented_history, monkeypatch):
+    from msgflux.data.stores import _manifest
+
+    store, items, reads = segmented_history
+    first = store.load_history_page("agent", "thread", limit=12)
+    positions = store._history_positions
+    assert len(positions._segments) == 2
+    reads.clear()
+    digest = _manifest._ref_for
+    checked = []
+
+    def record(raw):
+        checked.append(raw)
+        return digest(raw)
+
+    monkeypatch.setattr(_manifest, "_ref_for", record)
+    second = store.load_history_page(
+        "agent", "thread", limit=24, at_item_id=first.at_item_id
+    )
+    assert second.items == tuple(items[-36:-12])
+    assert len(reads) == 2
+    assert not checked
+
+    # Simulate different bytes under an unchanged reference and read stamp.
+    monkeypatch.setattr(store, "_read_manifest_segment", lambda *_: b"damaged")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        store.load_history_page(
+            "agent", "thread", limit=24, at_item_id=second.at_item_id
+        )
+    assert checked == [b"damaged"]
+
+
+def test_cursor_drops_segments_at_end_and_skips_oversized_pages(
+    segmented_history, monkeypatch
+):
+    from msgflux.data.stores import _manifest
+
+    store, items, _ = segmented_history
+    positions = store._history_positions
+    first = store.load_history_page("agent", "thread", limit=1000)
+    assert len(positions._segments) == 2
+    last = store.load_history_page(
+        "agent", "thread", limit=24, at_item_id=first.at_item_id
+    )
+    assert last.items == tuple(items[:24])
+    assert last.at_item_id is None
+    assert not positions._segments
+    monkeypatch.setattr(_manifest, "_MAX_CURSOR_SEGMENT_BYTES", 1)
+    assert store.load_history_page("agent", "thread", limit=12).items == tuple(
+        items[-12:]
+    )
+    assert not positions._segments
