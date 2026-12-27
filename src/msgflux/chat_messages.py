@@ -690,10 +690,31 @@ class ChatMessages:
 
     def latest_compaction(self) -> Mapping[str, Any] | None:
         """Return the newest append-only compaction operation, if present."""
-        for item in reversed(self._owned_items):
-            if self._is_compaction_operation(item):
-                return copy_history(item)
-        return None
+        operation = self._latest_compaction()
+        return copy_history(operation) if operation is not None else None
+
+    def _latest_compaction(self):
+        items = self._owned_items
+        prefix = self._prefix
+        check = self._is_compaction_operation
+        if (
+            type(self) is not ChatMessages
+            or not prefix.exclusive
+            or check is not ChatMessages._native_compaction
+        ):
+            return next((item for item in reversed(items) if check(item)), None)
+
+        # Appends can supersede an earlier operation. Always choose the
+        # provider view separately, even when the position hasn't changed.
+        stop = len(items)
+        start, latest = prefix.compaction
+        if start != stop:
+            for index in range(stop - 1, start - 1, -1):
+                if check(items[index]):
+                    latest = index
+                    break
+            prefix.compaction = (stop, latest)
+        return items[latest] if latest is not None else None
 
     def through_item(self, item_id: str) -> ChatMessages:
         """Copy the canonical timeline through one inclusive item boundary."""
@@ -785,14 +806,7 @@ class ChatMessages:
 
     def _context_view(self, provider, api_mode):
         """Locate the newest complete view and first subsequent occurrence."""
-        operation = next(
-            (
-                item
-                for item in reversed(self._owned_items)
-                if self._is_compaction_operation(item)
-            ),
-            None,
-        )
+        operation = self._latest_compaction()
         if operation is None:
             return None, 0
         selected = self._select_compaction_view(
@@ -916,7 +930,9 @@ class ChatMessages:
         for index in range(start, stop):
             item = items[index]
             kind = item.get("type")
-            if kind == "turn" or self._is_compaction_operation(item):
+            if kind == "turn" or (
+                view is not None and self._is_compaction_operation(item)
+            ):
                 continue
             if skip_reasoning and kind == "reasoning":
                 continue
@@ -947,6 +963,8 @@ class ChatMessages:
     @staticmethod
     def _is_compaction_operation(item: Mapping[str, Any]) -> bool:
         return item.get("type") == "compaction" and isinstance(item.get("views"), list)
+
+    _native_compaction = _is_compaction_operation
 
     def _select_compaction_view(
         self,

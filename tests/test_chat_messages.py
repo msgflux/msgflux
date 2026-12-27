@@ -1149,3 +1149,41 @@ def test_extract_only_chatml_preserves_cache_key_across_compaction_and_append():
     assert lookup() == (True, "cached")
     chat.add_user("follow-up")
     assert lookup() == (False, None)
+
+
+def test_compaction_position_tracks_appends_edits_and_exposure():
+    chat = ChatMessages()
+    boundary = _completed_turn(chat, "question", "answer")
+    assert chat.latest_compaction() is None
+    assert chat._prefix.compaction == (len(chat), None)
+
+    chat.add_compaction(
+        compacted_through_item_id=boundary,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    index = len(chat) - 1
+    chat.add_user("next")
+    assert chat.to_chatml()[0]["content"] == "summary"
+    assert chat._prefix.compaction == (len(chat), index)
+    chat.latest_compaction()["views"].clear()
+    assert chat.to_chatml()[0]["content"] == "summary"
+
+    chat._prefix.invalidate_item(index)
+    assert chat._prefix.compaction == (0, None)
+    assert chat.latest_compaction()["type"] == "compaction"
+    operation = chat[index]
+    assert chat._prefix.compaction == (0, None)
+    operation["type"] = "turn"
+    assert chat.latest_compaction() is None
+    operation["type"] = "compaction"
+    assert chat.to_chatml()[0]["content"] == "summary"
+
+
+def test_compaction_lookup_preserves_custom_predicate(monkeypatch):
+    chat = ChatMessages()
+    chat.add_user("first")
+    assert chat.latest_compaction() is None
+    monkeypatch.setattr(chat, "_is_compaction_operation", lambda item: True)
+    assert chat.latest_compaction()["content"] == "first"
