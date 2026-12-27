@@ -1218,3 +1218,49 @@ def test_compaction_boundary_lookup_rechecks_ids_and_drops_exposed_positions():
     boundary["item_id"] = first
     assert chat.to_chatml()[0]["content"] == "summary"
     assert chat._prefix.last_item_index is None
+
+
+def test_restored_boundary_search_limits_reverse_lookup_to_validated_prefix():
+    chat = ChatMessages()
+    first = _completed_turn(chat, "old", "first")
+    second = _completed_turn(chat, "recent", "second")
+    chat.add_compaction(
+        compacted_through_item_id=second,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    restored = ChatMessages()
+    restored._hydrate_state(chat._to_state(), take_ownership=True)
+    size = len(restored)
+    assert restored._prefix.unique_ids_through == size
+    assert restored.to_chatml() == [{"role": "system", "content": "summary"}]
+    assert len(restored.through_item(first)) < size
+    third = _completed_turn(restored, "new", "third")
+    assert restored._prefix.unique_ids_through == size
+    assert len(restored.through_item(third)) == len(restored)
+    restored._prefix.invalidate_item(size)
+    assert restored._prefix.unique_ids_through == size
+    restored._prefix.invalidate_item(0)
+    assert restored._prefix.unique_ids_through == 0
+    assert restored._item_index(second) == size - 2
+
+
+def test_restored_boundary_search_preserves_first_match_after_exposure():
+    source = ChatMessages()
+    boundary = _completed_turn(source, "old", "first")
+    chat = ChatMessages()
+    chat._hydrate_state(source._to_state(), take_ownership=True)
+    assert chat._item_index(boundary) == len(chat) - 1
+    chat[0]["item_id"] = boundary
+    assert chat._prefix.unique_ids_through == 0
+    assert chat._item_index(boundary) == 0
+
+
+def test_custom_restore_cannot_authorize_reverse_lookup(monkeypatch):
+    chat = ChatMessages()
+    monkeypatch.setattr(chat, "_restore_item_ids", lambda items: True)
+    chat._hydrate_state(
+        {"items": [{"item_id": "dup"}, {"item_id": "dup"}]}, take_ownership=True
+    )
+    assert chat._item_index("dup") == 0

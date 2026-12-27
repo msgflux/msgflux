@@ -873,7 +873,9 @@ class ChatMessages:
             return None
         items = self._owned_items
         stop = len(items)
-        for index in range(start, stop):
+        # Recent compactions rule out the simple path before we inspect
+        # the historical messages they replace. Output order is unchanged.
+        for index in range(stop - 1, start - 1, -1):
             item = items[index]
             if (
                 allow_reasoning
@@ -1003,8 +1005,15 @@ class ChatMessages:
         cached = prefix.last_item_index
         if private and cached is not None and items[cached].get("item_id") == item_id:
             return cached
-        for index, item in enumerate(items):
-            if item.get("item_id") == item_id:
+        # Boundaries usually sit near the end of a restored snapshot. Only
+        # search backwards where uniqueness was proved during hydration.
+        verified = prefix.unique_ids_through if private else 0
+        for index in range(verified - 1, -1, -1):
+            if items[index].get("item_id") == item_id:
+                prefix.last_item_index = index
+                return index
+        for index in range(verified, len(items)):
+            if items[index].get("item_id") == item_id:
                 if private:
                     prefix.last_item_index = index
                 return index
@@ -1807,17 +1816,19 @@ class ChatMessages:
             self.namespace = persisted_namespace
 
         if isinstance(items, list):
-            if (
-                not _verified_ids
-                or not take_ownership
-                or getattr(self._restore_item_ids, "__func__", None)
-                is not ChatMessages._native_restore_ids
-            ):
-                self._restore_item_ids(restored_items)
+            native_ids = (
+                getattr(self._restore_item_ids, "__func__", None)
+                is ChatMessages._native_restore_ids
+            )
+            unique = _verified_ids and take_ownership and native_ids
+            if not unique:
+                unique = self._restore_item_ids(restored_items) is True and native_ids
             # A transferred store snapshot has no live borrowers. A custom
             # copy operation, in contrast, may have preserved caller aliases.
+            exclusive = take_ownership and type(restored_items) is list
             self._prefix = HistoryPrefix(
-                exclusive=take_ownership and type(restored_items) is list
+                exclusive=exclusive,
+                unique_ids_through=len(restored_items) if exclusive and unique else 0,
             )
             self._shared_count = 0
             self._owned_items = restored_items
@@ -1825,14 +1836,17 @@ class ChatMessages:
 
     _hydrate_implementation = _hydrate_state
 
-    def _restore_item_ids(self, items: list[dict[str, Any]]) -> None:
-        """Assign deterministic legacy IDs and reject duplicated occurrences."""
+    def _restore_item_ids(self, items: list[dict[str, Any]]) -> bool:
+        """Repair legacy IDs and report whether all IDs are plain and unique."""
         if _unique_strings is not None and _unique_strings(items, "item_id"):
-            return
+            return True
         seen_ids: set[str] = set()
+        plain = True
         for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                continue
+            if type(item) is not dict:
+                plain = False
+                if not isinstance(item, dict):
+                    continue
             item_id = item.get("item_id")
             if not isinstance(item_id, str) or not item_id:
                 item_id = legacy_item_id(
@@ -1845,6 +1859,9 @@ class ChatMessages:
             if item_id in seen_ids:
                 raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
             seen_ids.add(item_id)
+            if type(item_id) is not str:
+                plain = False
+        return plain
 
     _native_restore_ids = _restore_item_ids
 
