@@ -1062,3 +1062,90 @@ def test_flat_history_copy_preserves_identity_aliases_and_timeline_proofs(monkey
         prefix = hc.HistoryPrefix()
         assert hc.copy_history([], timeline=prefix) == []
         assert prefix.tree_size == 0
+
+
+@pytest.mark.parametrize("complex_history", [False, True])
+def test_extract_only_chatml_keeps_reasoning_for_other_codecs(
+    monkeypatch, complex_history
+):
+    from msgflux.models.reasoning import (
+        OllamaReasoningCodec,
+        OpenAICompatibleReasoningCodec,
+    )
+
+    chat = ChatMessages()
+    if complex_history:
+        chat.add_user([{"type": "text", "text": "question"}])
+    else:
+        chat.add_user("question")
+    chat.add_reasoning(
+        "private", provider="openrouter", provider_state=[{"nested": [1]}]
+    )
+    chat.add_assistant("answer")
+    before = chat.to_items()
+    copied = []
+    copy = chat._safe_copy
+
+    def record(item):
+        if isinstance(item, dict):
+            copied.append(item.get("type"))
+        return copy(item)
+
+    monkeypatch.setattr(chat, "_safe_copy", record)
+    codec = OpenAICompatibleReasoningCodec()
+    options = {"provider": "opencode-go", "reasoning_codec": codec}
+    output = chat.to_chatml(**options)
+    assert output[-1] == {"role": "assistant", "content": "answer"}
+    assert "reasoning" not in copied
+    assert chat.to_chatml(reasoning_codec=codec)[-1]["reasoning_content"] == "private"
+    assert (
+        chat.to_chatml(provider="ollama", reasoning_codec=OllamaReasoningCodec())[-1][
+            "thinking"
+        ]
+        == "private"
+    )
+    replay = chat.to_chatml(
+        provider="openrouter", reasoning_codec=OpenRouterReasoningCodec()
+    )
+    replay[-1]["reasoning_details"][0]["nested"].clear()
+    assert chat.to_items() == before
+    assert chat.to_chatml(**options) == output
+    assert chat[0]["role"] == "user"
+    assert chat.to_chatml(**options) == output
+
+
+def test_extract_only_chatml_preserves_cache_key_across_compaction_and_append():
+    from msgflux.models.cache import ResponseCache, generate_cache_key
+    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+
+    chat = ChatMessages()
+    boundary = _completed_turn(chat, "old", "obsolete")
+    chat.add_compaction(
+        compacted_through_item_id=boundary,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    chat.add_user("question")
+    chat.add_reasoning("private")
+    chat.add_assistant("answer")
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+    }
+    expected = [
+        {"role": "system", "content": "summary"},
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    cache = ResponseCache()
+    cache.set(generate_cache_key(messages=expected), "cached")
+
+    def lookup():
+        return cache.get(generate_cache_key(messages=chat.to_chatml(**options)))
+
+    assert lookup() == (True, "cached")
+    chat.add_reasoning("not replayed")
+    assert lookup() == (True, "cached")
+    chat.add_user("follow-up")
+    assert lookup() == (False, None)

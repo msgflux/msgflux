@@ -451,6 +451,14 @@ _REPLAY_METHODS = {
 }
 
 
+def _ignores_chat_reasoning(codec: ReasoningCodec | None) -> bool:
+    """Only called after the built-in replay methods have been verified."""
+    return (
+        codec is not None
+        and type(codec).encode_chat_message is _REPLAY_METHODS[ReasoningCodec][0]
+    )
+
+
 def _can_stream_replay(codec: ReasoningCodec | None) -> bool:
     if codec is None:
         return True
