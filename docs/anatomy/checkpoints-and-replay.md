@@ -277,6 +277,12 @@ original order so legacy IDs still use the same positions.
 These checks cost work proportional to the existing history. Incremental
 writes reduce rewritten data; they do not promise constant-time saves.
 
+A new SQLite run with a verified archive receipt can reuse the previous
+run's partial manifest page when writing its first checkpoint. The next
+append can use the resulting page from the same cache. The store evicts
+superseded heads and retains at most 256 partial pages. Reads still verify
+the stored bytes independently.
+
 An append only removes the previous partial manifest page, and only when no
 other run of the thread references it. A full sweep for orphaned segments, for
 example after forks or replaced runs, is explicit:

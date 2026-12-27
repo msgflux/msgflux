@@ -713,3 +713,54 @@ def test_stream_format_follows_only_the_reused_sqlite_prefix(store):
     items[0] = {"role": "assistant", "content": "legacy", "item_id": "0"}
     _commit(store, items, "changed")
     assert store._last_history.stream_format.through == 0
+
+
+@pytest.mark.parametrize("extra", [1, MANIFEST_PAGE_SIZE])
+def test_verified_run_hands_partial_page_to_next_append(store, monkeypatch, extra):
+    previous = _verified_history(store)
+    items = previous + [_item(f"y{i:03}") for i in range(extra)]
+    read = Mock(wraps=store._read_manifest_segment)
+    monkeypatch.setattr(store, "_read_manifest_segment", read)
+    second = _commit(store, items, "second")
+    store.append_state("ns", "thread", "second", [_item("z")], base=second.base)
+    read.assert_not_called()
+    assert len(store._head_cache) == 1
+    assert store.load_state("ns", "thread", "first")["messages"]["items"] == previous
+    assert store.load_state("ns", "thread", "second")["messages"]["items"] == [
+        *items,
+        _item("z"),
+    ]
+
+
+def test_cached_partial_page_cannot_hide_external_corruption(store, monkeypatch):
+    items = _verified_history(store)
+    head = store._last_history.manifest["head"]
+    assert head in store._head_cache
+    with closing(sqlite3.connect(store.path)) as writer, writer:
+        writer.execute(
+            "UPDATE checkpoint_manifest_segments SET data=? WHERE segment_ref=?",
+            (b"{}", head),
+        )
+    # A fresh run can rebuild from its supplied history. Reading the damaged
+    # original must still fail even while its decoded head remains cached.
+    writes = _count_writes(store, monkeypatch)
+    second = _commit(store, [*items, _item("x2")], "second")
+    assert writes.call_count == len(items) + 1
+    assert store.load_state("ns", "thread", "second") == second.state
+    with pytest.raises(ValueError, match="digest mismatch"):
+        store.load_state("ns", "thread", "first")
+
+
+def test_partial_page_rollback_keeps_previous_history(store, monkeypatch):
+    items = _verified_history(store)
+    previous = store._last_history
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store, "_capture_archive", Mock(side_effect=RuntimeError("abort"))
+        )
+        with pytest.raises(RuntimeError, match="abort"):
+            _commit(store, [*items, _item("x2")], "failed")
+    assert store._last_history is previous
+    assert store.load_state("ns", "thread", "failed") is None
+    retry = _commit(store, [*items, _item("x3")], "retry")
+    assert store.load_state("ns", "thread", "retry") == retry.state
