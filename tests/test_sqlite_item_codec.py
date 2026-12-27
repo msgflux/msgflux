@@ -307,3 +307,41 @@ def test_fork_only_consumes_private_decodes(tmp_path, monkeypatch, boundary, wra
         )
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_validation_preserves_mixed_rows_and_first_missing_ref(
+    tmp_path, monkeypatch, indexed
+):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "validate.db")
+    try:
+        store.commit_state(
+            *_RUN, {"messages": {"items": [_message(i, str(i)) for i in range(3)]}}
+        )
+        refs = list(_rows(store))
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE item_ref=?",
+                ('{"text":"legacy"}', refs[1]),
+            )
+        if not indexed:
+            monkeypatch.setattr(sqlite, "validate_indexed_items", None)
+        store._validate_item_batch(*_RUN[:2], [], refs)
+        missing = [refs[0], "first", *refs[1:], "second"]
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            store._validate_item_batch(*_RUN[:2], [], missing)
+        assert str(error.value).endswith("/'first'")
+
+        # A decoder error must still surface before the missing-key check.
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE item_ref=?",
+                ("[]", refs[1]),
+            )
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            store._validate_item_batch(*_RUN[:2], [], missing)
+        assert str(error.value).endswith(repr(refs[1]))
+    finally:
+        store.close()

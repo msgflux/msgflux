@@ -59,6 +59,17 @@ def encode_msgpack_item(payload: dict[str, Any]) -> str | bytes:
     return _json.encode_json_text(payload)
 
 
+try:
+    from msgspec_ext.json_guard import validate_indexed_maps as _validate_indexed_maps
+except ImportError:
+    validate_indexed_items = None
+else:
+
+    def validate_indexed_items(rows, count, validator):
+        """Validate indexed V1 rows and report the first missing position."""
+        return _validate_indexed_maps(rows, count, _ITEM_TAG, validator)
+
+
 def verified_item_frame(data: str | bytes) -> bool:
     """Recognize a subset of V1 rows without materializing their payload."""
     return _msgpack_map is not None and _msgpack_map(data, _ITEM_TAG)
