@@ -1364,14 +1364,12 @@ class ChatMessages:
             if simple and item_type == "message" and not include_message_ids:
                 messages.append({"role": item["role"], "content": item["content"]})
                 continue
+            if item_type in {"turn", "model_configuration"}:
+                continue
             adapter = None if simple else history_adapter(item)
             if adapter is not None:
                 item = adapter.project_history(item)
                 item_type = item["type"]
-            if item_type == "turn":
-                continue
-            if item_type == "model_configuration":
-                continue
             if item_type == "reasoning":
                 if not simple:
                     pending_reasoning.append(item)
@@ -2432,6 +2430,8 @@ class ChatMessages:
         provider: str | None,
         api_mode: str | None = None,
     ) -> dict[str, Any]:
+        if provider is None or (type(item) is dict and "provider_state" not in item):
+            return converted
         merged = self._provider_state_mapping(item, provider, api_mode)
         merged.update(converted)
         return merged
