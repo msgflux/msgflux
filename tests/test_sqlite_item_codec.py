@@ -345,3 +345,63 @@ def test_validation_preserves_mixed_rows_and_first_missing_ref(
         assert str(error.value).endswith(repr(refs[1]))
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_capture_manifest_order_budget_and_repeated_refs(tmp_path, monkeypatch, repeat):
+    from msgflux._private.checkpoint_handoff import HistoryHandoff
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "capture.db")
+    try:
+        store.commit_state(
+            *_RUN, {"messages": {"items": [_message(i, str(i)) for i in range(3)]}}
+        )
+        refs = list(_rows(store))
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE item_ref=?",
+                ('{"text":"雪"}', refs[1]),
+            )
+        payloads = _rows(store)
+        # JSON decoding can populate the UTF-8 cache before handoff accounting.
+        store._decode_item_payload(*_RUN[:2], refs[1], payloads[refs[1]])
+        order = [2, 1, 2, 0] if repeat else [2, 1, 0]
+        batch = [
+            {"item_ref": refs[i], "item_id": f"ação😀-{pos}"}
+            for pos, i in enumerate(order)
+        ]
+        keys = store._batch_item_refs(*_RUN[:2], batch)
+        assert keys == [refs[2], refs[1], refs[0]]
+        expected = HistoryHandoff()
+        for entry in batch:
+            expected.add(payloads[entry["item_ref"]], entry["item_id"], validated=True)
+        cost = HistoryHandoff().remaining - expected.remaining
+        native = sqlite.capture_indexed_items
+        calls = []
+
+        def trace(rows, *args):
+            calls.append(True)
+            return native(reversed(list(rows)), *args)
+
+        if native is not None:
+            monkeypatch.setattr(sqlite, "capture_indexed_items", trace)
+        for budget in (cost + 1, cost, 1):
+            result = HistoryHandoff(remaining=budget)
+            store._validate_item_batch(*_RUN[:2], batch, keys, result)
+            assert result.rows == (expected.rows if budget > cost else [])
+            assert result.remaining == max(0, budget - cost)
+        if native is not None and store._has_json_each:
+            assert len(calls) == (0 if repeat else 3)
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item='[]' WHERE item_ref=?",
+                (refs[1],),
+            )
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            store._validate_item_batch(
+                *_RUN[:2], batch, keys, HistoryHandoff(remaining=1)
+            )
+        assert str(error.value).endswith(repr(refs[1]))
+    finally:
+        store.close()
