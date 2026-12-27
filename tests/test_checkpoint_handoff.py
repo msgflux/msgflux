@@ -546,3 +546,39 @@ def test_admitted_json_keeps_text_decoder(tmp_path, monkeypatch):
         fast.assert_not_called()
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_admission_buffers_only_unordered_suffix(history, monkeypatch, gap):
+    items = [{"role": "user", "content": str(i), "item_id": str(i)} for i in range(6)]
+    history.commit_state(
+        "service-test",
+        "t",
+        "distinct",
+        {"status": "completed", "messages": {"items": items}},
+    )
+    transfer = HistoryHandoff()
+    read = history._item_rows
+    missing = []
+
+    def mixed(namespace, thread_id, refs):
+        found = dict(read(namespace, thread_id, refs))
+        for ref in refs[:2]:
+            yield ref, found[ref]
+        assert len(transfer.rows) == 2
+        for ref in reversed(refs[2:]):
+            if gap and ref == refs[3]:
+                missing.append(ref)
+                continue
+            yield ref, found[ref]
+
+    monkeypatch.setattr(history, "_item_rows", mixed)
+    session = AgentSession(_agent(), checkpoint_store=history)
+    if gap:
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            AgentService._validate_new_input(session, "t", transfer)
+        assert str(error.value).endswith(repr(missing[0]))
+        assert transfer.stamp is None
+    else:
+        AgentService._validate_new_input(session, "t", transfer)
+        assert _read(history, transfer)["messages"]["items"] == items
