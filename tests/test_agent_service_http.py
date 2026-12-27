@@ -801,3 +801,22 @@ async def test_receipt_poll_does_not_block_loop_on_journal_lock(monkeypatch, wai
         await writer
         await service.aclose()
         store.close()
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_sse_event_matches_detached_record(monkeypatch, native):
+    from msgflux.runtime.events import ExecutionEvent
+    from msgflux.runtime.service import serialization as wire
+
+    if not native:
+        monkeypatch.setattr(wire, "_native_eligible", None)
+    for data in (
+        {"delta": "olá\r\n🌊", "nested": [{"value": 1}]},
+        {"score": float("nan"), "raw": b"abc", "pair": (1, 2)},
+        {"keys": {1: "first", "1": "last"}},
+    ):
+        event = ExecutionEvent("message.delta", "now", data, "run", ("child",))
+        detached = wire.event_record(event)
+        encoded = wire._encode_event(event)
+        data.clear()
+        assert encoded == wire.encode_json(detached)
