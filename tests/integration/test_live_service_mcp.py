@@ -121,11 +121,13 @@ async def test_one_shot_event_wakes_idle_thread():
         async with asyncio.timeout(30):
             while await service.list_thread_subscriptions("ticks"):
                 await asyncio.sleep(0.1)
-            row = store._connection.execute(
-                "SELECT * FROM service_deliveries WHERE thread_id='ticks'"
-            ).fetchone()
-            delivery = store._delivery(row)
-            while not store._get_receipt("ticks", delivery.delivery_id):
+            while True:
+                row = store._connection.execute(
+                    "SELECT * FROM service_deliveries WHERE thread_id='ticks' AND status='delivered'"
+                ).fetchone()
+                if row is not None:
+                    delivery = store._delivery(row)
+                    break
                 await asyncio.sleep(0.1)
         receipt = await asyncio.wait_for(
             service.wait("ticks", delivery.delivery_id), 120
