@@ -565,6 +565,12 @@ def test_sqlite_batch_preserves_exact_keys_and_thread_scope(tmp_path):
             assert dict(store._item_rows(NAMESPACE, THREAD, batch)) == {
                 key: key for key in batch
             }
+        # A gap in the middle must not shift the following payload.
+        batch = [keys[0], "missing", keys[1]]
+        found = store._fetch_item_texts(NAMESPACE, THREAD, batch)
+        assert found == {keys[0]: keys[0], keys[1]: keys[1]}
+        if store._has_json_each:
+            assert all(key is batch[batch.index(key)] for key in found)
         entries = [{"item_ref": key} for key in [*keys[:3], "missing"]]
         with pytest.raises(ValueError, match=r"missing or corrupted.*'missing'"):
             list(store._iter_message_items(NAMESPACE, THREAD, entries))
