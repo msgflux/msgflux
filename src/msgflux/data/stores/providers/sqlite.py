@@ -2253,6 +2253,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         found = set()
         remaining = capture.remaining if capture is not None else 0
         pending = {}
+        direct_limit = len(refs) if remaining and len(refs) == len(batch) else 0
+        captured = 0
         # Let the loop replace text on the next fetch. Dropping it sooner can
         # make glibc release and reacquire the same large pages on every row.
         for ref, text in self._item_rows(namespace, thread_id, refs):
@@ -2260,8 +2262,15 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             # for custom readers and any row the native guard cannot prove.
             if not native or not verified_item_frame(text):
                 self._decode_item_payload(namespace, thread_id, ref, text)
-            found.add(ref)
-            if capture is not None and remaining:
+            if remaining:
+                # Transfer a unique, ordered prefix immediately. Only the
+                # suffix after the first mismatch needs a second pass.
+                if captured < direct_limit and ref == refs[captured]:
+                    capture.add(text, batch[captured].get("item_id"), validated=native)
+                    captured += 1
+                    remaining = capture.remaining
+                    continue
+                direct_limit = 0
                 # SQL order can differ from the manifest. Bound temporary rows
                 # by payload size before charging every occurrence in add().
                 remaining -= sys.getsizeof(text)
@@ -2271,9 +2280,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     remaining = 0
                 else:
                     pending[ref] = text
-        self._ensure_batch_refs_present(namespace, thread_id, refs, found)
+            found.add(ref)
+        self._ensure_batch_refs_present(
+            namespace, thread_id, refs[captured:] if captured else refs, found
+        )
         if capture is not None and pending:
-            for entry in batch:
+            for entry in islice(batch, captured, None):
                 capture.add(
                     pending[entry["item_ref"]], entry.get("item_id"), validated=native
                 )
