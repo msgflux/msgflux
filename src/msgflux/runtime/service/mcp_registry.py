@@ -94,12 +94,15 @@ class MCPRegistry:
 
     async def start(self) -> None:
         self._require_open()
+        # Keep administration available when a persisted server is offline.
+        # lease() records failures so operators can inspect and reconnect.
         await asyncio.gather(
             *(
                 self.connect(name)
                 for name, config in self._configs.items()
                 if config["startup"] == "eager"
-            )
+            ),
+            return_exceptions=True,
         )
 
     async def add(self, config: dict) -> None:
