@@ -71,11 +71,16 @@ from msgflux._private.chat_items import (
     restore_item_occurrence,
     split_item_occurrence,
 )
-from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
+from msgflux._private.checkpoint_handoff import (
+    _ENTRY_OVERHEAD,
+    HistoryHandoff,
+    current_handoff,
+)
 from msgflux._private.history_copy import StreamFormat, copy_history
 from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
 from msgflux.data.stores._item_codec import (
+    capture_indexed_items,
     decode_item_blob,
     decode_validated_item,
     encode_msgpack_item,
@@ -2218,9 +2223,17 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
     _native_item_rows = _item_rows
 
-    def _validate_indexed_batch(self, namespace, thread_id, refs):
+    def _validate_indexed_batch(self, namespace, thread_id, refs, batch, capture):
         if (
             validate_indexed_items is None
+            or (
+                capture is not None
+                and (
+                    capture_indexed_items is None
+                    or len(batch) != len(refs)
+                    or type(batch) is not list
+                )
+            )
             or self._conn.row_factory is not None
             or getattr(self._item_rows, "__func__", None)
             is not SQLiteCheckpointStore._native_item_rows
@@ -2234,7 +2247,21 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             self._decode_item_payload(namespace, thread_id, refs[index], data)
             return True
 
-        missing = validate_indexed_items(rows, len(refs), validate)
+        if capture is None:
+            missing = validate_indexed_items(rows, len(refs), validate)
+        else:
+            # Distinct references map one-to-one to manifest positions.
+            missing, remaining, items = capture_indexed_items(
+                rows, batch, validate, capture.remaining, _ENTRY_OVERHEAD
+            )
+            if not remaining:
+                capture.clear()
+            else:
+                capture.remaining = remaining
+                if capture.rows:
+                    capture.rows.extend(items)
+                else:
+                    capture.rows = items
         if missing is not None:
             raise _missing_item_error(namespace, thread_id, refs[missing])
         return True
@@ -2287,10 +2314,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         """Check each distinct payload once without rebuilding occurrences."""
         native = self._owns_decoded_items()
         remaining = capture.remaining if capture is not None else 0
-        if (
-            native
-            and not remaining
-            and self._validate_indexed_batch(namespace, thread_id, refs)
+        if native and self._validate_indexed_batch(
+            namespace, thread_id, refs, batch, capture if remaining else None
         ):
             return
         found = set()

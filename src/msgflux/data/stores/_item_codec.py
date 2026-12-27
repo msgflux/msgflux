@@ -60,6 +60,18 @@ def encode_msgpack_item(payload: dict[str, Any]) -> str | bytes:
 
 
 try:
+    from msgspec_ext.json_guard import capture_indexed_maps as _capture_indexed_maps
+except ImportError:
+    capture_indexed_items = None
+else:
+
+    def capture_indexed_items(rows, batch, validator, budget, overhead):
+        return _capture_indexed_maps(
+            rows, batch, _ITEM_TAG, validator, "item_id", budget, overhead
+        )
+
+
+try:
     from msgspec_ext.json_guard import validate_indexed_maps as _validate_indexed_maps
 except ImportError:
     validate_indexed_items = None
