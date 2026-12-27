@@ -1904,6 +1904,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         state["messages"] = {**message_state, "items": restored}
         yield state
 
+    _native_denormalize = _denormalize_state
+    _native_restore_steps = _restore_steps
+
     def _remember_restored_manifest(self, namespace, thread_id, messages):
         manifest = messages.get("manifest")
         if (
@@ -2900,10 +2903,20 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 _SELECT_STATE,
                 (namespace, target_thread_id, target_run_id),
             ).fetchone()
+            # Only the native reader supplies a private tree. Wrapped readers
+            # can expose the source and still need the defensive copies.
+            owned = (
+                self._can_transfer_history()
+                and getattr(self._denormalize_state, "__func__", None)
+                is SQLiteCheckpointStore._native_denormalize
+                and getattr(self._restore_steps, "__func__", None)
+                is SQLiteCheckpointStore._native_restore_steps
+            )
             state = self._prepare_fork_state(
                 source_state,
                 at_item_id=at_item_id,
                 position=position,
+                **({"_owned": True} if owned else {}),
             )
             if status is not None:
                 state["status"] = status

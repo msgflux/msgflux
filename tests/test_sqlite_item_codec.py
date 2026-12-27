@@ -221,3 +221,49 @@ def test_managed_checkpoints_default_to_messagepack(tmp_path, manager):
         assert store._conn.execute(
             "SELECT typeof(state) FROM checkpoints"
         ).fetchone() == ("text",)
+
+
+@pytest.mark.parametrize("boundary", [None, "99"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_fork_only_consumes_private_decodes(tmp_path, monkeypatch, boundary, wrapped):
+    from msgflux.data.stores import base
+
+    store = SQLiteCheckpointStore(tmp_path / "fork.db")
+    source = ("service-test", "t", "previous")
+    try:
+        _seed(store)
+        original = store.load_state(*source)
+        exposed = []
+        decode = store._denormalize_state
+
+        def borrowed(*args, **kwargs):
+            state = decode(*args, **kwargs)
+            exposed.append(state)
+            return state
+
+        def unexpected_copy(value):
+            pytest.fail("native fork should not deep-copy a private decoded tree")
+
+        with monkeypatch.context() as patch:
+            if wrapped:
+                patch.setattr(store, "_denormalize_state", borrowed)
+            else:
+                patch.setattr(base, "deepcopy", unexpected_copy)
+            result = store.fork_run(
+                *source,
+                target_thread_id="copy",
+                target_run_id="fork",
+                at_item_id=boundary,
+            )
+        if wrapped:
+            assert exposed[0] == original
+        items = result["messages"]["items"]
+        assert items == original["messages"]["items"][: 100 if boundary else None]
+        items[0]["content"][0]["text"] = "changed"
+        assert store.load_state(*source) == original
+        assert (
+            store.load_state("service-test", "copy", "fork")["messages"]["items"][0]
+            == original["messages"]["items"][0]
+        )
+    finally:
+        store.close()
