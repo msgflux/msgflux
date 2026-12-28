@@ -19,6 +19,11 @@ from msgflux._private.http_compression import new_compressor
 from msgflux.models._http_json import _BLOCK_BYTES, JSONBody
 from msgflux.runtime.context import get_execution_scope
 
+try:
+    from msgspec_ext.json_guard import ascii_buffer as _ascii_buffer
+except ImportError:
+    _ascii_buffer = None
+
 _TTL_SECONDS = 300
 _BUDGET = 16 * 1024 * 1024
 _MAX_PREFIX = 5 * 1024 * 1024
@@ -136,29 +141,48 @@ def _fingerprint_values(parts, owned):
         # An integer marker cannot be confused with a MessagePack str/bin.
         # Its sign tags the type and its length fixes the number of chunks.
         yield len(part) if text else ~len(part)
+        raw = part
+        if text:
+            raw = _ascii_buffer(part) if _ascii_buffer is not None else None
+        if raw is not None:
+            view = memoryview(raw)
+            for start in range(0, len(view), _HASH_CHARS):
+                yield view[start : start + _HASH_CHARS]
+            continue
         for start in range(0, len(part), _HASH_CHARS):
-            chunk = part[start : start + _HASH_CHARS]
             # Avoid populating the original string's persistent UTF-8 cache.
-            yield chunk.encode() if text else chunk
+            yield part[start : start + _HASH_CHARS].encode()
 
 
 def _fingerprint(parts, owned=None):
     """Hash a type- and boundary-preserving snapshot without re-escaping JSON."""
     digest = hashlib.sha256()
-    buffer = bytearray()
-    append = msgspec.msgpack.Encoder().encode_into
+    processed = 0
     abort = get_execution_scope().abort_signal
     for value in _fingerprint_values(parts, owned):
-        append(value, buffer, -1)
-        if len(buffer) >= _BLOCK_BYTES:
-            digest.update(buffer)
-            buffer.clear()
+        if type(value) is memoryview and len(value) <= 0xFFFF:
+            payload = value
+            # Preserve msgspec's bin8/bin16 framing without copying the payload.
+            size = len(value)
+            header = (
+                b"\xc4" + bytes([size])
+                if size < 256
+                else b"\xc5" + size.to_bytes(2, "big")
+            )
+            digest.update(header)
+            processed += len(header)
+        else:
+            payload = msgspec.msgpack.encode(value)
+        digest.update(payload)
+        processed += len(payload)
+        del payload
+        if processed >= _BLOCK_BYTES:
+            processed = 0
             yield
             if abort is not None:
                 abort.raise_if_aborted()
     if abort is not None:
         abort.raise_if_aborted()
-    digest.update(buffer)
     return digest.digest()
 
 
