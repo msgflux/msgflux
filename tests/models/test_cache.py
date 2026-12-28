@@ -5,12 +5,33 @@ from enum import Enum
 
 import pytest
 
+from msgflux.models import cache as model_cache
 from msgflux.models.cache import ResponseCache, generate_cache_key
 from msgflux.tools import ToolCatalog, ToolCatalogEntry, ToolCatalogView, ToolRef
 
 
 class TestCacheKeyGeneration:
     """Tests for cache key generation."""
+
+    def test_native_guard_skips_python_walk(self, monkeypatch):
+        if model_cache._native_eligible is None:
+            pytest.skip("Native msgspec-ext guard unavailable")
+        messages = [{"role": "user", "content": "olá 🌍"}]
+        with monkeypatch.context() as fallback:
+            fallback.setattr(model_cache, "_native_eligible", None)
+            expected = generate_cache_key(messages=messages)
+
+        def unexpected_walk(value):
+            pytest.fail("native validation already accepted the payload")
+
+        monkeypatch.setattr(model_cache, "_plain_cache_value", unexpected_walk)
+        assert generate_cache_key(messages=messages) == expected
+
+    @pytest.mark.parametrize("value", [("olá",), float("inf"), [0] * 65537])
+    def test_native_rejection_preserves_python_key(self, monkeypatch, value):
+        key = generate_cache_key(messages=[value])
+        monkeypatch.setattr(model_cache, "_native_eligible", None)
+        assert generate_cache_key(messages=[value]) == key
 
     def test_generate_cache_key_basic(self):
         """Test basic cache key generation."""
