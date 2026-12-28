@@ -1422,3 +1422,32 @@ def test_plain_chatml_prefix_stops_before_first_tool_and_keeps_outputs_detached(
     )
     chat[0]["metadata"] = {}
     assert chat.to_chatml() == expected
+
+
+def test_grouped_calls_preserve_provider_state_and_reasoning_boundaries():
+    chat = ChatMessages()
+    for call_id in ("a", "b", "c"):
+        if call_id == "c":
+            chat.add_reasoning("next step")
+        chat.append(
+            {
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "lookup",
+                "arguments": "",
+                "provider_state": {
+                    "provider": "openrouter",
+                    "data": {"extra": {"signature": call_id}, "id": "old"},
+                },
+            }
+        )
+    messages = chat.to_chatml(provider="openrouter")
+    first, second = messages
+    assert [call["id"] for call in first["tool_calls"]] == ["a", "b"]
+    assert first["tool_calls"][1]["function"]["arguments"] == "{}"
+    assert second["reasoning_content"] == "next step"
+    assert second["tool_calls"][0]["id"] == "c"
+    first["tool_calls"][1]["extra"]["signature"] = "changed"
+    again = chat.to_chatml(provider="openrouter")
+    assert again[0]["tool_calls"][1]["extra"]["signature"] == "b"
+    assert "extra" not in chat.to_chatml(provider="openai")[0]["tool_calls"][1]
