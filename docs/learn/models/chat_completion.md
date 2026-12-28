@@ -164,7 +164,7 @@ URL after credential resolution.
 Python 3.14 includes Zstandard. On Python 3.11–3.13, install the backport
 with `uv add "msgflux[zstd]"` or use the existing `service` extra.
 Without that codec, OpenAI requests keep their ordinary JSON encoding.
-Anthropic uses the standard library. Chat Completions, Codex, custom
+Anthropic uses the standard library by default. Chat Completions, Codex, custom
 endpoints, injected clients, multipart uploads and explicitly framed
 requests keep their existing behavior.
 
@@ -216,6 +216,19 @@ sensitive data. An idle timer removes expired entries even without traffic.
 The least recently used entries can expire earlier under a shared 16 MiB
 budget. This budget estimates retained cache storage, including compressor
 state. Active uploads and temporary allocations consume additional memory.
+
+For faster initial gzip compression on supported platforms, install the
+optional ISA-L binding.
+
+```bash
+uv add "msgflux[gzip]"
+```
+
+When the binding is available, the transport uses it to build Anthropic
+prefixes for conversations with an active `thread_id`. It saves a checksum
+and length with the compressed blocks instead of a compressor snapshot.
+Each suffix completes the same gzip member. Requests outside the prefix
+cache continue to use the standard library.
 
 Entries above 5 MiB fall back to ordinary compression. A new suffix above
 32 KiB triggers a rebuild. Gzip resumes from the saved state. Zstandard

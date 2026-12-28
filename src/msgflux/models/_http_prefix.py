@@ -7,7 +7,10 @@ import os
 import zlib
 from collections import OrderedDict
 from contextvars import Context
+from functools import cache
+from importlib import import_module
 from itertools import islice
+from struct import pack
 from sys import getsizeof
 from threading import Lock, Timer
 from time import monotonic
@@ -36,6 +39,27 @@ _MAX_SUFFIX = 32 * 1024
 _GZIP_STATE = 320 * 1024
 _ENTRY_OVERHEAD = 1024
 _HASH_CHARS = _BLOCK_BYTES // 4  # UTF-8 can require four bytes per character.
+
+
+@cache
+def _gzip_accelerator():
+    try:
+        return import_module("isal.isal_zlib")
+    except ImportError:
+        return None
+
+
+class _GzipBoundary(msgspec.Struct, frozen=True):
+    crc: int
+
+    def finish(self, length, suffix):
+        # Z_SYNC_FLUSH leaves a byte-aligned, nonfinal DEFLATE block. A fresh
+        # raw compressor can finish the same member without prior references.
+        codec = zlib.compressobj(1, wbits=-zlib.MAX_WBITS, memLevel=5)
+        trailer = pack(
+            "<II", zlib.crc32(suffix, self.crc), (length + len(suffix)) & 0xFFFFFFFF
+        )
+        return codec.compress(suffix) + codec.flush() + trailer
 
 
 class Prefix(msgspec.Struct, frozen=True, repr_omit_defaults=True):
@@ -230,7 +254,9 @@ def _resume(source, prefix):
         digest = yield from _fingerprint(islice(source.parts, prefix.part_count), owned)
         if digest != prefix.digest:
             return None
-    if prefix.state is not None:
+    if isinstance(prefix.state, _GzipBoundary):
+        tail = prefix.state.finish(prefix.length, suffix)
+    elif prefix.state is not None:
         codec = prefix.state.copy()
         tail = codec.compress(suffix) + codec.flush()
     else:
@@ -278,18 +304,44 @@ def _snapshot(parts, weight):
     return text, digest, weight
 
 
+def _finish_prefix(codec, blocks, encoding, accelerator, crc):
+    if accelerator:
+        blocks.append(codec.flush(accelerator.Z_SYNC_FLUSH))
+        return _GzipBoundary(crc), 0
+    if encoding == "gzip":
+        # Finish pending symbols once, keeping the dictionary and any partial
+        # byte in the copied state for the suffix of this same gzip member.
+        blocks.append(codec.flush(zlib.Z_BLOCK))
+        return codec.copy(), _GZIP_STATE
+    blocks.append(codec.flush(codec.FLUSH_BLOCK))
+    # Only extend an ordinary streaming frame with no content size,
+    # checksum or dictionary and a window large enough for the raw tail.
+    header = blocks[0]
+    if len(header) < 6 or header[4] != 0 or 1 << (10 + (header[5] >> 3)) < _MAX_SUFFIX:
+        return None
+    return None, 0
+
+
 def _build(source, encoding):
     # The builder ends with inline JSON bytes after the last shared string.
     suffix = source.parts[-1]
     if not isinstance(suffix, bytes) or len(suffix) > _MAX_SUFFIX:
         return None
-    codec = new_compressor(encoding)
+    accelerator = _gzip_accelerator() if encoding == "gzip" else None
+    codec = (
+        accelerator.compressobj(2, wbits=zlib.MAX_WBITS + 16)
+        if accelerator
+        else new_compressor(encoding)
+    )
+    crc = 0
     parts = source.parts[:-1]
     blocks = []
     length = size = 0
     for block in JSONBody(parts):
         length += len(block)
         out = codec.compress(block)
+        if accelerator:
+            crc = accelerator.crc32(block, crc)
         del block  # Release the input before yielding to the event loop.
         if out:
             size += len(out)
@@ -299,31 +351,21 @@ def _build(source, encoding):
         yield
     if not length:
         return None
-    state = None
-    if encoding == "gzip":
-        # Finish pending symbols once, keeping the dictionary and any partial
-        # byte in the copied state for the suffix of this same gzip member.
-        blocks.append(codec.flush(zlib.Z_BLOCK))
-        state = codec.copy()
-    else:
-        blocks.append(codec.flush(codec.FLUSH_BLOCK))
-        # Only extend an ordinary streaming frame with no content size,
-        # checksum or dictionary and a window large enough for the raw tail.
-        header = blocks[0]
-        if (
-            len(header) < 6
-            or header[4] != 0
-            or 1 << (10 + (header[5] >> 3)) < _MAX_SUFFIX
-        ):
-            return None
-    weight = sum(len(block) + 48 for block in blocks) + _ENTRY_OVERHEAD
-    if state is not None:
-        weight += _GZIP_STATE
+    result = _finish_prefix(codec, blocks, encoding, accelerator, crc)
+    if result is None:
+        return None
+    state, state_size = result
+    weight = sum(len(block) + 48 for block in blocks) + _ENTRY_OVERHEAD + state_size
     if weight > _MAX_PREFIX:
         return None
     text, digest, weight = yield from _snapshot(parts, weight)
     prefix = Prefix(digest, length, tuple(blocks), state, weight, len(parts), text)
-    return prefix, len(suffix), codec.compress(suffix) + codec.flush()
+    tail = (
+        state.finish(length, suffix)
+        if accelerator
+        else codec.compress(suffix) + codec.flush()
+    )
+    return prefix, len(suffix), tail
 
 
 def remember(key, prefix):
