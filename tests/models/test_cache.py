@@ -1,5 +1,8 @@
 """Tests for model response caching system."""
 
+from datetime import date
+from enum import Enum
+
 import pytest
 
 from msgflux.models.cache import ResponseCache, generate_cache_key
@@ -20,6 +23,30 @@ class TestCacheKeyGeneration:
         key1 = generate_cache_key(messages=["Hello"], model="gpt-4", temperature=0.7)
         key2 = generate_cache_key(temperature=0.7, model="gpt-4", messages=["Hello"])
         assert key1 == key2
+
+    def test_nested_json_equivalents_share_cache_key(self):
+        class Role(str, Enum):
+            USER = "user"
+
+        first = {"role": Role.USER, "content": ("olá", {"b": 2, "a": 1})}
+        second = {"content": ["olá", {"a": 1, "b": 2}], "role": "user"}
+        assert generate_cache_key(messages=[first]) == generate_cache_key(
+            messages=[second]
+        )
+
+    def test_json_normalization_preserves_duplicate_key_distinction(self):
+        duplicate = {float("nan"): 1, float("nan"): 2}
+        assert generate_cache_key(data=duplicate) != generate_cache_key(data={"NaN": 2})
+
+    def test_distinct_nested_types_do_not_share_cache_keys(self):
+        values = [True, 1, 1.0, None, float("inf"), "2026-01-01", date(2026, 1, 1)]
+        assert len({generate_cache_key(messages=[value]) for value in values}) == len(
+            values
+        )
+
+    @pytest.mark.parametrize("value", [2**80, "\ud800"])
+    def test_cache_key_outside_msgpack_range(self, value):
+        assert generate_cache_key(messages=[value]) != generate_cache_key(messages=[])
 
     def test_generate_cache_key_different_values(self):
         """Test that different values produce different keys."""
