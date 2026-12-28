@@ -257,6 +257,12 @@ class _Builder:
 
 
 def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
+    if (
+        len(parts) == 1
+        and type(parts[0]) is bytes
+        and 0 < len(parts[0]) <= _BLOCK_BYTES
+    ):
+        return iter(parts)
     if _json_blocks is None or len(parts) > _MAX_DIRECT_PARTS:
         return None
     # Keep the replayable path for Unicode-heavy bodies. Only pre-encode a
@@ -264,9 +270,11 @@ def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
     remaining = _SLICE_CHARS
     mixed = False
     large = False
+    has_text = False
     for part in parts:
         if type(part) is not str:
             continue
+        has_text = True
         if part.isascii():
             large = large or len(part) >= _BLOCK_BYTES
         else:
@@ -274,7 +282,8 @@ def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
             if remaining < 0:
                 return None
             mixed = True
-    if not large:
+    # Compressed replay contains only immutable bytes. Reblock these directly.
+    if has_text and not large:
         return None
     if mixed:
         parts = tuple(
