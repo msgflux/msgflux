@@ -14,6 +14,11 @@ try:
 except ImportError:
     _native_eligible = None
 
+try:
+    from msgspec_ext.json_guard import eligible_text_indices as _native_text_indices
+except ImportError:
+    _native_text_indices = None
+
 _MIN_DIGEST_CHARS = 32768
 _CACHE_ENCODER = msgspec.msgpack.Encoder(order="sorted")
 
@@ -86,6 +91,10 @@ def _encode_cache_params(params: dict) -> bytes:
             content = item.get("content")
             if type(content) is str and len(content) >= _MIN_DIGEST_CHARS:
                 parts[index] = content
+    return _encode_text_parts(params, messages, parts)
+
+
+def _encode_text_parts(params, messages, parts):
     if parts:
         digests = history_text_digests(list(parts.values()), _digest_text)
         copied = list(messages)
@@ -100,9 +109,19 @@ def _cache_key_bytes(params: dict) -> bytes:
     try:
         # An empty exclusion range accepts all string lengths. The bounded
         # native walk is stricter than Python (e.g. tuples and infinities).
-        if (
-            _native_eligible is not None and _native_eligible(params, 1, 0)
-        ) or _plain_cache_value(params):
+        if _native_text_indices is not None and type(params.get("messages")) is list:
+            indices = _native_text_indices(
+                params, "messages", "content", _MIN_DIGEST_CHARS
+            )
+            if indices is not None:
+                if not indices:
+                    return _CACHE_ENCODER.encode(params)
+                messages = params["messages"]
+                parts = {i: messages[i]["content"] for i in indices}
+                return _encode_text_parts(params, messages, parts)
+        elif _native_eligible is not None and _native_eligible(params, 1, 0):
+            return _encode_cache_params(params)
+        if _plain_cache_value(params):
             return _encode_cache_params(params)
     except (OverflowError, UnicodeEncodeError, RecursionError):
         # Large integers, unpaired surrogates or deep containers need JSON.
