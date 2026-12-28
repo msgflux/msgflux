@@ -228,6 +228,16 @@ class TestResponseCache:
         assert hit is True
         assert retrieved == complex_obj
 
+    def test_overwrite_at_capacity_preserves_other_entries(self):
+        cache = ResponseCache(maxsize=2)
+        cache.set("first", 1)
+        cache.set("second", 2)
+        cache.set("second", 3)
+
+        assert cache.cache_info()["currsize"] == 2
+        assert cache.get("first") == (True, 1)
+        assert cache.get("second") == (True, 3)
+
     def test_cache_overwrite(self):
         """Test overwriting cached values."""
         cache = ResponseCache(maxsize=10)
