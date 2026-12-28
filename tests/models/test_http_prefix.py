@@ -82,7 +82,8 @@ def test_append_edit_and_large_tail(cache, request_options):
         assert cache.get(key).digest == edited.digest
 
 
-def test_gzip_prefix_has_no_pending_block(cache):
+def test_gzip_prefix_has_no_pending_block(cache, monkeypatch):
+    monkeypatch.setattr(prefixes, "_gzip_accelerator", lambda: None)
     options = _options(
         {"messages": [{"role": "user", "content": "history " * 50000}]},
         "anthropic",
@@ -97,6 +98,24 @@ def test_gzip_prefix_has_no_pending_block(cache):
         options["json"]["messages"].append({"role": "assistant", "content": "tail"})
         send(transport, options)
         assert cache.get(key) is prefix
+
+
+def test_accelerated_gzip_reuses_one_member(cache):
+    pytest.importorskip("isal.isal_zlib")
+    history = [{"role": "user", "content": "history 🌍 " * 50000}]
+    options = _options({"messages": history}, "anthropic", _ANTHROPIC)
+    transport = HTTPTransport()
+    with execution_context(thread_id="accelerated"):
+        send(transport, options)
+        (key,) = cache.entries
+        prefix = cache.get(key)
+        assert isinstance(prefix.state, prefixes._GzipBoundary)
+        history.append({"role": "assistant", "content": "short tail"})
+        send(transport, options)
+        assert cache.get(key) is prefix
+        history[0]["content"] = "edited 🌍 " * 50000
+        send(transport, options)
+        assert cache.get(key) is not prefix
 
 
 def test_partition_and_disable(cache, request_options, monkeypatch):
