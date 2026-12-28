@@ -61,6 +61,7 @@ class HistoryPrefix(msgspec.Struct):
     text: WeakKeyDictionary | None = None
     simple_through: int | None = 0
     reasoning_through: int | None = 0
+    chatml_through: int | None = 0
     # Checked length and latest operation index, never a provider view or item.
     compaction: tuple[int, int | None] = (0, None)
     last_item_index: int | None = None
@@ -113,6 +114,7 @@ class HistoryPrefix(msgspec.Struct):
         self.text = None
         self.simple_through = None
         self.reasoning_through = None
+        self.chatml_through = None
         self.compaction = (0, None)
 
 

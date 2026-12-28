@@ -1288,3 +1288,54 @@ def test_chatml_message_projection_keeps_matching_provider_fields(provider):
         {"role": "user", "content": "question"},
         answer,
     ]
+
+
+@pytest.mark.parametrize("intervening", [False, True])
+@pytest.mark.parametrize("with_ids", [False, True])
+def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
+    intervening, with_ids
+):
+    from msgflux.models.cache import generate_cache_key
+    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+
+    chat = ChatMessages()
+    chat.add_user("question")
+    chat.add_reasoning("private")
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "checking",
+            "visibility": "commentary",
+        }
+    )
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+        "include_commentary": True,
+        "include_message_ids": with_ids,
+    }
+    assert chat.to_chatml(**options)[-1]["phase"] == "commentary"
+    if intervening:
+        chat.add_assistant("later")
+    chat.append(
+        {"type": "function_call", "name": "lookup", "call_id": "a", "arguments": "{}"}
+    )
+    result = chat.to_chatml(**options)
+    assert chat._prefix.chatml_through == len(chat)
+    assert result[-1]["tool_calls"][0]["id"] == "a"
+    if intervening:
+        assert "content" not in result[-1]
+        assert result[-2]["content"] == "later"
+    else:
+        assert result[-1]["content"] == "checking"
+        assert result[-1]["phase"] == "commentary"
+        assert ("message_id" in result[-1]) == with_ids
+
+    # Native thinking replay must validate independently of extract-only ChatML.
+    assert chat._simple_projection(allow_reasoning=True) is None
+    assert chat.to_chatml(**options) == result
+    assert chat[0]["role"] == "user"
+    eager = chat.to_chatml(**options)
+    assert eager == result
+    assert generate_cache_key(messages=result) == generate_cache_key(messages=eager)
