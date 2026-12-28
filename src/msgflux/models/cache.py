@@ -7,6 +7,11 @@ from typing import Any, Dict, Optional
 
 import msgspec
 
+try:
+    from msgspec_ext.json_guard import eligible as _native_eligible
+except ImportError:
+    _native_eligible = None
+
 _CACHE_ENCODER = msgspec.msgpack.Encoder(order="sorted")
 
 
@@ -66,7 +71,11 @@ def generate_cache_key(**kwargs) -> str:
 def _cache_key_bytes(params: dict) -> bytes:
     """Keep JSON equivalence for enums, container subclasses and non-string keys."""
     try:
-        if _plain_cache_value(params):
+        # An empty exclusion range accepts all string lengths. The bounded
+        # native walk is stricter than Python (e.g. tuples and infinities).
+        if (
+            _native_eligible is not None and _native_eligible(params, 1, 0)
+        ) or _plain_cache_value(params):
             return _CACHE_ENCODER.encode(params)
     except (OverflowError, UnicodeEncodeError, RecursionError):
         # Large integers, unpaired surrogates or deep containers need JSON.
