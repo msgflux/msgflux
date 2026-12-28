@@ -7,11 +7,14 @@ from typing import Any, Dict, Optional
 
 import msgspec
 
+from msgflux._private.history_copy import history_text_digests
+
 try:
     from msgspec_ext.json_guard import eligible as _native_eligible
 except ImportError:
     _native_eligible = None
 
+_MIN_DIGEST_CHARS = 32768
 _CACHE_ENCODER = msgspec.msgpack.Encoder(order="sorted")
 
 
@@ -68,6 +71,30 @@ def generate_cache_key(**kwargs) -> str:
     return hashlib.sha256(_cache_key_bytes(cacheable_kwargs)).hexdigest()
 
 
+def _digest_text(text: str) -> bytes:
+    return hashlib.sha256(text.encode()).digest()
+
+
+def _encode_cache_params(params: dict) -> bytes:
+    """Use binary digests only after validating a tree without binary leaves."""
+    messages = params.get("messages")
+    if type(messages) not in (list, tuple):
+        return _CACHE_ENCODER.encode(params)
+    parts = {}
+    for index, item in enumerate(messages):
+        if type(item) is dict:
+            content = item.get("content")
+            if type(content) is str and len(content) >= _MIN_DIGEST_CHARS:
+                parts[index] = content
+    if parts:
+        digests = history_text_digests(list(parts.values()), _digest_text)
+        copied = list(messages)
+        for index, content in parts.items():
+            copied[index] = dict(messages[index], content=digests[id(content)])
+        params = dict(params, messages=copied)
+    return _CACHE_ENCODER.encode(params)
+
+
 def _cache_key_bytes(params: dict) -> bytes:
     """Keep JSON equivalence for enums, container subclasses and non-string keys."""
     try:
@@ -76,7 +103,7 @@ def _cache_key_bytes(params: dict) -> bytes:
         if (
             _native_eligible is not None and _native_eligible(params, 1, 0)
         ) or _plain_cache_value(params):
-            return _CACHE_ENCODER.encode(params)
+            return _encode_cache_params(params)
     except (OverflowError, UnicodeEncodeError, RecursionError):
         # Large integers, unpaired surrogates or deep containers need JSON.
         pass
@@ -90,7 +117,7 @@ def _cache_key_bytes(params: dict) -> bytes:
         normalized = json.loads(encoded)
         # Decoding can collapse duplicate keys or reorder numeric keys.
         if json.dumps(normalized, sort_keys=True) == encoded:
-            return _CACHE_ENCODER.encode(normalized)
+            return _encode_cache_params(normalized)
     except (OverflowError, UnicodeEncodeError, RecursionError):
         pass
     return encoded.encode()

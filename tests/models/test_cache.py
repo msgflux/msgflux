@@ -5,6 +5,8 @@ from enum import Enum
 
 import pytest
 
+from msgflux._private.history_copy import _MAX_TEXT_DIGESTS, request_history
+from msgflux.chat_messages import ChatMessages
 from msgflux.models import cache as model_cache
 from msgflux.models.cache import ResponseCache, generate_cache_key
 from msgflux.tools import ToolCatalog, ToolCatalogEntry, ToolCatalogView, ToolRef
@@ -12,6 +14,77 @@ from msgflux.tools import ToolCatalog, ToolCatalogEntry, ToolCatalogView, ToolRe
 
 class TestCacheKeyGeneration:
     """Tests for cache key generation."""
+
+    def test_reuse_owned_content_across_appends(self, monkeypatch):
+        history = ChatMessages()
+        text = "á" * model_cache._MIN_DIGEST_CHARS
+        history.add_user(text)
+        original = model_cache._digest_text
+        calls = []
+
+        def count(value):
+            calls.append(value)
+            return original(value)
+
+        monkeypatch.setattr(model_cache, "_digest_text", count)
+        with request_history(history):
+            first = generate_cache_key(messages=history.to_chatml())
+            history.add_assistant("ok")
+            projected = history.to_chatml()
+            second = generate_cache_key(messages=projected)
+            assert calls == [text]
+            assert first != second
+            assert projected[0]["content"] == text
+            assert (
+                generate_cache_key(messages=projected, _account_name="other") != second
+            )
+            assert (
+                generate_cache_key(messages=[dict(projected[0], role="assistant")])
+                != first
+            )
+            assert calls == [text]
+            history[0]["content"] = text + "!"
+            assert history._prefix.text_digests is None
+            assert generate_cache_key(messages=history.to_chatml()) != second
+        assert generate_cache_key(messages=projected) == second
+
+    def test_digest_ownership_and_restoration(self):
+        text = "x" * model_cache._MIN_DIGEST_CHARS
+        history = ChatMessages()
+        history.add_user(text)
+        state = history._to_state()
+        with request_history(history):
+            generate_cache_key(messages=[{"role": "system", "content": text + "!"}])
+            assert history._prefix.text_digests is None
+            key = generate_cache_key(messages=history.to_chatml())
+            assert len(history._prefix.text_digests) == 1
+            history._hydrate_state(state, take_ownership=True)
+            assert history._prefix.text_digests is None
+            assert generate_cache_key(messages=history.to_chatml()) == key
+            with request_history(ChatMessages()):
+                assert generate_cache_key(messages=history.to_chatml()) == key
+
+    def test_digest_memo_is_bounded_and_drops_on_invalidation(self, monkeypatch):
+        monkeypatch.setattr(model_cache, "_MIN_DIGEST_CHARS", 1)
+        history = ChatMessages()
+        for index in range(_MAX_TEXT_DIGESTS + 2):
+            history.add_user(str(index))
+        projected = history.to_chatml()
+        with request_history(history):
+            key = generate_cache_key(messages=projected)
+            assert len(history._prefix.text_digests) == _MAX_TEXT_DIGESTS
+            history._prefix.invalidate_item(0)
+            assert history._prefix.text_digests is None
+            assert generate_cache_key(messages=projected) == key
+        assert generate_cache_key(messages=projected) == key
+
+    def test_large_text_cannot_alias_a_binary_digest(self, monkeypatch):
+        monkeypatch.setattr(model_cache, "_MIN_DIGEST_CHARS", 1)
+        text = "original"
+        digest = model_cache._digest_text(text)
+        assert generate_cache_key(messages=[{"content": text}]) != generate_cache_key(
+            messages=[{"content": digest}]
+        )
 
     def test_native_guard_skips_python_walk(self, monkeypatch):
         if model_cache._native_eligible is None:
