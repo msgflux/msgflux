@@ -1476,3 +1476,44 @@ def test_responses_empty_provider_data_preserves_native_content():
     assert chat.to_responses_input(provider="other")[0]["content"] == [
         {"type": "input_text", "text": "answer"}
     ]
+
+
+def test_responses_borrows_tools_but_detaches_reasoning_with_commentary():
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+
+    chat = ChatMessages()
+    chat.add_user("question")
+    chat.add_reasoning(
+        provider="openai",
+        provider_state={
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thought"}],
+        },
+    )
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "checking",
+            "visibility": "commentary",
+        }
+    )
+    chat.append(
+        {"type": "function_call", "call_id": "a", "name": "lookup", "arguments": "{}"}
+    )
+    codec = OpenAIResponsesReasoningCodec()
+    result = chat.to_responses_input(reasoning_codec=codec)
+    assert chat._prefix.chatml_through == len(chat)
+    assert result[2] == {"type": "message", "role": "assistant", "content": "checking"}
+    result[1]["summary"][0]["text"] = "edited"
+    assert (
+        chat.to_responses_input(reasoning_codec=codec)[1]["summary"][0]["text"]
+        == "thought"
+    )
+    chat.append(
+        {"type": "function_call_output", "call_id": "a", "output": {"nested": [1]}}
+    )
+    projected = chat.to_responses_input(reasoning_codec=codec)
+    assert chat._prefix.chatml_through is None
+    assert chat[0]["role"] == "user"
+    assert chat.to_responses_input(reasoning_codec=codec) == projected
