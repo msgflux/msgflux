@@ -16,6 +16,7 @@ except ImportError:
 IDWindow = tuple[str, str | None]
 
 _HISTORY_BATCH = 256
+_MAX_TEXT_DIGESTS = 16
 _REQUEST_HISTORY = ContextVar("msgflux_request_history", default=None)
 
 
@@ -59,6 +60,7 @@ class HistoryPrefix(msgspec.Struct):
     restore_token: object | None = None
     restored_counts: tuple[int, int] | None = None
     text: WeakKeyDictionary | None = None
+    text_digests: dict[int, tuple[str, bytes]] | None = None
     simple_through: int | None = 0
     reasoning_through: int | None = 0
     chatml_through: int | None = 0
@@ -82,6 +84,7 @@ class HistoryPrefix(msgspec.Struct):
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""
         self.edits += 1
+        self.text_digests = None
         if index < self.unique_ids_through:
             self.unique_ids_through = 0
         if self.last_item_index is not None and index <= self.last_item_index:
@@ -112,6 +115,7 @@ class HistoryPrefix(msgspec.Struct):
         self.stream_count = 0
         self.tree_size = None
         self.text = None
+        self.text_digests = None
         self.simple_through = None
         self.reasoning_through = None
         self.chatml_through = None
@@ -272,3 +276,51 @@ def remember_history_text(parts):
     table[key] = slots
     owner.text = table
     return key
+
+
+def history_text_digests(parts: list[str], compute) -> dict[int, bytes]:
+    """Borrow immutable content only from the current private conversation."""
+    current = _REQUEST_HISTORY.get()
+    messages = current() if current is not None else None
+    owner = messages._prefix if messages is not None else None
+    entries = owner.text_digests if owner is not None and owner.exclusive else None
+    results = {}
+    pending = {}
+    for text in parts:
+        key = id(text)
+        if key in results:
+            continue
+        entry = entries.get(key) if entries else None
+        if entry is not None and entry[0] is text:
+            results[key] = entry[1]
+        else:
+            results[key] = compute(text)
+            pending[key] = text
+
+    if pending and owner is not None and owner.exclusive:
+        _remember_digests(messages, owner, pending, results)
+    return results
+
+
+def _remember_digests(messages, owner, pending, results):
+    # Check membership once per request. System prompts and projected strings
+    # that are not already owned by the timeline must not be retained.
+    for item in messages._owned_items:
+        if owner is not messages._prefix or not owner.exclusive:
+            break
+        if (
+            owner.text_digests is not None
+            and len(owner.text_digests) >= _MAX_TEXT_DIGESTS
+        ):
+            break
+        if type(item) is not dict:
+            continue
+        text = item.get("content")
+        key = id(text)
+        if type(text) is str and pending.get(key) is text:
+            if owner.text_digests is None:
+                owner.text_digests = {}
+            owner.text_digests[key] = (text, results[key])
+            del pending[key]
+            if not pending:
+                break
