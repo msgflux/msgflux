@@ -15,6 +15,13 @@ from msgflux.tools import ToolCatalog, ToolCatalogEntry, ToolCatalogView, ToolRe
 class TestCacheKeyGeneration:
     """Tests for cache key generation."""
 
+    @pytest.mark.parametrize("chunk", ["a\x00", "á", "😀"])
+    def test_text_buffer_key_matches_utf8_encoding(self, monkeypatch, chunk):
+        messages = [{"content": chunk * model_cache._MIN_DIGEST_CHARS}]
+        actual = generate_cache_key(messages=messages)
+        monkeypatch.setattr(model_cache, "_ascii_buffer", None)
+        assert generate_cache_key(messages=messages) == actual
+
     def test_reuse_owned_content_across_appends(self, monkeypatch):
         history = ChatMessages()
         text = "á" * model_cache._MIN_DIGEST_CHARS

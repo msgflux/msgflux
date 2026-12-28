@@ -19,6 +19,11 @@ try:
 except ImportError:
     _native_text_indices = None
 
+try:
+    from msgspec_ext.json_guard import ascii_buffer as _ascii_buffer
+except ImportError:
+    _ascii_buffer = None
+
 _MIN_DIGEST_CHARS = 32768
 _CACHE_ENCODER = msgspec.msgpack.Encoder(order="sorted")
 
@@ -77,7 +82,9 @@ def generate_cache_key(**kwargs) -> str:
 
 
 def _digest_text(text: str) -> bytes:
-    return hashlib.sha256(text.encode()).digest()
+    # The exporter pins immutable ASCII storage while hashlib releases the GIL.
+    buffer = _ascii_buffer(text) if _ascii_buffer is not None else None
+    return hashlib.sha256(text.encode() if buffer is None else buffer).digest()
 
 
 def _encode_cache_params(params: dict) -> bytes:
