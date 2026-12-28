@@ -879,6 +879,52 @@ def test_custom_materialization_and_observer_history_keep_their_own_sources():
     assert chat.to_chatml(_observer_items=observer)[-1]["content"] == "page"
 
 
+@pytest.mark.parametrize("updates", [False, True])
+def test_native_responses_prefix_resumes_at_first_unhandled_item(monkeypatch, updates):
+    import msgflux.chat_messages as module
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+    from msgflux.utils.msgspec import msgspec_dumps
+
+    native = module._project_map_prefix
+    if native is None:
+        pytest.skip("native map projection unavailable")
+    chat = ChatMessages()
+    chat.begin_turn()
+    chat.add_user("question")
+    chat.add_reasoning("internal")
+    chat.add_assistant("checking")
+    chat.append(
+        {"type": "function_call", "call_id": "a", "name": "search", "arguments": "{}"}
+    )
+    chat.append({"type": "function_call_output", "call_id": "a", "output": ""})
+    chat.add_user("next")
+    chat.add_assistant("answer")
+    chat.append({"type": "model_configuration", "reasoning_effort": "high"})
+    chat.add_reasoning(
+        provider="openai", provider_state={"type": "reasoning", "summary": []}
+    )
+    chat.add_assistant("done")
+    consumed = []
+
+    def track(*args):
+        n, rows = native(*args)
+        consumed.append(n)
+        return n, rows
+
+    kwargs = {
+        "reasoning_updates": updates,
+        "reasoning_codec": OpenAIResponsesReasoningCodec(),
+    }
+    monkeypatch.setattr(module, "_project_map_prefix", track)
+    projected = chat.to_responses_input(**kwargs)
+    assert consumed == [8 if updates else 9]
+    monkeypatch.setattr(module, "_project_map_prefix", None)
+    expected = chat.to_responses_input(**kwargs)
+    assert msgspec_dumps(projected) == msgspec_dumps(expected)
+    projected[0]["content"] = "changed"
+    assert chat.to_responses_input(**kwargs) == expected
+
+
 def test_simple_projection_validates_only_appends_across_formats(monkeypatch):
     chat = ChatMessages()
     _completed_turn(chat, "question", "answer")
