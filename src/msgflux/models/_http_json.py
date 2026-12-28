@@ -11,6 +11,11 @@ import msgspec
 
 from msgflux.runtime.context import _get_abort_signal
 
+try:
+    from msgspec_ext.json_guard import json_string_size as _json_string_size
+except ImportError:
+    _json_string_size = None
+
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 1024 * 1024
 _SLICE_CHARS = _BLOCK_BYTES // 6  # A control character can expand to six bytes.
@@ -249,9 +254,28 @@ class JSONBody(msgspec.Struct, frozen=True):
             else:
                 yield from _quoted_parts(part)
 
+    def _sizes(self) -> Iterator[int]:
+        if _json_string_size is None:
+            yield from map(len, self._encoded())
+            return
+        for part in self.parts:
+            if type(part) is bytes:
+                yield len(part)
+                continue
+            # Bound each native scan by the same worst-case expansion as
+            # upload chunks, preserving cancellation points on large bodies.
+            yield 2  # Opening and closing quotes.
+            for start in range(0, len(part), _SLICE_CHARS):
+                stop = min(start + _SLICE_CHARS, len(part))
+                count = _json_string_size(part, start, stop)
+                if count is None:
+                    # Let the normal encoder report invalid Unicode.
+                    count = len(_quote(part[start:stop])) - 2
+                yield count
+
     @property
     def size(self) -> int:
-        return sum(map(len, self._encoded()))
+        return sum(self._sizes())
 
     async def asize(self) -> int:
         # Only yield after capturing every mutable container. Concurrent
@@ -259,8 +283,8 @@ class JSONBody(msgspec.Struct, frozen=True):
         abort = _get_abort_signal()
         size = 0
         checkpoint = _SIZE_CHECK_INTERVAL
-        for block in self._encoded():
-            size += len(block)
+        for length in self._sizes():
+            size += length
             if size >= checkpoint:
                 await asyncio.sleep(0)
                 if abort is not None:
