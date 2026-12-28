@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import zlib
 from collections import OrderedDict
 from contextvars import Context
 from itertools import islice
@@ -300,6 +301,9 @@ def _build(source, encoding):
         return None
     state = None
     if encoding == "gzip":
+        # Finish pending symbols once, keeping the dictionary and any partial
+        # byte in the copied state for the suffix of this same gzip member.
+        blocks.append(codec.flush(zlib.Z_BLOCK))
         state = codec.copy()
     else:
         blocks.append(codec.flush(codec.FLUSH_BLOCK))

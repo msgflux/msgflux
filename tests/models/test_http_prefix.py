@@ -82,6 +82,23 @@ def test_append_edit_and_large_tail(cache, request_options):
         assert cache.get(key).digest == edited.digest
 
 
+def test_gzip_prefix_has_no_pending_block(cache):
+    options = _options(
+        {"messages": [{"role": "user", "content": "history " * 50000}]},
+        "anthropic",
+        _ANTHROPIC,
+    )
+    transport = HTTPTransport()
+    with execution_context(thread_id="gzip-block"):
+        send(transport, options)
+        (key,) = cache.entries
+        prefix = cache.get(key)
+        assert prefix.state.copy().flush(zlib.Z_BLOCK) == b""
+        options["json"]["messages"].append({"role": "assistant", "content": "tail"})
+        send(transport, options)
+        assert cache.get(key) is prefix
+
+
 def test_partition_and_disable(cache, request_options, monkeypatch):
     transport = HTTPTransport()
     send(transport, request_options)
