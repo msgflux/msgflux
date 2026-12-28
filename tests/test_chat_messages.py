@@ -1373,3 +1373,28 @@ def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
     eager = chat.to_chatml(**options)
     assert eager == result
     assert generate_cache_key(messages=result) == generate_cache_key(messages=eager)
+
+
+def test_configuration_keeps_private_projection_and_detaches_updates():
+    chat = ChatMessages(
+        [
+            {"role": "assistant", "content": "answer"},
+            {"type": "model_configuration", "reasoning_effort": "low"},
+            {"type": "model_configuration", "reasoning_effort": "high"},
+            {"role": "user", "content": "next"},
+        ]
+    )
+    expected = chat.to_chatml(_observer_items=chat.to_items())
+    assert chat.to_chatml() == expected
+    assert chat._prefix.simple_through == len(chat)
+    assert len(chat.to_responses_input()) == 2
+    result = chat.to_responses_input(reasoning_updates=True)
+    assert result[1] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "high"},
+    }
+    result[1]["reasoning"]["effort"] = "low"
+    assert (
+        chat.to_responses_input(reasoning_updates=True)[1]["reasoning"]["effort"]
+        == "high"
+    )
