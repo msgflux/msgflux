@@ -86,14 +86,15 @@ def _part_text_length(parts: list, limit: int) -> int:
     return total
 
 
-def _large_history(payload: Any) -> bool:
+def _history_builder(payload: Any) -> _Builder | None:
     if type(payload) is not dict:
-        return False
+        return None
     history = payload.get("input", payload.get("messages"))
     if type(history) is not list or not history:
-        return False
+        return None
     # Recent prompts can be tiny even when an earlier tool produced most
     # of the request. Count only text the builder can share without copying.
+    builder = _Builder
     remaining = _MIN_TEXT_CHARS
     for item in reversed(history):
         if type(item) is not dict:
@@ -101,13 +102,15 @@ def _large_history(payload: Any) -> bool:
         content = item.get("content")
         if content is None:
             content = item.get("output")
+            if content is not None and "input" in payload:
+                builder = _ResponsesBuilder
         if type(content) is list:
             remaining -= _part_text_length(content, remaining)
         else:
             remaining -= _shared_length(content)
         if remaining <= 0:
-            return True
-    return False
+            return builder()
+    return None
 
 
 def _quote(text: str) -> bytes:
@@ -256,6 +259,47 @@ class _Builder:
             self.flush()
 
 
+class _ResponsesBuilder(_Builder):
+    def _object(self, value: dict, depth: int) -> None:
+        # Only share protocol literals for exact wire layouts. The regular
+        # encoder still owns escaping, long strings and nested tool outputs.
+        if depth == 2 and len(value) in (3, 4):
+            keys = tuple(value)
+            if (
+                type(keys[0]) is str
+                and type(keys[1]) is str
+                and type(keys[2]) is str
+                and (len(keys) == 3 or type(keys[3]) is str)
+                and keys[0] == "type"
+                and keys[1] == "call_id"
+                and type(value["type"]) is str
+            ):
+                buf = self.buffer
+                if (
+                    keys == ("type", "call_id", "output")
+                    and value["type"] == "function_call_output"
+                ):
+                    buf.extend(b'{"type":"function_call_output","call_id":')
+                    self.append(value["call_id"], depth + 1)
+                    buf.extend(b',"output":')
+                    self.append(value["output"], depth + 1)
+                    buf.extend(b"}")
+                    return
+                if (
+                    keys == ("type", "call_id", "name", "arguments")
+                    and value["type"] == "function_call"
+                ):
+                    buf.extend(b'{"type":"function_call","call_id":')
+                    self.append(value["call_id"], depth + 1)
+                    buf.extend(b',"name":')
+                    self.append(value["name"], depth + 1)
+                    buf.extend(b',"arguments":')
+                    self.append(value["arguments"], depth + 1)
+                    buf.extend(b"}")
+                    return
+        super()._object(value, depth)
+
+
 def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
     if (
         len(parts) == 1
@@ -381,9 +425,9 @@ class AsyncJSONBody(msgspec.Struct, frozen=True):
 
 def prepare_json(payload: Any) -> JSONBody | None:
     """Snapshot structure and short scalars, sharing only immutable long strings."""
-    if not _large_history(payload):
+    builder = _history_builder(payload)
+    if builder is None:
         return None
-    builder = _Builder()
     try:
         builder.append(payload)
     except (_UnsupportedError, ValueError, RecursionError):
