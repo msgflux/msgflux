@@ -1451,3 +1451,28 @@ def test_grouped_calls_preserve_provider_state_and_reasoning_boundaries():
     again = chat.to_chatml(provider="openrouter")
     assert again[0]["tool_calls"][1]["extra"]["signature"] == "b"
     assert "extra" not in chat.to_chatml(provider="openai")[0]["tool_calls"][1]
+
+
+def test_responses_empty_provider_data_preserves_native_content():
+    part = {"type": "text", "text": "answer"}
+    chat = ChatMessages(
+        [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [part],
+                "provider_state": {
+                    "provider": "openai",
+                    "api_mode": "responses",
+                    "data": {},
+                },
+            }
+        ]
+    )
+    native = chat.to_responses_input()[0]["content"]
+    assert native == [part]
+    native[0]["text"] = "edited"
+    assert chat.to_responses_input()[0]["content"][0]["text"] == "answer"
+    assert chat.to_responses_input(provider="other")[0]["content"] == [
+        {"type": "input_text", "text": "answer"}
+    ]

@@ -1418,8 +1418,8 @@ class ChatMessages:
                 call_id = item.get("call_id") or item.get("id")
                 name = item.get("name")
                 arguments = item.get("arguments")
-                converted_tool_call = self._provider_state_mapping(
-                    item, provider, api_mode
+                converted_tool_call = (
+                    self._provider_state_mapping(item, provider, api_mode) or {}
                 )
                 converted_tool_call["id"] = call_id
                 converted_tool_call["type"] = "function"
@@ -1649,17 +1649,19 @@ class ChatMessages:
                 continue
 
             if item_type in {"tool_search_call", "tool_search_output"}:
-                if self._provider_state_matches(item, provider, api_mode):
-                    result.append(
-                        self._provider_state_mapping(item, provider, api_mode)
-                    )
+                state = self._provider_state_mapping(item, provider, api_mode)
+                if state is not None:
+                    result.append(state)
                 continue
 
             if item_type == "function_call":
-                response_item = self._provider_state_mapping(
-                    item,
-                    provider,
-                    api_mode,
+                response_item = (
+                    self._provider_state_mapping(
+                        item,
+                        provider,
+                        api_mode,
+                    )
+                    or {}
                 )
                 response_item.update(
                     {
@@ -1698,22 +1700,16 @@ class ChatMessages:
                     native_state = self._provider_state_mapping(
                         item, provider, api_mode
                     )
-                    has_native_state = self._provider_state_matches(
-                        item, provider, api_mode
-                    )
-                    native_state.update(
-                        {
-                            "type": "message",
-                            "role": role,
-                            "content": (
-                                copy_history(item.get("content"))
-                                if has_native_state
-                                else self._normalize_message_content_for_responses(
-                                    item.get("content")
-                                )
-                            ),
-                        }
-                    )
+                    if native_state is None:
+                        native_state = {}
+                        content = self._normalize_message_content_for_responses(
+                            item.get("content")
+                        )
+                    else:
+                        content = copy_history(item.get("content"))
+                    native_state["type"] = "message"
+                    native_state["role"] = role
+                    native_state["content"] = content
                     if item.get("phase") is not None:
                         native_state["phase"] = item.get("phase")
                     result.append(native_state)
@@ -2434,7 +2430,7 @@ class ChatMessages:
         item: Mapping[str, Any],
         provider: str | None,
         api_mode: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         provider_state = item.get("provider_state")
         if (
             provider is None
@@ -2446,26 +2442,11 @@ class ChatMessages:
                 and provider_state.get("api_mode") != api_mode
             )
         ):
-            return {}
+            return None
         data = provider_state.get("data")
         if not isinstance(data, Mapping):
-            return {}
+            return None
         return self._safe_copy(dict(data))
-
-    @staticmethod
-    def _provider_state_matches(
-        item: Mapping[str, Any],
-        provider: str | None,
-        api_mode: str | None,
-    ) -> bool:
-        provider_state = item.get("provider_state")
-        return bool(
-            provider is not None
-            and isinstance(provider_state, Mapping)
-            and provider_state.get("provider") == provider
-            and provider_state.get("api_mode") in {None, api_mode}
-            and isinstance(provider_state.get("data"), Mapping)
-        )
 
     def _merge_provider_state(
         self,
@@ -2476,7 +2457,7 @@ class ChatMessages:
     ) -> dict[str, Any]:
         if provider is None or (type(item) is dict and "provider_state" not in item):
             return converted
-        merged = self._provider_state_mapping(item, provider, api_mode)
+        merged = self._provider_state_mapping(item, provider, api_mode) or {}
         merged.update(converted)
         return merged
 
