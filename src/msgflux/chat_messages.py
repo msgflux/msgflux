@@ -889,6 +889,7 @@ class ChatMessages:
         # Recent compactions rule out the simple path before we inspect
         # the historical messages they replace. Output order is unchanged.
         validate = self._simple_occurrence
+        plain_end = prefix.plain_end
         for index in range(stop - 1, start - 1, -1):
             item = items[index]
             if allow_reasoning:
@@ -905,6 +906,12 @@ class ChatMessages:
             if not valid:
                 setattr(prefix, field, None)
                 return None
+            if (plain_end is None or index < plain_end) and (
+                item["type"] in {"function_call", "function_call_output"}
+                or "visibility" in item
+            ):
+                plain_end = index
+        prefix.plain_end = plain_end
         setattr(prefix, field, stop)
         return islice(items, stop)
 
@@ -1363,7 +1370,6 @@ class ChatMessages:
         include_message_ids: bool = False,
         _observer_items: Iterable[Mapping[str, Any]] | None = None,
     ) -> List[dict[str, Any]]:
-        messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
         pending_tool_commentary = False
         simple, items = (
@@ -1371,6 +1377,19 @@ class ChatMessages:
             if _observer_items is None
             else (False, _observer_items)
         )
+        if simple and not include_message_ids:
+            # Consume the validated prefix from the same bounded iterator.
+            # The regular loop handles commentary and tool grouping from here.
+            end = self._prefix.plain_end
+            messages = [
+                {"role": item["role"], "content": item["content"]}
+                for item in (items if end is None else islice(items, end))
+                if item["type"] == "message"
+            ]
+            if end is None:
+                return messages
+        else:
+            messages = []
         for stored_item in items:
             item = stored_item
             if simple:

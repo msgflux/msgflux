@@ -1398,3 +1398,27 @@ def test_configuration_keeps_private_projection_and_detaches_updates():
         chat.to_responses_input(reasoning_updates=True)[1]["reasoning"]["effort"]
         == "high"
     )
+
+
+def test_plain_chatml_prefix_stops_before_first_tool_and_keeps_outputs_detached():
+    chat = ChatMessages()
+    _completed_turn(chat, "question", "answer")
+    first = chat.to_chatml()
+    first[0]["content"] = "external"
+    assert chat.to_chatml()[0]["content"] == "question"
+    boundary = len(chat)
+    for name in ("a", "b"):
+        chat.append(
+            {"type": "function_call", "call_id": name, "name": name, "arguments": "{}"}
+        )
+    chat.add_tool("a", "one")
+    chat.add_tool("b", "two")
+    chat.add_user("follow-up")
+    expected = chat.to_chatml(_observer_items=chat.to_items())
+    assert chat.to_chatml() == expected
+    assert chat._prefix.plain_end == boundary
+    assert chat.to_chatml(include_message_ids=True) == chat.to_chatml(
+        _observer_items=chat.to_items(), include_message_ids=True
+    )
+    chat[0]["metadata"] = {}
+    assert chat.to_chatml() == expected

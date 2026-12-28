@@ -72,6 +72,8 @@ class HistoryPrefix(msgspec.Struct):
     simple_through: int | None = 0
     reasoning_through: int | None = 0
     chatml_through: int | None = 0
+    # First tool or visibility marker needing individual ChatML conversion.
+    plain_end: int | None = None
     # Checked length and latest effort, including the absence of any update.
     effort: tuple[int, str | None] = (0, None)
     # Checked length and latest operation index, never a provider view or item.
