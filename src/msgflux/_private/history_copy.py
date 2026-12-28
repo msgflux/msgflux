@@ -16,7 +16,7 @@ except ImportError:
 
 IDWindow = tuple[str, str | None]
 
-_HISTORY_BATCH = 256
+_HISTORY_BATCH = 128
 _MAX_TEXT_DIGESTS = 16
 _REQUEST_HISTORY = ContextVar("msgflux_request_history", default=None)
 
@@ -236,14 +236,19 @@ def copy_history(
 
 def _find_text(value, wanted, found):
     # Only descend into plain owned containers. Avoid user-defined hooks.
-    if type(value) is str:
-        if id(value) in wanted:
-            found[id(value)] = value
+    if type(value) is dict:
+        children = value.values()
     elif type(value) is list:
-        for child in value:
-            _find_text(child, wanted, found)
-    elif type(value) is dict:
-        for child in value.values():
+        children = value
+    elif type(value) is str:
+        children = (value,)
+    else:
+        return
+    for child in children:
+        if type(child) is str:
+            if id(child) in wanted:
+                found[id(child)] = child
+        else:
             _find_text(child, wanted, found)
 
 

@@ -10,7 +10,7 @@ import httpx2
 import msgspec
 import pytest
 
-from msgflux._private.history_copy import request_history
+from msgflux._private.history_copy import remember_history_text, request_history
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import AbortRequestedError
 from msgflux.models import _http_json, _http_prefix as prefixes
@@ -324,6 +324,26 @@ def test_owned_text_is_verified_by_identity(cache, request_options):
         history[1]["content"] = "t" + text[1:]
         send(transport, request_options)
         assert cache.get(key) is not second
+
+
+@pytest.mark.parametrize("expose", [False, True])
+def test_owned_text_scan_rechecks_owner_after_yield(expose):
+    text = "nested" * 200
+    items = [{"role": "user", "content": str(i)} for i in range(128)]
+    items.append({"role": "user", "content": [{"type": "text", "text": text}]})
+    messages = ChatMessages(items)
+    with request_history(messages):
+        scan = remember_history_text((text,))
+        next(scan)
+        if expose:
+            messages[0]["content"] = "changed"
+        with pytest.raises(StopIteration) as result:
+            next(scan)
+        key = result.value.value
+        if expose:
+            assert key is None
+        else:
+            assert key.resolve()[0] is text
 
 
 def test_exposure_and_collection_release_owned_text(cache, request_options):

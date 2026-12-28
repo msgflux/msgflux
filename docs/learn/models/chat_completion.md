@@ -191,21 +191,25 @@ streaming and the Agent Service's HTTP response compression remain unchanged.
 
 For a conversation with an active `thread_id`, the built-in transport can
 reuse a compressed prefix for five minutes after its last validated use.
-Before reuse, the transport verifies a SHA-256 digest of the immutable
-JSON parts. It hashes a typed MessagePack representation so it can check
+Before reuse, the transport verifies the immutable JSON parts. By default,
+it hashes a typed MessagePack representation with SHA-256 so it can check
 the original text without escaping it as JSON again. The provider still
 receives JSON. Each request still sends the complete history.
 
 When `ChatMessages` privately owns its timeline, the transport can check
 unchanged long strings by object identity at their original positions.
-The digest covers markers for these strings and the remaining request
-parts, including provider transformations. This skips reading the same
-text bytes on later turns. Verification still visits each part. Editing
+When all long strings belong to the timeline, the transport can compare
+the remaining bytes directly. This requires at most 256 prefix parts and
+space for up to 32 KiB of inline data within the cache budget. Otherwise
+the digest covers markers for owned strings and the remaining request
+parts, including provider transformations. Both paths skip reading the same
+owned text bytes on later turns. Verification still visits each part. Editing
 earlier messages, compacting history or switching context can trigger a
 rebuild. Plain lists and histories exposed for mutation use full hashing.
 
-The timeline can keep one table of references to strings it already owns.
-The table is limited to 256 KiB and counts toward the cache budget.
+The timeline can keep one table of references to its own strings and
+the bounded inline bytes. The reference table is limited to 256 KiB.
+Both the table and any retained inline bytes count toward the cache budget.
 Weak references let either the conversation or the cached entry release
 these references independently.
 
