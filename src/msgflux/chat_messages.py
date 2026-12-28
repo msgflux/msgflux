@@ -866,18 +866,16 @@ class ChatMessages:
             )
         if kind not in {"function_call", "function_call_output"}:
             return False
-        return all(
-            value is None or type(value) is str
-            for key, value in item.items()
-            if key != "metadata"
-        )
+        for key, value in item.items():
+            if type(value) is not str and value is not None and key != "metadata":
+                return False
+        return True
 
-    def _simple_projection(self, *, allow_reasoning=False, chatml=False):
+    def _simple_projection(self, *, allow_reasoning=False, allow_commentary=False):
         # Any non-append mutation invalidates the owner's exclusive prefix.
         # Once a complex occurrence appears, keep using the general encoder.
         prefix = self._prefix
         # Native thinking replay cannot borrow ChatML tool commentary.
-        allow_commentary = chatml and allow_reasoning
         field = "reasoning_through" if allow_reasoning else "simple_through"
         if allow_commentary:
             field = "chatml_through"
@@ -935,7 +933,15 @@ class ChatMessages:
         skip_reasoning = (
             chatml and provider is not None and _ignores_chat_reasoning(reasoning_codec)
         )
-        simple = self._simple_projection(allow_reasoning=skip_reasoning, chatml=chatml)
+        simple = self._simple_projection(
+            allow_reasoning=skip_reasoning, allow_commentary=skip_reasoning
+        )
+        if simple is None and not chatml:
+            # Responses also accepts unphased commentary as plain text.
+            # Detach reasoning at replay instead of copying every tool item.
+            simple = self._simple_projection(
+                allow_reasoning=True, allow_commentary=True
+            )
         if simple is not None:
             return True, simple
         return False, self._project_context(
@@ -1639,7 +1645,7 @@ class ChatMessages:
                 continue
             if item_type == "reasoning":
                 converted_reasoning = self._reasoning_item_to_responses(
-                    item,
+                    self._safe_copy(item) if simple else item,
                     provider=provider,
                     api_mode=api_mode,
                     reasoning_codec=reasoning_codec,
