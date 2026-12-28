@@ -445,3 +445,36 @@ def test_fingerprint_matches_msgpack_chunks(tail, monkeypatch):
             while True:
                 next(iterator)
         assert result.value.value == expected
+
+
+@pytest.mark.parametrize("limit", ["bytes", "parts", "cache"])
+def test_exact_owned_prefix_checks_inline_edits(
+    cache, request_options, monkeypatch, limit
+):
+    transport = HTTPTransport()
+    history = request_options["json"]["messages"]
+    messages = ChatMessages(history)
+    with execution_context(thread_id="owned"), request_history(messages):
+        send(transport, request_options)
+        (key,) = cache.entries
+        first = cache.get(key)
+        assert first.digest is None
+        assert 0 < first.text.inline_size <= prefixes._MAX_INLINE_BYTES
+        history.append({"role": "assistant", "content": "tail"})
+        send(transport, request_options)
+        assert cache.get(key) is first
+        history[0]["role"] = "tool"
+        send(transport, request_options)
+        edited = cache.get(key)
+        assert edited is not first
+        assert first.text.resolve() is None
+        if limit == "cache":
+            cache.budget = cache.used
+        else:
+            monkeypatch.setattr(prefixes, "_MAX_INLINE_" + limit.upper(), 1)
+        history[0]["role"] = "user"
+        send(transport, request_options)
+        fallback = cache.get(key)
+        assert fallback.digest is not None
+        assert fallback.text.inline_size is None
+        assert fallback.weight + first.text.inline_size == first.weight

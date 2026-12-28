@@ -28,6 +28,8 @@ _TTL_SECONDS = 300
 _BUDGET = 16 * 1024 * 1024
 _MAX_PREFIX = 5 * 1024 * 1024
 _MAX_TEXT_TABLE = 256 * 1024
+_MAX_INLINE_BYTES = 32 * 1024
+_MAX_INLINE_PARTS = 256
 _MAX_SUFFIX = 32 * 1024
 # Allow for zlib's default window, hash tables and pending buffer.
 _GZIP_STATE = 320 * 1024
@@ -36,7 +38,7 @@ _HASH_CHARS = _BLOCK_BYTES // 4  # UTF-8 can require four bytes per character.
 
 
 class Prefix(msgspec.Struct, frozen=True, repr_omit_defaults=True):
-    digest: bytes
+    digest: bytes | None
     length: int
     blocks: tuple[bytes, ...]
     state: Any
@@ -186,6 +188,25 @@ def _fingerprint(parts, owned=None):
     return digest.digest()
 
 
+def _check_abort():
+    abort = get_execution_scope().abort_signal
+    if abort is not None:
+        abort.raise_if_aborted()
+
+
+def _matches_owned(parts, owned):
+    # Bounded at construction. Never compare large text by value.
+    for index, previous in enumerate(owned):
+        current = parts[index]
+        if current is not previous and (
+            type(previous) is not bytes
+            or type(current) is not bytes
+            or current != previous
+        ):
+            return False
+    return True
+
+
 def _resume(source, prefix):
     if len(source.parts) < prefix.part_count:
         return None
@@ -200,9 +221,14 @@ def _resume(source, prefix):
     owned = prefix.text.resolve() if prefix.text is not None else None
     if prefix.text is not None and owned is None:
         return None
-    digest = yield from _fingerprint(islice(source.parts, prefix.part_count), owned)
-    if digest != prefix.digest:
-        return None
+    if prefix.digest is None:
+        _check_abort()
+        if owned is None or not _matches_owned(source.parts, owned):
+            return None
+    else:
+        digest = yield from _fingerprint(islice(source.parts, prefix.part_count), owned)
+        if digest != prefix.digest:
+            return None
     if prefix.state is not None:
         codec = prefix.state.copy()
         tail = codec.compress(suffix) + codec.flush()
@@ -227,12 +253,28 @@ def _text_slots(parts, weight):
     # The reference tuple has the same size as the snapshot's part tuple.
     cost = getsizeof(parts)
     if cost <= _MAX_TEXT_TABLE and weight + cost <= _MAX_PREFIX:
-        text = yield from remember_history_text(parts)
+        budget = 0
+        if len(parts) <= _MAX_INLINE_PARTS:
+            # Avoid spending extra space when the cache is already full.
+            # put() enforces the hard limit under lock even for racing builds.
+            available = min(_MAX_PREFIX, _cache.budget - _cache.used)
+            budget = max(0, min(_MAX_INLINE_BYTES, available - weight - cost))
+        text = yield from remember_history_text(parts, inline_budget=budget)
         if text is not None:
             slots = text.resolve()
             if slots is not None:
-                return text, slots, weight + cost
+                return text, slots, weight + cost + (text.inline_size or 0)
     return None, None, weight
+
+
+def _snapshot(parts, weight):
+    text, owned, weight = yield from _text_slots(parts, weight)
+    digest = None
+    if text is None or text.inline_size is None:
+        digest = yield from _fingerprint(parts, owned)
+    else:
+        _check_abort()
+    return text, digest, weight
 
 
 def _build(source, encoding):
@@ -275,8 +317,7 @@ def _build(source, encoding):
         weight += _GZIP_STATE
     if weight > _MAX_PREFIX:
         return None
-    text, owned, weight = yield from _text_slots(parts, weight)
-    digest = yield from _fingerprint(parts, owned)
+    text, digest, weight = yield from _snapshot(parts, weight)
     prefix = Prefix(digest, length, tuple(blocks), state, weight, len(parts), text)
     return prefix, len(suffix), codec.compress(suffix) + codec.flush()
 
