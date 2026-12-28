@@ -86,12 +86,42 @@ class TestCacheKeyGeneration:
             messages=[{"content": digest}]
         )
 
+    @pytest.mark.parametrize("minimum", [2, 100])
+    def test_native_text_indices_match_previous_guard(self, monkeypatch, minimum):
+        if model_cache._native_text_indices is None:
+            pytest.skip("Native text selection unavailable")
+        messages = [
+            {"role": "user", "content": "á🌍"},
+            {"role": "assistant", "content": [{"text": "nested"}]},
+            {"role": "user", "content": "last"},
+        ]
+        monkeypatch.setattr(model_cache, "_MIN_DIGEST_CHARS", minimum)
+        with monkeypatch.context() as previous:
+            previous.setattr(model_cache, "_native_text_indices", None)
+            expected = generate_cache_key(messages=messages)
+
+        def unexpected_scan(params):
+            pytest.fail("native selection already examined message content")
+
+        monkeypatch.setattr(model_cache, "_encode_cache_params", unexpected_scan)
+        assert generate_cache_key(messages=messages) == expected
+
+    def test_native_text_overflow_preserves_all_content(self, monkeypatch):
+        monkeypatch.setattr(model_cache, "_MIN_DIGEST_CHARS", 1)
+        messages = [{"content": str(i)} for i in range(65)]
+        actual = generate_cache_key(messages=messages)
+        monkeypatch.setattr(model_cache, "_native_text_indices", None)
+        assert actual == generate_cache_key(messages=messages)
+        messages[-1]["content"] = "changed"
+        assert actual != generate_cache_key(messages=messages)
+
     def test_native_guard_skips_python_walk(self, monkeypatch):
         if model_cache._native_eligible is None:
             pytest.skip("Native msgspec-ext guard unavailable")
         messages = [{"role": "user", "content": "olá 🌍"}]
         with monkeypatch.context() as fallback:
             fallback.setattr(model_cache, "_native_eligible", None)
+            fallback.setattr(model_cache, "_native_text_indices", None)
             expected = generate_cache_key(messages=messages)
 
         def unexpected_walk(value):
@@ -104,6 +134,7 @@ class TestCacheKeyGeneration:
     def test_native_rejection_preserves_python_key(self, monkeypatch, value):
         key = generate_cache_key(messages=[value])
         monkeypatch.setattr(model_cache, "_native_eligible", None)
+        monkeypatch.setattr(model_cache, "_native_text_indices", None)
         assert generate_cache_key(messages=[value]) == key
 
     def test_generate_cache_key_basic(self):
