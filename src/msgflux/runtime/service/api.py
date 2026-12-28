@@ -19,6 +19,7 @@ from opentelemetry.trace import SpanContext
 from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
 from msgflux.accounts.store import AccountError, Accounts
 from msgflux.data.stores import SQLiteCheckpointStore
+from msgflux.data.stores.history import _projection_options, _supports_chatml
 from msgflux.exceptions import (
     AbortRequestedError,
     TaskInterruptRequestedError,
@@ -1637,6 +1638,7 @@ class AgentService:
             worker = replacement
         return await self._aread_receipt(thread_id, request_id, require_waitable=True)
 
+    @_supports_chatml
     @asynccontextmanager
     async def watch(
         self,
@@ -1644,9 +1646,12 @@ class AgentService:
         *,
         event_buffer_limit: int | None = None,
         limit: int | None = None,
+        _chatml=False,
     ):
         """Attach to existing Agent watch; observer disposal has no execution effect."""
-        watcher = await self._attach_watcher(thread_id, event_buffer_limit, limit)
+        watcher = await self._attach_watcher(
+            thread_id, event_buffer_limit, limit, chatml=_chatml
+        )
         try:
             yield watcher
         finally:
@@ -1675,13 +1680,16 @@ class AgentService:
             self._observation_reads.discard(finished)
             finished.set()
 
-    async def _attach_watcher(self, thread_id, event_buffer_limit, limit=None):
+    async def _attach_watcher(
+        self, thread_id, event_buffer_limit, limit=None, *, chatml=False
+    ):
         """Pin dependencies only while subscribing and reading the snapshot."""
         watcher = None
         try:
             async with self._observation_session(thread_id) as session:
                 with session.context(session.scope(thread_id)):
                     options = {"limit": limit} if limit is not None else {}
+                    options.update(_projection_options(session.agent.watch, chatml))
                     watcher = session.agent.watch(
                         thread_id,
                         approvals=self._observation_policy(session),
@@ -1699,8 +1707,14 @@ class AgentService:
                 await watcher.aclose()
             raise
 
+    @_supports_chatml
     async def snapshot(
-        self, thread_id: str, *, limit: int | None = None, at_item_id: str | None = None
+        self,
+        thread_id: str,
+        *,
+        limit: int | None = None,
+        at_item_id: str | None = None,
+        _chatml=False,
     ):
         """Read the thread's current projection without attaching a watcher."""
         async with self._observation_session(thread_id) as session:
@@ -1710,6 +1724,7 @@ class AgentService:
                     approvals=self._observation_policy(session),
                     limit=limit,
                     at_item_id=at_item_id,
+                    **_projection_options(session.agent.observation_snapshot, _chatml),
                 )
             self._require_open()
             self.store.thread(thread_id)
