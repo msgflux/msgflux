@@ -483,7 +483,7 @@ class AgentConversationMixin:
         if callable(supports) and not supports():
             return None
 
-        updated = reasoning_effort_from_history(_history_for_read(messages))
+        updated = reasoning_effort_from_history(messages)
         if updated is not None:
             return updated
         params = getattr(model, "sampling_run_params", None)
