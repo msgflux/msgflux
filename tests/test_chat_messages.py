@@ -1517,3 +1517,40 @@ def test_responses_borrows_tools_but_detaches_reasoning_with_commentary():
     assert chat._prefix.chatml_through is None
     assert chat[0]["role"] == "user"
     assert chat.to_responses_input(reasoning_codec=codec) == projected
+
+
+def test_responses_skips_only_stateless_reasoning_for_builtin_codec(monkeypatch):
+    from msgflux.models.cache import ResponseCache, generate_cache_key
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+
+    chat = ChatMessages()
+    chat.add_reasoning("local")
+    native = {"type": "reasoning", "id": "rs_1", "summary": []}
+    chat.add_reasoning(provider="openai", provider_state=native)
+    codec = OpenAIResponsesReasoningCodec()
+    copied = []
+    copy = chat._safe_copy
+
+    def record(item):
+        copied.append(item)
+        return copy(item)
+
+    monkeypatch.setattr(chat, "_safe_copy", record)
+    result = chat.to_responses_input(reasoning_codec=codec)
+    assert len(copied) == 1
+    assert result == [native]
+    cache = ResponseCache()
+    cache.set(generate_cache_key(messages=[native]), "hit")
+    assert cache.get(generate_cache_key(messages=result)) == (True, "hit")
+    assert chat.to_responses_input()[0]["content"] == "local"
+
+    seen = []
+    original = OpenAIResponsesReasoningCodec.matches_state
+
+    def match(self, state, **kwargs):
+        seen.append(state)
+        return original(self, state, **kwargs)
+
+    monkeypatch.setattr(OpenAIResponsesReasoningCodec, "matches_state", match)
+    assert chat.to_responses_input(reasoning_codec=codec) == result
+    assert len(seen) == 2 and seen[0] is None

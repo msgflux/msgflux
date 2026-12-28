@@ -1644,6 +1644,14 @@ class ChatMessages:
                         result.append(update)
                 continue
             if item_type == "reasoning":
+                # Verified built-in Responses codecs only replay provider state.
+                # Standalone conversion still needs the text or summary.
+                if (
+                    simple
+                    and reasoning_codec is not None
+                    and item.get("provider_state") is None
+                ):
+                    continue
                 converted_reasoning = self._reasoning_item_to_responses(
                     self._safe_copy(item) if simple else item,
                     provider=provider,
