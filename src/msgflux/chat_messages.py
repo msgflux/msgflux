@@ -844,6 +844,9 @@ class ChatMessages:
         kind = item["type"]
         if kind == "turn":
             return True
+        if kind == "model_configuration":
+            # ChatML skips configuration. Responses only borrows this string.
+            return type(item.get("reasoning_effort")) is str
         if item.get("provider_state") is not None:
             return False
         if kind == "message":
@@ -1379,7 +1382,7 @@ class ChatMessages:
                             {"role": item["role"], "content": item["content"]}
                         )
                         continue
-                elif item_type in {"turn", "reasoning"}:
+                elif item_type in {"turn", "reasoning", "model_configuration"}:
                     continue
             else:
                 item_type = item.get("type")

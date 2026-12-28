@@ -312,7 +312,9 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
         reasoning = []
         for item in items:
             kind = item["type"]
-            if reasoning and kind not in ("reasoning", "turn"):
+            if kind in {"turn", "model_configuration"}:
+                continue
+            if reasoning and kind != "reasoning":
                 thinking = self._take_thinking(reasoning, messages, item)
             else:
                 thinking = None
@@ -331,8 +333,6 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                     )
                 else:
                     messages.append({"role": "user", "content": text})
-                continue
-            if kind == "turn":
                 continue
             if kind == "reasoning":
                 reasoning.append(item)
