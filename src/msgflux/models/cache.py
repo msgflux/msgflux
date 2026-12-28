@@ -2,9 +2,26 @@
 
 import hashlib
 import json
+import math
 from typing import Any, Dict, Optional
 
 import msgspec
+
+_CACHE_ENCODER = msgspec.msgpack.Encoder(order="sorted")
+
+
+def _plain_cache_value(value: Any) -> bool:
+    """Avoid implicit conversions of richer types such as dates to strings."""
+    kind = type(value)
+    if kind is dict:
+        return all(
+            type(key) is str and _plain_cache_value(item) for key, item in value.items()
+        )
+    if kind is list or kind is tuple:
+        return all(_plain_cache_value(item) for item in value)
+    if kind is float:
+        return not math.isnan(value)  # Normalize signed NaNs through JSON.
+    return kind is str or kind is int or kind is bool or value is None
 
 
 def generate_cache_key(**kwargs) -> str:
@@ -43,16 +60,31 @@ def generate_cache_key(**kwargs) -> str:
             # For complex objects, use their string representation
             cacheable_kwargs[key] = str(value)
 
-    # Create a deterministic string representation
-    try:
-        cache_data = json.dumps(cacheable_kwargs, sort_keys=True)
-    except (TypeError, ValueError):
-        # Fallback to str representation
-        cache_data = str(sorted(cacheable_kwargs.items()))
+    return hashlib.sha256(_cache_key_bytes(cacheable_kwargs)).hexdigest()
 
-    # Generate hash
-    cache_key = hashlib.sha256(cache_data.encode()).hexdigest()
-    return cache_key
+
+def _cache_key_bytes(params: dict) -> bytes:
+    """Keep JSON equivalence for enums, container subclasses and non-string keys."""
+    try:
+        if _plain_cache_value(params):
+            return _CACHE_ENCODER.encode(params)
+    except (OverflowError, UnicodeEncodeError, RecursionError):
+        # Large integers, unpaired surrogates or deep containers need JSON.
+        pass
+
+    try:
+        encoded = json.dumps(params, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(sorted(params.items())).encode()
+
+    try:
+        normalized = json.loads(encoded)
+        # Decoding can collapse duplicate keys or reorder numeric keys.
+        if json.dumps(normalized, sort_keys=True) == encoded:
+            return _CACHE_ENCODER.encode(normalized)
+    except (OverflowError, UnicodeEncodeError, RecursionError):
+        pass
+    return encoded.encode()
 
 
 class ResponseCache:
