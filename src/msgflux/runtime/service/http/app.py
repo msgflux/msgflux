@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import msgspec
 
-from msgflux.data.stores.history import validate_history_window
+from msgflux.data.stores.history import _projection_options, validate_history_window
 from msgflux.exceptions import EventBufferOverflowError
 from msgflux.logger import logger
 from msgflux.runtime.approvals import ApprovalConflictError
@@ -268,7 +268,12 @@ def create_service_app(  # noqa: C901
         at_item_id: str | None = None,
     ) -> Response:
         return _response(
-            await service.snapshot(thread_id, limit=limit, at_item_id=at_item_id),
+            await service.snapshot(
+                thread_id,
+                limit=limit,
+                at_item_id=at_item_id,
+                **_projection_options(service.snapshot, limit is not None),
+            ),
             encoder=encode_snapshot,
         )
 
@@ -392,7 +397,10 @@ def create_service_app(  # noqa: C901
 
         async def records() -> AsyncGenerator[bytes, None]:
             async with service.watch(
-                thread_id, event_buffer_limit=event_buffer_limit, limit=limit
+                thread_id,
+                event_buffer_limit=event_buffer_limit,
+                limit=limit,
+                **_projection_options(service.watch, limit is not None),
             ) as watcher:
                 # Live events are queued at attach, while durable history loads.
                 initial = _sse_frame(b"snapshot", encode_snapshot(watcher.snapshot))

@@ -318,10 +318,10 @@ keys containing embedded NULs and connections without `json_each` keep the
 parameterized `IN` query. The manifest determines occurrence order.
 
 Both checkpoint stores verify each manifest segment's content hash before
-decoding it. For ordinary entries containing only `item_id` and `item_ref`,
+decoding it. For entries with `item_id`, `item_ref` and an optional `turn` flag,
 a typed msgspec JSON decoder checks the page shape, entry bounds and
 identifiers. Every required field contributes one colon to the JSON bytes.
-When the count matches the required fields exactly, there is no room for
+After accounting for each decoded `turn` flag, an exact count leaves no room for
 an extra or duplicate key. Colons in strings can increase the count, so
 the reader checks ambiguous pages by re-encoding them. If the bytes differ,
 the original parser checks for duplicate keys and preserves extensions.
@@ -335,12 +335,25 @@ cursor. Its payload stays on disk until the next page is requested. This
 trades more indexed queries on long turns for bounded read-ahead when tool
 results are large. Full reads still check all payloads.
 
+SQLite marks new turn events with `turn: true` in their occurrence entries.
+This lets paginated HTTP and coding session observers skip the payloads for
+turn start, pause, resume and completion events that ChatML would discard.
+The reader still considers every occurrence when locating the cursor and
+checking for an older page. A page containing only turn events can therefore
+produce an empty ChatML result. Entries without the flag use the ordinary
+read path, including older checkpoints. Direct history reads, replay and
+forks still restore the full trajectory. A projected page does not check the
+integrity of a skipped payload.
+
 When scrolling a segmented history, each SQLite store remembers up to
 32 cursor positions for 60 seconds after their last use. Positions expire
 on access. Each records the validated segment reference and cumulative
-count for a requested or returned cursor. It retains no messages or decoded
-pages. A hit restarts the normal manifest reader at that segment, where the
-reader checks the digest, parent link and cursor again.
+count for a requested or returned cursor. During pagination the store can
+also retain two validated manifest segments of at most 24 KiB each before
+decoding. It reads the rows again and reuses decoded entries only when the
+reference and bytes match. It rechecks parent links and the cursor on every
+read. Completing a traversal or closing the store releases these segments.
+The cache holds occurrence metadata only, never message payloads.
 
 Positions are scoped to the connection, namespace, thread, run state digest
 and SQLite change counters, including the schema version. Writes can thus

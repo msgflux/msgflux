@@ -55,6 +55,7 @@ class HistoryPositions(msgspec.Struct):
         at_item_id,
         *,
         restore_batch=None,
+        skip_turns=False,
         reuse_segments=False,
     ) -> HistoryPage:
         """Resume at a validated segment, then recheck its contents and cursor."""
@@ -92,6 +93,7 @@ class HistoryPositions(msgspec.Struct):
             older,
             limit,
             restore=restore_item,
+            skip_turns=skip_turns,
             restore_batch=restore_group if restore_batch is not None else None,
         )
         self._remember(stamp, at_item_id, requested)
