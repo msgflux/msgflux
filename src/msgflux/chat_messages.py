@@ -1419,20 +1419,36 @@ class ChatMessages:
                 name = item.get("name")
                 arguments = item.get("arguments")
                 converted_tool_call = self._provider_state_mapping(
-                    item,
-                    provider,
-                    api_mode,
+                    item, provider, api_mode
                 )
-                converted_tool_call.update(
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": arguments if arguments else "{}",
-                        },
-                    }
+                converted_tool_call["id"] = call_id
+                converted_tool_call["type"] = "function"
+                converted_tool_call["function"] = {
+                    "name": name,
+                    "arguments": arguments if arguments else "{}",
+                }
+                preceding = None
+                if (
+                    api_mode == "chat_completions"
+                    and pending_tool_commentary
+                    and messages
+                    and messages[-1].get("role") == "assistant"
+                ):
+                    preceding = messages.pop()
+                pending_tool_commentary = False
+                previous_calls = (
+                    messages[-1].get("tool_calls")
+                    if messages and messages[-1].get("role") == "assistant"
+                    else None
                 )
+                if (
+                    type(previous_calls) is list
+                    and not pending_reasoning
+                    and preceding is None
+                ):
+                    # Only the first tool needs an assistant message and list.
+                    previous_calls.append(converted_tool_call)
+                    continue
                 converted_call = {
                     "role": "assistant",
                     "tool_calls": [converted_tool_call],
@@ -1446,30 +1462,17 @@ class ChatMessages:
                         reasoning_codec,
                     )
                     pending_reasoning = []
-                if (
-                    api_mode == "chat_completions"
-                    and pending_tool_commentary
-                    and messages
-                    and messages[-1].get("role") == "assistant"
-                ):
-                    preceding = messages.pop()
+                if preceding is not None:
                     converted_call["content"] = preceding["content"]
-                    converted_call.update(
-                        {
-                            key: value
-                            for key, value in preceding.items()
-                            if key not in {"role", "content"}
-                        }
-                    )
-                pending_tool_commentary = False
+                    for key, value in preceding.items():
+                        if key not in {"role", "content"}:
+                            converted_call[key] = value
                 if (
-                    messages
-                    and messages[-1].get("role") == "assistant"
-                    and isinstance(messages[-1].get("tool_calls"), list)
+                    isinstance(previous_calls, list)
                     and "reasoning_details" not in converted_call
                     and "reasoning_content" not in converted_call
                 ):
-                    messages[-1]["tool_calls"].extend(converted_call["tool_calls"])
+                    previous_calls.extend(converted_call["tool_calls"])
                 else:
                     messages.append(converted_call)
                 continue
@@ -2435,6 +2438,7 @@ class ChatMessages:
         provider_state = item.get("provider_state")
         if (
             provider is None
+            or provider_state is None
             or not isinstance(provider_state, Mapping)
             or provider_state.get("provider") != provider
             or (
