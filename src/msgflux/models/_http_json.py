@@ -16,6 +16,11 @@ try:
 except ImportError:
     _json_string_size = None
 
+try:
+    from msgspec_ext.json_guard import escape_ascii as _escape_ascii
+except ImportError:
+    _escape_ascii = None
+
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 1024 * 1024
 _SLICE_CHARS = _BLOCK_BYTES // 6  # A control character can expand to six bytes.
@@ -113,8 +118,12 @@ def _quoted_parts(text: str) -> Iterator[bytes]:
     # A single tool result can exceed the size of the rest of the request.
     # Split by code point before escaping, keeping only the outer quotes.
     yield b'"'
+    native = _escape_ascii if text.isascii() else None
     for start in range(0, len(text), _SLICE_CHARS):
-        yield msgspec.json.encode(text[start : start + _SLICE_CHARS])[1:-1]
+        if native is not None:
+            yield native(text, start, min(start + _SLICE_CHARS, len(text)))
+        else:
+            yield msgspec.json.encode(text[start : start + _SLICE_CHARS])[1:-1]
     yield b'"'
 
 

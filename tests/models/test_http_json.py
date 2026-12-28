@@ -389,3 +389,32 @@ async def test_body_size_reports_invalid_unicode():
         _ = body.size
     with pytest.raises(UnicodeEncodeError):
         await body.asize()
+
+
+def test_ascii_escape_preserves_upload_blocks_and_unicode_fallback(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    if http._escape_ascii is None:
+        pytest.skip("Native ASCII escaping unavailable")
+    native = http._escape_ascii
+    width = http._SLICE_CHARS
+    text = ("a" * (width - 1) + '\\"\x00\n') * 8
+    unicode_text = "á" + text
+    body = http.JSONBody((b"[", text, b",", unicode_text, b"]"))
+    with monkeypatch.context() as fallback:
+        fallback.setattr(http, "_escape_ascii", None)
+        expected = list(body)
+    ranges = []
+
+    def observe(value, start, stop):
+        assert value is text
+        ranges.append((start, stop))
+        return native(value, start, stop)
+
+    monkeypatch.setattr(http, "_escape_ascii", observe)
+    assert list(body) == expected
+    assert ranges == [
+        (start, min(start + width, len(text))) for start in range(0, len(text), width)
+    ]
+    assert list(body) == expected
+    assert sum(map(len, expected)) == body.size
