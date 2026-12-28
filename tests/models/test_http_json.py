@@ -396,6 +396,7 @@ def test_ascii_escape_preserves_upload_blocks_and_unicode_fallback(monkeypatch):
 
     if http._escape_ascii is None:
         pytest.skip("Native ASCII escaping unavailable")
+    monkeypatch.setattr(http, "_json_blocks", None)
     native = http._escape_ascii
     width = http._SLICE_CHARS
     text = ("a" * (width - 1) + '\\"\x00\n') * 8
@@ -418,3 +419,39 @@ def test_ascii_escape_preserves_upload_blocks_and_unicode_fallback(monkeypatch):
     ]
     assert list(body) == expected
     assert sum(map(len, expected)) == body.size
+
+
+@pytest.mark.asyncio
+async def test_direct_blocks_match_replayed_fallback_and_split_escapes(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    if http._json_blocks is None:
+        pytest.skip("Native JSON block iterator unavailable")
+    width = http._BLOCK_BYTES
+    text = "a" * (width - 3) + "\x00" + '\\"' * width
+    body = http.JSONBody((b"[", text, b",", "á😀", b"]"))
+    with monkeypatch.context() as fallback:
+        fallback.setattr(http, "_json_blocks", None)
+        expected = list(body)
+    assert expected[0].endswith(b"\\")
+    assert len(b"".join(expected)) == await body.asize()
+
+    def unexpected_encoding(part):
+        pytest.fail("direct emission should bypass the fragment encoder")
+
+    monkeypatch.setattr(http, "_quoted_parts", unexpected_encoding)
+    assert list(body) == expected
+    assert [block async for block in AsyncJSONBody(body)] == expected
+
+
+def test_direct_blocks_decline_unbounded_preparation(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    def unexpected_blocks(*args):
+        pytest.fail("unbounded preparation reached native iterator")
+
+    monkeypatch.setattr(http, "_json_blocks", unexpected_blocks)
+    text = "a" * http._BLOCK_BYTES
+    assert http._direct_blocks((text, "á" * (http._SLICE_CHARS + 1))) is None
+    assert http._direct_blocks((text,) + (b"b",) * http._MAX_DIRECT_PARTS) is None
+    assert http._direct_blocks((b"header", "small")) is None
