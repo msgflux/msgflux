@@ -455,3 +455,39 @@ def test_direct_blocks_decline_unbounded_preparation(monkeypatch):
     assert http._direct_blocks((text, "á" * (http._SLICE_CHARS + 1))) is None
     assert http._direct_blocks((text,) + (b"b",) * http._MAX_DIRECT_PARTS) is None
     assert http._direct_blocks((b"header", "small")) is None
+
+
+def test_replay_returns_single_immutable_fragment_without_copy(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    monkeypatch.setattr(http, "_json_blocks", None)
+    fragment = bytes(range(256)) * (http._BLOCK_BYTES // 256)
+    assert next(iter(http.JSONBody((fragment,)))) is fragment
+    assert list(http.JSONBody((b"",))) == []
+
+
+@pytest.mark.asyncio
+async def test_direct_binary_replay_preserves_boundaries_and_abort(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    if http._json_blocks is None:
+        pytest.skip("Native block replay unavailable")
+    data = bytes(range(256)) * (http._BLOCK_BYTES // 128)
+    body = http.JSONBody((b"", data[:31], data[31:], b"tail"))
+    with monkeypatch.context() as fallback:
+        fallback.setattr(http, "_json_blocks", None)
+        expected = list(body)
+
+    def unexpected_staging(self):
+        pytest.fail("binary replay should bypass the staging buffer")
+
+    monkeypatch.setattr(http.JSONBody, "_encoded", unexpected_staging)
+    assert list(body) == expected
+    assert [block async for block in AsyncJSONBody(body)] == expected
+    signal = AbortSignal()
+    with execution_context(abort_signal=signal):
+        stream = iter(body)
+        assert next(stream) == expected[0]
+        signal.abort()
+        with pytest.raises(AbortRequestedError):
+            next(stream)

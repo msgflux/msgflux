@@ -166,11 +166,12 @@ def _resume(source, prefix):
     if len(source.parts) < prefix.part_count:
         return None
     # Reject oversized appends before scanning the previous history.
-    suffix = bytearray()
+    # A valid suffix fits in one block (_MAX_SUFFIX < _BLOCK_BYTES).
+    suffix = b""
     for block in JSONBody(source.parts[prefix.part_count :]):
-        if len(suffix) + len(block) > _MAX_SUFFIX:
+        if suffix or len(block) > _MAX_SUFFIX:
             return None
-        suffix.extend(block)
+        suffix = block
         yield
     owned = prefix.text.resolve() if prefix.text is not None else None
     if prefix.text is not None and owned is None:
@@ -222,6 +223,7 @@ def _build(source, encoding):
     for block in JSONBody(parts):
         length += len(block)
         out = codec.compress(block)
+        del block  # Release the input before yielding to the event loop.
         if out:
             size += len(out)
             if size > _MAX_PREFIX:
