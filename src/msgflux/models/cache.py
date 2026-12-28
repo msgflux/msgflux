@@ -1,4 +1,4 @@
-"""Cache system for model responses using Python's builtin lru_cache."""
+"""Cache system for model responses with insertion-order eviction."""
 
 import hashlib
 import json
@@ -56,7 +56,7 @@ def generate_cache_key(**kwargs) -> str:
 
 
 class ResponseCache:
-    """Simple LRU cache for model responses using OrderedDict.
+    """Model response cache with insertion-order eviction.
 
     This cache is designed to be used as an instance attribute,
     allowing each model instance to have its own cache.
@@ -98,7 +98,7 @@ class ResponseCache:
             value: Value to store
         """
         # If cache is full, remove oldest entry (simple FIFO for now)
-        if len(self._cache) >= self.maxsize:
+        if len(self._cache) >= self.maxsize and cache_key not in self._cache:
             # Remove first inserted key (FIFO)
             first_key = next(iter(self._cache))
             del self._cache[first_key]
