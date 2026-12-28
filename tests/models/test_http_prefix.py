@@ -1,11 +1,13 @@
 """Reuse only verified, scope-local compressed history."""
 
 import asyncio
+import hashlib
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from weakref import ref
 
 import httpx2
+import msgspec
 import pytest
 
 from msgflux._private.history_copy import request_history
@@ -416,3 +418,30 @@ def test_native_tool_result_reuses_prefix_and_rechecks_signature(cache):
         thinking["signature"] = "sig-2"
         send(transport, options)
         assert cache.get(key) is not first
+
+
+@pytest.mark.parametrize("tail", [1, 255, 256, prefixes._HASH_CHARS])
+def test_fingerprint_matches_msgpack_chunks(tail, monkeypatch):
+    size = prefixes._HASH_CHARS
+    text = "a" * (size + tail)
+    binary = text.encode()
+    parts = (text, binary, "á", "short", b"short")
+    chunks = (binary[:size], binary[size:])
+    values = (
+        len(text),
+        *chunks,
+        ~len(binary),
+        *chunks,
+        1,
+        "á".encode(),
+        "short",
+        b"short",
+    )
+    expected = hashlib.sha256(b"".join(map(msgspec.msgpack.encode, values))).digest()
+    for reader in (prefixes._ascii_buffer, None):
+        monkeypatch.setattr(prefixes, "_ascii_buffer", reader)
+        iterator = prefixes._fingerprint(parts)
+        with pytest.raises(StopIteration) as result:
+            while True:
+                next(iterator)
+        assert result.value.value == expected
