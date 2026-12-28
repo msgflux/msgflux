@@ -454,12 +454,15 @@ def test_read_page_rejects_json_array():
         list(iter_manifest_entries(_descriptor(ref, 1), store.read))
 
 
-def test_read_page_rejects_duplicate_json_keys():
+@pytest.mark.parametrize(
+    "duplicate", [b'"meta":1,"meta":2', b'"turn":true,"turn":true']
+)
+def test_read_page_rejects_duplicate_json_keys(duplicate):
     store = PageStore()
     ref = _store_raw(
         store,
         b'{"parent":null,"count":1,"entries":[{"item_id":"itm_1",'
-        b'"item_ref":"item_1","meta":1,"meta":2}]}',
+        b'"item_ref":"item_1",' + duplicate + b"}]}",
     )
 
     with pytest.raises(ValueError, match="duplicate"):

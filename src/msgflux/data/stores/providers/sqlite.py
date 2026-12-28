@@ -115,6 +115,7 @@ from msgflux.data.stores.base import (
 )
 from msgflux.data.stores.history import (
     HistoryPage,
+    _supports_chatml,
     history_before,
     recent_history,
     validate_history_window,
@@ -228,6 +229,14 @@ _BASE_CACHE_SIZE = 1024
 _HEAD_CACHE_SIZE = 256
 _MAX_APPEND_BATCH = 64
 _READ_RETRY_SECONDS = 0.001
+
+
+def _index_occurrence(entry, ref, item):
+    """Keep projection hints identical for writes and prefix reconstruction."""
+    entry["item_ref"] = ref
+    if type(item.get("type")) is str and item["type"] == "turn":
+        entry["turn"] = True
+    return entry
 
 
 def _manifest_proof(manifest, digest):
@@ -665,7 +674,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     f"{namespace}/{thread_id}/{item_ref!r}"
                 )
             payloads[item_ref] = text
-            entry["item_ref"] = item_ref
+            _index_occurrence(entry, item_ref, payload)
             entries.append(entry)
         return entries, payloads
 
@@ -1559,7 +1568,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             ref = item_ref_from_bytes(_projected_payload(digest, item, scratch))
             key = item["item_id"]
             ids.add(key)
-            yield {"item_ref": ref, "item_id": key}
+            yield _index_occurrence({"item_id": key}, ref, item)
 
     def _plan_restored_prefix(self, restored, namespace, thread_id, items, *, private):
         """Reproduce the restored descriptor before the first write."""
@@ -1673,7 +1682,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
             item_ids.add(item_id)
             item_ref = self._item_ref(payload)
-            entry["item_ref"] = item_ref
+            _index_occurrence(entry, item_ref, payload)
             item_entries.append(entry)
             if start:
                 # A reused archive can certify the new run only if a colliding
@@ -3193,6 +3202,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     _agent_load_implementation = load_state
     _agent_latest_implementation = load_latest_run
 
+    @_supports_chatml
     @_locked
     def load_history_page(
         self,
@@ -3201,6 +3211,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         *,
         limit: int,
         at_item_id: str | None = None,
+        _chatml: bool = False,
     ) -> HistoryPage:
         validate_history_window(limit, at_item_id)
         # Caller-owned transactions can roll back without changing the
@@ -3216,10 +3227,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         )
         with self._read_snapshot():
             return self._load_history_page(
-                namespace, thread_id, limit, at_item_id, reusable
+                namespace, thread_id, limit, at_item_id, reusable, _chatml
             )
 
-    def _load_history_page(self, namespace, thread_id, limit, at_item_id, reusable):
+    def _load_history_page(
+        self, namespace, thread_id, limit, at_item_id, reusable, chatml
+    ):
         row = self._conn.execute(
             _SELECT_LATEST_STATE, (namespace, thread_id)
         ).fetchone()
@@ -3253,6 +3266,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 limit,
                 at_item_id,
                 restore_batch=restore_batch,
+                skip_turns=chatml and native,
                 reuse_segments=(
                     native
                     and getattr(self._restore_history_batch, "__func__", None)
@@ -3265,6 +3279,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             limit,
             restore=restore,
             restore_batch=restore_batch,
+            skip_turns=chatml and native,
         )
 
     def _restore_history_batch(self, namespace, thread_id, batch):

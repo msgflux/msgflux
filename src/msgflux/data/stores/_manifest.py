@@ -57,7 +57,11 @@ WritePage = Callable[[str, bytes], None]
 _Identifier = Annotated[str, msgspec.Meta(min_length=1)]
 
 
-class _Occurrence(TypedDict):
+class _OccurrenceHints(TypedDict, total=False):
+    turn: bool
+
+
+class _Occurrence(_OccurrenceHints):
     item_id: _Identifier
     item_ref: _Identifier
 
@@ -424,6 +428,21 @@ def _read_page(ref: str, read_page: ReadPage, *, cache=None) -> Dict[str, Any]:
     return _decode_page(ref, raw, cache)
 
 
+def _matches_segment(raw: bytes, segment: _Segment) -> bool:
+    # The typed decoder checks required fields. Each extra or duplicate
+    # key adds at least one colon beyond those required by the schema.
+    # Colons inside strings can only increase the count, so ambiguous
+    # pages still require an exact round trip or the strict parser.
+    required = len(_Segment.__required_keys__) + len(
+        _Occurrence.__required_keys__
+    ) * len(segment["entries"])
+    fields = raw.count(b":")
+    if fields != required:
+        # Count only optional keys actually accepted by the typed decoder.
+        required += sum("turn" in entry for entry in segment["entries"])
+    return fields == required or msgspec.json.encode(segment) == raw
+
+
 def _decode_page(ref: str, raw: bytes, cache) -> Dict[str, Any]:
     actual = _ref_for(raw)
     if actual != ref:
@@ -437,14 +456,7 @@ def _decode_page(ref: str, raw: bytes, cache) -> Dict[str, Any]:
     except msgspec.DecodeError:
         pass
     else:
-        # The typed decoder requires every field. Each extra or duplicate
-        # key adds at least one colon beyond those required by the schema.
-        # Colons inside strings can only increase the count, so ambiguous
-        # pages still require an exact round trip or the strict parser.
-        required = len(_Segment.__required_keys__) + len(
-            _Occurrence.__required_keys__
-        ) * len(segment["entries"])
-        if raw.count(b":") == required or msgspec.json.encode(segment) == raw:
+        if _matches_segment(raw, segment):
             if segment["parent"] is not None:
                 _validate_ref(segment["parent"])
             if cache is not None and len(raw) <= _MAX_CURSOR_SEGMENT_BYTES:

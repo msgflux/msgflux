@@ -419,3 +419,58 @@ def test_cursor_drops_segments_at_end_and_skips_oversized_pages(
         items[-12:]
     )
     assert not positions._segments
+
+
+@pytest.mark.parametrize("codec", ["json", "msgpack"])
+@pytest.mark.parametrize("count", [1, 50])
+def test_chatml_page_preserves_cursor_before_oldest_user(tmp_path, codec, count):
+    store = SQLiteCheckpointStore(tmp_path / "turns.db", item_codec=codec)
+    try:
+        chat = ChatMessages(thread_id="thread", namespace="agent")
+        for i in range(count):
+            chat.begin_turn(metadata={"index": i})
+            chat.add_user(f"question {i}")
+            chat.add_assistant(f"answer {i}")
+            chat.end_turn()
+        state = chat._to_state()
+        store.commit_state("agent", "thread", "run", {"messages": state})
+        read = store.load_history_page
+        raw = read("agent", "thread", limit=count)
+        visible = read("agent", "thread", limit=count, _chatml=True)
+        assert visible.items == tuple(x for x in raw.items if x["type"] != "turn")
+        assert len(visible.items) == count * 2
+        assert visible.at_item_id == raw.at_item_id == state["items"][1]["item_id"]
+        older = read(
+            "agent", "thread", limit=count, at_item_id=visible.at_item_id, _chatml=True
+        )
+        assert older.items == () and older.at_item_id is None
+        assert (
+            store.load_state("agent", "thread", "run")["messages"]["items"]
+            == state["items"]
+        )
+    finally:
+        store.close()
+
+
+def test_chatml_page_crosses_batches_of_appended_turn_markers(tmp_path):
+    store = SQLiteCheckpointStore(tmp_path / "append.db")
+    try:
+        key = ("agent", "thread", "run")
+        items = [
+            {"item_id": f"u{i}", "role": "user", "content": str(i)} for i in range(130)
+        ]
+        store.commit_state(*key, {"messages": {"items": items}})
+        markers = [
+            {"item_id": f"t{i}", "type": "turn", "event": "pause"} for i in range(32)
+        ]
+        tail = store.load_tail(*key)
+        store.append_state(*key, markers, base=tail.base)
+        page = store.load_history_page(*key[:2], limit=24, _chatml=True)
+        assert page.items == tuple(items[-24:])
+        assert page.at_item_id == "u106"
+        assert store.load_history_page(*key[:2], limit=24).items == tuple(
+            items[-24:] + markers
+        )
+        assert store.load_state(*key)["messages"]["items"] == items + markers
+    finally:
+        store.close()

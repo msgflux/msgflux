@@ -8,6 +8,18 @@ import msgspec
 from msgflux._private.chat_items import legacy_item_id
 
 
+def _supports_chatml(reader):
+    """Opt native readers into projection without changing third-party calls."""
+    reader._supports_chatml = True
+    return reader
+
+
+def _projection_options(reader, enabled):
+    if enabled and getattr(reader, "_supports_chatml", False) is True:
+        return {"_chatml": True}
+    return {}
+
+
 class HistoryPage(msgspec.Struct, frozen=True):
     items: tuple[Mapping[str, Any], ...]
     at_item_id: str | None = None
@@ -43,10 +55,21 @@ def _starts_turn(item):
     return item.get("role") == "user" and item.get("type") in {None, "message"}
 
 
+def _take_batch(items, remaining, skip_turns):
+    batch = list(islice(items, min(remaining, _MAX_HISTORY_BATCH)))
+    if not batch:
+        return None
+    if skip_turns:
+        # An all-marker batch is empty, not the end of the timeline.
+        return [entry for entry in batch if entry.get("turn") is not True]
+    return batch
+
+
 def recent_history(
     items: Iterable[Mapping[str, Any]],
     limit: int,
     *,
+    skip_turns: bool = False,
     restore: Callable[[Mapping[str, Any]], Mapping[str, Any]] | None = None,
     restore_batch: Callable[[list[Mapping[str, Any]]], Iterable[Mapping[str, Any]]]
     | None = None,
@@ -60,8 +83,8 @@ def recent_history(
         while limit - turns >= _MIN_HISTORY_BATCH:
             # One occurrence can start at most one turn. Even if every
             # occurrence is a user message, all these rows belong to the page.
-            batch = list(islice(items, min(limit - turns, _MAX_HISTORY_BATCH)))
-            if not batch:
+            batch = _take_batch(items, limit - turns, skip_turns)
+            if batch is None:
                 return HistoryPage(tuple(reversed(page)))
             for item in restore_batch(batch):
                 if _starts_turn(item):
@@ -73,6 +96,9 @@ def recent_history(
             return HistoryPage(tuple(reversed(page)), boundary)
         # One older entry proves there is another page. Only materialize
         # payloads after that check, so the next page can stay on disk.
+        # Hidden markers still prove that a page exists beyond this cursor.
+        if skip_turns and entry.get("turn") is True:
+            continue
         item = restore(entry) if restore is not None else entry
         if _starts_turn(item):
             turns += 1
