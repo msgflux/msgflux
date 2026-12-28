@@ -1875,30 +1875,23 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             },
         }
 
-    def _check_cache(self, **kwargs):
-        if self.enable_cache and self._response_cache:
-            scope = get_execution_context().get("scope")
-            cache_key = generate_cache_key(
-                **kwargs,
-                _sampling_run_params=self.sampling_run_params,
-                _chat_settings=self.chat_settings,
-                _account_name=getattr(scope, "account_name", None),
-            )
-            hit, cached_response = self._response_cache.get(cache_key)
-            if hit:
-                return cached_response
-        return None
+    def _lookup_cache(self, kwargs):
+        """Keep the logical request key local across transport preparation and I/O."""
+        if not self.enable_cache or self._response_cache is None:
+            return None, None
+        scope = get_execution_context().get("scope")
+        key = generate_cache_key(
+            **kwargs,
+            _sampling_run_params=self.sampling_run_params,
+            _chat_settings=self.chat_settings,
+            _account_name=getattr(scope, "account_name", None),
+        )
+        _, response = self._response_cache.get(key)
+        return key, response
 
-    def _store_cache(self, response, **kwargs):
-        if self.enable_cache and self._response_cache:
-            scope = get_execution_context().get("scope")
-            cache_key = generate_cache_key(
-                **kwargs,
-                _sampling_run_params=self.sampling_run_params,
-                _chat_settings=self.chat_settings,
-                _account_name=getattr(scope, "account_name", None),
-            )
-            self._response_cache.set(cache_key, response)
+    def _store_cache(self, key, response):
+        if key is not None and self.enable_cache and self._response_cache is not None:
+            self._response_cache.set(key, response)
 
     def _prepare_generate_kwargs(self, kwargs):
         """Prepare generation kwargs and derive the OpenAI transport schema.
@@ -1963,9 +1956,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         tool_routes = self._request_native_tool_routes(
             kwargs, kwargs.get("tool_catalog")
         )
-        cache_kwargs = dict(kwargs)
         cache_timer = ModelRequestTimer(source="cache")
-        cached = self._check_cache(**kwargs)
+        cache_key, cached = self._lookup_cache(kwargs)
         if cached is not None:
             response = copy(cached)
             response.metadata = deepcopy(cached.metadata)
@@ -1992,10 +1984,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             response.metadata.model.update(request_metadata)
         response.metadata.timing = request_timer.finish()
 
-        self._store_cache(
-            response,
-            **cache_kwargs,
-        )
+        self._store_cache(cache_key, response)
         return response
 
     async def _agenerate(self, **kwargs: Mapping[str, Any]) -> ModelResponse:
@@ -2003,9 +1992,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         tool_routes = self._request_native_tool_routes(
             kwargs, kwargs.get("tool_catalog")
         )
-        cache_kwargs = dict(kwargs)
         cache_timer = ModelRequestTimer(source="cache")
-        cached = self._check_cache(**kwargs)
+        cache_key, cached = self._lookup_cache(kwargs)
         if cached is not None:
             response = copy(cached)
             response.metadata = deepcopy(cached.metadata)
@@ -2032,10 +2020,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             response.metadata.model.update(request_metadata)
         response.metadata.timing = request_timer.finish()
 
-        self._store_cache(
-            response,
-            **cache_kwargs,
-        )
+        self._store_cache(cache_key, response)
         return response
 
     def _stream_generate(self, **kwargs: Mapping[str, Any]) -> ModelStreamResponse:
