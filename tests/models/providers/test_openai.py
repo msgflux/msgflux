@@ -888,14 +888,17 @@ class TestOpenAIChatCompletion:
         assert response.metadata.timing.latency_ms >= 0
         assert "ttft_ms" not in response.metadata.timing
 
-    def test_cache_hit_reports_lookup_latency_without_mutating_cached_metadata(
-        self, mock_openai_client
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    @pytest.mark.asyncio
+    async def test_cache_hit_reports_lookup_latency_without_mutating_cached_metadata(
+        self, mock_openai_client, asynchronous
     ):
 
+        from msgflux.models.cache import generate_cache_key
         from msgflux.models.providers.openai import OpenAIChatCompletion
 
-        mock_client, _ = mock_openai_client
-        mock_client.return_value.responses.create.return_value = SimpleNamespace(
+        sync_client, async_client = mock_openai_client
+        raw = SimpleNamespace(
             id="resp_cached",
             status="completed",
             incomplete_details=None,
@@ -913,14 +916,27 @@ class TestOpenAIChatCompletion:
             enable_cache=True,
         )
 
-        provider_response = model("Repeat")
-        cached_response = model("Repeat")
+        sync_client.return_value.responses.create.return_value = raw
+        async_client.return_value.responses.create = AsyncMock(return_value=raw)
+        with patch(
+            "msgflux.models.openai_compatible.generate_cache_key",
+            wraps=generate_cache_key,
+        ) as key:
+            provider_response = (
+                await model.acall("Repeat") if asynchronous else model("Repeat")
+            )
+            assert key.call_count == 1
+            cached_response = (
+                await model.acall("Repeat") if asynchronous else model("Repeat")
+            )
+            assert key.call_count == 2
 
         assert provider_response is not cached_response
         assert provider_response.metadata.timing.source == "provider"
         assert cached_response.metadata.timing.source == "cache"
         assert cached_response.metadata.timing.latency_ms >= 0
-        assert mock_client.return_value.responses.create.call_count == 1
+        client = async_client if asynchronous else sync_client
+        assert client.return_value.responses.create.call_count == 1
         stored_response = next(iter(model._response_cache._cache.values()))
         assert stored_response.metadata.timing.source == "provider"
 
