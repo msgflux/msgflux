@@ -491,3 +491,31 @@ async def test_direct_binary_replay_preserves_boundaries_and_abort(monkeypatch):
         signal.abort()
         with pytest.raises(AbortRequestedError):
             next(stream)
+
+
+def test_responses_tools_preserve_wire_order_and_nested_outputs():
+    text = 'ação😄"\n\\' * 45000
+    call = {"type": "function_call", "call_id": 'a"', "name": "查找", "arguments": text}
+    output = {
+        "type": "function_call_output",
+        "call_id": 'a"',
+        "output": [{"type": "input_text", "text": text}],
+    }
+    payload = {
+        "input": [
+            call,
+            output,
+            {**output, "output": ""},
+            dict(reversed(call.items())),
+            {**call, "status": "completed"},
+            {**output, "type": "other"},
+        ]
+    }
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    body = prepare_json(payload)
+    assert body is not None
+    call.clear()
+    output["output"].clear()
+    assert body.size == len(expected)
+    assert all(0 < len(block) <= 65536 for block in body)
+    assert b"".join(body) == expected
