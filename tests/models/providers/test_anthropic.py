@@ -1554,7 +1554,8 @@ def _thinking_history():
 
 
 @pytest.mark.parametrize("following", ["assistant", "tools", "user", "end"])
-def test_thinking_projection_preserves_prompt_cache_bytes(following):
+@pytest.mark.parametrize("configured", [False, True])
+def test_thinking_projection_preserves_prompt_cache_bytes(following, configured):
     from msgflux.models.providers.anthropic import (
         AnthropicChatCompletion,
         _NativeHistory,
@@ -1562,8 +1563,13 @@ def test_thinking_projection_preserves_prompt_cache_bytes(following):
 
     model = AnthropicChatCompletion(model_id="claude-haiku-4-5", prompt_cache=True)
     history = _thinking_history()
+    update = {"type": "model_configuration", "reasoning_effort": "high"}
+    if configured:
+        history.append(update)
     if following == "tools":
         for call_id in ("a", "b"):
+            if configured and call_id == "b":
+                history.append(update)
             history.append(
                 {
                     "type": "function_call",
