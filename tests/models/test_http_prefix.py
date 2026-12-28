@@ -10,6 +10,7 @@ import httpx2
 import msgspec
 import pytest
 
+from msgflux._private import history_copy
 from msgflux._private.history_copy import remember_history_text, request_history
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import AbortRequestedError
@@ -324,6 +325,27 @@ def test_owned_text_is_verified_by_identity(cache, request_options):
         history[1]["content"] = "t" + text[1:]
         send(transport, request_options)
         assert cache.get(key) is not second
+
+
+@pytest.mark.parametrize("count", [1, 63, 64])
+def test_owned_text_partial_matches_and_guard_fallback(count, monkeypatch):
+    texts = tuple(f"text-{i}" for i in range(count))
+    external = texts[0].encode().decode()
+    assert external is not texts[0]
+    history = ChatMessages([{"role": "user", "content": text} for text in texts])
+    parts = (*texts, texts[0], external, b"metadata")
+    for guard in (history_copy._identity_mask, None, lambda *_: None):
+        monkeypatch.setattr(history_copy, "_identity_mask", guard)
+        with request_history(history):
+            with pytest.raises(StopIteration) as done:
+                next(remember_history_text(parts, inline_budget=1024))
+            key = done.value.value
+            assert key.inline_size is None
+            slots = key.resolve()
+            assert all(
+                slot is part for slot, part in zip(slots[:-2], parts[:-2], strict=True)
+            )
+            assert slots[-2:] == (None, None)
 
 
 @pytest.mark.parametrize("expose", [False, True])

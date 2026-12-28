@@ -14,6 +14,12 @@ try:
 except ImportError:
     _copy_flat = None
 
+try:
+    from msgspec_ext.json_guard import string_identity_mask as _identity_mask
+except ImportError:
+    _identity_mask = None
+
+_NATIVE_TARGETS = 64
 IDWindow = tuple[str, str | None]
 
 _HISTORY_BATCH = 128
@@ -252,6 +258,34 @@ def _find_text(value, wanted, found):
             _find_text(child, wanted, found)
 
 
+def _scan_text(items, wanted):
+    found = {}
+    targets = ()
+    if (
+        _identity_mask is not None
+        and type(items) is list
+        and len(wanted) <= _NATIVE_TARGETS
+    ):
+        targets = tuple(wanted.values())
+    for start in range(0, len(items), _HISTORY_BATCH):
+        batch = items[start : start + _HISTORY_BATCH]
+        mask = _identity_mask(batch, targets) if targets else None
+        if mask is None:
+            for item in batch:
+                _find_text(item, wanted, found)
+                if len(found) == len(wanted):
+                    return found
+        else:
+            for index, text in enumerate(targets):
+                if mask & (1 << index):
+                    found[id(text)] = text
+            if len(found) == len(wanted):
+                return found
+        if len(batch) == _HISTORY_BATCH:
+            yield
+    return found
+
+
 def remember_history_text(parts, *, inline_budget=0):
     """Keep one bounded tuple of strings already owned by the active timeline."""
     current = _REQUEST_HISTORY.get()
@@ -259,17 +293,11 @@ def remember_history_text(parts, *, inline_budget=0):
     if messages is None or not messages._prefix.exclusive:
         return None
     owner = messages._prefix
-    wanted = {id(part) for part in parts if type(part) is str}
+    wanted = {id(part): part for part in parts if type(part) is str}
     if not wanted:
         return None
-    found = {}
     try:
-        for index, item in enumerate(messages._owned_items, 1):
-            _find_text(item, wanted, found)
-            if len(found) == len(wanted):
-                break
-            if index % _HISTORY_BATCH == 0:
-                yield
+        found = yield from _scan_text(messages._owned_items, wanted)
     except (RecursionError, RuntimeError):
         return None
     if not found or owner is not messages._prefix or not owner.exclusive:
