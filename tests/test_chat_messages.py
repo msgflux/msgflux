@@ -1,8 +1,10 @@
+from collections import UserDict
 from copy import deepcopy
 
 import pytest
 
 from msgflux.chat_messages import ChatMessages
+from msgflux.models.types import reasoning_effort_from_history
 from msgflux.models.reasoning import OpenRouterReasoningCodec
 from msgflux.runtime import AbortSignal
 from msgflux.runtime.context import (
@@ -70,6 +72,38 @@ def test_chat_messages_inherit_thread_context():
 
     assert chat.thread_id == "user_42"
     assert chat.namespace == "support"
+
+
+def test_private_effort_tracks_appends_and_resets_on_exposure():
+    chat = ChatMessages()
+    chat.add_user("hello")
+    assert reasoning_effort_from_history(chat) is None
+    assert chat._prefix.effort == (1, None)
+    chat.append({"type": "model_configuration", "reasoning_effort": "low"})
+    assert reasoning_effort_from_history(chat) == "low"
+    chat.add_user("next")
+    assert reasoning_effort_from_history(chat) == "low"
+    chat.append({"type": "model_configuration", "reasoning_effort": "high"})
+    assert reasoning_effort_from_history(chat) == "high"
+    assert chat._prefix.effort == (len(chat), "high")
+    retained = chat[-1]
+    assert chat._prefix.effort == (0, None)
+    retained["reasoning_effort"] = "medium"
+    assert reasoning_effort_from_history(chat) == "medium"
+    del retained["reasoning_effort"]
+    assert reasoning_effort_from_history(chat) == "low"
+
+
+def test_effort_survives_mapping_inputs_and_rechecks_restored_history():
+    config = {"type": "model_configuration", "reasoning_effort": "high"}
+    assert reasoning_effort_from_history([UserDict(config), None]) == "high"
+    chat = ChatMessages([config])
+    assert reasoning_effort_from_history(chat) == "high"
+    chat._hydrate_state(
+        ChatMessages([{"role": "user", "content": "hi"}])._to_state(),
+        take_ownership=True,
+    )
+    assert reasoning_effort_from_history(chat) is None
 
 
 def test_chat_messages_state_roundtrip():

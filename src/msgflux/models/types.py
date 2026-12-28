@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import warnings
-from typing import TYPE_CHECKING, Any, Mapping
+from collections.abc import Mapping
+from itertools import islice
+from typing import TYPE_CHECKING, Any
 
 import msgspec
 
@@ -25,16 +27,33 @@ def reasoning_effort_from_history(messages: Any) -> str | None:
     """Return the latest durable reasoning-effort update in a conversation."""
     if messages is None or isinstance(messages, (str, bytes)):
         return None
-    return next(
-        (
-            item["reasoning_effort"]
-            for item in reversed(messages)
-            if isinstance(item, Mapping)
+    # ChatMessages imports model codecs during initialization.
+    from msgflux.chat_messages import ChatMessages  # noqa: PLC0415
+
+    if type(messages) is ChatMessages:
+        owner = messages._prefix
+        items = messages._owned_items
+        if owner.exclusive:
+            start, previous = owner.effort
+            stop = len(items)
+            if start == stop:
+                return previous
+            effort = _latest_effort(islice(reversed(items), stop - start), previous)
+            owner.effort = (stop, effort)
+            return effort
+        messages = items
+    return _latest_effort(reversed(messages), None)
+
+
+def _latest_effort(items, default):
+    for item in items:
+        if (
+            (type(item) is dict or isinstance(item, Mapping))
             and item.get("type") == "model_configuration"
             and isinstance(item.get("reasoning_effort"), str)
-        ),
-        None,
-    )
+        ):
+            return item["reasoning_effort"]
+    return default
 
 
 class ChatCompletionModel:

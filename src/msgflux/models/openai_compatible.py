@@ -2809,7 +2809,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         extra_body: Optional[Dict[str, Any]] = None,
         extra_body_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        updated_effort = reasoning_effort_from_history(_history_for_read(messages))
+        updated_effort = reasoning_effort_from_history(messages)
         params = self.api_adapter.build_generation_params(
             self,
             messages,
