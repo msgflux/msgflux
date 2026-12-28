@@ -837,7 +837,7 @@ class ChatMessages:
     _materializer = _materialized_items
 
     @staticmethod
-    def _simple_occurrence(item):
+    def _simple_occurrence(item, *, allow_commentary=False):
         """Only immutable values may flow from a borrowed item into a request."""
         if type(item) is not dict or type(item.get("type")) is not str:
             return False
@@ -852,7 +852,14 @@ class ChatMessages:
                 and item["role"] in {"user", "assistant", "system", "developer"}
                 and type(item.get("content")) is str
                 and item.get("phase") is None
-                and item.get("visibility") is None
+                and (
+                    item.get("visibility") is None
+                    or (
+                        allow_commentary
+                        and type(item["visibility"]) is str
+                        and item["visibility"] == "commentary"
+                    )
+                )
             )
         if kind not in {"function_call", "function_call_output"}:
             return False
@@ -862,37 +869,40 @@ class ChatMessages:
             if key != "metadata"
         )
 
-    def _simple_projection(self, *, allow_reasoning=False):
+    def _simple_projection(self, *, allow_reasoning=False, chatml=False):
         # Any non-append mutation invalidates the owner's exclusive prefix.
         # Once a complex occurrence appears, keep using the general encoder.
         prefix = self._prefix
-        # A codec that detaches reasoning blocks may borrow a wider prefix.
-        # Keep its validation independent of ChatML and Responses.
-        start = prefix.reasoning_through if allow_reasoning else prefix.simple_through
+        # Native thinking replay cannot borrow ChatML tool commentary.
+        allow_commentary = chatml and allow_reasoning
+        field = "reasoning_through" if allow_reasoning else "simple_through"
+        if allow_commentary:
+            field = "chatml_through"
+        start = getattr(prefix, field)
         if start is None:
             return None
         items = self._owned_items
         stop = len(items)
         # Recent compactions rule out the simple path before we inspect
         # the historical messages they replace. Output order is unchanged.
+        validate = self._simple_occurrence
         for index in range(stop - 1, start - 1, -1):
             item = items[index]
-            if (
-                allow_reasoning
-                and item.get("type") == "reasoning"
-                and item.get("role") == "assistant"
-            ):
-                continue
-            if not self._simple_occurrence(item):
-                if allow_reasoning:
-                    prefix.reasoning_through = None
-                else:
-                    prefix.simple_through = None
+            if allow_reasoning:
+                kind = item.get("type")
+                if kind == "reasoning" and item.get("role") == "assistant":
+                    continue
+                if type(kind) is str and kind == "turn" and type(item) is dict:
+                    continue
+            valid = (
+                validate(item, allow_commentary=True)
+                if allow_commentary
+                else validate(item)
+            )
+            if not valid:
+                setattr(prefix, field, None)
                 return None
-        if allow_reasoning:
-            prefix.reasoning_through = stop
-        else:
-            prefix.simple_through = stop
+        setattr(prefix, field, stop)
         return islice(items, stop)
 
     def _can_borrow_projection(self, reasoning_codec):
@@ -915,7 +925,7 @@ class ChatMessages:
         skip_reasoning = (
             chatml and provider is not None and _ignores_chat_reasoning(reasoning_codec)
         )
-        simple = self._simple_projection(allow_reasoning=skip_reasoning)
+        simple = self._simple_projection(allow_reasoning=skip_reasoning, chatml=chatml)
         if simple is not None:
             return True, simple
         return False, self._project_context(
@@ -1360,20 +1370,28 @@ class ChatMessages:
         )
         for stored_item in items:
             item = stored_item
-            item_type = item.get("type")
-            if simple and item_type == "message" and not include_message_ids:
-                messages.append({"role": item["role"], "content": item["content"]})
-                continue
-            if item_type in {"turn", "model_configuration"}:
-                continue
-            adapter = None if simple else history_adapter(item)
-            if adapter is not None:
-                item = adapter.project_history(item)
+            if simple:
                 item_type = item["type"]
-            if item_type == "reasoning":
-                if not simple:
+                if item_type == "message":
+                    if not include_message_ids and "visibility" not in item:
+                        pending_tool_commentary = False
+                        messages.append(
+                            {"role": item["role"], "content": item["content"]}
+                        )
+                        continue
+                elif item_type in {"turn", "reasoning"}:
+                    continue
+            else:
+                item_type = item.get("type")
+                if item_type in {"turn", "model_configuration"}:
+                    continue
+                adapter = history_adapter(item)
+                if adapter is not None:
+                    item = adapter.project_history(item)
+                    item_type = item["type"]
+                if item_type == "reasoning":
                     pending_reasoning.append(item)
-                continue
+                    continue
             if item_type == "function_call":
                 call_id = item.get("call_id") or item.get("id")
                 name = item.get("name")
