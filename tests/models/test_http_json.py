@@ -358,3 +358,34 @@ def test_native_block_scan_is_bounded_and_skips_unrelated_data():
         b"".join(body)
         == httpx2.Request("POST", "https://example.org", json=payload).content
     )
+
+
+@pytest.mark.asyncio
+async def test_native_body_size_matches_fallback_without_encoding(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    if http._json_string_size is None:
+        pytest.skip("Native JSON string sizing unavailable")
+    text = ('Olá😀\n\\"\x00' * http._SLICE_CHARS) + "end"
+    body = http.JSONBody((b"[", text, b",", "", b"]"))
+    expected = len(b"".join(body))
+    with monkeypatch.context() as fallback:
+        fallback.setattr(http, "_json_string_size", None)
+        assert body.size == await body.asize() == expected
+
+    def unexpected_encoding(part):
+        pytest.fail("measurement serialized a string")
+
+    monkeypatch.setattr(http, "_quoted_parts", unexpected_encoding)
+    assert body.size == await body.asize() == expected
+
+
+@pytest.mark.asyncio
+async def test_body_size_reports_invalid_unicode():
+    from msgflux.models import _http_json as http
+
+    body = http.JSONBody(("a" * http._SLICE_CHARS + "\ud800",))
+    with pytest.raises(UnicodeEncodeError):
+        _ = body.size
+    with pytest.raises(UnicodeEncodeError):
+        await body.asize()
