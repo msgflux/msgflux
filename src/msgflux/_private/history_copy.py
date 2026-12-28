@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
+from sys import getsizeof
 from typing import Any
 from weakref import ReferenceType, WeakKeyDictionary, ref
 
@@ -35,6 +36,7 @@ class HistoryText(msgspec.Struct, frozen=True, weakref=True, eq=False):
     """A cache key with no strong references to the timeline or its strings."""
 
     table: ReferenceType
+    inline_size: int | None = None
 
     def resolve(self):
         table = self.table()
@@ -245,7 +247,7 @@ def _find_text(value, wanted, found):
             _find_text(child, wanted, found)
 
 
-def remember_history_text(parts):
+def remember_history_text(parts, *, inline_budget=0):
     """Keep one bounded tuple of strings already owned by the active timeline."""
     current = _REQUEST_HISTORY.get()
     messages = current() if current is not None else None
@@ -268,11 +270,22 @@ def remember_history_text(parts):
     if not found or owner is not messages._prefix or not owner.exclusive:
         return None
     # IDs only index live objects. Verification always compares the objects.
-    slots = tuple(found.get(id(part)) for part in parts)
+    inline_size = None
+    if inline_budget and len(found) == len(wanted):
+        # Keep inline metadata only alongside fully owned strings. The table
+        # remains weakly linked to both the conversation and cache entry.
+        size = sum(getsizeof(part) for part in parts if type(part) is bytes)
+        if size <= inline_budget:
+            inline_size = size
+    slots = (
+        parts
+        if inline_size is not None
+        else tuple(found.get(id(part)) for part in parts)
+    )
     # Neither side can prolong the other's lifetime. Exposure drops the table,
     # and cache eviction drops its weak key, releasing the tuple even at idle.
     table = WeakKeyDictionary()
-    key = HistoryText(ref(table))
+    key = HistoryText(ref(table), inline_size)
     table[key] = slots
     owner.text = table
     return key
