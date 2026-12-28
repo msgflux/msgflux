@@ -21,6 +21,11 @@ try:
 except ImportError:
     _escape_ascii = None
 
+try:
+    from msgspec_ext.json_guard import json_ascii_blocks as _json_blocks
+except ImportError:
+    _json_blocks = None
+
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 1024 * 1024
 _SLICE_CHARS = _BLOCK_BYTES // 6  # A control character can expand to six bytes.
@@ -28,6 +33,7 @@ _INLINE_CHARS = 512
 _MAX_DEPTH = 64
 _MIN_TEXT_CHARS = 256 * 1024
 _MAX_INLINE_FIELDS = 8
+_MAX_DIRECT_PARTS = 2048  # Bound the optional tuple of prepared fragments.
 _ROLES = ("user", "assistant", "system", "developer")
 # Only protocol literals are shared. Never cache caller-provided values.
 _CHAT_HEADS = {
@@ -250,6 +256,33 @@ class _Builder:
             self.flush()
 
 
+def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
+    if _json_blocks is None or len(parts) > _MAX_DIRECT_PARTS:
+        return None
+    # Keep the replayable path for Unicode-heavy bodies. Only pre-encode a
+    # bounded amount of incidental Unicode alongside large ASCII strings.
+    remaining = _SLICE_CHARS
+    mixed = False
+    large = False
+    for part in parts:
+        if type(part) is not str:
+            continue
+        if part.isascii():
+            large = large or len(part) >= _BLOCK_BYTES
+        else:
+            remaining -= len(part)
+            if remaining < 0:
+                return None
+            mixed = True
+    if not large:
+        return None
+    if mixed:
+        parts = tuple(
+            _quote(p) if type(p) is str and not p.isascii() else p for p in parts
+        )
+    return _json_blocks(parts, _BLOCK_BYTES)
+
+
 class JSONBody(msgspec.Struct, frozen=True):
     parts: tuple[bytes | str, ...]
 
@@ -302,8 +335,19 @@ class JSONBody(msgspec.Struct, frozen=True):
         return size
 
     def __iter__(self) -> Iterator[bytes]:
-        buf = bytearray()
         abort = _get_abort_signal()
+        blocks = _direct_blocks(self.parts)
+        if blocks is not None:
+            if abort is None:
+                yield from blocks
+            else:
+                for block in blocks:
+                    abort.raise_if_aborted()
+                    yield block
+                    del block  # Release before the iterator allocates its next block.
+            return
+
+        buf = bytearray()
         for block in self._encoded():
             buf.extend(block)
             while len(buf) >= _BLOCK_BYTES:

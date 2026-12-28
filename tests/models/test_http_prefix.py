@@ -183,6 +183,9 @@ def test_hit_skips_json_escaping_for_unchanged_text(
             pytest.fail("attempted to serialize the unchanged long string")
 
         monkeypatch.setattr(_http_json, "_quoted_parts", unexpected_escape)
+        monkeypatch.setattr(
+            _http_json, "_json_blocks", lambda *_: unexpected_escape(None)
+        )
         history.append({"content": "short new message"})
         send(transport, request_options)
 
