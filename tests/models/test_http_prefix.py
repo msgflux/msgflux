@@ -83,6 +83,25 @@ def test_append_edit_and_large_tail(cache, request_options):
         assert cache.get(key).digest == edited.digest
 
 
+@pytest.mark.parametrize("request_options", ["openai"], indirect=True)
+def test_zstd_prefix_flushes_each_input_block(cache, request_options):
+    transport = HTTPTransport()
+    with execution_context(thread_id="zstd-block"):
+        send(transport, request_options)
+        (key,) = cache.entries
+        prefix = cache.get(key)
+        decoder = _zstd().ZstdDecompressor()
+        lengths = [len(decoder.decompress(block)) for block in prefix.blocks]
+        assert sum(lengths) == prefix.length
+        assert max(lengths) <= _http_json._BLOCK_BYTES
+        assert not decoder.eof
+        request_options["json"]["messages"].append(
+            {"role": "assistant", "content": "tail"}
+        )
+        send(transport, request_options)
+        assert cache.get(key) is prefix
+
+
 def test_gzip_prefix_has_no_pending_block(cache, monkeypatch):
     monkeypatch.setattr(prefixes, "_gzip_accelerator", lambda: None)
     options = _options(

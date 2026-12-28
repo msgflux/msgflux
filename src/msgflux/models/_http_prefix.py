@@ -313,7 +313,7 @@ def _finish_prefix(codec, blocks, encoding, accelerator, crc):
         # byte in the copied state for the suffix of this same gzip member.
         blocks.append(codec.flush(zlib.Z_BLOCK))
         return codec.copy(), _GZIP_STATE
-    blocks.append(codec.flush(codec.FLUSH_BLOCK))
+    # Each input block has already been flushed before yielding.
     # Only extend an ordinary streaming frame with no content size,
     # checksum or dictionary and a window large enough for the raw tail.
     header = blocks[0]
@@ -337,9 +337,12 @@ def _build(source, encoding):
     parts = source.parts[:-1]
     blocks = []
     length = size = 0
+    # Keep zstd from buffering two input blocks and compressing both in a
+    # single event-loop step. FLUSH_BLOCK preserves the shared dictionary.
+    mode = (codec.FLUSH_BLOCK,) if encoding == "zstd" else ()
     for block in JSONBody(parts):
         length += len(block)
-        out = codec.compress(block)
+        out = codec.compress(block, *mode)
         if accelerator:
             crc = accelerator.crc32(block, crc)
         del block  # Release the input before yielding to the event loop.
