@@ -35,8 +35,34 @@ try:
 except ImportError:
     _unique_strings = None
 
+try:
+    from msgspec_ext.json_guard import project_map_prefix as _project_map_prefix
+except ImportError:
+    _project_map_prefix = None
+
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
+
+
+_MIN_NATIVE_RESPONSES_ITEMS = 8
+# Rules select fields in wire order, exclude keys requiring Python handling,
+# and require nonempty strings where Python would apply a default.
+_RESPONSES_FIELDS = {
+    "message": (("type", "role", "content"), (), ()),
+    "turn": ((), (), ()),
+    "reasoning": ((), ("provider_state",), ()),
+    "function_call": (
+        ("type", "call_id", "name", "arguments"),
+        ("id", "status"),
+        ("call_id", "arguments"),
+    ),
+    "function_call_output": (
+        ("type", "call_id", "output"),
+        ("id", "status"),
+        (),
+    ),
+}
+_RESPONSES_WITHOUT_UPDATES = {**_RESPONSES_FIELDS, "model_configuration": ((), (), ())}
 
 
 _LEGACY_REASONING_FIELDS = frozenset(
@@ -1597,6 +1623,22 @@ class ChatMessages:
     ) -> List[dict[str, Any]]:
         result: List[dict[str, Any]] = []
         simple, items = self._projection_items(provider, api_mode, reasoning_codec)
+        if (
+            simple
+            and reasoning_codec is not None
+            and _project_map_prefix is not None
+            and type(self._owned_items) is list
+            and len(self._owned_items) >= _MIN_NATIVE_RESPONSES_ITEMS
+        ):
+            rules = (
+                _RESPONSES_FIELDS if reasoning_updates else _RESPONSES_WITHOUT_UPDATES
+            )
+            consumed, result = _project_map_prefix(self._owned_items, "type", rules)
+            if consumed == len(self._owned_items):
+                return result
+            # Resume on the original bounded iterator. The prefix may have
+            # consumed turns and reasoning without producing output rows.
+            items = islice(items, consumed, None)
         for stored_item in items:
             item = stored_item
             if simple and item["type"] == "message":
