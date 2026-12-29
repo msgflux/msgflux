@@ -452,8 +452,9 @@ def test_direct_blocks_decline_unbounded_preparation(monkeypatch):
 
     monkeypatch.setattr(http, "_json_blocks", unexpected_blocks)
     text = "a" * http._BLOCK_BYTES
-    assert http._direct_blocks((text, "á" * (http._SLICE_CHARS + 1))) is None
     assert http._direct_blocks((text,) + (b"b",) * http._MAX_DIRECT_PARTS) is None
+    monkeypatch.setattr(http, "_UTF8_BLOCKS", False)
+    assert http._direct_blocks((text, "á" * (http._SLICE_CHARS + 1))) is None
     assert http._direct_blocks((b"header", "small")) is None
 
 
@@ -519,3 +520,34 @@ def test_responses_tools_preserve_wire_order_and_nested_outputs():
     assert body.size == len(expected)
     assert all(0 < len(block) <= 65536 for block in body)
     assert b"".join(body) == expected
+
+
+@pytest.mark.asyncio
+async def test_unicode_blocks_replay_and_abort_without_staging(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    if not http._UTF8_BLOCKS:
+        pytest.skip("Native UTF-8 blocks unavailable")
+    text = "a" * (http._BLOCK_BYTES - 3) + "🌍" + 'ação中"\n' * 12000
+    body = http.JSONBody((b"[", text, b"]"))
+    with monkeypatch.context() as fallback:
+        fallback.setattr(http, "_json_blocks", None)
+        expected = list(body)
+    assert expected[0].endswith("🌍".encode()[:1])
+    assert sum(map(len, expected)) == await body.asize()
+
+    def unexpected_staging(self):
+        pytest.fail("UTF-8 blocks should bypass the staging buffer")
+
+    monkeypatch.setattr(http.JSONBody, "_encoded", unexpected_staging)
+    assert list(body) == expected
+    assert [block async for block in AsyncJSONBody(body)] == expected
+    signal = AbortSignal()
+    with execution_context(abort_signal=signal):
+        stream = iter(body)
+        assert next(stream) == expected[0]
+        signal.abort()
+        with pytest.raises(AbortRequestedError):
+            next(stream)
+    with pytest.raises(UnicodeEncodeError):
+        list(http.JSONBody(("text\ud800",)))

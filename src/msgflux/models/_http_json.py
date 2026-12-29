@@ -22,9 +22,15 @@ except ImportError:
     _escape_ascii = None
 
 try:
-    from msgspec_ext.json_guard import json_ascii_blocks as _json_blocks
+    from msgspec_ext.json_guard import json_utf8_blocks as _json_blocks
+
+    _UTF8_BLOCKS = True
 except ImportError:
-    _json_blocks = None
+    _UTF8_BLOCKS = False
+    try:
+        from msgspec_ext.json_guard import json_ascii_blocks as _json_blocks
+    except ImportError:
+        _json_blocks = None
 
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 1024 * 1024
@@ -309,6 +315,8 @@ def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
         return iter(parts)
     if _json_blocks is None or len(parts) > _MAX_DIRECT_PARTS:
         return None
+    if _UTF8_BLOCKS:
+        return _json_blocks(parts, _BLOCK_BYTES)
     # Keep the replayable path for Unicode-heavy bodies. Only pre-encode a
     # bounded amount of incidental Unicode alongside large ASCII strings.
     remaining = _SLICE_CHARS
