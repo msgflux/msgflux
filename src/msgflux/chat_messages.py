@@ -1427,8 +1427,12 @@ class ChatMessages:
             if simple:
                 item_type = item["type"]
                 if item_type == "message":
-                    if not include_message_ids and "visibility" not in item:
-                        pending_tool_commentary = False
+                    if not include_message_ids and (
+                        not include_commentary or "visibility" not in item
+                    ):
+                        # Validated messages have plain text and no provider state.
+                        # Keep tool grouping even when phase labels are omitted.
+                        pending_tool_commentary = item.get("visibility") == "commentary"
                         messages.append(
                             {"role": item["role"], "content": item["content"]}
                         )
@@ -1451,7 +1455,9 @@ class ChatMessages:
                 name = item.get("name")
                 arguments = item.get("arguments")
                 converted_tool_call = (
-                    self._provider_state_mapping(item, provider, api_mode) or {}
+                    {}
+                    if simple
+                    else self._provider_state_mapping(item, provider, api_mode) or {}
                 )
                 converted_tool_call["id"] = call_id
                 converted_tool_call["type"] = "function"
