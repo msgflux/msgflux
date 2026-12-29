@@ -699,11 +699,12 @@ def test_paused_sizing_does_not_keep_owner_or_cache_alive():
     chat, body = _sized_conversation()
     ref = weakref.ref(chat)
     cache = chat._prefix.size_cache
+    initial_refs = sys.getrefcount(cache)
     with request_history(chat):
         steps = body._sizes()
         next(steps)
         del chat
         gc.collect()
         assert ref() is None
-        assert sys.getrefcount(cache) == 2
+        assert sys.getrefcount(cache) == initial_refs - 1
         assert sum(steps) > 0
