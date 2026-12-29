@@ -1,5 +1,6 @@
 """Copy mutable history snapshots without changing Python object semantics."""
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -266,6 +267,19 @@ def copy_history_tree(
     return None
 
 
+def copy_history_mapping(
+    item: Mapping[str, Any], *, owner: HistoryPrefix | None = None
+) -> dict[str, Any]:
+    """Detach a flat item directly, preserving dict conversion for other mappings."""
+    if type(item) is dict and _copy_flat is not None:
+        flat = _copy_flat(item)
+        if flat is not None:
+            return flat
+        # Keep the original shallow root before traversing aliases or cycles.
+        return _copy_nested_history(item.copy(), owner=owner, timeline=None)
+    return copy_history(dict(item), owner=owner)
+
+
 def copy_history(
     value: Any,
     *,
@@ -280,6 +294,10 @@ def copy_history(
         flat = _copy_flat(value)
         if flat is not None:
             return flat
+    return _copy_nested_history(value, owner=owner, timeline=timeline)
+
+
+def _copy_nested_history(value, *, owner, timeline):
     copied = copy_history_tree(value, timeline=timeline)
     if copied is not None:
         return copied
