@@ -805,6 +805,26 @@ class BaseStreamResponse(CoreResponse):
         self._add_event(LMStreamEvent("output.pending", delta))
         self.first_chunk_event.set()
 
+    def _publish_classified_text(self, chunks: list[str], content: str) -> None:
+        if not chunks:
+            return
+        with self._queue_lock:
+            if self._content_closed:
+                raise RuntimeError("Cannot add content chunk to a closed stream.")
+            if self._data_parts[0] is None:
+                # Reuse the history string but preserve original chunk boundaries
+                # for direct readers. Pending events already cover the journal.
+                self._data_parts[0] = content
+                self.first_chunk_event.set()
+                self._pending_chunks.extend(chunks)
+                if self._queue is not None:
+                    self._queue.wake()
+                return
+
+        # A previous output needs the usual accumulation and type checks.
+        for chunk in chunks:
+            self.add(chunk, accumulate_history=False, _record_event=False)
+
     def _classify_streamed_text(self, chunks: list[str], *, commentary: bool) -> None:
         content = "".join(chunks)
         message_id = self._pending_message_id
@@ -814,8 +834,7 @@ class BaseStreamResponse(CoreResponse):
         else:
             if self.response_type is None:
                 self.set_response_type("text_generation")
-            for chunk in chunks:
-                self.add(chunk, accumulate_history=False, _record_event=False)
+            self._publish_classified_text(chunks, content)
             self.chat_accumulator.add_item(
                 {
                     "type": "message",

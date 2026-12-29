@@ -818,3 +818,33 @@ async def test_reasoning_readers_wake_and_finish_independently_of_content():
     stream.add("answer")
     stream.finish()
     assert [v async for v in stream.consume()] == ["answer"]
+
+
+@pytest.mark.asyncio
+async def test_classified_text_shares_history_string_and_preserves_chunks():
+    stream = ModelStreamResponse(mode="async")
+    chunks = ["olá", " ", "世界", "🍀"] * 40
+    waiting = asyncio.create_task(stream.next_chunk())
+    await asyncio.sleep(0)
+    for chunk in chunks:
+        stream._add_unclassified_text(chunk)
+    assert not waiting.done()
+    stream._classify_streamed_text(chunks, commentary=False)
+    assert stream.data is stream.chat_accumulator.snapshot()[0]["content"]
+    assert stream.data == "".join(chunks)
+    assert await asyncio.wait_for(waiting, 1) == chunks[0]
+    stream.finish()
+    assert [v async for v in stream.consume()] == chunks[1:]
+    assert [e.data async for e in stream.consume_events()] == chunks
+
+
+@pytest.mark.asyncio
+async def test_classified_text_keeps_prior_output_and_rejects_closed_content():
+    stream = ModelStreamResponse(mode="async")
+    stream.add("prefix")
+    stream._classify_streamed_text(["a", "b"], commentary=False)
+    stream.finish()
+    assert stream.data == "prefixab"
+    assert [v async for v in stream.consume()] == ["prefix", "a", "b"]
+    with pytest.raises(RuntimeError, match="closed stream"):
+        stream._classify_streamed_text(["late"], commentary=False)
