@@ -18,6 +18,7 @@ from msgflux.chat_messages import ChatMessages, _history_for_read
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import AbortRequestedError
 from msgflux.generation.control_flow import ToolFlowControl
+from msgflux.models._http_json import ChatMLUpload, prepare_chatml_upload
 from msgflux.models.base import BaseModel
 from msgflux.models.cache import ResponseCache, generate_cache_key
 from msgflux.models.chat_api import (
@@ -2804,12 +2805,35 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         prefilling: Optional[str],
         tool_catalog: "Optional[Union[ToolCatalog, ToolCatalogView]]",
         *,
+        _stream: bool = False,
         logprobs: Optional[bool] = None,
         top_logprobs: Optional[int] = None,
         extra_body: Optional[Dict[str, Any]] = None,
         extra_body_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         updated_effort = reasoning_effort_from_history(messages)
+        if (
+            _stream
+            and type(messages) is ChatMessages
+            and messages._prefix.sized_upload
+            and not prefilling
+            and not self.chat_extensions
+            and self.provider is not None
+            and type(self.api_adapter) is OpenAIChatCompletionsAPI
+            and type(self.chat_transport) is HTTPChatTransport
+            and type(self.chat_transport.http) is HTTPTransport
+            and self.chat_transport.http._owns_client
+            and self.chat_transport.http._owns_async_client
+            and getattr(self._project_chat_history, "__func__", None)
+            is OpenAICompatibleChatCompletion._project_chat_history
+        ):
+            # Provider wrappers still receive the original history for session
+            # routing. Only the standard adapter may see a detached upload.
+            upload = prepare_chatml_upload(
+                messages, self.reasoning_codec, system_prompt
+            )
+            if upload is not None:
+                messages = upload
         params = self.api_adapter.build_generation_params(
             self,
             messages,
@@ -2836,6 +2860,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         return params
 
     def _project_chat_history(self, messages, system_prompt):
+        if type(messages) is ChatMLUpload:
+            return messages
         if isinstance(messages, ChatMessages):
             messages = messages.to_chatml(
                 provider=self.provider,
@@ -3264,6 +3290,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             system_prompt,
             prefilling,
             None if is_flow_control else tool_catalog,
+            _stream=stream is True,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             extra_body=extra_body,
@@ -3352,6 +3379,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             system_prompt,
             prefilling,
             None if is_flow_control else tool_catalog,
+            _stream=stream is True,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             extra_body=extra_body,

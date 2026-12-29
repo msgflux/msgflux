@@ -708,3 +708,98 @@ def test_paused_sizing_does_not_keep_owner_or_cache_alive():
         assert ref() is None
         assert sys.getrefcount(cache) == initial_refs - 1
         assert sum(steps) > 0
+
+
+@pytest.fixture
+def upload_model(monkeypatch):
+    from msgflux.models import Model
+
+    monkeypatch.setenv("OPENCODE_GO_API_KEY", "test-key")
+    model = Model.chat_completion("opencode-go/deepseek-v4.1-flash")
+    try:
+        yield model
+    finally:
+        model.close()
+
+
+@pytest.mark.parametrize("system", [None, "system", '🌍"\n' * 500])
+@pytest.mark.asyncio
+async def test_stream_upload_matches_regular_request_and_survives_retries(
+    upload_model, system, monkeypatch
+):
+    from msgflux.models import _http_json as http
+
+    chat, _ = _sized_conversation()
+    chat.add_user("next")
+    model = upload_model
+    args = (chat, system, None, None)
+    rows = model._build_generation_params(*args)["messages"]
+    # Exercise the integration on released extension versions as well.
+    if http._chatml_json_parts is None:
+        import msgspec_ext.json_guard as guard
+
+        def project(items, minimum, cache):
+            return guard.json_text_parts(
+                guard.project_chatml(items, cache), minimum, 63
+            )
+
+        monkeypatch.setattr(http, "_chatml_json_parts", project)
+    upload = model._build_generation_params(*args, _stream=True)["messages"]
+    assert type(upload) is http.ChatMLUpload
+    chat[1]["content"] = "edited"
+    payload = {"model": "model", "messages": upload, "tools": [{"name": "read"}]}
+    regular = {**payload, "messages": rows}
+    expected = httpx2.Request("POST", "https://example.org", json=regular).content
+    body = prepare_json(payload)
+    assert body.size == len(expected)
+    assert b"".join(body) == expected
+    options = await model.chat_transport.http._arequest_kwargs(
+        headers={}, json=payload, data=None, files=None
+    )
+    assert options["headers"]["Content-Length"] == str(len(expected))
+    for _ in range(2):
+        assert b"".join([block async for block in options["content"]]) == expected
+    for headers, extra in (
+        ({"Content-Encoding": "identity"}, {}),
+        ({}, {"custom": (1,)}),
+    ):
+        options = model.chat_transport.http._request_parts(
+            owned=True,
+            headers=headers,
+            json={**payload, **extra},
+            data=None,
+            files=None,
+        )
+        assert options["json"] == {**regular, **extra}
+    assert payload["messages"] is upload
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["extension", "client", "prefill", "exposed", "replay", "missing", "declined"],
+)
+def test_stream_upload_preserves_list_paths(upload_model, monkeypatch, case):
+    from msgflux.models import _http_json as http
+    from msgflux.models.reasoning import OllamaReasoningCodec
+
+    chat, _ = _sized_conversation()
+    model = upload_model
+    if case == "extension":
+        model.chat_extensions = (object(),)
+    elif case == "client":
+        monkeypatch.setattr(model.chat_transport.http, "_owns_async_client", False)
+    elif case == "exposed":
+        chat[1]
+    elif case == "replay":
+        model.reasoning_codec = OllamaReasoningCodec()
+
+    def decline(*args):
+        assert case == "declined"
+        return None
+
+    monkeypatch.setattr(
+        http, "_chatml_json_parts", None if case == "missing" else decline
+    )
+    args = (chat, "system", "begin" if case == "prefill" else None, None)
+    stream = model._build_generation_params(*args, _stream=True)
+    assert stream["messages"] == model._build_generation_params(*args)["messages"]
