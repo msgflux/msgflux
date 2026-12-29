@@ -92,6 +92,7 @@ class HistoryPrefix(msgspec.Struct):
     text_digests: dict[int, tuple[str, bytes]] | None = None
     sized_upload: bool = False
     size_cache: Any = None
+    upload: Any = None
     simple_through: int | None = 0
     reasoning_through: int | None = 0
     chatml_through: int | None = 0
@@ -128,6 +129,7 @@ class HistoryPrefix(msgspec.Struct):
     def drop_sizes(self):
         self.sized_upload = False
         self.size_cache = None
+        self.upload = None
 
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""

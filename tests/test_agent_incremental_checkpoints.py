@@ -1276,6 +1276,7 @@ def test_stream_projection_cache_requires_private_unchanged_prefix(mode):
     assert messages._simple_projection(allow_commentary=True) is not None
     source.sized_upload = True
     table = source.projection_sizes()
+    upload = source.upload = object()
     handoff = _StreamSnapshot(saved=source.saved)
     if mode == "copied":
         handoff.items = snapshot["items"]
@@ -1311,6 +1312,8 @@ def test_stream_projection_cache_requires_private_unchanged_prefix(mode):
         assert target.chatml_through == count
         assert target.plain_end == count - 1
         assert target.sized_upload and target.size_cache is table
+        assert target.upload is upload and source.upload is None
+        assert settled._prefix.upload is None
         assert source.size_cache is None and not source.sized_upload
         assert settled._prefix.size_cache is None
         assert (
@@ -1319,4 +1322,5 @@ def test_stream_projection_cache_requires_private_unchanged_prefix(mode):
         )
     else:
         assert not target.sized_upload and target.size_cache is None
+        assert target.upload is None
     assert messages.to_chatml() == settled.to_chatml()
