@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from copy import deepcopy
+from operator import is_
 from typing import Any, Mapping
 
 from msgflux._private.stream_text import StreamText, append_text
@@ -50,6 +51,36 @@ class ChatStreamAccumulator:
                     _append_text(current, "content", delta)
                     return
             self._items.append({"type": "message", "role": role, "content": delta})
+
+    def share_output(self, parts: list[str], output: str) -> None:
+        """Reuse a joined response only for a matching assistant message."""
+        with self._lock:
+            if not self._items:
+                return
+            item = self._items[-1]
+            content = item.get("content")
+            if (
+                item.get("type") != "message"
+                or item.get("role") != "assistant"
+                or not isinstance(content, StreamText)
+            ):
+                return
+            if content.batches:
+                # Check consolidated prefixes in place. Only the unfinished
+                # batch needs a temporary join, never the whole message.
+                offset = 0
+                for batch in content.batches:
+                    if not output.startswith(batch, offset):
+                        return
+                    offset += len(batch)
+                tail = "".join(content.fragments)
+                if offset + len(tail) != len(output) or not output.endswith(tail):
+                    return
+            elif len(content.fragments) != len(parts) or not all(
+                map(is_, content.fragments, parts)
+            ):
+                return
+            item["content"] = output
 
     def begin_response_message(
         self,

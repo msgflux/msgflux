@@ -309,10 +309,15 @@ class BaseStreamResponse(CoreResponse):
     def data(self) -> Any:
         """Materialize accumulated deltas only when a caller reads the output."""
         with self._queue_lock:
-            if len(self._data_parts) > 1:
-                separator = b"" if isinstance(self._data_parts[0], bytes) else ""
-                self._data_parts = [separator.join(self._data_parts)]
-            return self._data_parts[0]
+            parts = self._data_parts
+            if len(parts) == 1:
+                return parts[0]
+            separator = b"" if isinstance(parts[0], bytes) else ""
+            output = separator.join(parts)
+            self._data_parts = [output]
+        if isinstance(output, str):
+            self.chat_accumulator.share_output(parts, output)
+        return output
 
     @data.setter
     def data(self, value: Any) -> None:
