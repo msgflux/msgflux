@@ -79,6 +79,11 @@ class _JournalChannel(msgspec.Struct, eq=False):
             self.reader.wake()
 
 
+class _TerminalMetadata(msgspec.Struct, frozen=True):
+    response_type: str | None
+    metadata: Any
+
+
 class StreamFinalState(msgspec.Struct, frozen=True):
     status: Literal["completed", "failed", "interrupted"]
     response_type: str | None
@@ -239,6 +244,7 @@ class BaseStreamResponse(CoreResponse):
         self._finalizers = []
         self._pending_finalizer_awaitables = []
         self._consumer_finalizers = []
+        self._consumer_metadata_only = True
         self._finalized = False
         self._consumer_finalized = False
         self._final_status = None
@@ -382,13 +388,18 @@ class BaseStreamResponse(CoreResponse):
                 with self._finalizer_lock:
                     self._pending_finalizer_awaitables.append(result)
 
-    def _add_consumer_finalizer(self, finalizer) -> None:
+    def _add_consumer_finalizer(
+        self, finalizer, *, metadata_only: bool = False
+    ) -> None:
         """Run a callback after an owner has drained all stream queues."""
         final_state = None
         with self._finalizer_lock:
             if self._consumer_finalized:
-                final_state = self._build_final_state()
+                final_state = self._build_final_state(metadata_only=metadata_only)
             else:
+                # A mixed batch shares one full snapshot in registration order.
+                if not metadata_only:
+                    self._consumer_metadata_only = False
                 self._consumer_finalizers.append(finalizer)
         if final_state is not None:
             finalizer(final_state)
@@ -402,7 +413,9 @@ class BaseStreamResponse(CoreResponse):
                 return
             finalizers = list(self._consumer_finalizers)
             self._consumer_finalizers.clear()
-            final_state = self._build_final_state()
+            final_state = self._build_final_state(
+                metadata_only=self._consumer_metadata_only
+            )
 
         for finalizer in finalizers:
             finalizer(final_state)
@@ -659,13 +672,18 @@ class BaseStreamResponse(CoreResponse):
         self,
         *,
         status: Literal["completed", "failed", "interrupted"] | None = None,
-    ) -> StreamFinalState:
+        metadata_only: bool = False,
+    ) -> StreamFinalState | _TerminalMetadata:
+        if metadata_only and self.response_type is not None:
+            return _TerminalMetadata(self.response_type, self.metadata)
         resolved_status = status
         if resolved_status is None:
             resolved_status = self._final_status
         if resolved_status is None:
             resolved_status = "failed" if self.error is not None else "completed"
         final_response_type, final_output = self._settled_content(resolved_status)
+        if metadata_only:
+            return _TerminalMetadata(final_response_type, self.metadata)
         return StreamFinalState(
             status=resolved_status,
             response_type=final_response_type,
