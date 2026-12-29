@@ -295,6 +295,7 @@ class _StreamSnapshot(msgspec.Struct):
     items: list | None = None
     saved: tuple[int, Any] | None = None
     borrowed: bool = False
+    private_copy: bool = False
     stream_window: tuple[IDWindow, StreamFormat] | None = None
 
     def record(self, store, tracker, saved):
@@ -306,7 +307,7 @@ class _StreamSnapshot(msgspec.Struct):
         )
 
     def take(self, messages, saved):
-        self.borrowed = False
+        self.borrowed = self.private_copy = False
         items, self.items = self.items, None
         expected, self.saved = self.saved, None
         if (
@@ -317,6 +318,8 @@ class _StreamSnapshot(msgspec.Struct):
             and messages._prefix.exclusive
             and len(items) == len(messages) == saved[0]
         ):
+            # Native tree copies preserve immutable string identities.
+            self.private_copy = messages._prefix.tree_size == len(items)
             # Receipts and thread metadata may have changed during the await.
             return messages._state_with_items(items)
         if saved is not None and saved is expected and items is None:
@@ -358,7 +361,9 @@ def _record_stream_append(messages, store, tracker, snapshot):
         owner.stream_verified = saved
 
 
-def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
+def _publish_stream(
+    messages, settled, snapshot, owner, *, borrowed=False, private_copy=False
+):
     """Check for competing edits, then publish an independent timeline."""
     native = owner is not None and _native_messages(messages)
     if native and messages._prefix.exclusive:
@@ -387,6 +392,17 @@ def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
         # Hooks can retain settled, so never lend its new mutable items.
         suffix = copy_history_tree(settled._owned_items[owner.stream_count :])
         if suffix is not None:
+            source = messages._prefix
+            # Equality alone cannot prove identity for the text size table.
+            reuse_chatml = (
+                (borrowed or private_copy)
+                and source.exclusive
+                and source.chatml_through == owner.stream_count == len(messages)
+                and not any(
+                    type(item) is not dict or ChatMessages._native_compaction(item)
+                    for item in suffix
+                )
+            )
             items = snapshot.pop("items")
             items.extend(suffix)
             # A steering continuation immediately checkpoints this timeline.
@@ -411,6 +427,15 @@ def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
             if borrowed:
                 # A retained finalizer or an older hook can still own this prefix.
                 messages._shared_count = owner.stream_count
+            if reuse_chatml and source.exclusive and messages._prefix.exclusive:
+                # Only the original prefix is proven. Validate new records on
+                # demand and never share a table with a retained finalizer.
+                target = messages._prefix
+                target.chatml_through = source.chatml_through
+                target.plain_end = source.plain_end
+                target.sized_upload = source.sized_upload
+                target.size_cache = source.size_cache
+                source.drop_sizes()
             if carry:
                 messages._prefix.saved = saved
             return
@@ -1330,6 +1355,7 @@ class AgentConversationMixin:
                 else messages._to_state()
             )
         borrowed = _stream_snapshot is not None and _stream_snapshot.borrowed
+        private_copy = _stream_snapshot is not None and _stream_snapshot.private_copy
         try:
             if borrowed and _stream_snapshot.stream_window is not None:
                 stream_messages = messages._copy_for_stream(
@@ -1423,7 +1449,12 @@ class AgentConversationMixin:
                         if borrowed:
                             messages._stream_baseline = None
                         _publish_stream(
-                            messages, settled, source_state, owner, borrowed=borrowed
+                            messages,
+                            settled,
+                            source_state,
+                            owner,
+                            borrowed=borrowed,
+                            private_copy=private_copy,
                         )
             finally:
                 if owner is not None:
