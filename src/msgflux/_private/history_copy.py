@@ -19,6 +19,12 @@ try:
 except ImportError:
     _identity_mask = None
 
+try:
+    from msgspec_ext.json_guard import json_size_cache as _json_size_cache
+except ImportError:
+    _json_size_cache = None
+
+
 _NATIVE_TARGETS = 64
 IDWindow = tuple[str, str | None]
 
@@ -36,6 +42,21 @@ def request_history(messages):
         yield
     finally:
         _REQUEST_HISTORY.reset(token)
+
+
+def request_size_cache():
+    """Arm the next projection only after sizing a large uncompressed body."""
+    if _json_size_cache is None:
+        return None
+    current = _REQUEST_HISTORY.get()
+    messages = current() if current is not None else None
+    if messages is None:
+        return None
+    prefix = messages._prefix
+    if not prefix.exclusive or prefix.chatml_through != len(messages._owned_items):
+        return None
+    prefix.sized_upload = True
+    return prefix.size_cache
 
 
 class HistoryText(msgspec.Struct, frozen=True, weakref=True, eq=False):
@@ -69,6 +90,8 @@ class HistoryPrefix(msgspec.Struct):
     restored_counts: tuple[int, int] | None = None
     text: WeakKeyDictionary | None = None
     text_digests: dict[int, tuple[str, bytes]] | None = None
+    sized_upload: bool = False
+    size_cache: Any = None
     simple_through: int | None = 0
     reasoning_through: int | None = 0
     chatml_through: int | None = 0
@@ -93,10 +116,26 @@ class HistoryPrefix(msgspec.Struct):
     # annotations also need to invalidate an in-flight snapshot of equal size.
     edits: int = 0
 
+    def projection_sizes(self):
+        if (
+            self.sized_upload
+            and self.size_cache is None
+            and _json_size_cache is not None
+        ):
+            self.size_cache = _json_size_cache()
+        return self.size_cache
+
+    def drop_sizes(self):
+        self.sized_upload = False
+        self.size_cache = None
+
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""
         self.edits += 1
         self.text_digests = None
+        # Metadata on an appended response cannot affect the projected prefix.
+        if index < (self.chatml_through or 0):
+            self.drop_sizes()
         if index < self.unique_ids_through:
             self.unique_ids_through = 0
         if self.last_item_index is not None and index <= self.last_item_index:
@@ -130,6 +169,7 @@ class HistoryPrefix(msgspec.Struct):
         self.tree_size = None
         self.text = None
         self.text_digests = None
+        self.drop_sizes()
         self.simple_through = None
         self.reasoning_through = None
         self.chatml_through = None

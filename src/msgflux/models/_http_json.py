@@ -10,6 +10,7 @@ from typing import Any
 
 import msgspec
 
+from msgflux._private.history_copy import request_size_cache
 from msgflux.runtime.context import _get_abort_signal
 
 try:
@@ -372,6 +373,14 @@ def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
     return _json_blocks(parts, _BLOCK_BYTES)
 
 
+def _measure_step(parts, index, offset):
+    # Keep the table out of the generator frame across cooperative yields.
+    cache = request_size_cache()
+    if cache is None:
+        return _json_size_step(parts, index, offset, _SIZE_CHECK_INTERVAL)
+    return _json_size_step(parts, index, offset, _SIZE_CHECK_INTERVAL, cache)
+
+
 class JSONBody(msgspec.Struct, frozen=True):
     parts: tuple[bytes | str, ...]
 
@@ -392,7 +401,7 @@ class JSONBody(msgspec.Struct, frozen=True):
         index = offset = 0
         if _json_size_step is not None:
             while index < len(self.parts):
-                step = _json_size_step(self.parts, index, offset, _SIZE_CHECK_INTERVAL)
+                step = _measure_step(self.parts, index, offset)
                 if step is None:
                     # Resume at the last valid cursor for normal Unicode errors.
                     break
