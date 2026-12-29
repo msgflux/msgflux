@@ -3534,3 +3534,8 @@ async def test_chat_stream_shares_reasoning_for_independent_consumers(
     assert result.data.reasoning == (expected if for_tools else None)
     if show and for_tools:
         assert result.data.reasoning is result.reasoning
+    first = [event async for event in result.consume_events()]
+    replay = [event async for event in result.consume_events()]
+    deltas = [event.data for event in first if event.type == "reasoning.delta"]
+    assert deltas == (["é水"] * 513 if show else [])
+    assert all(a is b for a, b in zip(first, replay, strict=True))
