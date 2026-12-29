@@ -409,6 +409,7 @@ def _publish_stream(
     ):
         # The snapshot is no longer needed for conflict detection.
         # Hooks can retain settled, so never lend its new mutable items.
+        edits, closed = owner.edits, owner.tools_closed_through
         suffix = copy_history_tree(settled._owned_items[owner.stream_count :])
         if suffix is not None:
             source = messages._prefix
@@ -446,6 +447,17 @@ def _publish_stream(
             if borrowed:
                 # A retained finalizer or an older hook can still own this prefix.
                 messages._shared_count = owner.stream_count
+            # Native ID repair leaves call_id, id and type untouched.
+            # Never advance beyond the boundary captured before the copy.
+            if (
+                closed
+                and owner.exclusive
+                and owner.edits == edits
+                and messages._prefix.exclusive
+                and getattr(messages._restore_item_ids, "__func__", None)
+                is ChatMessages._native_restore_ids
+            ):
+                messages._prefix.tools_closed_through = closed
             if reuse_chatml and source.exclusive and messages._prefix.exclusive:
                 # Only the original prefix is proven. Validate new records on
                 # demand and never share a table with a retained finalizer.
