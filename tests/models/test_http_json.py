@@ -608,3 +608,102 @@ async def test_batched_length_resumes_and_preserves_unicode_errors(monkeypatch):
         await http.JSONBody((text + "\ud800",)).asize()
     monkeypatch.setattr(http, "_json_size_step", None)
     assert body.size == await body.asize() == expected
+
+
+def _sized_conversation():
+    from msgflux import chat_messages as chat_module
+    from msgflux._private.history_copy import _json_size_cache, request_history
+    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+
+    if _json_size_cache is None:
+        pytest.skip("Native size cache unavailable")
+    chat = chat_module.ChatMessages()
+    chat.begin_turn()
+    for _ in range(chat_module._MIN_NATIVE_CHATML_ITEMS):
+        chat.add_user("question")
+    chat.append(
+        {"type": "function_call", "name": "lookup", "call_id": "a", "arguments": "{}"}
+    )
+    chat.add_tool("a", 'Olá🌍"\n' * 100_000)
+    chat.add_assistant("done")
+    chat.end_turn()
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+    }
+    for _ in range(2):
+        body = prepare_json({"messages": chat.to_chatml(**options)})
+        with request_history(chat):
+            assert body.size == sum(map(len, body))
+    assert chat._prefix.size_cache is not None
+    return chat, body
+
+
+def test_size_cache_is_private_and_not_copied_or_persisted():
+    from msgflux._private.history_copy import request_history, request_size_cache
+    from msgflux._private.response_metadata import attach_response_metadata
+
+    chat, body = _sized_conversation()
+    cache = chat._prefix.size_cache
+    assert request_size_cache() is None
+    with request_history(chat):
+        assert request_size_cache() is cache
+        with request_history(None):
+            assert request_size_cache() is None
+        assert request_size_cache() is cache
+    assert chat.copy()._prefix.size_cache is None
+    assert chat._copy_for_stream()._prefix.size_cache is None
+    start = len(chat)
+    chat.add_assistant("new")
+    attach_response_metadata(chat, {"usage": {"input_tokens": 1}}, after_index=start)
+    assert chat._prefix.size_cache is cache
+    chat._hydrate_state(chat._to_state(), take_ownership=True)
+    assert chat._prefix.size_cache is None
+    assert body.size == sum(map(len, body))
+
+
+def test_size_cache_drops_on_compaction():
+    chat, _ = _sized_conversation()
+    chat.add_compaction(
+        compacted_through_item_id=chat.latest_completed_turn_boundary()["item_id"],
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    assert chat._prefix.size_cache is None
+
+
+@pytest.mark.asyncio
+async def test_cached_size_honors_abort_and_exposure_during_measurement():
+    from msgflux._private.history_copy import request_history
+
+    chat, body = _sized_conversation()
+    signal = AbortSignal()
+    with request_history(chat), execution_context(abort_signal=signal):
+        asyncio.get_running_loop().call_soon(signal.abort)
+        with pytest.raises(AbortRequestedError):
+            await body.asize()
+    with request_history(chat):
+        asyncio.get_running_loop().call_soon(chat.__getitem__, 0)
+        assert await body.asize() == sum(map(len, body))
+        assert chat._prefix.size_cache is None
+
+
+def test_paused_sizing_does_not_keep_owner_or_cache_alive():
+    import gc
+    import sys
+    import weakref
+
+    from msgflux._private.history_copy import request_history
+
+    chat, body = _sized_conversation()
+    ref = weakref.ref(chat)
+    cache = chat._prefix.size_cache
+    with request_history(chat):
+        steps = body._sizes()
+        next(steps)
+        del chat
+        gc.collect()
+        assert ref() is None
+        assert sys.getrefcount(cache) == 2
+        assert sum(steps) > 0

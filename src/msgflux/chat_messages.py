@@ -207,6 +207,10 @@ class ChatMessages:
         owner = self._prefix
         size = len(self._owned_items)
         self._owned_items.extend(normalized)
+        if owner.sized_upload and any(
+            self._is_compaction_operation(item) for item in normalized
+        ):
+            owner.drop_sizes()
         # copy_history detached the input or exposed the owner on fallback.
         # Native tool output normalization never shares a mutable value between
         # fields, so appending it preserves a verified private tree.
@@ -934,6 +938,8 @@ class ChatMessages:
                 else validate(item)
             )
             if not valid:
+                if allow_commentary:
+                    prefix.drop_sizes()
                 setattr(prefix, field, None)
                 return None
             if (plain_end is None or index < plain_end) and (
@@ -1427,9 +1433,15 @@ class ChatMessages:
                 and type(self._owned_items) is list
                 and len(self._owned_items) >= _MIN_NATIVE_CHATML_ITEMS
             ):
-                projected = _project_chatml(self._owned_items)
+                cache = self._prefix.projection_sizes()
+                projected = (
+                    _project_chatml(self._owned_items)
+                    if cache is None
+                    else _project_chatml(self._owned_items, cache)
+                )
                 if projected is not None:
                     return projected
+                self._prefix.drop_sizes()
             messages = [
                 {"role": item["role"], "content": item["content"]}
                 for item in (items if end is None else islice(items, end))
