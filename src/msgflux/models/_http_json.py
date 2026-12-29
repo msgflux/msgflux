@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncIterator, Iterable, Iterator
+from itertools import islice
 from typing import Any
 
 import msgspec
@@ -31,6 +32,11 @@ except ImportError:
         from msgspec_ext.json_guard import json_ascii_blocks as _json_blocks
     except ImportError:
         _json_blocks = None
+
+try:
+    from msgspec_ext.json_guard import json_text_parts as _json_text_parts
+except ImportError:
+    _json_text_parts = None
 
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 1024 * 1024
@@ -115,7 +121,7 @@ def _history_builder(payload: Any) -> _Builder | None:
         else:
             remaining -= _shared_length(content)
         if remaining <= 0:
-            return builder()
+            return builder(history)
     return None
 
 
@@ -199,7 +205,8 @@ def _inline_object(value):
 
 
 class _Builder:
-    def __init__(self) -> None:
+    def __init__(self, history: list) -> None:
+        self.history = history
         self.parts: list[bytes | str] = []
         self.buffer = bytearray()
         self.encoder = msgspec.json.Encoder()
@@ -238,6 +245,27 @@ class _Builder:
             self.append(child, depth + 1)
         buf.extend(b"}")
 
+    def _list(self, value: list, depth: int) -> None:
+        buf = self.buffer
+        if depth == 1 and value is self.history and _json_text_parts is not None:
+            parts = _json_text_parts(value, _INLINE_CHARS, _MAX_DEPTH - depth)
+            if parts is not None:
+                # A JSON list always starts and ends with syntax bytes.
+                # Merge them into the request envelope so prefix replay
+                # keeps the final inline suffix and the same part budget.
+                buf.extend(parts[0])
+                if len(parts) > 1:
+                    self.flush()
+                    self.parts.extend(islice(parts, 1, len(parts) - 1))
+                    buf.extend(parts[-1])
+                return
+        buf.extend(b"[")
+        for i, child in enumerate(value):
+            if i:
+                buf.extend(b",")
+            self.append(child, depth + 1)
+        buf.extend(b"]")
+
     def append(self, value: Any, depth: int = 0) -> None:
         if depth > _MAX_DEPTH:
             raise _UnsupportedError
@@ -246,12 +274,7 @@ class _Builder:
         if kind is dict:
             self._object(value, depth)
         elif kind is list:
-            buf.extend(b"[")
-            for i, child in enumerate(value):
-                if i:
-                    buf.extend(b",")
-                self.append(child, depth + 1)
-            buf.extend(b"]")
+            self._list(value, depth)
         elif kind is str:
             self._string(value)
         elif kind is bool or value is None:

@@ -551,3 +551,43 @@ async def test_unicode_blocks_replay_and_abort_without_staging(monkeypatch):
             next(stream)
     with pytest.raises(UnicodeEncodeError):
         list(http.JSONBody(("text\ud800",)))
+
+
+@pytest.mark.parametrize("field", ["input", "messages"])
+def test_native_text_snapshot_keeps_prefix_and_detaches_nested_data(monkeypatch, field):
+    from msgflux.models import _http_json as http
+
+    if http._json_text_parts is None:
+        pytest.skip("native JSON text snapshot unavailable")
+    text = '🌍"ação\n' * 50000
+    history = [
+        {"role": "user", "content": text},
+        {"other": [None, False, True, {"text": text}]},
+    ]
+    data = {"model": "test", field: history, "temperature": 0.125}
+    with monkeypatch.context() as fallback:
+        fallback.setattr(http, "_json_text_parts", None)
+        expected = prepare_json(data)
+    original = http._Builder._string
+
+    def check_string(self, value):
+        assert value is not text
+        original(self, value)
+
+    monkeypatch.setattr(http._Builder, "_string", check_string)
+    body = prepare_json(data)
+    history[1]["other"].clear()
+    history.clear()
+    assert body.parts == expected.parts
+    assert sum(part is text for part in body.parts) == 2
+    assert list(body) == list(expected)
+
+
+def test_native_text_snapshot_falls_back_for_numeric_history():
+    payload = _payload()
+    payload["messages"].append({"extra": [1e-7, 2**80]})
+    body = prepare_json(payload)
+    assert (
+        b"".join(body)
+        == httpx2.Request("POST", "https://example.org", json=payload).content
+    )
