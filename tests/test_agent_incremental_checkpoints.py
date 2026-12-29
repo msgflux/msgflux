@@ -825,11 +825,13 @@ def test_changed_owned_prefix_forces_snapshot(checkpoint_store, operation):
     assert manual.state()["messages"]["items"] == history.to_items()
 
 
-def _private_stream_history():
+def _private_stream_history(*, tool=False):
     from msgflux.data.stores._json import fingerprint_state
 
     messages = _history()
     messages.add_assistant("earlier")
+    if tool:
+        messages.add_tool("call", "result")
     items = messages._owned_items
     messages._prefix.saved = (len(items), fingerprint_state(items, 0)[1])
     snapshot = messages._to_state()
@@ -1245,3 +1247,61 @@ def test_stream_uses_sqlite_id_window_once(tmp_path, monkeypatch, case):
         assert (ids[-2] == key) == (case in {"inside", "stale"})
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["borrowed", "copied", "fallback", "exposed", "compacted"]
+)
+def test_stream_projection_cache_requires_private_unchanged_prefix(mode):
+    from msgflux.nn.modules.agent.conversation import _publish_stream, _StreamSnapshot
+
+    messages, settled, snapshot, owner = _private_stream_history(tool=True)
+    source = messages._prefix
+    count = len(messages)
+    assert messages._simple_projection(allow_commentary=True) is not None
+    source.sized_upload = True
+    table = source.projection_sizes()
+    handoff = _StreamSnapshot(saved=source.saved)
+    if mode == "copied":
+        handoff.items = snapshot["items"]
+    if mode != "fallback":
+        snapshot = handoff.take(messages, source.saved)
+    if mode == "exposed":
+        messages[1]
+    settled.add_assistant("next")
+    if mode == "compacted":
+        settled.end_turn()
+        settled.add_compaction(
+            compacted_through_item_id=settled.latest_completed_turn_boundary()[
+                "item_id"
+            ],
+            views=[
+                {
+                    "format": "messages",
+                    "items": [{"role": "system", "content": "summary"}],
+                }
+            ],
+        )
+    messages._stream_baseline = None
+    _publish_stream(
+        messages,
+        settled,
+        snapshot,
+        owner,
+        borrowed=handoff.borrowed,
+        private_copy=handoff.private_copy,
+    )
+    target = messages._prefix
+    if mode in ("borrowed", "copied"):
+        assert target.chatml_through == count
+        assert target.plain_end == count - 1
+        assert target.sized_upload and target.size_cache is table
+        assert source.size_cache is None and not source.sized_upload
+        assert settled._prefix.size_cache is None
+        assert (
+            list(messages._simple_projection(allow_commentary=True))
+            == settled._owned_items
+        )
+    else:
+        assert not target.sized_upload and target.size_cache is None
+    assert messages.to_chatml() == settled.to_chatml()
