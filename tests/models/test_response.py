@@ -996,3 +996,79 @@ async def test_parallel_writers_preserve_history_order(publish, consume, key, ki
     assert "".join(direct) == stream.chat_accumulator.snapshot()[0][key]
     if key == "content":
         assert "".join(direct) == stream.data
+
+
+def test_snapshot_detaches_tool_arguments_and_later_deltas():
+    history = ModelStreamResponse().chat_accumulator
+    history.add_tool_call_delta(0, call_id="call", name="lookup", arguments='{"x":')
+    history.add_tool_call_delta(0, arguments="1")
+    partial = history.snapshot()
+    history.add_tool_call_delta(0, arguments="}")
+    assert partial[0]["arguments"] == '{"x":1'
+    partial[0]["name"] = "changed"
+    current = history.snapshot()
+    assert current[0]["name"] == "lookup"
+    assert current[0]["arguments"] == '{"x":1}'
+
+
+def test_snapshot_preserves_provider_aliases_cycles_and_isolation():
+    history = ModelStreamResponse().chat_accumulator
+    shared = []
+    state = {"original": shared, "alias": shared}
+    shared.append(state)
+    history.add_reasoning("a", provider_state=state)
+    history.add_reasoning("b")
+    shared.append("caller change")
+    first = history.snapshot()[0]
+    assert first["text"] == "ab"
+    copied = first["provider_state"]["data"]
+    assert copied is not state
+    assert copied["original"] is copied["alias"]
+    assert copied["alias"][0] is copied
+    assert len(copied["original"]) == 1
+    copied["alias"].clear()
+    assert len(history.snapshot()[0]["provider_state"]["data"]["original"]) == 1
+
+
+def test_snapshot_preserves_custom_copy_hooks_once_per_graph():
+    class Opaque:
+        copies = 0
+
+        def __deepcopy__(self, memo):
+            type(self).copies += 1
+            return type(self)()
+
+    history = ModelStreamResponse().chat_accumulator
+    value = Opaque()
+    history.add_item({"type": "custom", "a": value, "b": value})
+    assert Opaque.copies == 1
+    item = history.snapshot()[0]
+    assert Opaque.copies == 2
+    assert item["a"] is item["b"]
+    assert item["a"] is not value
+
+
+def test_stream_snapshots_skip_deepcopy_for_flat_deltas_and_plain_state(monkeypatch):
+    from msgflux._private import history_copy
+    from msgflux._private.stream_text import StreamText
+
+    def unexpected(*_args):
+        pytest.fail("Ordinary stream snapshots should not need deepcopy")
+
+    monkeypatch.setattr(history_copy, "deepcopy", unexpected)
+    monkeypatch.setattr(StreamText, "__deepcopy__", unexpected)
+    stream = ModelStreamResponse()
+    for part in ("a", "b"):
+        stream.add_reasoning(part)
+    stream.add("answer")
+    items = stream.chat_accumulator.snapshot()
+    assert items[0]["text"] == "ab"
+    assert items[1]["content"] is stream.data
+
+    history = ModelStreamResponse().chat_accumulator
+    payload = {"data": [{"tags": ["a"], "blob": b"raw"}]}
+    history.add_item(payload)
+    payload["data"][0]["tags"].append("caller")
+    snapshot = history.snapshot()
+    snapshot[0]["data"][0]["tags"].append("reader")
+    assert history.snapshot()[0]["data"] == [{"tags": ["a"], "blob": b"raw"}]
