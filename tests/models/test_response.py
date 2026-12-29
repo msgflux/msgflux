@@ -939,3 +939,48 @@ def test_native_tool_history_releases_removed_output_message():
     items = history.snapshot()
     assert items[0]["type"] == "function_call"
     assert items[1]["content"] == "two"
+
+
+@pytest.mark.asyncio
+async def test_parallel_content_writers_preserve_order_across_all_readers():
+    from threading import Barrier
+
+    stream = ModelStreamResponse()
+    start = Barrier(2, timeout=5)
+
+    def publish(prefix):
+        start.wait()
+        for i in range(512):
+            stream.add(f"{prefix}{i} ")
+
+    await asyncio.gather(
+        asyncio.to_thread(publish, "a"), asyncio.to_thread(publish, "b")
+    )
+    stream.finish()
+    direct = [chunk async for chunk in stream.consume()]
+    replay = [event.data async for event in stream.consume_events()]
+    assert len(direct) == len(set(direct)) == 1024
+    assert direct == replay
+    assert (
+        "".join(direct)
+        == stream.data
+        == stream.chat_accumulator.snapshot()[0]["content"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_invalid_content_closes_both_readers_after_valid_prefix():
+    stream = ModelStreamResponse()
+    stream.add("prefix")
+    with pytest.raises(TypeError, match="mixed chunk types"):
+        stream.add(b"invalid")
+    with pytest.raises(RuntimeError, match="closed stream"):
+        stream.add("late")
+    assert await stream.next_chunk() == "prefix"
+    with pytest.raises(TypeError, match="mixed chunk types"):
+        await stream.next_chunk()
+    events = stream.consume_events()
+    assert (await anext(events)).data == "prefix"
+    with pytest.raises(TypeError, match="mixed chunk types"):
+        await anext(events)
+    assert stream.data == "prefix"

@@ -325,21 +325,6 @@ class BaseStreamResponse(CoreResponse):
             self.chat_accumulator.detach_output()
             self._data_parts = [value]
 
-    def _accumulate_data(self, data: Any, *, accumulate_history: bool) -> None:
-        if data is None:
-            return
-
-        if not isinstance(data, (str, bytes)):
-            raise TypeError(
-                "ModelStreamResponse only supports `str` or `bytes` chunks, "
-                f"got `{type(data).__name__}`."
-            )
-
-        with self._queue_lock:
-            self.chat_accumulator.append_output(
-                self._data_parts, data, history=accumulate_history
-            )
-
     def _signal_response_type(self) -> None:
         if not self._response_type_event.is_set():
             self._response_type_event.set()
@@ -778,23 +763,24 @@ class BaseStreamResponse(CoreResponse):
         with self._queue_lock:
             if self._content_closed:
                 raise RuntimeError("Cannot add content chunk to a closed stream.")
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
 
-        try:
-            self._accumulate_data(data, accumulate_history=accumulate_history)
-        except Exception as e:
-            self._fail_stream(e)
-            raise
+            try:
+                self.chat_accumulator.append_output(
+                    self._data_parts, data, history=accumulate_history
+                )
+            except Exception as e:
+                self._fail_stream(e)
+                raise
 
-        with self._queue_lock:
-            if self._content_closed:
-                raise RuntimeError("Cannot add content chunk to a closed stream.")
+            # Keep the content lock through publication so producers cannot
+            # reorder the journal relative to the direct reader and history.
             self._pending_chunks.append(data)
+            if _record_event:
+                self._add_event(LMStreamEvent("output.delta", data))
             if self._queue is not None:
                 self._queue.wake()
-        if _record_event:
-            self._add_event(LMStreamEvent(type="output.delta", data=data))
 
     def _add_unclassified_text(self, delta: str) -> None:
         if self._pending_message_id is None:
