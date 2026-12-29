@@ -18,6 +18,7 @@ from msgflux._private.history_copy import (
 )
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
+from msgflux.models._chatml_prefix import project_parts
 from msgflux.models.reasoning import _can_stream_replay, _ignores_chat_reasoning
 from msgflux.models.tool_transport import history_adapter, pending_tool_calls
 from msgflux.runtime.context import (
@@ -972,7 +973,8 @@ class ChatMessages:
             or self._prefix.plain_end is None
         ):
             return None
-        return project(self._owned_items, minimum, self._prefix.projection_sizes())
+
+        return project_parts(self._owned_items, self._prefix, project, minimum)
 
     def _projection_items(self, provider, api_mode, reasoning_codec, *, chatml=False):
         """Select a conversion path before exposing any private item."""

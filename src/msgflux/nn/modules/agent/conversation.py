@@ -454,6 +454,7 @@ def _publish_stream(
                 target.plain_end = source.plain_end
                 target.sized_upload = source.sized_upload
                 target.size_cache = source.size_cache
+                target.upload = source.upload
                 source.drop_sizes()
             if carry:
                 messages._prefix.saved = saved
