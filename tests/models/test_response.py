@@ -888,3 +888,54 @@ def test_stream_output_never_replaces_distinct_history(mismatch):
     assert stream.chat_accumulator.snapshot()[0]["content"] == (
         "x" * mismatch + "y" + "x" * (256 - mismatch)
     )
+
+
+def test_history_read_compacts_shared_output_before_response_read():
+    stream = ModelStreamResponse()
+    for i in range(600):
+        stream.add(str(i))
+    snapshot = stream.chat_accumulator.snapshot()
+    assert snapshot[0]["content"] is stream.data
+    stream.add("more")
+    assert stream.data == snapshot[0]["content"] + "more"
+    assert stream.chat_accumulator.snapshot()[0]["content"] is stream.data
+
+
+def test_history_only_append_detaches_shared_output():
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    stream.chat_accumulator.add_text("history")
+    stream.add("c")
+    assert stream.data == "abc"
+    assert stream.chat_accumulator.snapshot()[0]["content"] == "abhistoryc"
+
+
+def test_output_only_append_and_replacement_detach_shared_history():
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    stream.add("output", accumulate_history=False)
+    assert stream.data == "aboutput"
+    assert stream.chat_accumulator.snapshot()[0]["content"] == "ab"
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    stream.data = "replaced"
+    stream.add("c")
+    assert stream.data == "replacedc"
+    assert stream.chat_accumulator.snapshot()[0]["content"] == "abc"
+
+
+def test_native_tool_history_releases_removed_output_message():
+    stream = ModelStreamResponse()
+    stream.add("part")
+    history = stream.chat_accumulator
+    history.add_item({"type": "function_call", "name": "lookup"})
+    history.attach_native_assistant(provider="test", api_mode="chat", provider_state={})
+    assert history._output_item is None
+    stream.add("two")
+    assert stream.data == "parttwo"
+    items = history.snapshot()
+    assert items[0]["type"] == "function_call"
+    assert items[1]["content"] == "two"

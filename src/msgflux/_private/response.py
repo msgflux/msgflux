@@ -216,7 +216,9 @@ class BaseStreamResponse(CoreResponse):
         # Content queue
         self._queue = None
         self._pending_chunks = deque()
-        self._queue_lock = threading.Lock()
+        # History snapshots and data reads can compact the same fragment list.
+        self._queue_lock = threading.RLock()
+        self.chat_accumulator = ChatStreamAccumulator(lock=self._queue_lock)
         self._content_closed = False
 
         self._reasoning_channel = _JournalChannel("reasoning.delta")
@@ -249,7 +251,6 @@ class BaseStreamResponse(CoreResponse):
         self._is_continuation_member = False
         self._finalizer_lock = threading.Lock()
         self._consumer_ownership = _StreamConsumerState()
-        self.chat_accumulator = ChatStreamAccumulator()
 
     def _fail_stream(self, error: Exception) -> None:
         self.set_error(error)
@@ -314,17 +315,17 @@ class BaseStreamResponse(CoreResponse):
                 return parts[0]
             separator = b"" if isinstance(parts[0], bytes) else ""
             output = separator.join(parts)
-            self._data_parts = [output]
-        if isinstance(output, str):
-            self.chat_accumulator.share_output(parts, output)
-        return output
+            parts.clear()
+            parts.append(output)
+            return output
 
     @data.setter
     def data(self, value: Any) -> None:
         with self._queue_lock:
+            self.chat_accumulator.detach_output()
             self._data_parts = [value]
 
-    def _accumulate_data(self, data: Any) -> None:
+    def _accumulate_data(self, data: Any, *, accumulate_history: bool) -> None:
         if data is None:
             return
 
@@ -335,16 +336,9 @@ class BaseStreamResponse(CoreResponse):
             )
 
         with self._queue_lock:
-            first = self._data_parts[0]
-            if first is None:
-                self._data_parts[0] = data
-            elif isinstance(first, str if isinstance(data, str) else bytes):
-                self._data_parts.append(data)
-            else:
-                raise TypeError(
-                    "ModelStreamResponse received mixed chunk types: "
-                    f"`{type(first).__name__}` then `{type(data).__name__}`."
-                )
+            self.chat_accumulator.append_output(
+                self._data_parts, data, history=accumulate_history
+            )
 
     def _signal_response_type(self) -> None:
         if not self._response_type_event.is_set():
@@ -788,9 +782,7 @@ class BaseStreamResponse(CoreResponse):
             self.first_chunk_event.set()
 
         try:
-            self._accumulate_data(data)
-            if accumulate_history and isinstance(data, str):
-                self.chat_accumulator.add_text(data)
+            self._accumulate_data(data, accumulate_history=accumulate_history)
         except Exception as e:
             self._fail_stream(e)
             raise
