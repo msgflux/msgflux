@@ -62,6 +62,13 @@ class ChatStreamAccumulator:
 
     def append_output(self, parts: list, delta: Any, *, history: bool) -> None:
         """Append under the shared response lock, keeping one list while aligned."""
+        if delta is None:
+            return
+        if not isinstance(delta, (str, bytes)):
+            raise TypeError(
+                "ModelStreamResponse only supports `str` or `bytes` chunks, "
+                f"got `{type(delta).__name__}`."
+            )
         first = parts[0]
         if first is not None and not isinstance(
             first, str if isinstance(delta, str) else bytes
