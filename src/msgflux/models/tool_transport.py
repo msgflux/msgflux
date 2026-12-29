@@ -6,6 +6,11 @@ from msgflux.models.tool_adapters.base import ToolTransportAdapter
 from msgflux.models.tool_adapters.openai_patch import OpenAIApplyPatchAdapter
 from msgflux.models.tool_adapters.openai_shell import OpenAIShellAdapter
 
+try:
+    from msgspec_ext.json_guard import pending_records as _pending_records
+except ImportError:
+    _pending_records = None
+
 _ADAPTERS: tuple[ToolTransportAdapter, ...] = (
     OpenAIShellAdapter(),
     OpenAIApplyPatchAdapter(),
@@ -23,20 +28,37 @@ def native_item_types(*, output=False):
     }
 
 
-def pending_tool_calls(items) -> dict[str, Mapping]:
+_CALL_TYPES = {"function_call", *native_item_types()}
+_OUTPUT_TYPES = {"function_call_output", *native_item_types(output=True)}
+_TOOL_ACTIONS = {
+    **dict.fromkeys(_CALL_TYPES, True),
+    **dict.fromkeys(_OUTPUT_TYPES, False),
+}
+
+
+def pending_tool_calls(items, *, _prefix=None) -> dict[str, Mapping]:
     """Return call IDs awaiting an output mapped to their latest call item."""
-    call_types = {"function_call", *native_item_types()}
-    output_types = {"function_call_output", *native_item_types(output=True)}
+    if _pending_records is not None and type(items) is list:
+        private = _prefix is not None and _prefix.exclusive
+        start = _prefix.tools_closed_through if private else 0
+        edits = _prefix.edits if private else None
+        result = _pending_records(items, start, "type", "call_id", "id", _TOOL_ACTIONS)
+        if result is not None:
+            through, pending = result
+            if private and _prefix.exclusive and _prefix.edits == edits:
+                _prefix.tools_closed_through = through
+            return pending
+
     pending: dict[str, Mapping] = {}
     for item in items:
-        if not isinstance(item, Mapping):
+        if type(item) is not dict and not isinstance(item, Mapping):
             continue
         call_id = item.get("call_id") or item.get("id")
         if not isinstance(call_id, str) or not call_id:
             continue
-        if item.get("type") in call_types:
+        if item.get("type") in _CALL_TYPES:
             pending[call_id] = item
-        elif item.get("type") in output_types:
+        elif item.get("type") in _OUTPUT_TYPES:
             pending.pop(call_id, None)
     return pending
 

@@ -104,6 +104,8 @@ class HistoryPrefix(msgspec.Struct):
     # Checked length and latest operation index, never a provider view or item.
     compaction: tuple[int, int | None] = (0, None)
     last_item_index: int | None = None
+    # No tool calls remain open after this private prefix.
+    tools_closed_through: int = 0
     # Only restored occurrences have a checked, unique ID prefix.
     unique_ids_through: int = 0
     # Prefix shared by value with the finalizer's detached conflict snapshot.
@@ -135,6 +137,8 @@ class HistoryPrefix(msgspec.Struct):
     def invalidate_item(self, index: int) -> None:
         """Drop only proofs covering an edited occurrence."""
         self.edits += 1
+        if index < self.tools_closed_through:
+            self.tools_closed_through = 0
         self.text_digests = None
         # Metadata on an appended response cannot affect the projected prefix.
         if index < (self.chatml_through or 0):
@@ -161,6 +165,7 @@ class HistoryPrefix(msgspec.Struct):
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
         self.exclusive = False
+        self.tools_closed_through = 0
         self.unique_ids_through = 0
         self.last_item_index = None
         self.stream_verified = None

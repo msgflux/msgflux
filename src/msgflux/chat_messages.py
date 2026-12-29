@@ -105,6 +105,14 @@ def _history_for_read(messages):
     return messages._owned_items if type(messages) is ChatMessages else messages
 
 
+def _pending_tool_calls(messages):
+    """Borrow pending rows only for synchronous, non-retaining internal reads."""
+    if type(messages) is ChatMessages:
+        with messages._runtime_lock:
+            return pending_tool_calls(messages._owned_items, _prefix=messages._prefix)
+    return pending_tool_calls(messages)
+
+
 class ChatMessages:
     """Provider-neutral interaction timeline with serialization support.
 
