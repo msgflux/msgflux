@@ -960,6 +960,20 @@ class ChatMessages:
             is ChatMessages._materializer
         )
 
+    def _upload_chatml_parts(self, reasoning_codec, project, minimum):
+        """Only reuse the validated projection of a large private upload."""
+        if (
+            not self._prefix.sized_upload
+            or len(self._owned_items) < _MIN_NATIVE_CHATML_ITEMS
+            or not self._can_borrow_projection(reasoning_codec)
+            or not _ignores_chat_reasoning(reasoning_codec)
+            or self._simple_projection(allow_reasoning=True, allow_commentary=True)
+            is None
+            or self._prefix.plain_end is None
+        ):
+            return None
+        return project(self._owned_items, minimum, self._prefix.projection_sizes())
+
     def _projection_items(self, provider, api_mode, reasoning_codec, *, chatml=False):
         """Select a conversion path before exposing any private item."""
         if not self._can_borrow_projection(reasoning_codec):

@@ -44,6 +44,11 @@ try:
 except ImportError:
     _json_text_parts = None
 
+try:
+    from msgspec_ext.json_guard import chatml_json_parts as _chatml_json_parts
+except ImportError:
+    _chatml_json_parts = None
+
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 256 * 1024
 _SLICE_CHARS = _BLOCK_BYTES // 6  # A control character can expand to six bytes.
@@ -104,9 +109,35 @@ def _part_text_length(parts: list, limit: int) -> int:
     return total
 
 
+class ChatMLUpload(msgspec.Struct, frozen=True):
+    """A detached ChatML list, valid only inside the built-in HTTP path."""
+
+    parts: tuple[bytes | str, ...]
+    system: str | None
+
+    def __repr__(self):
+        return f"ChatMLUpload(parts={len(self.parts)})"
+
+    def materialize(self):
+        # Headers or unsupported envelope fields can still require HTTPX JSON.
+        rows = msgspec.json.decode(b"".join(JSONBody(self.parts)._encoded()))
+        if self.system is not None:
+            rows.insert(0, {"role": "system", "content": self.system})
+        return rows
+
+
+def prepare_chatml_upload(messages, codec, system):
+    if _chatml_json_parts is None or (system is not None and type(system) is not str):
+        return None
+    parts = messages._upload_chatml_parts(codec, _chatml_json_parts, _INLINE_CHARS)
+    return ChatMLUpload(parts, system) if parts is not None else None
+
+
 def _history_builder(payload: Any) -> _Builder | None:
     if type(payload) is not dict:
         return None
+    if type(payload.get("messages")) is ChatMLUpload:
+        return _Builder(payload["messages"])
     history = payload.get("input", payload.get("messages"))
     if type(history) is not list or not history:
         return None
@@ -211,7 +242,7 @@ def _inline_object(value):
 
 
 class _Builder:
-    def __init__(self, history: list) -> None:
+    def __init__(self, history: list | ChatMLUpload) -> None:
         self.history = history
         self.parts: list[bytes | str] = []
         self.buffer = bytearray()
@@ -251,19 +282,27 @@ class _Builder:
             self.append(child, depth + 1)
         buf.extend(b"}")
 
+    def _history_parts(self, parts, system=None):
+        # Keep the outer syntax in the request envelope for prefix replay.
+        if system is not None:
+            self.buffer.extend(b"[")
+            self.append({"role": "system", "content": system}, 2)
+            if parts != (b"[]",):
+                self.buffer.extend(b",")
+            self.buffer.extend(parts[0][1:])
+        else:
+            self.buffer.extend(parts[0])
+        if len(parts) > 1:
+            self.flush()
+            self.parts.extend(islice(parts, 1, len(parts) - 1))
+            self.buffer.extend(parts[-1])
+
     def _list(self, value: list, depth: int) -> None:
         buf = self.buffer
         if depth == 1 and value is self.history and _json_text_parts is not None:
             parts = _json_text_parts(value, _INLINE_CHARS, _MAX_DEPTH - depth)
             if parts is not None:
-                # A JSON list always starts and ends with syntax bytes.
-                # Merge them into the request envelope so prefix replay
-                # keeps the final inline suffix and the same part budget.
-                buf.extend(parts[0])
-                if len(parts) > 1:
-                    self.flush()
-                    self.parts.extend(islice(parts, 1, len(parts) - 1))
-                    buf.extend(parts[-1])
+                self._history_parts(parts)
                 return
         buf.extend(b"[")
         for i, child in enumerate(value):
@@ -281,6 +320,8 @@ class _Builder:
             self._object(value, depth)
         elif kind is list:
             self._list(value, depth)
+        elif kind is ChatMLUpload and depth == 1 and value is self.history:
+            self._history_parts(value.parts, value.system)
         elif kind is str:
             self._string(value)
         elif kind is bool or value is None:
