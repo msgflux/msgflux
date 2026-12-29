@@ -848,3 +848,43 @@ async def test_classified_text_keeps_prior_output_and_rejects_closed_content():
     assert [v async for v in stream.consume()] == ["prefix", "a", "b"]
     with pytest.raises(RuntimeError, match="closed stream"):
         stream._classify_streamed_text(["late"], commentary=False)
+
+
+@pytest.mark.parametrize("count", [2, 255, 256, 257, 600])
+def test_final_state_reuses_matching_stream_output(count):
+    stream = ModelStreamResponse()
+    states = []
+    stream.add_finalizer(states.append)
+    for i in range(count):
+        stream.add(f"é{i}水🍀")
+    stream.finish()
+    assert states[0].output == "".join(f"é{i}水🍀" for i in range(count))
+    assert states[0].items[0]["content"] is states[0].output
+
+
+def test_partial_output_sharing_preserves_snapshot_and_message_boundaries():
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    assert stream.data == "ab"
+    before = stream.chat_accumulator.snapshot()
+    stream.add("c")
+    stream.add_reasoning("separate")
+    stream.add("d")
+    stream.add("e")
+    assert stream.data == "abcde"
+    assert before[0]["content"] == "ab"
+    after = stream.chat_accumulator.snapshot()
+    assert [item.get("content") for item in after] == ["abc", None, "de"]
+
+
+@pytest.mark.parametrize("mismatch", [0, 256])
+def test_stream_output_never_replaces_distinct_history(mismatch):
+    stream = ModelStreamResponse()
+    for i in range(257):
+        stream.add("x", accumulate_history=False)
+        stream.chat_accumulator.add_text("y" if i == mismatch else "x")
+    assert stream.data == "x" * 257
+    assert stream.chat_accumulator.snapshot()[0]["content"] == (
+        "x" * mismatch + "y" + "x" * (256 - mismatch)
+    )
