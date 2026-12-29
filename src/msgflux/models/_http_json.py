@@ -13,6 +13,11 @@ import msgspec
 from msgflux.runtime.context import _get_abort_signal
 
 try:
+    from msgspec_ext.json_guard import json_size_step as _json_size_step
+except ImportError:
+    _json_size_step = None
+
+try:
     from msgspec_ext.json_guard import json_string_size as _json_string_size
 except ImportError:
     _json_string_size = None
@@ -39,7 +44,7 @@ except ImportError:
     _json_text_parts = None
 
 _BLOCK_BYTES = 64 * 1024
-_SIZE_CHECK_INTERVAL = 1024 * 1024
+_SIZE_CHECK_INTERVAL = 256 * 1024
 _SLICE_CHARS = _BLOCK_BYTES // 6  # A control character can expand to six bytes.
 _INLINE_CHARS = 512
 _MAX_DEPTH = 64
@@ -384,20 +389,33 @@ class JSONBody(msgspec.Struct, frozen=True):
         if _json_string_size is None:
             yield from map(len, self._encoded())
             return
-        for part in self.parts:
+        index = offset = 0
+        if _json_size_step is not None:
+            while index < len(self.parts):
+                step = _json_size_step(self.parts, index, offset, _SIZE_CHECK_INTERVAL)
+                if step is None:
+                    # Resume at the last valid cursor for normal Unicode errors.
+                    break
+                index, offset, count = step
+                yield count
+            else:
+                return
+        for part in islice(self.parts, index, None):
             if type(part) is bytes:
                 yield len(part)
                 continue
             # Bound each native scan by the same worst-case expansion as
             # upload chunks, preserving cancellation points on large bodies.
-            yield 2  # Opening and closing quotes.
-            for start in range(0, len(part), _SLICE_CHARS):
+            if not offset:
+                yield 2  # Opening and closing quotes.
+            for start in range(offset, len(part), _SLICE_CHARS):
                 stop = min(start + _SLICE_CHARS, len(part))
                 count = _json_string_size(part, start, stop)
                 if count is None:
                     # Let the normal encoder report invalid Unicode.
                     count = len(_quote(part[start:stop])) - 2
                 yield count
+            offset = 0
 
     @property
     def size(self) -> int:

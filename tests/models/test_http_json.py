@@ -591,3 +591,20 @@ def test_native_text_snapshot_falls_back_for_numeric_history():
         b"".join(body)
         == httpx2.Request("POST", "https://example.org", json=payload).content
     )
+
+
+@pytest.mark.asyncio
+async def test_batched_length_resumes_and_preserves_unicode_errors(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    if http._json_size_step is None:
+        pytest.skip("Native batched sizing unavailable")
+    text = "🌍" * 100_000
+    body = http.JSONBody((b"[", text, b",", "", b"]"))
+    expected = sum(map(len, body))
+    assert len(list(body._sizes())) > 1
+    assert body.size == await body.asize() == expected
+    with pytest.raises(UnicodeEncodeError):
+        await http.JSONBody((text + "\ud800",)).asize()
+    monkeypatch.setattr(http, "_json_size_step", None)
+    assert body.size == await body.asize() == expected
