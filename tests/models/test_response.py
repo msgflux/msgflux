@@ -283,7 +283,8 @@ class TestModelStreamResponse:
         assert final_states[0].output == "hello"
         assert list(stream._pending_chunks) == ["hello", None]
 
-    def test_model_stream_response_finish_closes_without_public_add(self):
+    @pytest.mark.asyncio
+    async def test_model_stream_response_finish_closes_without_public_add(self):
         stream = ModelStreamResponse(mode="sync")
         stream.set_response_type("text_generation")
         stream.add("hello")
@@ -293,9 +294,10 @@ class TestModelStreamResponse:
 
         assert stream.data == "hello"
         assert list(stream._pending_chunks) == ["hello", None]
-        assert list(stream._reasoning_pending_chunks) == [None]
+        assert [v async for v in stream.consume_reasoning()] == []
 
-    def test_model_stream_response_can_finish_reasoning_before_content(self):
+    @pytest.mark.asyncio
+    async def test_model_stream_response_can_finish_reasoning_before_content(self):
         stream = ModelStreamResponse(mode="sync")
         stream.add_reasoning("thinking")
 
@@ -305,7 +307,7 @@ class TestModelStreamResponse:
 
         assert stream.reasoning is None
         assert stream.data == "answer"
-        assert list(stream._reasoning_pending_chunks) == ["thinking", None]
+        assert [v async for v in stream.consume_reasoning()] == ["thinking"]
         assert list(stream._pending_chunks) == ["answer", None]
 
     @pytest.mark.asyncio
@@ -762,3 +764,57 @@ async def test_producer_on_another_loop_wakes_channel_thread_safely():
     await asyncio.to_thread(asyncio.run, publish())
     assert await asyncio.wait_for(pending, 2) == "other loop"
     assert await stream.next_chunk() is None
+
+
+@pytest.mark.asyncio
+async def test_late_reasoning_readers_resume_across_journal_batches():
+    stream = ModelStreamResponse(mode="async")
+    stream.add_reasoning("first")
+    stream.add_reasoning(None)
+    stream.add_reasoning_summary("summary")
+    for _ in range(150):
+        stream.add("x")
+    for i in range(130):
+        stream.add_reasoning(str(i))
+        stream.add_reasoning_summary(str(-i))
+    stream.finish()
+    assert stream._reasoning_channel.reader is None
+    assert stream._summary_channel.reader is None
+    assert [v async for v in stream.consume_reasoning()] == ["first"]
+    partial = stream.consume_reasoning()
+    assert await anext(partial) == "0"
+    await partial.aclose()
+    assert [v async for v in stream.consume_reasoning()] == [
+        str(i) for i in range(1, 130)
+    ]
+    assert [v async for v in stream.consume_reasoning_summary()] == [
+        "summary",
+        *(str(-i) for i in range(130)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_readers_wake_and_finish_independently_of_content():
+    stream = ModelStreamResponse(mode="async")
+
+    async def collect(source):
+        return [v async for v in source]
+
+    reasoning = asyncio.create_task(collect(stream.consume_reasoning()))
+    summary = asyncio.create_task(collect(stream.consume_reasoning_summary()))
+    await asyncio.sleep(0)
+
+    def publish():
+        for i in range(257):
+            stream.add_reasoning(str(i))
+            stream.add_reasoning_summary(str(-i))
+        stream.finish_reasoning()
+        stream.finish_reasoning_summary()
+
+    async with asyncio.timeout(3):
+        await asyncio.to_thread(publish)
+        assert await reasoning == [str(i) for i in range(257)]
+        assert await summary == [str(-i) for i in range(257)]
+    stream.add("answer")
+    stream.finish()
+    assert [v async for v in stream.consume()] == ["answer"]
