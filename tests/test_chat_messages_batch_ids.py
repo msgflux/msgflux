@@ -633,3 +633,33 @@ def test_restore_ids_declined_guard_keeps_legacy_and_duplicate_handling(monkeypa
     assert rows[1]["item_id"] == "explicit"
     with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
         messages._restore_item_ids([*rows, rows[0].copy()])
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_extend_detaches_stream_items_and_preserves_root_cycles(monkeypatch, native):
+    from collections import UserDict
+
+    from msgflux._private import history_copy
+
+    if not native:
+        monkeypatch.setattr(history_copy, "_copy_flat", None)
+    flat = _message("answer")
+    nested = _message("nested")
+    shared = []
+    nested.update(left=shared, right=shared)
+    nested["source"] = nested
+    wrapped = UserDict(_message("wrapped"))
+    messages = ChatMessages()
+    messages.extend([flat, nested, wrapped])
+    assert all("item_id" not in item for item in (flat, nested, wrapped))
+    flat["content"] = "changed"
+    wrapped["content"] = "changed"
+    shared.append("changed")
+    assert messages[0]["content"] == "answer"
+    assert messages[2]["content"] == "wrapped"
+    item = messages[1]
+    assert item["left"] == []
+    assert item["left"] is item["right"]
+    assert item["source"] is not item
+    assert item["source"]["source"] is item["source"]
+    assert "item_id" not in item["source"]

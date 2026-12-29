@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from itertools import islice
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal
 
 from msgflux._private.chat_items import legacy_item_id, new_item_id
 from msgflux._private.history_copy import (
@@ -13,6 +14,7 @@ from msgflux._private.history_copy import (
     StreamFormat,
     _history_scalar,
     copy_history,
+    copy_history_mapping,
     copy_history_tree,
     same_history_copy,
 )
@@ -2266,7 +2268,7 @@ class ChatMessages:
         return self._merge_provider_state(converted, message, provider, api_mode)
 
     def _normalize_item(self, item: Mapping[str, Any]) -> List[dict[str, Any]]:
-        normalized = copy_history(dict(item), owner=self._prefix)
+        normalized = copy_history_mapping(item, owner=self._prefix)
         return self._normalize_detached_item(normalized)
 
     def _normalize_detached_item(  # noqa: C901
