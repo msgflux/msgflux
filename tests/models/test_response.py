@@ -942,33 +942,6 @@ def test_native_tool_history_releases_removed_output_message():
 
 
 @pytest.mark.asyncio
-async def test_parallel_content_writers_preserve_order_across_all_readers():
-    from threading import Barrier
-
-    stream = ModelStreamResponse()
-    start = Barrier(2, timeout=5)
-
-    def publish(prefix):
-        start.wait()
-        for i in range(512):
-            stream.add(f"{prefix}{i} ")
-
-    await asyncio.gather(
-        asyncio.to_thread(publish, "a"), asyncio.to_thread(publish, "b")
-    )
-    stream.finish()
-    direct = [chunk async for chunk in stream.consume()]
-    replay = [event.data async for event in stream.consume_events()]
-    assert len(direct) == len(set(direct)) == 1024
-    assert direct == replay
-    assert (
-        "".join(direct)
-        == stream.data
-        == stream.chat_accumulator.snapshot()[0]["content"]
-    )
-
-
-@pytest.mark.asyncio
 async def test_invalid_content_closes_both_readers_after_valid_prefix():
     stream = ModelStreamResponse()
     stream.add("prefix")
@@ -984,3 +957,42 @@ async def test_invalid_content_closes_both_readers_after_valid_prefix():
     with pytest.raises(TypeError, match="mixed chunk types"):
         await anext(events)
     assert stream.data == "prefix"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publish", "consume", "key", "kind"),
+    [
+        ("add", "consume", "content", "output.delta"),
+        ("add_reasoning", "consume_reasoning", "text", "reasoning.delta"),
+        (
+            "add_reasoning_summary",
+            "consume_reasoning_summary",
+            "summary",
+            "reasoning_summary.delta",
+        ),
+    ],
+)
+async def test_parallel_writers_preserve_history_order(publish, consume, key, kind):
+    from threading import Barrier
+
+    stream = ModelStreamResponse()
+    start = Barrier(2, timeout=5)
+
+    def write(prefix):
+        add = getattr(stream, publish)
+        start.wait()
+        for i in range(512):
+            add(f"{prefix}{i} ")
+
+    await asyncio.gather(asyncio.to_thread(write, "a"), asyncio.to_thread(write, "b"))
+    stream.finish()
+    direct = [chunk async for chunk in getattr(stream, consume)()]
+    replay = [
+        event.data async for event in stream.consume_events() if event.type == kind
+    ]
+    assert len(direct) == len(set(direct)) == 1024
+    assert direct == replay
+    assert "".join(direct) == stream.chat_accumulator.snapshot()[0][key]
+    if key == "content":
+        assert "".join(direct) == stream.data

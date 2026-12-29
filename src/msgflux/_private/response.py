@@ -272,7 +272,7 @@ class BaseStreamResponse(CoreResponse):
                 self._queue.wake()
 
     def _finish_events(self) -> None:
-        with self._event_queue_lock:
+        with self._queue_lock, self._event_queue_lock:
             if self._events_closed:
                 return
             self._events_closed = True
@@ -291,7 +291,9 @@ class BaseStreamResponse(CoreResponse):
             reader.wake()
 
     def _finish_channel(self, channel: _JournalChannel) -> None:
-        with self._event_queue_lock:
+        # Writers hold the content lock from history update through journal
+        # publication. Readers only need the journal lock.
+        with self._queue_lock, self._event_queue_lock:
             if not channel.closed:
                 channel.closed = True
                 channel.wake()
@@ -845,32 +847,34 @@ class BaseStreamResponse(CoreResponse):
         item_id: str | None = None,
     ):
         """Add data to the reasoning stream queue in a thread-safe way."""
-        with self._event_queue_lock:
+        with self._queue_lock:
             if self._reasoning_channel.closed:
                 raise RuntimeError("Cannot add reasoning chunk to a closed stream.")
-        if data is not None:
-            if history_kind == "summary":
-                self.chat_accumulator.add_reasoning(summary=str(data), item_id=item_id)
-            else:
-                self.chat_accumulator.add_reasoning(str(data), item_id=item_id)
-        if data is not None and not self.has_reasoning:
-            self.has_reasoning = True
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
-        self._publish_channel(self._reasoning_channel, data, "reasoning")
+            if data is not None:
+                if history_kind == "summary":
+                    self.chat_accumulator.add_reasoning(
+                        summary=str(data), item_id=item_id
+                    )
+                else:
+                    self.chat_accumulator.add_reasoning(str(data), item_id=item_id)
+            if data is not None and not self.has_reasoning:
+                self.has_reasoning = True
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
+            self._publish_channel(self._reasoning_channel, data, "reasoning")
 
     def add_commentary(self, data: str, *, _record_event: bool = True) -> None:
         """Publish a user-visible intermediate assistant message."""
         if not data:
             return
-        with self._event_queue_lock:
+        with self._queue_lock:
             if self._events_closed:
                 raise RuntimeError("Cannot add an event to a closed stream.")
-        self.commentary.append(data)
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
-        if _record_event:
-            self._add_event(LMStreamEvent(type="commentary.delta", data=data))
+            self.commentary.append(data)
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
+            if _record_event:
+                self._add_event(LMStreamEvent(type="commentary.delta", data=data))
 
     def _message_end_payload(
         self,
@@ -894,19 +898,19 @@ class BaseStreamResponse(CoreResponse):
 
     def add_reasoning_summary(self, data: Any, *, item_id: str | None = None):
         """Add a summary delta without presenting it as chain-of-thought."""
-        with self._event_queue_lock:
+        with self._queue_lock:
             if self._summary_channel.closed:
                 raise RuntimeError(
                     "Cannot add reasoning-summary chunk to a closed stream."
                 )
-        if data is not None:
-            self.chat_accumulator.add_reasoning(summary=str(data), item_id=item_id)
-            self.has_reasoning_summary = True
-            if not self.reasoning_summary_event.is_set():
-                self.reasoning_summary_event.set()
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
-        self._publish_channel(self._summary_channel, data, "reasoning-summary")
+            if data is not None:
+                self.chat_accumulator.add_reasoning(summary=str(data), item_id=item_id)
+                self.has_reasoning_summary = True
+                if not self.reasoning_summary_event.is_set():
+                    self.reasoning_summary_event.set()
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
+            self._publish_channel(self._summary_channel, data, "reasoning-summary")
 
     def _publish_channel(self, channel: _JournalChannel, data: Any, label: str) -> None:
         with self._event_queue_lock:
