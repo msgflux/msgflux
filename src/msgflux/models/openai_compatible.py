@@ -2027,18 +2027,25 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
     def _stream_generate(self, **kwargs: Mapping[str, Any]) -> ModelStreamResponse:
         return self.api_adapter.stream(self, **kwargs)
 
+    def _chat_reasoning_buffer(self) -> list[str] | StreamText:
+        # Visible deltas already live in the replay journal. Keep references
+        # until the final join. Hidden tool reasoning needs bounded batches.
+        return [] if self.return_reasoning else StreamText()
+
     def _publish_stream_result(
         self,
         stream_response: ModelStreamResponse,
         aggregator: ToolCallAggregator,
-        fragments: StreamText,
+        fragments: list[str] | StreamText,
     ) -> None:
         """Share one immutable reasoning value across enabled consumers."""
         has_calls = bool(aggregator.tool_calls)
         include_tool_reasoning = self.reasoning_in_tool_call and has_calls
         reasoning = None
         if self.return_reasoning or include_tool_reasoning:
-            reasoning = fragments.value() or None
+            reasoning = (
+                "".join(fragments) if isinstance(fragments, list) else fragments.value()
+            ) or None
         if has_calls:
             if include_tool_reasoning and reasoning:
                 aggregator.reasoning = reasoning
@@ -2056,7 +2063,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         metadata = self._build_response_metadata(None)
         if effective_effort is not None:
             metadata.model.reasoning_effort = effective_effort
-        reasoning = StreamText()
+        reasoning = self._chat_reasoning_buffer()
         reasoning_stream_started = False
         pending_content: list[str] = []
         has_tools = bool(kwargs.get("tools"))
@@ -2170,7 +2177,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         metadata = self._build_response_metadata(None)
         if effective_effort is not None:
             metadata.model.reasoning_effort = effective_effort
-        reasoning = StreamText()
+        reasoning = self._chat_reasoning_buffer()
         reasoning_stream_started = False
         pending_content: list[str] = []
         has_tools = bool(kwargs.get("tools"))
