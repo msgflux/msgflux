@@ -403,6 +403,7 @@ class ChatMessages:
                     shared_ids = self._validated_stream_ids(
                         self._owned_items, sharing=True, window=window, proof=proof
                     )
+                closed = self._prefix.tools_closed_through
                 if shared_ids is not None:
                     items = self._owned_items.copy()
                     self._shared_count = len(items)
@@ -417,6 +418,7 @@ class ChatMessages:
                 copied._owned_items = items
                 copied.metadata = copy_history(self.metadata)
                 copied._prefix.saved = saved
+                copied._prefix.tools_closed_through = closed
                 if shared_ids is not None:
                     copied._prefix.stream_ids = shared_ids
                     copied._shared_count = copied._prefix.tree_size = len(items)

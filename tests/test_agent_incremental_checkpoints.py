@@ -1324,3 +1324,23 @@ def test_stream_projection_cache_requires_private_unchanged_prefix(mode):
         assert not target.sized_upload and target.size_cache is None
         assert target.upload is None
     assert messages.to_chatml() == settled.to_chatml()
+
+
+@pytest.mark.parametrize("expose", [False, True])
+def test_stream_carries_only_proven_closed_tool_prefix(expose):
+    from msgflux.chat_messages import _pending_tool_calls
+    from msgflux.nn.modules.agent.conversation import _publish_stream
+
+    messages, _, _, _ = _private_stream_history()
+    messages._prefix.tools_closed_through = len(messages)
+    settled, snapshot = _borrow_stream(messages)
+    owner = settled._prefix
+    assert owner.tools_closed_through == len(messages)
+    settled.add_user("next")
+    settled.append({"type": "function_call", "call_id": "pending"})
+    owner.tools_closed_through = len(settled) - 1
+    if expose:
+        settled[-1]["call_id"] = "edited"
+    _publish_stream(messages, settled, snapshot, owner, borrowed=True)
+    assert messages._prefix.tools_closed_through == (0 if expose else len(messages) - 1)
+    assert list(_pending_tool_calls(messages)) == ["edited" if expose else "pending"]
