@@ -41,7 +41,7 @@ from msgflux._private.model_metadata import (
     model_configuration_from_history,
 )
 from msgflux._private.response_metadata import attach_response_metadata
-from msgflux.chat_messages import ChatMessages, _history_for_read
+from msgflux.chat_messages import ChatMessages, _history_for_read, _pending_tool_calls
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores._json import is_plain_json
 from msgflux.exceptions import (
@@ -52,7 +52,7 @@ from msgflux.exceptions import (
 from msgflux.models.configuration import ModelConfiguration
 from msgflux.models.gateway import ModelGateway
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_transport import native_item_types, pending_tool_calls
+from msgflux.models.tool_transport import native_item_types
 from msgflux.models.types import reasoning_effort_from_history
 from msgflux.nn.hooks.events import (
     NotificationContext,
@@ -1243,7 +1243,7 @@ class AgentConversationMixin:
         ]
         messages.extend(trajectory_items)
 
-        existing_call_ids = set(pending_tool_calls(_history_for_read(messages)))
+        existing_call_ids = set(_pending_tool_calls(messages))
         get_tool_intents = getattr(model_response, "get_tool_intents", None)
         if callable(get_tool_intents):
             missing_calls = []
@@ -1284,7 +1284,7 @@ class AgentConversationMixin:
             return
 
         call_item_types = {"function_call", *native_item_types()}
-        open_call_ids = set(pending_tool_calls(_history_for_read(messages)))
+        open_call_ids = set(_pending_tool_calls(messages))
         normalized = ChatMessages(tool_response_messages).to_items()
         messages.extend(
             item
