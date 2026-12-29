@@ -1372,8 +1372,9 @@ def test_chatml_message_projection_keeps_matching_provider_fields(provider):
 
 @pytest.mark.parametrize("intervening", [False, True])
 @pytest.mark.parametrize("with_ids", [False, True])
+@pytest.mark.parametrize("with_phase", [False, True])
 def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
-    intervening, with_ids
+    intervening, with_ids, with_phase
 ):
     from msgflux.models.cache import generate_cache_key
     from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
@@ -1392,10 +1393,10 @@ def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
     options = {
         "provider": "opencode-go",
         "reasoning_codec": OpenAICompatibleReasoningCodec(),
-        "include_commentary": True,
+        "include_commentary": with_phase,
         "include_message_ids": with_ids,
     }
-    assert chat.to_chatml(**options)[-1]["phase"] == "commentary"
+    assert ("phase" in chat.to_chatml(**options)[-1]) == with_phase
     if intervening:
         chat.add_assistant("later")
     chat.append(
@@ -1409,7 +1410,7 @@ def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
         assert result[-2]["content"] == "later"
     else:
         assert result[-1]["content"] == "checking"
-        assert result[-1]["phase"] == "commentary"
+        assert result[-1].get("phase") == ("commentary" if with_phase else None)
         assert ("message_id" in result[-1]) == with_ids
 
     # Native thinking replay must validate independently of extract-only ChatML.
