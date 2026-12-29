@@ -56,7 +56,7 @@ _INLINE_CHARS = 512
 _MAX_DEPTH = 64
 _MIN_TEXT_CHARS = 256 * 1024
 _MAX_INLINE_FIELDS = 8
-_MAX_DIRECT_PARTS = 2048  # Bound the optional tuple of prepared fragments.
+_MAX_DIRECT_PARTS = 2048  # Bound the native preflight scan per page.
 _ROLES = ("user", "assistant", "system", "developer")
 # Only protocol literals are shared. Never cache caller-provided values.
 _CHAT_HEADS = {
@@ -376,6 +376,30 @@ class _ResponsesBuilder(_Builder):
         super()._object(value, depth)
 
 
+def _paged_utf8_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes]:
+    """Bound native validation without changing the wire block boundaries."""
+    start = 0
+    pending = b""
+    while start < len(parts):
+        # A short final block is already encoded. Pass it as literal bytes
+        # so the next iterator fills it before emitting another full block.
+        stop = start + _MAX_DIRECT_PARTS - bool(pending)
+        page = parts[start:stop]
+        if pending:
+            page = (pending, *page)
+            pending = b""
+        for block in _json_blocks(page, _BLOCK_BYTES):
+            if len(block) == _BLOCK_BYTES:
+                yield block
+            else:
+                pending = block
+            del block
+        del page
+        start = stop
+    if pending:
+        yield pending
+
+
 def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
     if (
         len(parts) == 1
@@ -383,10 +407,16 @@ def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
         and 0 < len(parts[0]) <= _BLOCK_BYTES
     ):
         return iter(parts)
-    if _json_blocks is None or len(parts) > _MAX_DIRECT_PARTS:
+    if _json_blocks is None:
         return None
+    if len(parts) > _MAX_DIRECT_PARTS:
+        return _paged_utf8_blocks(parts) if _UTF8_BLOCKS else None
     if _UTF8_BLOCKS:
         return _json_blocks(parts, _BLOCK_BYTES)
+    return _legacy_ascii_blocks(parts)
+
+
+def _legacy_ascii_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
     # Keep the replayable path for Unicode-heavy bodies. Only pre-encode a
     # bounded amount of incidental Unicode alongside large ASCII strings.
     remaining = _SLICE_CHARS

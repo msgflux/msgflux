@@ -444,7 +444,48 @@ async def test_direct_blocks_match_replayed_fallback_and_split_escapes(monkeypat
     assert [block async for block in AsyncJSONBody(body)] == expected
 
 
-def test_direct_blocks_decline_unbounded_preparation(monkeypatch):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [2, 5, 2048])
+async def test_paged_utf8_upload_replays_exact_blocks(monkeypatch, limit):
+    from msgflux.models import _http_json as http
+
+    if not http._UTF8_BLOCKS:
+        pytest.skip("Native UTF-8 blocks unavailable")
+    native = http._json_blocks
+    width = http._BLOCK_BYTES
+    parts = (b"x" * width, b"", "🌍", b"[", "á" * 40, b"]") + (
+        b",",
+        '中"\\\n' * 12,
+    ) * (limit + 2)
+    body = http.JSONBody(parts)
+    expected = list(native(parts, width))
+    calls = []
+
+    def bounded(page, block_size):
+        assert len(page) <= limit
+        calls.append(len(page))
+        return native(page, block_size)
+
+    monkeypatch.setattr(http, "_MAX_DIRECT_PARTS", limit)
+    monkeypatch.setattr(http, "_json_blocks", bounded)
+    stream = iter(body)
+    assert next(stream) == expected[0]
+    assert calls == [limit]
+    assert list(stream) == expected[1:]
+    assert len(calls) > 1
+    assert await body.asize() == sum(map(len, expected))
+    assert [block async for block in AsyncJSONBody(body)] == expected
+    assert list(http.JSONBody((b"",) * (limit + 1))) == []
+    signal = AbortSignal()
+    with execution_context(abort_signal=signal):
+        stream = iter(body)
+        assert next(stream) == expected[0]
+        signal.abort()
+        with pytest.raises(AbortRequestedError):
+            next(stream)
+
+
+def test_legacy_blocks_decline_unbounded_preparation(monkeypatch):
     from msgflux.models import _http_json as http
 
     def unexpected_blocks(*args):
@@ -452,8 +493,8 @@ def test_direct_blocks_decline_unbounded_preparation(monkeypatch):
 
     monkeypatch.setattr(http, "_json_blocks", unexpected_blocks)
     text = "a" * http._BLOCK_BYTES
-    assert http._direct_blocks((text,) + (b"b",) * http._MAX_DIRECT_PARTS) is None
     monkeypatch.setattr(http, "_UTF8_BLOCKS", False)
+    assert http._direct_blocks((text,) + (b"b",) * http._MAX_DIRECT_PARTS) is None
     assert http._direct_blocks((text, "á" * (http._SLICE_CHARS + 1))) is None
     assert http._direct_blocks((b"header", "small")) is None
 
