@@ -840,12 +840,27 @@ def _private_stream_history(*, tool=False):
     return messages, settled, snapshot, settled._prefix
 
 
-@pytest.mark.parametrize("change", ["nested", "metadata", "append"])
+@pytest.mark.parametrize(
+    "change", ["nested", "metadata", "append", "annotation", "replace", "thread"]
+)
 def test_stream_publication_preserves_concurrent_edits(change):
     from msgflux.nn.modules.agent.conversation import _publish_stream
 
     messages, settled, snapshot, owner = _private_stream_history()
-    if change == "nested":
+    saved = messages._prefix.saved
+    if change == "annotation":
+        from msgflux._private.response_metadata import attach_response_metadata
+
+        attach_response_metadata(
+            messages, {"usage": {"output_tokens": 2}}, after_index=0
+        )
+    elif change == "replace":
+        other = messages._copy_for_stream()
+        other[1]["content"] = "replacement"
+        messages._replace_from(other)
+    elif change == "thread":
+        messages.thread_id = "external"
+    elif change == "nested":
         messages[1]["content"] = "external"
     elif change == "metadata":
         messages.metadata["receipt"] = "external"
@@ -854,7 +869,7 @@ def test_stream_publication_preserves_concurrent_edits(change):
     expected = messages._to_state()
     settled.add_assistant("new answer")
     with pytest.raises(RuntimeError, match="changed while its Agent stream was active"):
-        _publish_stream(messages, settled, snapshot, owner)
+        _publish_stream(messages, settled, snapshot, owner, copied_saved=saved)
     assert messages._to_state() == expected
 
 
@@ -1289,7 +1304,7 @@ def test_stream_projection_cache_requires_private_unchanged_prefix(mode):
         snapshot,
         owner,
         borrowed=handoff.borrowed,
-        private_copy=handoff.private_copy,
+        copied_saved=handoff.copied_saved,
     )
     target = messages._prefix
     if mode in ("borrowed", "copied"):

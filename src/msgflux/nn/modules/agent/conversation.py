@@ -295,7 +295,7 @@ class _StreamSnapshot(msgspec.Struct):
     items: list | None = None
     saved: tuple[int, Any] | None = None
     borrowed: bool = False
-    private_copy: bool = False
+    copied_saved: tuple[int, Any] | None = None
     stream_window: tuple[IDWindow, StreamFormat] | None = None
 
     def record(self, store, tracker, saved):
@@ -307,7 +307,8 @@ class _StreamSnapshot(msgspec.Struct):
         )
 
     def take(self, messages, saved):
-        self.borrowed = self.private_copy = False
+        self.borrowed = False
+        self.copied_saved = None
         items, self.items = self.items, None
         expected, self.saved = self.saved, None
         if (
@@ -319,7 +320,8 @@ class _StreamSnapshot(msgspec.Struct):
             and len(items) == len(messages) == saved[0]
         ):
             # Native tree copies preserve immutable string identities.
-            self.private_copy = messages._prefix.tree_size == len(items)
+            if messages._prefix.tree_size == len(items):
+                self.copied_saved = saved
             # Receipts and thread metadata may have changed during the await.
             return messages._state_with_items(items)
         if saved is not None and saved is expected and items is None:
@@ -362,14 +364,31 @@ def _record_stream_append(messages, store, tracker, snapshot):
 
 
 def _publish_stream(
-    messages, settled, snapshot, owner, *, borrowed=False, private_copy=False
+    messages,
+    settled,
+    snapshot,
+    owner,
+    *,
+    borrowed=False,
+    copied_saved=None,
 ):
     """Check for competing edits, then publish an independent timeline."""
     native = owner is not None and _native_messages(messages)
+    unchanged_copy = False
     if native and messages._prefix.exclusive:
         # The comparison does not retain the borrowed list. Metadata and
         # context anchors still go through the normal snapshot builder.
-        current = messages._state_with_items(messages._owned_items)
+        items = messages._owned_items
+        # A private edit invalidates the saved token. Appends preserve it
+        # but change the length. Keep comparing all control fields either way.
+        unchanged_copy = (
+            copied_saved is not None
+            and messages._prefix.saved is copied_saved
+            and len(items) == copied_saved[0]
+        )
+        if unchanged_copy:
+            items = snapshot["items"]
+        current = messages._state_with_items(items)
     else:
         current = messages._to_state()
     if current != snapshot:
@@ -395,7 +414,7 @@ def _publish_stream(
             source = messages._prefix
             # Equality alone cannot prove identity for the text size table.
             reuse_chatml = (
-                (borrowed or private_copy)
+                (borrowed or unchanged_copy)
                 and source.exclusive
                 and source.chatml_through == owner.stream_count == len(messages)
                 and not any(
@@ -1355,7 +1374,9 @@ class AgentConversationMixin:
                 else messages._to_state()
             )
         borrowed = _stream_snapshot is not None and _stream_snapshot.borrowed
-        private_copy = _stream_snapshot is not None and _stream_snapshot.private_copy
+        copied_saved = (
+            _stream_snapshot.copied_saved if _stream_snapshot is not None else None
+        )
         try:
             if borrowed and _stream_snapshot.stream_window is not None:
                 stream_messages = messages._copy_for_stream(
@@ -1454,7 +1475,7 @@ class AgentConversationMixin:
                             source_state,
                             owner,
                             borrowed=borrowed,
-                            private_copy=private_copy,
+                            copied_saved=copied_saved,
                         )
             finally:
                 if owner is not None:
