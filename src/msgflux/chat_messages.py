@@ -40,10 +40,16 @@ try:
 except ImportError:
     _project_map_prefix = None
 
+try:
+    from msgspec_ext.json_guard import project_chatml as _project_chatml
+except ImportError:
+    _project_chatml = None
+
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
 
 
+_MIN_NATIVE_CHATML_ITEMS = 64
 _MIN_NATIVE_RESPONSES_ITEMS = 8
 # Rules select fields in wire order, exclude keys requiring Python handling,
 # and require nonempty strings where Python would apply a default.
@@ -1413,6 +1419,17 @@ class ChatMessages:
             # Consume the validated prefix from the same bounded iterator.
             # The regular loop handles commentary and tool grouping from here.
             end = self._prefix.plain_end
+            if (
+                end is not None
+                and not include_commentary
+                and api_mode == "chat_completions"
+                and _project_chatml is not None
+                and type(self._owned_items) is list
+                and len(self._owned_items) >= _MIN_NATIVE_CHATML_ITEMS
+            ):
+                projected = _project_chatml(self._owned_items)
+                if projected is not None:
+                    return projected
             messages = [
                 {"role": item["role"], "content": item["content"]}
                 for item in (items if end is None else islice(items, end))

@@ -1601,3 +1601,90 @@ def test_responses_skips_only_stateless_reasoning_for_builtin_codec(monkeypatch)
     monkeypatch.setattr(OpenAIResponsesReasoningCodec, "matches_state", match)
     assert chat.to_responses_input(reasoning_codec=codec) == result
     assert len(seen) == 2 and seen[0] is None
+
+
+def test_native_chatml_tool_groups_match_python_and_detach(monkeypatch):
+    import msgflux.chat_messages as chat_module
+    from msgflux.models.cache import generate_cache_key
+    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+
+    if chat_module._project_chatml is None:
+        pytest.skip("Native ChatML projection unavailable")
+    chat = ChatMessages()
+    for _ in range(chat_module._MIN_NATIVE_CHATML_ITEMS):
+        chat.add_user("question")
+    chat.add_reasoning("private")
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "checking",
+            "visibility": "commentary",
+        }
+    )
+    for key in ("a", "b"):
+        chat.append(
+            {
+                "type": "function_call",
+                "name": "lookup",
+                "call_id": key,
+                "arguments": "{}",
+            }
+        )
+    chat.add_tool("a", "first")
+    chat.add_tool("b", "second")
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+    }
+    native = chat_module._project_chatml
+    seen = []
+
+    def project(items):
+        result = native(items)
+        seen.append(result is not None)
+        return result
+
+    monkeypatch.setattr(chat_module, "_project_chatml", project)
+    result = chat.to_chatml(**options)
+    assert seen == [True]
+    assert result[-3]["content"] == "checking"
+    assert len(result[-3]["tool_calls"]) == 2
+    with monkeypatch.context() as fallback:
+        fallback.setattr(chat_module, "_project_chatml", None)
+        expected = chat.to_chatml(**options)
+    assert result == expected
+    assert generate_cache_key(messages=result) == generate_cache_key(messages=expected)
+    result[-3]["tool_calls"][0]["function"]["name"] = "changed"
+    assert chat.to_chatml(**options) == expected
+    chat.append({"type": "function_call", "name": "lookup", "call_id": "c"})
+    assert (
+        chat.to_chatml(**options)[-1]["tool_calls"][0]["function"]["arguments"] == "{}"
+    )
+    assert seen[-1] is False
+
+
+def test_chatml_native_guard_keeps_reasoning_replay_and_display_options(monkeypatch):
+    import msgflux.chat_messages as chat_module
+    from msgflux.models.reasoning import (
+        OpenAICompatibleReasoningCodec,
+        OpenRouterReasoningCodec,
+    )
+
+    def unexpected(items):
+        pytest.fail("This projection requires the Python converter")
+
+    monkeypatch.setattr(chat_module, "_project_chatml", unexpected)
+    monkeypatch.setattr(chat_module, "_MIN_NATIVE_CHATML_ITEMS", 1)
+    chat = ChatMessages()
+    chat.add_reasoning("private")
+    chat.append(
+        {"type": "function_call", "name": "lookup", "call_id": "a", "arguments": "{}"}
+    )
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+    }
+    chat.to_chatml(include_commentary=True, **options)
+    chat.to_chatml(include_message_ids=True, **options)
+    chat.to_chatml(provider="openrouter", reasoning_codec=OpenRouterReasoningCodec())
