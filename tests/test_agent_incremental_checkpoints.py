@@ -1344,3 +1344,15 @@ def test_stream_carries_only_proven_closed_tool_prefix(expose):
     _publish_stream(messages, settled, snapshot, owner, borrowed=True)
     assert messages._prefix.tools_closed_through == (0 if expose else len(messages) - 1)
     assert list(_pending_tool_calls(messages)) == ["edited" if expose else "pending"]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_interrupt_preserves_shared_history_without_native_calls(pending):
+    messages, _, _, _ = _private_stream_history()
+    settled, snapshot = _borrow_stream(messages)
+    if pending:
+        settled.append({"type": "function_call", "call_id": "a"})
+    assert settled.close_interrupted_tool_calls() == int(pending)
+    assert settled.close_interrupted_tool_calls() == 0
+    assert settled._owned_items[0] is snapshot["items"][0]
+    assert messages._to_state() == snapshot

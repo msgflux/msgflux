@@ -1324,11 +1324,18 @@ class ChatMessages:
         *,
         reason: str | None = None,
     ) -> int:
-        if self._shared_count:
-            # An adapter may retain a pending call passed to interrupted().
-            with self._runtime_lock:
+        with self._runtime_lock:
+            prefix = self._prefix if type(self) is ChatMessages else None
+            pending_calls = pending_tool_calls(self._owned_items, _prefix=prefix)
+            if not pending_calls:
+                return 0
+            if self._shared_count and any(
+                item.get("type") != "function_call" for item in pending_calls.values()
+            ):
+                # Native adapters may retain their input. Resolve again after
+                # detaching so they never receive rows from a shared snapshot.
                 self._detach_stream_baseline()
-        pending_calls = pending_tool_calls(self._owned_items)
+                pending_calls = pending_tool_calls(self._owned_items, _prefix=prefix)
         for call_id, item in pending_calls.items():
             adapter = history_adapter(item)
             if adapter is not None:
