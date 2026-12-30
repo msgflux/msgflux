@@ -509,7 +509,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             is SQLiteCheckpointStore._agent_load_implementation
             and getattr(self.load_latest_run, "__func__", None)
             is SQLiteCheckpointStore._agent_latest_implementation
+            and getattr(self.list_runs, "__func__", None)
+            is SQLiteCheckpointStore._agent_list_implementation
             and self._owns_decoded_items()
+            and getattr(self._denormalize_state, "__func__", None)
+            is SQLiteCheckpointStore._native_denormalize
+            and getattr(self._restore_steps, "__func__", None)
+            is SQLiteCheckpointStore._native_restore_steps
             and getattr(self._iter_message_items, "__func__", None)
             is SQLiteCheckpointStore._native_items
             and getattr(self._take_admitted_items, "__func__", None)
@@ -1867,6 +1873,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         *,
         needs_messages: Callable[[Mapping[str, Any]], bool] | None = None,
         capture: HistoryHandoff | None = None,
+        prefix=None,
     ) -> Dict[str, Any]:
         steps = self._restore_steps(
             namespace,
@@ -1874,6 +1881,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             state_text,
             needs_messages=needs_messages,
             capture=capture,
+            **({"prefix": prefix} if prefix is not None else {}),
         )
         return next(state for state in steps if state is not None)
 
@@ -2046,15 +2054,31 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def _read_stamp(self, namespace, thread_id, text):
         return (self._history_stamp(namespace, thread_id, text), self._schema_version())
 
-    async def _aload_checkpoint(
-        self, namespace, thread_id, run_id=None, *, prevalidate=None, prefix=None
-    ):
-        """Release SQLite and the loop between pages, retrying changed snapshots."""
-        query, args = (
+    @staticmethod
+    def _checkpoint_query(namespace, thread_id, run_id):
+        return (
             (_SELECT_LATEST_STATE, (namespace, thread_id))
             if run_id is None
             else (_SELECT_STATE, (namespace, thread_id, run_id))
         )
+
+    @_locked
+    def _load_agent_checkpoint(self, namespace, thread_id, run_id, prefix):
+        """Capture the same private restore proof as the cooperative reader."""
+        query, args = self._checkpoint_query(namespace, thread_id, run_id)
+        if self._conn.in_transaction or not self._conn_can_reuse_history():
+            prefix = None
+        with self._read_snapshot():
+            row = self._conn.execute(query, args).fetchone()
+            if row is None:
+                return None
+            return self._denormalize_state(namespace, thread_id, row[0], prefix=prefix)
+
+    async def _aload_checkpoint(
+        self, namespace, thread_id, run_id=None, *, prevalidate=None, prefix=None
+    ):
+        """Release SQLite and the loop between pages, retrying changed snapshots."""
+        query, args = self._checkpoint_query(namespace, thread_id, run_id)
         steps = stamp = None
         borrowed = self._lock._is_owned()
         while True:
@@ -3377,6 +3401,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         rows = self._conn.execute(query, tuple(params)).fetchall()
         return [{"run_id": r[0], "status": r[1], "updated_at": r[2]} for r in rows]
+
+    _agent_list_implementation = list_runs
 
     @_locked
     def delete_run(

@@ -1436,3 +1436,66 @@ def test_sync_sqlite_stamp_requires_unchanged_private_snapshot(
         assert manual.state()["messages"] == messages._to_state()
     finally:
         store.close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["warm", "cold", "edited", "stale", "wrapped", "listing", "transaction"]
+)
+def test_sync_thread_restore_reuses_only_private_sqlite_history(
+    tmp_path, monkeypatch, mode
+):
+    from msgflux.data.stores.providers import sqlite
+
+    path = tmp_path / "restore.db"
+    store = SQLiteCheckpointStore(path)
+    try:
+        initial = _ManualRun(store)
+        for index in range(140):
+            initial.messages.add_assistant(str(index))
+        initial.messages.end_turn(event="complete")
+        initial.save("running")
+        before = initial.state()["messages"]
+        if mode == "cold":
+            store.close()
+            store = SQLiteCheckpointStore(path)
+        if mode in ("wrapped", "listing"):
+            method = "list_runs" if mode == "listing" else "load_latest_run"
+            reader = Mock(wraps=getattr(store, method))
+            monkeypatch.setattr(store, method, reader)
+        if mode == "transaction":
+            store._conn.execute("BEGIN")
+        agent = _make_agent(store, [])
+        restored, _, _ = agent._continue_thread_from_checkpoint(
+            messages=ChatMessages(),
+            vars={},
+            model_preference=None,
+            thread_id=THREAD,
+            run_id="next",
+        )
+        if mode in ("wrapped", "listing"):
+            reader.assert_called_once()
+        if mode == "transaction":
+            assert store._conn.in_transaction
+            store._conn.rollback()
+        assert (restored._prefix.saved is not None) == (
+            mode in ("warm", "edited", "stale")
+        )
+        assert (restored._prefix.restore_token is not None) == (mode == "cold")
+        if mode == "edited":
+            restored[1]["content"] = "changed"
+            assert restored._prefix.saved is None
+        if mode == "stale":
+            with sqlite3.connect(path) as other:
+                other.execute("UPDATE checkpoints SET updated_at = updated_at + 1")
+        restored.begin_turn(turn_id="next")
+        restored.add_user("continue")
+        fingerprint = Mock(wraps=sqlite.fingerprint_state)
+        monkeypatch.setattr(sqlite, "fingerprint_state", fingerprint)
+        run = AgentRun(namespace=NS, thread_id=THREAD, run_id="next")
+        with execution_context(scope=_scope("next")), agent_run_context(run):
+            agent._checkpoint_save(restored, {})
+        assert fingerprint.called == (mode not in ("warm", "cold"))
+        assert store.load_state(NS, THREAD, "next")["messages"] == restored._to_state()
+        assert store.load_state(NS, THREAD, RUN)["messages"] == before
+    finally:
+        store.close()
