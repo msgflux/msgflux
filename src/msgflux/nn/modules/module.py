@@ -2280,55 +2280,36 @@ class Module:
 
         return wrapper
 
-    def _maybe_wrap_hooked_method(self, name: str, attr: Any) -> Any:
-        if not callable(attr):
+    def __getattribute__(self, name: str) -> Union[Any, "Module"]:
+        if name.startswith("_"):
+            attr = super().__getattribute__(name)
+            if not callable(attr):
+                return attr
+            state = super().__getattribute__("__dict__")
+        else:
+            # Registered values take priority over class attributes. Registries
+            # may be absent while constructing or restoring a module.
+            state = super().__getattribute__("__dict__")
+            for key in ("_parameters", "_buffers", "_modules"):
+                registry = state.get(key)
+                if registry is not None and name in registry:
+                    return registry[name]
+            attr = super().__getattribute__(name)
+            if not callable(attr):
+                return attr
+
+        # Resolve a wrapper only for an active hook on this particular method.
+        pre_hooks = state.get("_method_pre_hooks")
+        post_hooks = state.get("_method_hooks")
+        if not (
+            (pre_hooks and pre_hooks.get(name)) or (post_hooks and post_hooks.get(name))
+        ):
             return attr
         if isinstance(attr, Module):
             return attr
-
-        pre_hooks = self.__dict__.get("_method_pre_hooks", {})
-        post_hooks = self.__dict__.get("_method_hooks", {})
-        if not (pre_hooks.get(name) or post_hooks.get(name)):
-            return attr
-
         if inspect.ismethod(attr):
             return self._wrap_bound_hooked_method(name, attr)
-
         return self._wrap_callable_hooked_method(name, attr)
-
-    def __getattribute__(self, name: str) -> Union[Any, "Module"]:
-        maybe_wrap = super().__getattribute__("_maybe_wrap_hooked_method")
-
-        # Don't intercept special attributes or private attributes
-        if name.startswith("_"):
-            attr = super().__getattribute__(name)
-            return maybe_wrap(name, attr)
-
-        # Check if this is a registered parameter, buffer, or module
-        # These should take priority over class attributes
-        try:
-            _dict = super().__getattribute__("__dict__")
-
-            if "_parameters" in _dict:
-                _parameters = _dict["_parameters"]
-                if name in _parameters:
-                    return _parameters[name]
-
-            if "_buffers" in _dict:
-                _buffers = _dict["_buffers"]
-                if name in _buffers:
-                    return _buffers[name]
-
-            if "_modules" in _dict:
-                _modules = _dict["_modules"]
-                if name in _modules:
-                    return _modules[name]
-        except AttributeError:
-            pass
-
-        # Fall back to normal attribute access
-        attr = super().__getattribute__(name)
-        return maybe_wrap(name, attr)
 
     def __getattr__(self, name: str) -> Union[Any, "Module"]:
         # This is now only called when attribute truly doesn't exist
