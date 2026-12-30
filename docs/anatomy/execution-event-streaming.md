@@ -316,6 +316,35 @@ event timestamps retain the original event clock. The projection disappears
 with its worker. It is diagnostic evidence about observed boundaries rather
 than a stack trace, proof of quiescence or a replacement for recovery inspection.
 
+## Service Read Offload
+
+Result, inspection, status, run-list, thread-list, health and activity reads
+move ordinary SQLite checkpoint and journal lookups off the service event loop
+for built-in stores. Built-in SQLite checkpoint reads use the cooperative
+reader, which releases the snapshot lock between manifest pages and closes
+partial progress on cancellation. If the saved snapshot changes mid-read or
+history cannot be reused, the reader discards partial progress and performs its
+fallback regular read synchronously while holding the store lock; only the
+normal page path yields between pages.
+
+Other synchronous checkpoint stores and journal or metadata projections run in
+worker threads; custom stores that expose `aload_state` are awaited through
+their own async implementation. Offloaded reads are joined before releasing a
+session lease or the service lock, so cancellation cannot close resources while
+a worker still uses them. Custom store and agent hooks called from those
+workers must be thread-safe, as they already were for async Agent checkpoint
+writes.
+
+Final-answer projection scans ordinary trailing message records when the
+history has stable unique item IDs, before falling back to the full ChatML
+projector for tool, reasoning, legacy or malformed shapes. It keeps the same
+answer contract; complex or malformed checkpoints still use the projected path.
+For a reproducible probe run:
+
+```bash
+uv run python scripts/benchmark_service_read_loop.py --rounds 3 --lock
+```
+
 ## Durability Boundary
 
 Execution events are presentation and observability data. They are deliberately

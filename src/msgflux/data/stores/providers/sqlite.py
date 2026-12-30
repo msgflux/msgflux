@@ -2126,60 +2126,67 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 return None
             return self._denormalize_state(namespace, thread_id, row[0], prefix=prefix)
 
-    async def _aload_checkpoint(
+    async def _aload_checkpoint(  # noqa: C901 - transactional page loop
         self, namespace, thread_id, run_id=None, *, prevalidate=None, prefix=None
     ):
-        """Release SQLite and the loop between pages, retrying changed snapshots."""
+        """Release SQLite and the loop between pages."""
         query, args = self._checkpoint_query(namespace, thread_id, run_id)
         steps = stamp = None
         borrowed = self._lock._is_owned()
-        while True:
-            # A full commit may be running on an executor thread.
-            if not self._lock.acquire(blocking=False):
-                await asyncio.sleep(_READ_RETRY_SECONDS)
-                continue
-            try:
-                can_yield = (
-                    not borrowed
-                    and not self._conn.in_transaction
-                    and self._conn_can_reuse_history()
-                )
-                with self._read_snapshot():
-                    row = self._conn.execute(query, args).fetchone()
-                    if row is None:
-                        return None
-                    current = (
-                        self._read_stamp(namespace, thread_id, row[0])
-                        if can_yield
-                        else None
+        try:
+            while True:
+                # A full commit may be running on an executor thread.
+                if not self._lock.acquire(blocking=False):
+                    await asyncio.sleep(_READ_RETRY_SECONDS)
+                    continue
+                try:
+                    can_yield = (
+                        not borrowed
+                        and not self._conn.in_transaction
+                        and self._conn_can_reuse_history()
                     )
-                    if current is None or (steps is not None and current != stamp):
-                        # Discard the partial timeline before one uninterrupted read.
-                        if steps is not None:
-                            steps.close()
-                        if prevalidate is not None:
+                    with self._read_snapshot():
+                        row = self._conn.execute(query, args).fetchone()
+                        if row is None:
                             return None
-                        return self._denormalize_state(namespace, thread_id, row[0])
-                    if steps is None:
-                        stamp = current
-                        if prevalidate is not None and not self._needs_prevalidation(
-                            row[0], prevalidate
-                        ):
-                            return None
-                        steps = self._restore_steps(
-                            namespace,
-                            thread_id,
-                            row[0],
-                            needs_messages=prevalidate,
-                            prefix=prefix,
-                            prevalidating=prevalidate is not None,
+                        current = (
+                            self._read_stamp(namespace, thread_id, row[0])
+                            if can_yield
+                            else None
                         )
-                    result = next(steps)
-                    if result is not None:
-                        return stamp if prevalidate is not None else result
-            finally:
-                self._lock.release()
-            await asyncio.sleep(0)
+                        if current is None or (steps is not None and current != stamp):
+                            # Discard partial progress before one regular read.
+                            if steps is not None:
+                                steps.close()
+                            if prevalidate is not None:
+                                return None
+                            return self._denormalize_state(namespace, thread_id, row[0])
+                        if steps is None:
+                            stamp = current
+                            if (
+                                prevalidate is not None
+                                and not self._needs_prevalidation(row[0], prevalidate)
+                            ):
+                                return None
+                            steps = self._restore_steps(
+                                namespace,
+                                thread_id,
+                                row[0],
+                                needs_messages=prevalidate,
+                                prefix=prefix,
+                                prevalidating=prevalidate is not None,
+                            )
+                        result = next(steps)
+                        if result is not None:
+                            return stamp if prevalidate is not None else result
+                finally:
+                    self._lock.release()
+                await asyncio.sleep(0)
+
+        except BaseException:
+            if steps is not None:
+                steps.close()
+            raise
 
     def _read_manifest_segment(
         self,
