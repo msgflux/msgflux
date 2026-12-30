@@ -634,22 +634,23 @@ class AgentService:
                     # that order recovery before waiter callbacks do not yield.
                     self.store.thread(thread_id)
                 return lease
-            await self._refresh_workspace_policy(thread_id, state)
+            # Keep warm-session policy refresh synchronous so resume reaches
+            # worker replacement before waiter callbacks read the journal.
+            self._refresh_workspace_policy(thread_id, state)
         except BaseException:
             await lease.aclose()
             raise
         return lease
 
-    async def _refresh_workspace_policy(
+    def _refresh_workspace_policy(
         self, thread_id: str, state: WorkspacePolicyState
     ) -> None:
         revision = state.current.revision
-        if revision and type(self.store) is SQLiteServiceStore:
-            saved = await self._run_read(
-                self.store._workspace_policy_after, thread_id, revision
-            )
-        else:
-            saved = await self._run_read(self.store.workspace_policy, thread_id)
+        saved = (
+            self.store._workspace_policy_after(thread_id, revision)
+            if revision and type(self.store) is SQLiteServiceStore
+            else self.store.workspace_policy(thread_id)
+        )
         if saved is not None and saved.revision > state.current.revision:
             state.current = clipped_policy(saved, state.workspace)
 
@@ -1269,7 +1270,7 @@ class AgentService:
                 state = session.workspace_policy_state
                 if state is not None:
                     # History validation may have yielded since session acquisition.
-                    await self._refresh_workspace_policy(thread_id, state)
+                    self._refresh_workspace_policy(thread_id, state)
             record, cancelled = await self._persist_admission(
                 thread_id,
                 request_id,
