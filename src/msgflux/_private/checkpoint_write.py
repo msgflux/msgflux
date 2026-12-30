@@ -255,6 +255,7 @@ def plan_append(
     run_id: str,
     expected_revision: int | None = None,
     owner: HistoryPrefix | None = None,
+    extension_state: Mapping[str, Any] | None = None,
 ) -> AppendPlan | None:
     """Return an append plan only when the whole prior history is unchanged.
 
@@ -273,7 +274,11 @@ def plan_append(
         if resolved is None:
             return None
         messages, suffix, digest = resolved
-        if not _updates_are_json_native(state, messages, run.extension_state):
+        if not _updates_are_json_native(
+            state,
+            messages,
+            run.extension_state if extension_state is None else extension_state,
+        ):
             return None
         updates = {
             key: value for key, value in state.items() if key not in _HISTORY_KEYS

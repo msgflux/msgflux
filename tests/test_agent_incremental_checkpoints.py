@@ -595,7 +595,7 @@ def test_interleaved_runs_keep_independent_trackers(checkpoint_store):
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_append_detaches_only_new_messages_before_dispatch(
+def test_append_detaches_history_before_dispatch(
     checkpoint_store, monkeypatch, asynchronous
 ):
     import msgflux.chat_messages as chat
@@ -611,10 +611,10 @@ def test_append_detaches_only_new_messages_before_dispatch(
     copied = []
     original = chat.copy_history
 
-    def record(value):
+    def record(value, **kwargs):
         if value is history._items:
             copied.append(value)
-        return original(value)
+        return original(value, **kwargs)
 
     dispatch = checkpoint_store.append_state
 
@@ -628,7 +628,7 @@ def test_append_detaches_only_new_messages_before_dispatch(
         patch.setattr(chat, "copy_history", record)
         patch.setattr(checkpoint_store, "append_state", edit_during_write)
         manual.save()
-    assert not copied
+    assert bool(copied) is asynchronous
     assert manual.appends[-1]["delta"] == 1
     assert manual.state()["messages"] == expected
     # A later save detects both nested edits and performs a full replacement.
@@ -655,7 +655,7 @@ def test_exposed_async_append_plan_runs_in_worker_and_detaches_fallback(
             (
                 threading.current_thread(),
                 args[2]["messages"]["items"] is history._owned_items,
-                kwargs.get("owner") is history._prefix,
+                kwargs.get("owner"),
             )
         )
         return original(*args, **kwargs)
@@ -665,7 +665,7 @@ def test_exposed_async_append_plan_runs_in_worker_and_detaches_fallback(
     manual.save()
     assert calls
     assert all(thread is not main_thread for thread, _, _ in calls)
-    assert all(borrowed and owner for _, borrowed, owner in calls)
+    assert all(not borrowed and owner is None for _, borrowed, owner in calls)
     assert manual.appends[-1]["delta"] == 1
     assert manual.state()["messages"]["items"][-1]["content"] == "answer"
 
@@ -1540,5 +1540,55 @@ def test_sync_thread_restore_reuses_only_private_sqlite_history(
         assert fingerprint.called == (mode not in ("warm", "cold"))
         assert store.load_state(NS, THREAD, "next")["messages"] == restored._to_state()
         assert store.load_state(NS, THREAD, RUN)["messages"] == before
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_exposed_plan_freezes_snapshot_while_worker_blocks(tmp_path, monkeypatch):
+    from msgflux.nn.modules.agent import conversation
+
+    store = SQLiteCheckpointStore(
+        tmp_path / "blocked-plan.sqlite3", synchronous="NORMAL"
+    )
+    manual = _ManualRun(store, asynchronous=True)
+    history = manual.messages
+    history[1]["metadata"] = {"inner": ["before"]}
+    try:
+        with execution_context(scope=manual.scope), agent_run_context(manual.run):
+            await manual.agent._acheckpoint_save(history, {}, status="running")
+            history.add_assistant("answer")
+            entered = threading.Event()
+            release = threading.Event()
+            seen = []
+            original = conversation.plan_append
+
+            def blocked(*args, **kwargs):
+                seen.append(args[2]["messages"]["items"])
+                entered.set()
+                assert release.wait(5)
+                return original(*args, **kwargs)
+
+            monkeypatch.setattr(conversation, "plan_append", blocked)
+            task = asyncio.create_task(
+                manual.agent._acheckpoint_save(history, {}, status="running")
+            )
+            while not entered.is_set():
+                await asyncio.sleep(0.001)
+            history[1]["metadata"]["inner"].append("during")
+            history.add_user("concurrent")
+            release.set()
+            await asyncio.wait_for(task, 5)
+        state = manual.state()
+        assert seen and seen[0] is not history._owned_items
+        assert state["messages"]["items"][1]["metadata"]["inner"] == ["before"]
+        assert len(state["messages"]["items"]) == 3
+        assert all(
+            item.get("content") != "concurrent" for item in state["messages"]["items"]
+        )
+        with execution_context(scope=manual.scope), agent_run_context(manual.run):
+            await manual.agent._acheckpoint_save(history, {}, status="running")
+        state = manual.state()
+        assert state["messages"]["items"] == history._to_state()["items"]
     finally:
         store.close()

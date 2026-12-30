@@ -1818,7 +1818,7 @@ class AgentConversationMixin:
         task_result: Any = _TASK_RESULT_UNSET,
         shared_items: list | None = None,
     ):
-        """Detach exposed histories and hash them in a joined worker thread."""
+        """Freeze the state once, then hash its exposed prefix in a worker."""
         if (
             tracker is None
             or shared_items is not None
@@ -1840,14 +1840,15 @@ class AgentConversationMixin:
                 task_result=task_result,
                 **({"shared_items": shared_items} if shared_items is not None else {}),
             )
-        # Exposed histories need a full rehash for every append attempt. Keep
-        # the borrowed snapshot contract and hash the live prefix in a joined
-        # worker; a rejected plan detaches the full state before returning.
+        # Exposed histories need a full rehash for every append attempt. Capture
+        # one coherent snapshot including control fields before crossing the
+        # await; the worker and fallback commit both use only this snapshot.
         state = self._build_checkpoint_state(
-            messages,
-            status=status,
-            task_result=task_result,
-            _snapshot_items=messages._owned_items,
+            messages, status=status, task_result=task_result
+        )
+        runtime = state.get("runtime")
+        extensions = (
+            runtime.get("extensions", {}) if isinstance(runtime, Mapping) else {}
         )
         loop = asyncio.get_running_loop()
         work = loop.run_in_executor(
@@ -1863,7 +1864,8 @@ class AgentConversationMixin:
                 thread_id=thread_id,
                 run_id=run_id,
                 expected_revision=revision,
-                owner=messages._prefix,
+                owner=None,
+                extension_state=extensions,
             ),
         )
         cancelled = None
@@ -1872,12 +1874,13 @@ class AgentConversationMixin:
                 await asyncio.wait((work,))
             except asyncio.CancelledError as exc:
                 cancelled = exc
-        plan = work.result()
         if cancelled is not None:
+            if not work.cancelled():
+                work.exception()
             raise cancelled
+        plan = work.result()
         if plan is not None:
             return None, plan
-        state["messages"] = messages._to_state()
         return state, None
 
     _checkpoint_planner = _prepare_checkpoint_write
@@ -2003,6 +2006,8 @@ class AgentConversationMixin:
             and messages._prefix.exclusive
             and getattr(self._prepare_checkpoint_write, "__func__", None)
             is AgentConversationMixin._checkpoint_planner
+            and getattr(self._aprepare_checkpoint_write, "__func__", None)
+            is AgentConversationMixin._acommit_checkpoint_prepare
             and getattr(self._acommit_checkpoint_state, "__func__", None)
             is AgentConversationMixin._stream_commit
         ):
@@ -2210,6 +2215,8 @@ class AgentConversationMixin:
             and _native_snapshot(messages, self._build_checkpoint_state)
             and getattr(self._prepare_checkpoint_write, "__func__", None)
             is AgentConversationMixin._checkpoint_planner
+            and getattr(self._aprepare_checkpoint_write, "__func__", None)
+            is AgentConversationMixin._acommit_checkpoint_prepare
             and not checkpoint_store._lock._is_owned()
         ):
             # The built-in builder detached the timeline and extensions before
