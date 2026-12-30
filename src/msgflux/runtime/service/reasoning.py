@@ -10,9 +10,13 @@ async def reasoning_effort_status(store, thread_id, session):
     """Read the saved selection and discover levels for a fixed chat model."""
     agent = session.agent
     scope = session.scope(thread_id)
-    with session.context(scope):
-        current = agent.get_reasoning_effort(scope=scope)
-    desired = store.thread_effort(thread_id)
+
+    def read_current():
+        with session.context(scope):
+            return agent.get_reasoning_effort(scope=scope)
+
+    current = await asyncio.to_thread(read_current)
+    desired = await asyncio.to_thread(store.thread_effort, thread_id)
     pending = desired if desired != current else None
     model = agent.model
     provider = getattr(model, "provider", None)

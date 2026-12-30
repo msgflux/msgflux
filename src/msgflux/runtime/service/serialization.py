@@ -205,11 +205,69 @@ __all__ = [
 ]
 
 
-def checkpoint_answer(checkpoint: dict) -> str | None:
-    """Extract final assistant text, if present, from a completed checkpoint."""
-    response_text = checkpoint.get("response_text")
-    if isinstance(response_text, str):
-        return response_text
+_UNHANDLED_ANSWER = object()
+_SECTION_END = object()
+_TEXT_PART_TYPES = {"text", "image_url", "video_url", "file", "audio_url"}
+
+
+def _message_content_answer(content) -> str | None:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return str(content)
+    converted = []
+    for part in content:
+        if not isinstance(part, dict):
+            continue
+        part_type = part.get("type")
+        if part_type in _TEXT_PART_TYPES:
+            converted.append((part_type, part))
+        elif part_type in {"output_text", "input_text"}:
+            converted.append(("text", part))
+        elif part_type in {"input_image", "input_file", "input_audio"}:
+            converted.append(("other", part))
+    if len(converted) == 1 and converted[0][0] == "text":
+        return converted[0][1].get("text", "")
+    if not converted:
+        return ""
+    text = "".join(
+        part.get("text", "") for part_type, part in converted if part_type == "text"
+    )
+    return text if text else None
+
+
+def _plain_message_answer(item) -> str | None | object:
+    """Read a normalized message tail without projecting the whole history."""
+    role = item.get("role")
+    if role == "user":
+        return _SECTION_END
+    if role == "assistant":
+        return _message_content_answer(item.get("content", []))
+    return None
+
+
+def _scan_checkpoint_answer(items: list) -> str | None | object:
+    """Fast tail scan for ordinary message checkpoints; signal fallback otherwise."""
+    for item in reversed(items):
+        if not isinstance(item, dict):
+            return _UNHANDLED_ANSWER
+        item_type = item.get("type")
+        if item_type in {"turn", "model_configuration"}:
+            continue
+        if item_type == "message":
+            answer = _plain_message_answer(item)
+            if answer is _SECTION_END:
+                return None
+            if answer is not None:
+                return answer
+            continue
+        if item_type == "function_call_output":
+            continue
+        return _UNHANDLED_ANSWER
+    return None
+
+
+def _projected_checkpoint_answer(checkpoint: dict) -> str | None:
     messages = ChatMessages()
     messages._hydrate_state(checkpoint["messages"])
     for message in reversed(messages.to_chatml()):
@@ -234,3 +292,18 @@ def checkpoint_answer(checkpoint: dict) -> str | None:
             if text:
                 return text
     return None
+
+
+def checkpoint_answer(checkpoint: dict) -> str | None:
+    """Extract final assistant text, if present, from a completed checkpoint."""
+    response_text = checkpoint.get("response_text")
+    if isinstance(response_text, str):
+        return response_text
+    state = checkpoint.get("messages")
+    if isinstance(state, dict):
+        items = state.get("items")
+        if isinstance(items, list):
+            answer = _scan_checkpoint_answer(items)
+            if answer is not _UNHANDLED_ANSWER:
+                return answer
+    return _projected_checkpoint_answer(checkpoint)

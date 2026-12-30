@@ -576,7 +576,7 @@ class AgentService:
 
     async def _create_session(self, thread_id: str) -> AgentSession:
         self._require_open()
-        thread = self.store.thread(thread_id)
+        thread = await asyncio.to_thread(self.store.thread, thread_id)
         factory = self._factories[thread.agent_id]
         session = factory(thread)
         if inspect.isawaitable(session):
@@ -587,7 +587,7 @@ class AgentService:
             raise ServiceConflictError("Factories must isolate Agents by thread")
         try:
             scope = session.scope(thread_id)
-            stored = self.store.workspace_policy(thread_id)
+            stored = await asyncio.to_thread(self.store.workspace_policy, thread_id)
             selected = stored or initial_policy(thread_id, scope.workspace)
             session.workspace_policy_state = (
                 WorkspacePolicyState(
@@ -623,30 +623,33 @@ class AgentService:
         # On hits the policy lookup also checks that the thread is live.
         ready = self._cache.has_ready_session(thread_id)
         if not ready:
-            self.store.thread(thread_id)
+            await asyncio.to_thread(self.store.thread, thread_id)
         lease = await self._cache.acquire(thread_id)
         try:
             session = lease.session
             state = session.workspace_policy_state
             if state is None:
                 if ready:
+                    # Keep the warm-session liveness check synchronous so callers
+                    # that order recovery before waiter callbacks do not yield.
                     self.store.thread(thread_id)
                 return lease
-            self._refresh_workspace_policy(thread_id, state)
+            await self._refresh_workspace_policy(thread_id, state)
         except BaseException:
             await lease.aclose()
             raise
         return lease
 
-    def _refresh_workspace_policy(
+    async def _refresh_workspace_policy(
         self, thread_id: str, state: WorkspacePolicyState
     ) -> None:
         revision = state.current.revision
-        saved = (
-            self.store._workspace_policy_after(thread_id, revision)
-            if revision and type(self.store) is SQLiteServiceStore
-            else self.store.workspace_policy(thread_id)
-        )
+        if revision and type(self.store) is SQLiteServiceStore:
+            saved = await asyncio.to_thread(
+                self.store._workspace_policy_after, thread_id, revision
+            )
+        else:
+            saved = await asyncio.to_thread(self.store.workspace_policy, thread_id)
         if saved is not None and saved.revision > state.current.revision:
             state.current = clipped_policy(saved, state.workspace)
 
@@ -690,7 +693,7 @@ class AgentService:
     async def release_session(self, thread_id: str) -> bool:
         """Release idle owned resources; keep the logical thread and saved state."""
         self._require_open()
-        self.store.thread(thread_id)
+        await asyncio.to_thread(self.store.thread, thread_id)
         return await self._cache.release(thread_id)
 
     async def thread_status(self, thread_id: str) -> ThreadStatus:
@@ -701,15 +704,19 @@ class AgentService:
                 account = worker.scope.account_name if worker is not None else None
                 state = session.workspace_policy_state
                 policy = state.current if state is not None else None
-            thread = self.store.thread(thread_id)
+            thread = await asyncio.to_thread(self.store.thread, thread_id)
             scope = session.scope(
                 thread_id,
                 account_name=account or thread.account_name or self.default_account,
             )
-            with session.context(scope):
-                model, provider, effort, capacity = thread_model_status(
-                    session.agent, scope
-                )
+
+            def read_model_status():
+                with session.context(scope):
+                    return thread_model_status(session.agent, scope)
+
+            model, provider, effort, capacity = await asyncio.to_thread(
+                read_model_status
+            )
             return ThreadStatus(
                 thread_id,
                 thread.account_name or self.default_account,
@@ -738,10 +745,15 @@ class AgentService:
                 self._require_open()
                 self._require_no_maintenance(thread_id)
                 self._notify_before_write()
-                self.store.set_thread_effort(thread_id, effort)
-                return msgspec.structs.replace(
+                _, cancelled = await self._run_journal(
+                    self.store.set_thread_effort, thread_id, effort
+                )
+                result = msgspec.structs.replace(
                     status, pending=None if effort == status.current else effort
                 )
+                if cancelled is not None:
+                    raise cancelled
+                return result
 
     async def workspace_policy(self, thread_id: str) -> WorkspacePolicy:
         """Read this thread's effective policy without creating default rows."""
@@ -843,26 +855,40 @@ class AgentService:
                 list_runs = getattr(store, "list_runs", None)
                 if not callable(list_runs):
                     return ()
-                summaries = []
-                for item in list_runs(session.namespace, thread_id):
-                    # msgspec's strict conversion intentionally rejects integer to
-                    # float coercion, so normalize the one permitted provider form.
-                    record = dict(item)
-                    updated_at = record.get("updated_at")
-                    if isinstance(updated_at, int) and not isinstance(updated_at, bool):
-                        record["updated_at"] = float(updated_at)
-                    summaries.append(
-                        msgspec.convert(record, type=RunSummary, strict=True)
-                    )
-                return tuple(summaries)
+
+                def read_summaries():
+                    summaries = []
+                    for item in list_runs(session.namespace, thread_id):
+                        # msgspec's strict conversion intentionally rejects integer to
+                        # float coercion, so normalize the one permitted provider form.
+                        record = dict(item)
+                        updated_at = record.get("updated_at")
+                        if isinstance(updated_at, int) and not isinstance(
+                            updated_at, bool
+                        ):
+                            record["updated_at"] = float(updated_at)
+                        summaries.append(
+                            msgspec.convert(record, type=RunSummary, strict=True)
+                        )
+                    return tuple(summaries)
+
+                return await asyncio.to_thread(read_summaries)
 
     async def thread_result(self, thread_id: str) -> RunResult:
         """Select the latest admission once and return its current run result."""
         self._require_open()
-        admission = self.store.latest_admission(thread_id)
+        admission = await asyncio.to_thread(self.store.latest_admission, thread_id)
         if admission is None:
             raise KeyError(f"Thread {thread_id} has no admitted runs")
         return await self.run_result(thread_id, admission.receipt.run_id)
+
+    @staticmethod
+    async def _aload_checkpoint_state(store, namespace, thread_id, run_id):
+        if type(store) is SQLiteCheckpointStore:
+            return await store._aload_checkpoint(namespace, thread_id, run_id)
+        if hasattr(store, "aload_state"):
+            return await store.aload_state(namespace, thread_id, run_id)
+        return await asyncio.to_thread(store.load_state, namespace, thread_id, run_id)
 
     async def run_result(self, thread_id: str, run_id: str) -> RunResult:
         """Return the answer recorded for this run; unfinished runs have no output."""
@@ -870,14 +896,18 @@ class AgentService:
             checkpoint_answer,
         )
 
-        receipt = self.receipt_for_run(thread_id, run_id)
+        receipt = await asyncio.to_thread(self.receipt_for_run, thread_id, run_id)
         if receipt.status != "completed":
             return RunResult(thread_id, run_id, receipt.status, error=receipt.error)
         async with self._use_session(thread_id) as session:
-            admission = self.store.get_for_run(thread_id, run_id)
+            admission = await asyncio.to_thread(
+                self.store.get_for_run, thread_id, run_id
+            )
             store = session.checkpoint_store
             checkpoint = (
-                store.load_state(admission.namespace, thread_id, run_id)
+                await self._aload_checkpoint_state(
+                    store, admission.namespace, thread_id, run_id
+                )
                 if store is not None
                 else None
             )
@@ -885,9 +915,8 @@ class AgentService:
                 raise ServiceRecoveryRequiredError(
                     "Completed run has no final checkpoint"
                 )
-            return RunResult(
-                thread_id, run_id, "completed", output=checkpoint_answer(checkpoint)
-            )
+            answer = checkpoint_answer(checkpoint)
+            return RunResult(thread_id, run_id, "completed", output=answer)
 
     async def inspect_run(self, thread_id: str, run_id: str) -> RunInspection:
         """Read recorded evidence without changing state or promising safe replay."""
@@ -895,19 +924,23 @@ class AgentService:
         validate_identifier(run_id, "run_id")
         async with self._use_session(thread_id) as session:
             async with self._lock:
-                admission = self.store.get_for_run(thread_id, run_id)
+                local_worker = self._worker_for_run(thread_id, run_id) is not None
+                admission = await asyncio.to_thread(
+                    self.store.get_for_run, thread_id, run_id
+                )
                 store = session.checkpoint_store
                 namespace_matches = (
                     admission is None or admission.namespace == session.namespace
                 )
                 checkpoint = (
-                    store.load_state(session.namespace, thread_id, run_id)
+                    await self._aload_checkpoint_state(
+                        store, session.namespace, thread_id, run_id
+                    )
                     if store is not None and namespace_matches
                     else None
                 )
                 if admission is None and checkpoint is None:
                     raise KeyError(run_id)
-                local_worker = self._worker_for_run(thread_id, run_id) is not None
                 receipt = admission.receipt if admission is not None else None
                 requires_quiescence, reasons = admission_evidence(
                     admission, session.namespace, self._owner_id, local_worker
@@ -916,6 +949,7 @@ class AgentService:
                 checkpoint_revision = None
                 approval_phase = None
                 approval_request_count = 0
+                scope = None
                 if checkpoint is None:
                     if (
                         namespace_matches
@@ -937,9 +971,37 @@ class AgentService:
                     )
                     reasons.extend(approval_reasons)
                     if checkpoint_status is not None:
-                        reasons.extend(
-                            checkpoint_reasons(session, checkpoint, thread_id, run_id)
+                        scope = session.scope(thread_id, run_id=run_id)
+
+                def read_evidence():
+                    evidence_reasons = (
+                        list(
+                            checkpoint_reasons(
+                                session,
+                                checkpoint,
+                                thread_id,
+                                run_id,
+                                scope=scope,
+                            )
                         )
+                        if checkpoint is not None and checkpoint_status is not None
+                        else []
+                    )
+                    background_tasks = (
+                        tuple(
+                            session.task_store.list_summaries(
+                                thread_id=thread_id, run_id=run_id
+                            )
+                        )
+                        if session.task_store is not None and namespace_matches
+                        else ()
+                    )
+                    return evidence_reasons, background_tasks
+
+                evidence_reasons, background_tasks = await asyncio.to_thread(
+                    read_evidence
+                )
+                reasons.extend(evidence_reasons)
                 return RunInspection(
                     run_id=run_id,
                     receipt=receipt,
@@ -949,15 +1011,7 @@ class AgentService:
                     requires_quiescence=requires_quiescence,
                     approval_phase=approval_phase,
                     approval_request_count=approval_request_count,
-                    background_tasks=(
-                        tuple(
-                            session.task_store.list_summaries(
-                                thread_id=thread_id, run_id=run_id
-                            )
-                        )
-                        if session.task_store is not None and namespace_matches
-                        else ()
-                    ),
+                    background_tasks=background_tasks,
                     reasons=tuple(dict.fromkeys(reasons)),
                 )
 
@@ -1211,7 +1265,7 @@ class AgentService:
                 state = session.workspace_policy_state
                 if state is not None:
                     # History validation may have yielded since session acquisition.
-                    self._refresh_workspace_policy(thread_id, state)
+                    await self._refresh_workspace_policy(thread_id, state)
             record, cancelled = await self._persist_admission(
                 thread_id,
                 request_id,
@@ -1548,7 +1602,7 @@ class AgentService:
         when their worker settles; admission status remains durable.
         """
         async with self._lock:
-            receipt, worker = self._activity_worker(thread_id, run_id)
+            receipt, worker = await self._activity_worker(thread_id, run_id)
             if worker is None:
                 return RunActivity(
                     thread_id=thread_id, run_id=run_id, status=receipt.status
@@ -1557,10 +1611,10 @@ class AgentService:
                 receipt, interrupted=worker.scope.abort_signal.aborted
             )
 
-    def _activity_worker(self, thread_id, run_id):
+    async def _activity_worker(self, thread_id, run_id):
         """Resolve local ownership while the caller holds the service lock."""
         self._require_open()
-        receipt = self.receipt_for_run(thread_id, run_id)
+        receipt = await asyncio.to_thread(self.receipt_for_run, thread_id, run_id)
         worker = self._workers.get((thread_id, receipt.request_id))
         if (
             worker is None
@@ -1581,7 +1635,7 @@ class AgentService:
         """Read bounded call previews without loading history or live sessions."""
         limit = self._activity_settings.limit(limit)
         async with self._lock:
-            receipt, worker = self._activity_worker(thread_id, run_id)
+            receipt, worker = await self._activity_worker(thread_id, run_id)
             return RunToolCalls(
                 thread_id=thread_id,
                 run_id=run_id,

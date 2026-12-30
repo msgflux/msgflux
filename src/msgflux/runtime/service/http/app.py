@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 from collections.abc import AsyncGenerator, Callable, Sequence
 from uuid import uuid4
@@ -139,7 +140,7 @@ def create_service_app(  # noqa: C901
     @router.route("GET", "/v1/health")
     async def health() -> Response:
         # Check service availability without invoking a configured Agent factory.
-        service.threads()
+        await asyncio.to_thread(service.threads)
         return _response(HealthRecord(instance_id, default_agent=service.default_agent))
 
     @router.route("GET", "/v1/service/inspection")
@@ -177,9 +178,8 @@ def create_service_app(  # noqa: C901
 
     @router.route("GET", "/v1/threads")
     async def list_threads() -> Response:
-        return _response(
-            {"threads": [_thread_payload(thread) for thread in service.threads()]}
-        )
+        threads = await asyncio.to_thread(service.threads)
+        return _response({"threads": [_thread_payload(thread) for thread in threads]})
 
     @router.route("GET", "/v1/model-accounts")
     async def list_model_accounts() -> Response:

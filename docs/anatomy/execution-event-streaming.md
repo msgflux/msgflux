@@ -316,6 +316,24 @@ event timestamps retain the original event clock. The projection disappears
 with its worker. It is diagnostic evidence about observed boundaries rather
 than a stack trace, proof of quiescence or a replacement for recovery inspection.
 
+## Service Read Offload
+
+Result, inspection, status, run-list, thread-list, health and activity reads
+keep blocking checkpoint and journal lookups off the service event loop. Built-in SQLite
+checkpoint reads use the cooperative reader, which releases the snapshot lock
+between manifest pages and retries if the saved state changes mid-read. Other
+checkpoint stores load in a worker thread, while journal lookups and metadata
+projections use the same off-loop path.
+
+Final-answer projection scans ordinary trailing message records before falling
+back to the full ChatML projector for tool, reasoning or legacy shapes. It keeps
+the same answer contract and avoids hydrating the entire conversation on a
+common completed run. For a reproducible probe run:
+
+```bash
+uv run python scripts/benchmark_service_read_loop.py --rounds 3 --lock
+```
+
 ## Durability Boundary
 
 Execution events are presentation and observability data. They are deliberately
