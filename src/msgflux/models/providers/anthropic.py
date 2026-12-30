@@ -29,6 +29,7 @@ from msgflux.models.provider_env import ProviderEnvBase
 from msgflux.models.reasoning import AnthropicThinkingCodec
 from msgflux.models.registry import register_model
 from msgflux.models.sse import decode_sse_payload
+from msgflux.tools.runtime import _copy_mapping
 
 ANTHROPIC_API_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
@@ -530,8 +531,11 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
         converted = {"name": function.get("name")}
         if function.get("description"):
             converted["description"] = function["description"]
-        converted["input_schema"] = deepcopy(
-            function.get("parameters") or {"type": "object"}
+        parameters = function.get("parameters") or {"type": "object"}
+        converted["input_schema"] = (
+            _copy_mapping(parameters, "parameters")
+            if type(parameters) is dict
+            else deepcopy(parameters)
         )
         if function.get("strict") is not None:
             converted["strict"] = function["strict"]

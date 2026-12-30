@@ -160,7 +160,7 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         function: dict[str, Any] = {"name": self.name}
         if self.description is not None:
             function["description"] = self.description
-        function["parameters"] = deepcopy(dict(self.input_schema))
+        function["parameters"] = _copy_mapping(self.input_schema, "input_schema")
         if self.strict is not None:
             function["strict"] = self.strict
         return {"type": "function", "function": function}

@@ -14,6 +14,11 @@ from msgflux._private.history_copy import request_size_cache
 from msgflux.runtime.context import _get_abort_signal
 
 try:
+    from msgspec_ext.json_guard import eligible as _native_eligible
+except ImportError:
+    _native_eligible = None
+
+try:
     from msgspec_ext.json_guard import json_size_step as _json_size_step
 except ImportError:
     _json_size_step = None
@@ -189,6 +194,21 @@ class _UnsupportedError(Exception):
     pass
 
 
+def _encode_tools_list(value: list) -> bytes | None:
+    # Tool schemas are a large, ordinary JSON subtree on every model request.
+    # The stdlib encoder matches the builder's float spelling exactly; keep the
+    # structural fallback for unsupported values, deep trees or invalid text.
+    try:
+        return json.dumps(
+            value,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode()
+    except (TypeError, ValueError, RecursionError):
+        return None
+
+
 def _message_head(value):
     """Match exact key order without hashing arbitrary long request strings."""
     if len(value) == 2:
@@ -279,6 +299,22 @@ class _Builder:
                 buf.extend(b",")
             self._string(key)
             buf.extend(b":")
+            if (
+                depth == 0
+                and key == "tools"
+                and type(child) is list
+                and _MAX_DEPTH >= 64
+                and _native_eligible is not None
+                and _native_eligible([child], 1, 0)
+            ):
+                encoded = _encode_tools_list(child)
+                if encoded is not None:
+                    if len(encoded) >= _BLOCK_BYTES:
+                        self.flush()
+                        self.parts.append(encoded)
+                    else:
+                        buf.extend(encoded)
+                    continue
             self.append(child, depth + 1)
         buf.extend(b"}")
 

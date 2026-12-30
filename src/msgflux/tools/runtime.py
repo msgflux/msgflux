@@ -5,6 +5,8 @@ from typing import Any, Mapping
 
 import msgspec
 
+from msgflux._private.history_copy import copy_history
+
 _OUTCOME_STATUSES = {
     "blocked",
     "completed",
@@ -25,7 +27,12 @@ def _require_name(value: Any, subject: str) -> str:
 def _copy_mapping(value: Mapping[str, Any], subject: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"`{subject}` must be a mapping")
-    return deepcopy(dict(value))
+    # Exact dicts use the plain-tree fast path; mapping subclasses retain
+    # deepcopy semantics, including custom copy hooks and their result type.
+    if type(value) is not dict:
+        return deepcopy(value)
+    # Keep the detached root mapping before copy_history's shared-tree path.
+    return copy_history(dict(value))
 
 
 class FeedbackSpec(msgspec.Struct, frozen=True, kw_only=True):
