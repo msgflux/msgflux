@@ -168,6 +168,7 @@ def test_sqlite_commit_validates_prior_payloads_in_bounded_batches(tmp_path):
             statement
             for statement in statements
             if "CROSS JOIN checkpoint_message_items" in statement
+            or "LEFT JOIN checkpoint_message_items" in statement
             or "SELECT item_ref, item FROM checkpoint_message_items" in statement
         ]
         assert len(payload_queries) == 3

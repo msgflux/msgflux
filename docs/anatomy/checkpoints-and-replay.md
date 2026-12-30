@@ -317,6 +317,21 @@ avoids building another temporary index for an `IN` list. Single references,
 keys containing embedded NULs and connections without `json_each` keep the
 parameterized `IN` query. The manifest determines occurrence order.
 
+SQLite records a private `_messages.payload_size_hint` alongside the inline
+entries or manifest. Writers count each encoded occurrence, including repeated
+references. Appends carry the previous estimate forward and charge the delta.
+Legacy prefixes and deferred rows can be uncounted, and JSON text contributes
+its character count. The estimate only decides whether to start a bounded
+handoff. The reader still enforces the actual budget and validates the archive
+when it declines a transfer. The hint is outside the manifest digest.
+
+For validation without a handoff, a compatible native `msgspec-ext` wheel can
+check compact MessagePack frames inside the same SQLite read transaction.
+A left join returns missing positions and all unrecognized rows to the usual
+error checks and decoder. The optional extension loads on the private
+connection when Python supports connection-local extension controls.
+Without it, validation consumes the regular indexed cursor.
+
 Both checkpoint stores verify each manifest segment's content hash before
 decoding it. For entries with `item_id`, `item_ref` and an optional `turn` flag,
 a typed msgspec JSON decoder checks the page shape, entry bounds and
