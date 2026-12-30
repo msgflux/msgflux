@@ -2286,9 +2286,13 @@ class Module:
         if isinstance(attr, Module):
             return attr
 
-        pre_hooks = self.__dict__.get("_method_pre_hooks", {})
-        post_hooks = self.__dict__.get("_method_hooks", {})
-        if not (pre_hooks.get(name) or post_hooks.get(name)):
+        # Reading self.__dict__ here would re-enter the hook dispatcher.
+        state = super().__getattribute__("__dict__")
+        pre_hooks = state.get("_method_pre_hooks")
+        post_hooks = state.get("_method_hooks")
+        if not (
+            (pre_hooks and pre_hooks.get(name)) or (post_hooks and post_hooks.get(name))
+        ):
             return attr
 
         if inspect.ismethod(attr):

@@ -380,6 +380,26 @@ class TestModule:
         assert len(module._method_hooks["transform"]) == 1
         handle.remove()
 
+    def test_method_lookup_does_not_reenter_attribute_dispatch(self):
+        lookups = []
+
+        class ObservedModule(MethodHookModule):
+            def __getattribute__(self, name):
+                lookups.append(name)
+                return super().__getattribute__(name)
+
+        module = ObservedModule()
+        lookups.clear()
+        assert module.transform("value") == "value"
+        assert lookups == ["transform"]
+
+        handle = module.register_method_hook(
+            "transform", lambda mod, args, kwargs, output: output.upper()
+        )
+        assert module.transform("value") == "VALUE"
+        handle.remove()
+        assert module.transform("value") == "value"
+
     def test_register_method_hook_preserves_bound_method_semantics(self):
         """Test hooked methods still behave like bound methods."""
         module = MethodHookModule()
