@@ -3100,7 +3100,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         *,
         native_deferred: bool = False,
     ) -> Dict[str, Any]:
-        function = deepcopy(entry.to_function_schema()["function"])
+        # to_function_schema already detaches the nested parameters container.
+        function = entry.to_function_schema()["function"]
         tool = {"type": "function", **function}
         tool.setdefault("parameters", None)
         tool.setdefault("strict", False)

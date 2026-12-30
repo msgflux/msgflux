@@ -321,6 +321,88 @@ def test_many_inline_tool_objects_across_upload_blocks():
     assert b"".join(body) == expected
 
 
+def test_top_level_tools_fast_path_preserves_wire_bytes_and_float_spelling(
+    monkeypatch,
+):
+    from msgflux.models import _http_json as http
+
+    if http._native_eligible is None:
+        pytest.skip("Native JSON eligibility helper unavailable")
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "ação😄\n" * 40,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "minLength": 0},
+                        "limit": {"type": "integer", "maximum": 10},
+                        "threshold": {"type": "number", "minimum": 1e-7},
+                        "scale": {"type": "number", "maximum": 1e20},
+                    },
+                    "required": ["query"],
+                },
+            },
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "second",
+                "parameters": {"type": "object", "properties": {}},
+            },
+        },
+    ]
+    payload = {**_payload(), "tools": tools}
+    payload["messages"].extend({"role": "user", "content": "tail"} for _ in range(200))
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    calls = []
+    original = http._encode_tools_list
+
+    def record(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(http, "_encode_tools_list", record)
+    body = prepare_json(payload)
+    assert body is not None
+    assert len(calls) == 1
+    assert b"".join(body) == expected
+    assert body.size == len(expected)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        (1, 2),
+        b"binary",
+        float("nan"),
+        "\ud800",
+        object(),
+        [
+            {"type": "object", "properties": {"x": {"minimum": 1e-7}}},
+            (1, 2),
+        ],
+    ],
+)
+def test_top_level_tools_fast_path_declines_non_plain_values(invalid):
+    from msgflux.models import _http_json as http
+
+    if http._native_eligible is None:
+        pytest.skip("Native JSON eligibility helper unavailable")
+    payload = {
+        **_payload(),
+        "tools": [
+            {
+                "type": "function",
+                "function": {"name": "tool", "parameters": invalid},
+            }
+        ],
+    }
+    assert prepare_json(payload) is None
+
+
 @pytest.mark.parametrize(
     ("kind", "field"),
     [

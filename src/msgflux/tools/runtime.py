@@ -1,9 +1,10 @@
 """Provider-neutral contracts shared by Models, Agents, and ToolLibrary."""
 
-from copy import deepcopy
 from typing import Any, Mapping
 
 import msgspec
+
+from msgflux._private.history_copy import copy_history
 
 _OUTCOME_STATUSES = {
     "blocked",
@@ -25,7 +26,9 @@ def _require_name(value: Any, subject: str) -> str:
 def _copy_mapping(value: Mapping[str, Any], subject: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"`{subject}` must be a mapping")
-    return deepcopy(dict(value))
+    # Plain JSON mappings copy through msgspec/native helpers; opaque values
+    # retain deepcopy semantics, including aliases and user-defined hooks.
+    return copy_history(dict(value))
 
 
 class FeedbackSpec(msgspec.Struct, frozen=True, kw_only=True):

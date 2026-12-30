@@ -33,6 +33,7 @@ from msgflux.models.tool_call_agg import ToolCallAggregator
 from msgflux.models.usage import default_usage_codec
 from msgflux.tools.catalog import ToolCatalogView
 from msgflux.tools.definitions import ToolCatalog
+from msgflux.tools.runtime import _copy_mapping
 from msgflux.utils.msgspec import struct_to_dict
 
 _DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com"
@@ -705,7 +706,11 @@ class GeminiChatCompletion(_BaseGemini, OpenAICompatibleChatCompletion):
                 native["description"] = function["description"]
             parameters = function.get("parameters")
             if isinstance(parameters, Mapping):
-                native["parameters"] = deepcopy(dict(parameters))
+                native["parameters"] = (
+                    _copy_mapping(parameters, "parameters")
+                    if isinstance(parameters, Mapping)
+                    else deepcopy(parameters)
+                )
             tools.append(native)
         return tools, GeminiChatCompletion._catalog_choice_value(catalog)
 

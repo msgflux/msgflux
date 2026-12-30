@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping
 
 from msgspec import Struct
+
+from msgflux.tools.runtime import _copy_mapping
 
 if TYPE_CHECKING:
     from msgflux.tools.catalog import ToolCatalogEntry, ToolCatalogView
@@ -45,9 +46,9 @@ class ToolSpec(Struct, kw_only=True):
         return cls(
             name=definition.name,
             description=definition.description,
-            parameters=deepcopy(dict(definition.input_schema)),
+            parameters=_copy_mapping(definition.input_schema, "input_schema"),
             strict=strict,
-            annotations=deepcopy(dict(definition.annotations)) or None,
+            annotations=_copy_mapping(definition.annotations, "annotations") or None,
             defer_loading=bool(getattr(loading, "deferred", False)),
             loaded=loaded,
             namespace=namespace,
@@ -67,9 +68,9 @@ class ToolSpec(Struct, kw_only=True):
         return cls(
             name=entry.name,
             description=entry.description,
-            parameters=deepcopy(dict(entry.input_schema)),
+            parameters=_copy_mapping(entry.input_schema, "input_schema"),
             strict=entry.strict,
-            annotations=deepcopy(dict(entry.annotations)) or None,
+            annotations=_copy_mapping(entry.annotations, "annotations") or None,
             defer_loading=entry.deferred,
             loaded=entry.loaded,
             namespace=entry.namespace,
@@ -108,9 +109,15 @@ class ToolSpec(Struct, kw_only=True):
         return cls(
             name=name,
             description=function.get("description"),
-            parameters=deepcopy(dict(parameters)) if parameters is not None else None,
+            parameters=(
+                _copy_mapping(parameters, "parameters")
+                if parameters is not None
+                else None
+            ),
             strict=strict,
-            annotations=deepcopy(dict(annotations)) if annotations else None,
+            annotations=_copy_mapping(annotations, "annotations")
+            if annotations
+            else None,
             defer_loading=defer_loading,
             loaded=loaded,
             namespace=namespace,
@@ -122,7 +129,7 @@ class ToolSpec(Struct, kw_only=True):
         if self.description is not None:
             function["description"] = self.description
         if self.parameters is not None:
-            function["parameters"] = deepcopy(self.parameters)
+            function["parameters"] = _copy_mapping(self.parameters, "parameters")
         if self.strict is not None:
             function["strict"] = self.strict
         return {"type": "function", "function": function}
@@ -193,7 +200,7 @@ class ToolCatalog(Struct, kw_only=True):
     @property
     def annotations(self) -> Dict[str, Dict[str, Any]]:
         return {
-            tool.name: deepcopy(tool.annotations)
+            tool.name: _copy_mapping(tool.annotations, "annotations")
             for tool in self.portable_tools()
             if tool.annotations
         }
