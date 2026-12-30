@@ -11,7 +11,6 @@ from math import ceil
 from pathlib import Path
 from unittest.mock import Mock
 
-from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.models.response import ModelResponse
 from msgflux.nn import Agent
@@ -243,9 +242,6 @@ async def _run(args):
             "run",
             {"status": "completed", "messages": {"items": items}},
         )
-        state = store.load_latest_run("bench", "thread")
-        messages = ChatMessages()
-        messages._hydrate_state(state["messages"], take_ownership=True)
         journal = SQLiteServiceStore(root / "journal.db")
         journal.bind_thread(ServiceThread("thread", "main"))
         service = AgentService(store=journal, cache_policy=None)
@@ -265,9 +261,9 @@ async def _run(args):
             token=_TOKEN,
             http_config=ServiceHTTPConfig(compression=True),
         )
-        warm = await service.snapshot("thread")
-        del warm
         try:
+            warm = await service.snapshot("thread")
+            del warm
             for encoding in ("identity", "zstd", "gzip"):
                 results.append(
                     await _measure(
@@ -280,7 +276,7 @@ async def _run(args):
                         rounds=args.rounds,
                     )
                 )
-            for encoding in ("identity", "zstd"):
+            for encoding in ("identity", "zstd", "gzip"):
                 results.append(
                     await _measure(
                         f"GET_watch_initial_{encoding}",

@@ -100,19 +100,19 @@ async def test_watch_yields_after_queued_sse_batch(watch_response, monkeypatch):
     from msgflux.runtime.event_hub import get_event_hub
     from msgflux.runtime.events import ExecutionEvent
 
-    sleeps = []
-    original_sleep = app_module.asyncio.sleep
+    yields = []
+    original_yield = app_module._yield_loop
 
-    async def record_sleep(delay, *args, **kwargs):
-        if delay == 0:
-            sleeps.append(delay)
-        return await original_sleep(delay, *args, **kwargs)
+    async def record_yield():
+        yields.append(True)
+        await original_yield()
 
-    monkeypatch.setattr(app_module.asyncio, "sleep", record_sleep)
+    monkeypatch.setattr(app_module, "_yield_loop", record_yield)
     _, thread, app = watch_response
     async with watch_chunks(app, thread.thread_id) as read:
         try:
             assert b"event: snapshot" in await read()
+            assert yields == []
             for i in range(app_module._SSE_YIELD_EVENTS + 1):
                 get_event_hub().publish(
                     thread.thread_id,
@@ -129,10 +129,11 @@ async def test_watch_yields_after_queued_sse_batch(watch_response, monkeypatch):
                 chunk.count(b"event: event") == app_module._SSE_BATCH
                 for chunk in chunks
             )
-            assert sleeps
+            assert yields == []
             async with asyncio.timeout(2):
                 tail = await read()
             assert tail.count(b"event: event") == 1
+            assert len(yields) == 1
         finally:
             get_event_hub().publish(
                 thread.thread_id, ExecutionEvent("run.end", "now", run_id="run")

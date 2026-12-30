@@ -1,8 +1,8 @@
 """Snapshot encoding and large HTTP compression leave the event loop."""
 
+import asyncio
 import threading
 
-import httpx2
 import pytest
 
 pytest.importorskip("opentelemetry.instrumentation.asgi")
@@ -13,6 +13,13 @@ from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceSto
 from msgflux.runtime.service.http import create_service_app
 
 TOKEN = "secret"
+
+
+async def _close_service(service):
+    try:
+        await service.aclose()
+    finally:
+        service.store.close()
 
 
 async def _seeded_service(monkeypatch, history="history " * 10_000):
@@ -39,8 +46,7 @@ async def _seeded_service(monkeypatch, history="history " * 10_000):
         app = create_service_app(service, token=TOKEN)
         return service, app, thread, threads
     except BaseException:
-        await service.aclose()
-        service.store.close()
+        await _close_service(service)
         raise
 
 
@@ -63,8 +69,7 @@ async def test_snapshot_route_and_watch_initial_encode_on_worker_thread(
         assert len(threads) == 2
         assert all(current is not main_thread for current in threads)
     finally:
-        await service.aclose()
-        service.store.close()
+        await _close_service(service)
 
 
 @pytest.mark.asyncio
@@ -106,5 +111,170 @@ async def test_large_snapshot_compression_runs_on_worker_thread(monkeypatch, enc
         assert large_calls
         assert all(current is not main_thread for current in large_calls)
     finally:
-        await service.aclose()
-        service.store.close()
+        await _close_service(service)
+
+
+@pytest.mark.asyncio
+async def test_snapshot_encode_joins_worker_on_cancellation(monkeypatch):
+    import msgflux.runtime.service.http.app as app_module
+    from msgflux.runtime.event_hub import ThreadSnapshot
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocked(_snapshot):
+        entered.set()
+        assert release.wait(2)
+        raise RuntimeError("late encoder failure")
+
+    monkeypatch.setattr(app_module, "encode_snapshot", blocked)
+    task = asyncio.create_task(
+        app_module._encode_snapshot_off_loop(ThreadSnapshot("thread"))
+    )
+    while not entered.is_set():
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+async def test_large_compression_joins_worker_on_cancellation(monkeypatch):
+    import msgflux.runtime.service.http.compression as compression_module
+
+    entered = threading.Event()
+    release = threading.Event()
+    original = compression_module.block_compressor
+
+    def blocking_compressor(selected):
+        compressor = original(selected)
+
+        def slow(body, more):
+            entered.set()
+            assert release.wait(2)
+            return compressor(body, more)
+
+        return slow
+
+    monkeypatch.setattr(compression_module, "block_compressor", blocking_compressor)
+
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send(
+            {
+                "type": "http.response.body",
+                "body": b"x" * 100_000,
+                "more_body": False,
+            }
+        )
+
+    async def send(_message):
+        pass
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [(b"accept-encoding", b"gzip")],
+    }
+    middleware = compression_module.compression_middleware(inner)
+    task = asyncio.create_task(middleware(scope, None, send))
+    while not entered.is_set():
+        await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0.01)
+    assert not task.done()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["gzip", "zstd"])
+async def test_alternating_small_and_large_compression_matches_worker_bytes(
+    encoding,
+):
+    from msgflux._private.http_compression import block_compressor
+    from msgflux.runtime.service.http.compression import compression_middleware
+
+    chunks = [
+        (b"small-" * 20, True),
+        (b"large-" * 20_000, True),
+        (b"tail-" * 20, False),
+    ]
+
+    class Inner:
+        async def __call__(self, scope, receive, send):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            for body, more in chunks:
+                await send(
+                    {
+                        "type": "http.response.body",
+                        "body": body,
+                        "more_body": more,
+                    }
+                )
+
+    sent = []
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "method": "GET",
+        "path": "/",
+        "headers": [(b"accept-encoding", encoding.encode())],
+    }
+    middleware = compression_middleware(Inner())
+    await middleware(scope, None, send)
+    actual = b"".join(
+        message.get("body", b"")
+        for message in sent
+        if message["type"] == "http.response.body"
+    )
+    compressor = block_compressor(encoding)
+    expected = b"".join(compressor(body, more) for body, more in chunks)
+    assert actual == expected
+
+
+@pytest.mark.asyncio
+async def test_watch_releases_snapshot_when_initial_encoding_fails(monkeypatch):
+    import msgflux.runtime.service.http.app as app_module
+    from msgflux.runtime.event_hub import ThreadWatcher
+    from tests.service_asgi import scope_for
+
+    released = []
+    original_release = ThreadWatcher.release_snapshot
+
+    def record_release(self):
+        released.append(self.thread_id)
+        original_release(self)
+
+    monkeypatch.setattr(ThreadWatcher, "release_snapshot", record_release)
+    service, app, thread, _threads = await _seeded_service(monkeypatch)
+
+    def fail(_snapshot):
+        raise RuntimeError("snapshot encode failed")
+
+    monkeypatch.setattr(app_module, "encode_snapshot", fail)
+    scope = scope_for(
+        f"/v1/threads/{thread.thread_id}/watch",
+        headers=[(b"authorization", f"Bearer {TOKEN}".encode())],
+    )
+
+    async def receive():
+        await asyncio.Event().wait()
+
+    async def send(_message):
+        pass
+
+    try:
+        with pytest.raises(RuntimeError, match="snapshot encode failed"):
+            await app(scope, receive, send)
+        assert released == [thread.thread_id]
+    finally:
+        await _close_service(service)

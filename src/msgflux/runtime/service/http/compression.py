@@ -1,7 +1,6 @@
 """Negotiate compression and flush each SSE write within a single stream."""
 
-import asyncio
-
+from msgflux._private.async_join import run_joined
 from msgflux._private.http_compression import block_compressor, zstd_module
 
 _MINIMUM_SIZE = 500
@@ -104,7 +103,7 @@ def compression_middleware(app):
                 raw = message.get("body", b"")
                 more = message.get("more_body", False)
                 if len(raw) >= _OFFLOAD_BODY_BYTES:
-                    body = await asyncio.to_thread(compress, raw, more)
+                    body = await run_joined(compress, raw, more)
                 else:
                     body = compress(raw, more)
                 if pending is not None:

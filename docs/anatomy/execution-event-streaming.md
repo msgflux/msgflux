@@ -286,7 +286,7 @@ snapshot in a worker thread. If the request is cancelled while encoding, the
 handler joins the worker before releasing watcher state. HTTP compression keeps
 small bodies synchronous and moves bodies of 64 KiB or more to a worker thread
 so large snapshots do not hold the service loop during gzip or zstd compression.
-Queued watch events are framed in batches of 32; after draining 128 frames the
+Queued watch events are framed in batches of 32; after yielding 128 frames the
 stream yields once so a large backlog cannot monopolize the loop while the
 consumer stays ahead of burst producers.
 

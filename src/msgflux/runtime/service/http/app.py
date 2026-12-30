@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import msgspec
 
+from msgflux._private.async_join import run_joined
 from msgflux.data.stores.history import _projection_options, validate_history_window
 from msgflux.exceptions import EventBufferOverflowError
 from msgflux.logger import logger
@@ -83,18 +84,20 @@ _SSE_YIELD_EVENTS = _SSE_BATCH * 4
 async def _encode_snapshot_off_loop(snapshot, encoder=None) -> bytes:
     """Serialize a detached snapshot in a worker and join on cancellation."""
     encode = encode_snapshot if encoder is None else encoder
-    work = asyncio.ensure_future(asyncio.to_thread(encode, snapshot))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        while not work.done():
-            try:
-                await asyncio.wait((work,))
-            except asyncio.CancelledError:
-                continue
-        if not work.cancelled():
-            work.exception()
-        raise
+    return await run_joined(encode, snapshot)
+
+
+async def _yield_loop() -> None:
+    """Cooperative yield point used by the SSE watcher generator."""
+    await asyncio.sleep(0)
+
+
+def _prepare_watch_snapshot(snapshot):
+    """Prepare streamed snapshot blocks or one fallback frame in a worker."""
+    blocks = snapshot_block_iter(snapshot)
+    if blocks is not None:
+        return blocks, None
+    return None, encode_snapshot(snapshot)
 
 
 def _sse_frame(event: bytes, data: bytes) -> bytes:
@@ -421,23 +424,20 @@ def create_service_app(  # noqa: C901
                 **_projection_options(service.watch, limit is not None),
             ) as watcher:
                 # Live events are queued at attach, while durable history loads.
-                snapshot = watcher.snapshot
-                snapshot_blocks = snapshot_block_iter(snapshot)
-                if snapshot_blocks is not None:
+                try:
+                    snapshot_blocks, initial = await run_joined(
+                        _prepare_watch_snapshot, watcher.snapshot
+                    )
+                finally:
                     watcher.release_snapshot()
-                    del snapshot
+                if snapshot_blocks is not None:
                     yield b"event: snapshot\r\ndata: "
                     for block in snapshot_blocks:
                         yield block
                     del snapshot_blocks
                     yield b"\r\n\r\n"
                 else:
-                    initial = _sse_frame(
-                        b"snapshot", await _encode_snapshot_off_loop(snapshot)
-                    )
-                    watcher.release_snapshot()
-                    del snapshot
-                    yield initial
+                    yield _sse_frame(b"snapshot", initial)
                     del initial
                 pending = 0
                 try:
@@ -455,7 +455,7 @@ def create_service_app(  # noqa: C901
                         del frame
                         if pending >= _SSE_YIELD_EVENTS:
                             pending = 0
-                            await asyncio.sleep(0)
+                            await _yield_loop()
                 except EventBufferOverflowError:
                     yield _sse_frame(
                         b"error",
