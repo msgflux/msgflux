@@ -441,3 +441,81 @@ def test_restore_binds_decoder_once_and_detaches_deep_repeated_payloads(
         assert page.items[1]["content"] == content
     finally:
         store.close()
+
+
+def _hint(store, run="run"):
+    row = store._conn.execute(
+        "SELECT state FROM checkpoints WHERE run_id=?", (run,)
+    ).fetchone()
+    return msgspec.json.decode(row[0])["_messages"]["payload_size_hint"]
+
+
+def test_payload_hint_counts_occurrences_and_resets_on_replacement(tmp_path):
+    store = SQLiteCheckpointStore(tmp_path / "hint.db")
+    try:
+        items = [_message(i, "repeated") for i in range(127)]
+        ack = store.commit_state(*_RUN, {"messages": {"items": items}})
+        size = len(next(iter(_rows(store).values())))
+        assert _hint(store) == 127 * size
+        store.append_state(
+            *_RUN, [_message(127, "repeated"), _message(128, "repeated")], base=ack.base
+        )
+        assert _hint(store) == 129 * size
+        store.commit_state(
+            *_RUN, {"messages": {"items": items[:2]}}, expected_revision=2
+        )
+        assert _hint(store) == 2 * size
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_oversized_history_skips_capture_but_validates_every_row(
+    tmp_path, monkeypatch, fallback
+):
+    from msgflux._private.checkpoint_handoff import HistoryHandoff
+    from msgflux.data.stores.providers import sqlite
+
+    if fallback:
+        monkeypatch.setattr(sqlite, "_install_sqlite_guard", None)
+    path = tmp_path / "budget.db"
+    store = SQLiteCheckpointStore(path)
+    items = [_message(0, "large" * 110000), _message(1, "small")]
+    try:
+        store.commit_state(*_RUN, {"status": "completed", "messages": {"items": items}})
+        assert _hint(store) > HistoryHandoff().remaining
+    finally:
+        store.close()
+    store = SQLiteCheckpointStore(path)
+    try:
+
+        def validate():
+            transfer = HistoryHandoff()
+            store._load_latest_for_validation(
+                *_RUN[:2], needs_messages=lambda _: False, capture=transfer
+            )
+            assert transfer.remaining == 0 and not transfer.rows
+
+        def unexpected(*args):
+            pytest.fail("should not start a transfer")
+
+        monkeypatch.setattr(sqlite, "capture_indexed_items", unexpected)
+        monkeypatch.setattr(HistoryHandoff, "add", unexpected)
+        queries = []
+        store._conn.set_trace_callback(queries.append)
+        validate()
+        store._conn.set_trace_callback(None)
+        assert any("msgspec_map(" in q for q in queries) == (
+            store._conn.has_frame_guard
+            and store._has_json_each
+            and sqlite.validate_indexed_items is not None
+        )
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE length(item)<100",
+                (b"bad",),
+            )
+        with pytest.raises(ValueError):
+            validate()
+    finally:
+        store.close()

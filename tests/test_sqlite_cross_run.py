@@ -528,6 +528,11 @@ async def test_restored_manifest_only_writes_suffix(store, monkeypatch, length):
     writes = _count_writes(store, monkeypatch)
     commit = _commit(store, restored, "next")
     assert writes.call_count == 1
+    # A restored prefix contributes its size without encoding its rows again.
+    (size,) = store._conn.execute(
+        "SELECT sum(length(item)) FROM checkpoint_message_items"
+    ).fetchone()
+    assert store._last_history.payload_size == size
     assert store._restored_manifest is None
     assert (
         store._last_history.hash_state.hexdigest() == fingerprint_items(restored, 0)[1]

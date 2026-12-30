@@ -371,6 +371,12 @@ def test_handoff_overflow_clears_previous_pages_and_still_checks_later_rows(
         "large",
         {"status": "completed", "messages": {"items": items}},
     )
+    # Legacy checkpoints still discover overflow during the transfer.
+    with history._conn:
+        history._conn.execute(
+            "UPDATE checkpoints SET state=json_remove(state, '$._messages.payload_size_hint')"
+            " WHERE run_id='large'"
+        )
     fetch = history._item_rows
     transfer = HistoryHandoff()
 
