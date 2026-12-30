@@ -156,3 +156,69 @@ def test_projected_payload_hashes_full_occurrence_and_reuses_private_buffer(
                 {k: v for k, v in item.items() if k != "item_id"}
             )
         assert digest.digest() == expected.digest()
+
+
+@pytest.mark.parametrize("codec", ["msgpack", "json"])
+def test_builtin_checkpoint_codecs_prepare_each_item_once(monkeypatch, codec):
+    from msgflux.data.stores._item_codec import encode_msgpack_item
+
+    store = SQLiteCheckpointStore(":memory:", item_codec=codec)
+    items = [
+        {
+            "item_id": f"id-{index}",
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": "é" * 1000 + str(index),
+        }
+        for index in range(8)
+    ]
+    expected = []
+    for item in items:
+        payload = {key: value for key, value in item.items() if key != "item_id"}
+        encoded = (
+            encode_msgpack_item(payload)
+            if codec == "msgpack"
+            else _json.encode_json_text(payload)
+        )
+        expected.append((item_payload_ref(payload), encoded))
+    calls = []
+    original = _json._prepare
+
+    def count_prepare(value, *, transient):
+        if type(value) is dict and ("content" in value or "value" in value):
+            calls.append(True)
+        return original(value, transient=transient)
+
+    monkeypatch.setattr(_json, "_prepare", count_prepare)
+    try:
+        entries, payloads = store._prepare_append_items(
+            "ns", "thread", items, start_index=0
+        )
+    finally:
+        store.close()
+    assert len(calls) == len(items)
+    assert [entry["item_ref"] for entry in entries] == [ref for ref, _ in expected]
+    assert [payloads[ref] for ref, _ in expected] == [
+        encoded for _, encoded in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [float("inf"), {"non-native"}, ("tuple",), "\ud800", 1 << 1000],
+)
+def test_prepared_sqlite_encoding_keeps_legacy_fallback_bytes(value, tmp_path):
+    from msgflux.data.stores._item_codec import encode_msgpack_item
+
+    store = SQLiteCheckpointStore(str(tmp_path / "legacy.db"))
+    item = {"item_id": "legacy", "value": value, "text": "ação" * 1000}
+    payload = {"value": value, "text": "ação" * 1000}
+    expected_ref = item_payload_ref(payload)
+    expected = encode_msgpack_item(payload)
+    try:
+        entries, payloads = store._prepare_append_items(
+            "ns", "thread", [item], start_index=0
+        )
+    finally:
+        store.close()
+    assert entries[0]["item_ref"] == expected_ref
+    assert payloads[expected_ref] == expected

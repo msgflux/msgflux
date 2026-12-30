@@ -436,6 +436,38 @@ async def test_stale_restore_encodes_only_missing_payloads(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [0, 2])
+async def test_deferred_restore_encodes_only_missing_payloads_once(
+    tmp_path, monkeypatch, missing
+):
+    from msgflux.data.stores.providers import sqlite
+
+    path = tmp_path / "deferred.db"
+    items = _items(2542)
+    with closing(SQLiteCheckpointStore(path)) as writer:
+        _commit(writer, items)
+    store = SQLiteCheckpointStore(path)
+    reader = SQLiteCheckpointStore(path)
+    try:
+        owner = HistoryPrefix()
+        restored = await reader._aload_checkpoint("ns", "thread", prefix=owner)
+        timeline = restored["messages"]["items"]
+        timeline.extend(_item(f"new-{index}") for index in range(missing))
+        prepared = Mock(wraps=sqlite.encode_msgpack_item_prepared)
+        monkeypatch.setattr(sqlite, "encode_msgpack_item_prepared", prepared)
+        encoded = Mock(wraps=store._encode_item)
+        monkeypatch.setattr(store, "_encode_item", encoded)
+        monkeypatch.setattr(sqlite, "encode_msgpack_item", encoded)
+        await _commit_restored(store, timeline, owner)
+        assert prepared.call_count == 0
+        assert encoded.call_count == missing
+        assert store.load_state("ns", "thread", "next")["messages"]["items"] == timeline
+    finally:
+        reader.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("codec", ["json", "msgpack"])
 async def test_stale_restore_reuses_validated_hash_inputs(tmp_path, monkeypatch, codec):
     path = tmp_path / "hashes.db"
