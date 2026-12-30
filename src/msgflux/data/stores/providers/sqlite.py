@@ -1739,7 +1739,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         payload_size = 0
         item_ids: set[str] = set()
         incoming = (items[i] for i in range(start, len(items))) if start else items
-        prepared_encoder = self._prepared_encoder()
+        prepared_encoder = None if defer_inserts else self._prepared_encoder()
         for index, item in enumerate(incoming, start):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
