@@ -124,6 +124,7 @@ def _select_checkpoint_state(
     *,
     allow_latest: bool = True,
     allow_current: bool = True,
+    prefix: HistoryPrefix | None = None,
 ) -> Mapping[str, Any] | None:
     current = (
         store.load_state(namespace, thread_id, run_id) if run_id is not None else None
@@ -140,12 +141,20 @@ def _select_checkpoint_state(
         return current if allow_current else None
     if selection == "fresh":
         return None
-    if selection == "source":
+    if prefix is not None:
+        state = store._load_agent_checkpoint(
+            namespace,
+            thread_id,
+            selected_run_id if selection == "source" else None,
+            prefix,
+        )
+    elif selection == "source":
         state = store.load_state(namespace, thread_id, selected_run_id)
-        if state is None:
-            raise _missing_origin_checkpoint(namespace, thread_id, selected_run_id)
-        return state
-    return store.load_latest_run(namespace, thread_id)
+    else:
+        return store.load_latest_run(namespace, thread_id)
+    if selection == "source" and state is None:
+        raise _missing_origin_checkpoint(namespace, thread_id, selected_run_id)
+    return state
 
 
 async def _aselect_checkpoint_state(
@@ -1864,9 +1873,13 @@ class AgentConversationMixin:
                         # The builder already detached the verified history.
                         # Keep the public store path for custom writers and
                         # recheck the stamp after SQLite returns.
+                        options = {
+                            "copy_state": False,
+                            "saved": stamp.owner.saved,
+                            "restore_token": stamp.owner.restore_token,
+                        }
                         state = _detach_model_preference(state)
                         commit = checkpoint_store._commit_snapshot
-                        options["copy_state"] = False
                     committed = commit(
                         namespace,
                         thread_id,
@@ -2297,6 +2310,20 @@ class AgentConversationMixin:
 
     # --- Checkpoint Resume ---
 
+    def _restore_prefix(self, checkpoint_store, owned):
+        return (
+            HistoryPrefix()
+            if owned
+            and type(checkpoint_store) is SQLiteCheckpointStore
+            and ChatMessages._hydrate_state is ChatMessages._hydrate_implementation
+            and ChatMessages._restore_item_ids is ChatMessages._native_restore_ids
+            and getattr(self._restore_thread_history, "__func__", None)
+            is AgentConversationMixin._restore_thread_history
+            and getattr(self._messages_for_restore, "__func__", None)
+            is AgentConversationMixin._messages_for_restore
+            else None
+        )
+
     def _continue_thread_from_checkpoint(
         self,
         *,
@@ -2318,6 +2345,7 @@ class AgentConversationMixin:
 
         namespace = self.get_module_name()
         owned = _can_transfer_history(checkpoint_store, self)
+        prefix = self._restore_prefix(checkpoint_store, owned)
         latest = _select_checkpoint_state(
             checkpoint_store,
             namespace,
@@ -2325,12 +2353,13 @@ class AgentConversationMixin:
             run_id,
             _get_history_origin(),
             allow_current=False,
+            prefix=prefix,
         )
         if latest is None:
             return messages, vars, model_preference
 
-        return self._restore_thread_history(
-            latest, thread_id, namespace, vars, model_preference, owned=owned
+        return self._finish_thread_restore(
+            latest, thread_id, namespace, vars, model_preference, owned, prefix
         )
 
     async def _acontinue_thread_from_checkpoint(
@@ -2354,16 +2383,7 @@ class AgentConversationMixin:
 
         namespace = self.get_module_name()
         owned = _can_transfer_history(checkpoint_store, self)
-        prefix = (
-            HistoryPrefix()
-            if owned
-            and type(checkpoint_store) is SQLiteCheckpointStore
-            and getattr(self._restore_thread_history, "__func__", None)
-            is AgentConversationMixin._restore_thread_history
-            and getattr(self._messages_for_restore, "__func__", None)
-            is AgentConversationMixin._messages_for_restore
-            else None
-        )
+        prefix = self._restore_prefix(checkpoint_store, owned)
         latest = await _aselect_checkpoint_state(
             checkpoint_store,
             namespace,
@@ -2376,6 +2396,13 @@ class AgentConversationMixin:
         if latest is None:
             return messages, vars, model_preference
 
+        return self._finish_thread_restore(
+            latest, thread_id, namespace, vars, model_preference, owned, prefix
+        )
+
+    def _finish_thread_restore(
+        self, latest, thread_id, namespace, vars, model_preference, owned, prefix
+    ):
         verified = (
             prefix is not None
             and prefix.restored_counts is not None
@@ -2396,7 +2423,7 @@ class AgentConversationMixin:
         if (
             prefix is not None
             and restored._prefix.exclusive
-            and restored._owned_items is latest["messages"]["items"]
+            and restored._owned_items is latest.get("messages", {}).get("items")
         ):
             # SQLite decodes each occurrence into independent containers.
             restored._prefix.tree_size = len(restored)
