@@ -665,10 +665,20 @@ class ToolLibrary(ToolLibraryExecutionMixin, Module, metaclass=AutoParams):
     def get_tool_names(self) -> List[str]:
         """Get names of all tools."""
         names = list(self.library.keys())
+        # Check definitions before touching each executor. Even a bucket with
+        # no local executors can already hold references.
+        if not any(
+            item.kind == ToolBucket.tool_kind for item in self.registry.definitions()
+        ):
+            return names
+        seen = set(names)
         for tool in self.library.values():
             bucket = getattr(tool, "impl", None)
             if isinstance(bucket, ToolBucket) and bucket.expose_captured_names:
-                names.extend(name for name in bucket.tools if name not in names)
+                for name in bucket.tools:
+                    if name not in seen:
+                        names.append(name)
+                        seen.add(name)
         return names
 
     def get_tool_display_names(self) -> Dict[str, str]:
