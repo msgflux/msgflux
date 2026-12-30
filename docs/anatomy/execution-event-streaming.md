@@ -319,12 +319,13 @@ than a stack trace, proof of quiescence or a replacement for recovery inspection
 ## Service Read Offload
 
 Result, inspection, status, run-list, thread-list, health and activity reads
-keep blocking SQLite checkpoint and journal lookups off the service event loop
+move ordinary SQLite checkpoint and journal lookups off the service event loop
 for built-in stores. Built-in SQLite checkpoint reads use the cooperative
 reader, which releases the snapshot lock between manifest pages and closes
-partial progress on cancellation. If the saved snapshot changes mid-read, the
-reader discards partial progress and performs one regular read, so changing
-writers are not held back by a long cooperative scan.
+partial progress on cancellation. If the saved snapshot changes mid-read or
+history cannot be reused, the reader discards partial progress and performs its
+fallback regular read synchronously while holding the store lock; only the
+normal page path yields between pages.
 
 Other synchronous checkpoint stores and journal or metadata projections run in
 worker threads; custom stores that expose `aload_state` are awaited through

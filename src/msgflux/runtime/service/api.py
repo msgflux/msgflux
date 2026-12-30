@@ -1440,10 +1440,23 @@ class AgentService:
 
     async def _run_read(self, func, *args, **kwargs):
         """Join one offloaded read before releasing its session or service lock."""
-        result, cancelled = await self._run_journal(func, *args, **kwargs)
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(
+            None,
+            contextvars.copy_context().run,
+            partial(func, *args, **kwargs),
+        )
+        cancelled = None
+        while not work.done():
+            try:
+                await asyncio.wait((work,))
+            except asyncio.CancelledError as exc:
+                cancelled = exc
         if cancelled is not None:
+            if not work.cancelled():
+                work.exception()
             raise cancelled
-        return result
+        return work.result()
 
     async def _run_async_read(self, awaitable):
         """Join a custom async read so cancellation cannot race resource release."""
@@ -1454,10 +1467,11 @@ class AgentService:
                 await asyncio.wait((task,))
             except asyncio.CancelledError as exc:
                 cancelled = exc
-        result = task.result()
         if cancelled is not None:
+            if not task.cancelled():
+                task.exception()
             raise cancelled
-        return result
+        return task.result()
 
     async def _produce(  # noqa: C901 - keep ownership and terminal cleanup together
         self, record: AdmissionRecord, worker: _Worker

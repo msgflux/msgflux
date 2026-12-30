@@ -422,6 +422,18 @@ async def test_result_reads_honor_sqlite_instance_overrides(tmp_path, override):
     try:
         result = await service.run_result("thread", "run")
         assert result.output == "override"
+        paused = {**overridden, "status": "paused"}
+        if override == "sync":
+            store.load_state.return_value = paused
+        else:
+
+            async def custom_paused_aload(*_args):
+                return paused
+
+            store.aload_state = custom_paused_aload
+        inspection = await service.inspect_run("thread", "run")
+        assert inspection.checkpoint_status == "paused"
+        assert "Admission and checkpoint statuses differ." in inspection.reasons
     finally:
         await service.aclose()
         service.store.close()
@@ -461,12 +473,11 @@ async def test_cancelled_result_read_joins_worker_before_releasing_session():
     service.store.finish(claimed, "owner", "completed")
     entered = threading.Event()
     release = threading.Event()
-    original_load = store.load_state
 
     def blocked_load(*args, **kwargs):
         entered.set()
-        assert release.wait(2)
-        return original_load(*args, **kwargs)
+        assert release.wait(5)
+        raise RuntimeError("late read failure")
 
     store.load_state = blocked_load
     service.register("main", lambda _thread: AgentSession(agent))
@@ -475,6 +486,35 @@ async def test_cancelled_result_read_joins_worker_before_releasing_session():
         task = asyncio.create_task(service.run_result("thread", "run"))
         while not entered.is_set():
             await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
+        await service.aclose()
+        service.store.close()
+
+
+@pytest.mark.asyncio
+async def test_async_read_joins_and_preserves_cancellation():
+    service = AgentService(store=SQLiteServiceStore())
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def failing_read():
+        entered.set()
+        await release.wait()
+        raise RuntimeError("late async read failure")
+
+    task = None
+    try:
+        task = asyncio.create_task(service._run_async_read(failing_read()))
+        await asyncio.wait_for(entered.wait(), 2)
         task.cancel()
         await asyncio.sleep(0.01)
         assert not task.done()
