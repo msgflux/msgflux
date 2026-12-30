@@ -16,6 +16,16 @@ except ImportError:
     _copy_flat = None
 
 try:
+    from msgspec_ext.json_guard import copy_plain_tree as _copy_tree
+except ImportError:
+    _copy_tree = None
+
+try:
+    from msgspec_ext.json_guard import same_plain_tree as _same_tree
+except ImportError:
+    _same_tree = None
+
+try:
     from msgspec_ext.json_guard import is_plain_tree as _plain_tree
 except ImportError:
     _plain_tree = None
@@ -208,6 +218,8 @@ def same_history_copy(source: Any, copied: Any) -> bool:
     Normalization can rewrite items. Plain equality also conflates bool and int,
     or differently signed zeroes. Reject opaque values without invoking hooks.
     """
+    if _same_tree is not None:
+        return _same_tree(source, copied)
     try:
         return _same_history_copy(source, copied)
     except RecursionError:
@@ -270,8 +282,16 @@ def copy_history_tree(
     value: list | dict, *, timeline: HistoryPrefix | None = None
 ) -> list | dict | None:
     """Return a detached tree, or decline without invoking user copy hooks."""
+    private = timeline is not None and timeline.exclusive and type(value) is list
+    if private and timeline.tree_size == len(value):
+        return msgspec.to_builtins(value, builtin_types=(bytes,))
+    if _copy_tree is not None and (type(value) is list or type(value) is dict):
+        copied = _copy_tree(value)
+        if copied is not None:
+            if private:
+                timeline.tree_size = len(value)
+            return copied
     try:
-        private = timeline is not None and timeline.exclusive and type(value) is list
         size = len(value) if private else None
         if (private and timeline.tree_size == size) or _is_history_tree(value, None):
             copied = msgspec.to_builtins(value, builtin_types=(bytes,))
