@@ -1,10 +1,11 @@
 """Provider-neutral contracts shared by Models, Agents, and ToolLibrary."""
 
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 import msgspec
 
-from msgflux._private.history_copy import copy_history
+from msgflux._private.history_copy import copy_history_mapping
 
 _OUTCOME_STATUSES = {
     "blocked",
@@ -24,11 +25,11 @@ def _require_name(value: Any, subject: str) -> str:
 
 
 def _copy_mapping(value: Mapping[str, Any], subject: str) -> dict[str, Any]:
-    if not isinstance(value, Mapping):
+    if type(value) is not dict and not isinstance(value, Mapping):
         raise TypeError(f"`{subject}` must be a mapping")
     # Normalize the root before copying. Read-only mappings may not support
     # deepcopy and a custom root hook could return the caller's own mapping.
-    return copy_history(dict(value))
+    return copy_history_mapping(value)
 
 
 class FeedbackSpec(msgspec.Struct, frozen=True, kw_only=True):
