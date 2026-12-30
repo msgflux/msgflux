@@ -281,6 +281,21 @@ without retaining that history. This explicit ownership release keeps the
 in-process `watcher.snapshot` behavior unchanged for other callers, including
 snapshots already retained by application code.
 
+The snapshot endpoint and the first watch frame serialize their detached
+snapshot in a worker thread. If the request is cancelled while encoding, the
+handler joins the worker before releasing watcher state. HTTP compression keeps
+small bodies synchronous and moves bodies of 64 KiB or more to a worker thread
+so large snapshots do not hold the service loop during gzip or zstd compression.
+Queued watch events are framed in batches of 32; after draining 128 frames the
+stream yields once so a large backlog cannot monopolize the loop while the
+consumer stays ahead of burst producers.
+
+For a reproducible probe run:
+
+```bash
+uv run python scripts/benchmark_service_http_loop.py --rounds 3
+```
+
 ## Nested Agents And Background Tasks
 
 Nested modules inherit the active event sink through `contextvars`.

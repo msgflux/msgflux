@@ -77,6 +77,24 @@ from msgflux.runtime.service.serialization import (
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
 _SSE_BATCH = 32
+_SSE_YIELD_EVENTS = _SSE_BATCH * 4
+
+
+async def _encode_snapshot_off_loop(snapshot, encoder=None) -> bytes:
+    """Serialize a detached snapshot in a worker and join on cancellation."""
+    encode = encode_snapshot if encoder is None else encoder
+    work = asyncio.ensure_future(asyncio.to_thread(encode, snapshot))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.wait((work,))
+            except asyncio.CancelledError:
+                continue
+        if not work.cancelled():
+            work.exception()
+        raise
 
 
 def _sse_frame(event: bytes, data: bytes) -> bytes:
@@ -268,15 +286,14 @@ def create_service_app(  # noqa: C901
         limit: int | None = None,
         at_item_id: str | None = None,
     ) -> Response:
-        return _response(
-            await service.snapshot(
-                thread_id,
-                limit=limit,
-                at_item_id=at_item_id,
-                **_projection_options(service.snapshot, limit is not None),
-            ),
-            encoder=encode_snapshot,
+        snapshot = await service.snapshot(
+            thread_id,
+            limit=limit,
+            at_item_id=at_item_id,
+            **_projection_options(service.snapshot, limit is not None),
         )
+        annotate_http_result(snapshot)
+        return Response(await _encode_snapshot_off_loop(snapshot))
 
     @router.route("GET", "/v1/threads/{thread_id}/runs")
     async def list_runs(thread_id: str) -> Response:
@@ -415,23 +432,30 @@ def create_service_app(  # noqa: C901
                     del snapshot_blocks
                     yield b"\r\n\r\n"
                 else:
-                    initial = _sse_frame(b"snapshot", encode_snapshot(snapshot))
+                    initial = _sse_frame(
+                        b"snapshot", await _encode_snapshot_off_loop(snapshot)
+                    )
                     watcher.release_snapshot()
                     del snapshot
                     yield initial
                     del initial
+                pending = 0
                 try:
                     async for event in watcher:
                         # Send immediately, amortizing ASGI writes only on backlog.
                         ready = watcher._take_ready(_SSE_BATCH - 1)
-                        if not ready:
-                            yield _sse_frame(b"event", _encode_event(event))
-                            continue
-                        yield b"".join(
-                            _sse_frame(b"event", _encode_event(item))
-                            for item in (event, *ready)
-                        )
-                        del ready
+                        items = (event, *ready) if ready else (event,)
+                        frames = [
+                            _sse_frame(b"event", _encode_event(item)) for item in items
+                        ]
+                        frame = frames[0] if len(frames) == 1 else b"".join(frames)
+                        pending += len(frames)
+                        del frames, items, ready
+                        yield frame
+                        del frame
+                        if pending >= _SSE_YIELD_EVENTS:
+                            pending = 0
+                            await asyncio.sleep(0)
                 except EventBufferOverflowError:
                     yield _sse_frame(
                         b"error",
