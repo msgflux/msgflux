@@ -247,6 +247,8 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
 
     def tool_entries(self) -> tuple[ToolCatalogEntry, ...]:
         search = self.search_entry
+        if search is None:
+            return self.entries
         return tuple(entry for entry in self.entries if entry is not search)
 
     @property
@@ -259,14 +261,17 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
 
     def visible_entries(self) -> tuple[ToolCatalogEntry, ...]:
         selected = self.choice.name if self.choice.mode == "tool" else None
+        regular = self.tool_entries()
         visible = tuple(
             entry
-            for entry in self.tool_entries()
+            for entry in regular
             if not entry.deferred or entry.loaded or entry.name == selected
         )
-        search = self.search_entry
-        if self.has_deferred and search is not None:
-            return (*visible, search)
+        # Only hidden deferred tools make the search entry visible.
+        if len(visible) != len(regular):
+            search = self.search_entry
+            if search is not None:
+                return (*visible, search)
         return visible
 
     @property
