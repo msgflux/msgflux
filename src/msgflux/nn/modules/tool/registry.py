@@ -108,17 +108,18 @@ class ToolRegistry(Module):
         if non_deferred:
             formatted = ", ".join(f"`{name}`" for name in sorted(non_deferred))
             raise ValueError(f"Only deferred tools can be loaded: {formatted}")
+        library_id = self.library_id
         entries = tuple(
             ToolCatalogEntry.from_definition(
                 definition,
-                library_id=self.library_id,
+                library_id=library_id,
                 loaded=definition.name in loaded,
             )
             for definition in self._definitions.values()
             if definition.name in included
         )
         return ToolCatalogView(
-            library_id=self.library_id,
+            library_id=library_id,
             thread_id=thread_id,
             entries=entries,
             choice=choice if choice is not None else ToolChoice(),

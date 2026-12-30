@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import Any, Collection, Mapping
 
 import msgspec
 
+from msgflux._private.history_copy import copy_history
 from msgflux.tools.runtime import _copy_mapping, _require_name
+
+
+def _copy_annotations(value: Mapping[str, Any]) -> dict[str, Any]:
+    # Inspect the detached root so concurrent mutation cannot change what we
+    # return after validation. deepcopy also shares ordinary classes and str.
+    if type(value) is not dict:
+        return _copy_mapping(value, "annotations")
+    copied = value.copy()
+    for key, item in copied.items():
+        if type(key) is not str or (type(item) is not type and type(item) is not str):
+            return copy_history(copied)
+    return copied
 
 
 class NativeToolBinding(msgspec.Struct, frozen=True, kw_only=True):
@@ -148,7 +160,7 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         msgspec.structs.force_setattr(
             self,
             "annotations",
-            _copy_mapping(self.annotations, "annotations"),
+            _copy_annotations(self.annotations),
         )
 
     @property
@@ -247,6 +259,8 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
 
     def tool_entries(self) -> tuple[ToolCatalogEntry, ...]:
         search = self.search_entry
+        if search is None:
+            return self.entries
         return tuple(entry for entry in self.entries if entry is not search)
 
     @property
@@ -259,21 +273,24 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
 
     def visible_entries(self) -> tuple[ToolCatalogEntry, ...]:
         selected = self.choice.name if self.choice.mode == "tool" else None
+        regular = self.tool_entries()
         visible = tuple(
             entry
-            for entry in self.tool_entries()
+            for entry in regular
             if not entry.deferred or entry.loaded or entry.name == selected
         )
-        search = self.search_entry
-        if self.has_deferred and search is not None:
-            return (*visible, search)
+        # Only hidden deferred tools make the search entry visible.
+        if len(visible) != len(regular):
+            search = self.search_entry
+            if search is not None:
+                return (*visible, search)
         return visible
 
     @property
     def annotations(self) -> dict[str, dict[str, Any]]:
         """Return annotations for entries visible to portable tool protocols."""
         return {
-            entry.name: deepcopy(dict(entry.annotations))
+            entry.name: _copy_annotations(entry.annotations)
             for entry in self.visible_entries()
             if entry.annotations
         }

@@ -675,24 +675,22 @@ class AgentModelRuntimeMixin:
                 entry for entry in tool_entries if tool_filter_policy.allows(entry.name)
             ]
 
-        tool_catalog = tool_catalog.with_tools(entry.name for entry in tool_entries)
-        search_entry = tool_catalog.search_entry
-        if (
-            tool_filter_policy is not None
-            and search_entry is not None
-            and not tool_filter_policy.allows(search_entry.name)
-        ):
-            tool_catalog = msgspec.structs.replace(
-                tool_catalog,
-                entries=tuple(
-                    entry
-                    for entry in tool_catalog.entries
-                    if entry.catalog_role != "search"
-                ),
-            )
-        tool_catalog = tool_catalog.with_choice(
-            self._resolve_tool_choice(tool_choice, tool_entries)
-        )
+            tool_catalog = tool_catalog.with_tools(entry.name for entry in tool_entries)
+            search_entry = tool_catalog.search_entry
+            if search_entry is not None and not tool_filter_policy.allows(
+                search_entry.name
+            ):
+                tool_catalog = msgspec.structs.replace(
+                    tool_catalog,
+                    entries=tuple(
+                        entry
+                        for entry in tool_catalog.entries
+                        if entry.catalog_role != "search"
+                    ),
+                )
+        choice = self._resolve_tool_choice(tool_choice, tool_entries)
+        if choice != tool_catalog.choice:
+            tool_catalog = tool_catalog.with_choice(choice)
         if not defer_transforms:
             tool_catalog = self._transform_model_tool_catalog(
                 tool_catalog,

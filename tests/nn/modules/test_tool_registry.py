@@ -367,6 +367,35 @@ def test_catalog_view_projects_portable_schemas_and_annotations():
     assert view.annotations == {"lookup": {"sku": str}}
 
 
+def test_catalog_annotations_detach_each_projection_and_keep_type_identity():
+    definition = make_definition(annotations={"sku": str, "return": "Item"})
+    registry = ToolRegistry("warehouse_tools", [definition])
+    view = registry.catalog_view("thread_a")
+    projected = view.annotations["lookup"]
+    assert projected["sku"] is str
+    assert projected["return"] == "Item"
+    projected.clear()
+    assert view.entries[0].annotations == {"sku": str, "return": "Item"}
+    view.entries[0].annotations.clear()
+    assert definition.annotations == {"sku": str, "return": "Item"}
+
+
+def test_catalog_annotations_keep_nested_aliases_and_custom_copy_hooks():
+    class Annotation:
+        def __deepcopy__(self, memo):
+            return Annotation()
+
+    shared = [Annotation()]
+    definition = make_definition(annotations={"sku": shared, "return": shared})
+    view = ToolRegistry("warehouse_tools", [definition]).catalog_view("thread_a")
+    entry = view.entries[0].annotations
+    projected = view.annotations["lookup"]
+    for source, copied in [(definition.annotations, entry), (entry, projected)]:
+        assert copied["sku"] is copied["return"]
+        assert copied["sku"] is not source["sku"]
+        assert copied["sku"][0] is not source["sku"][0]
+
+
 def test_tool_spec_preserves_legacy_annotation_pair_conversion():
     from msgflux.tools import ToolSpec
 
