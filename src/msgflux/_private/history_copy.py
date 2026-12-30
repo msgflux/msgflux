@@ -16,6 +16,11 @@ except ImportError:
     _copy_flat = None
 
 try:
+    from msgspec_ext.json_guard import is_plain_tree as _plain_tree
+except ImportError:
+    _plain_tree = None
+
+try:
     from msgspec_ext.json_guard import string_identity_mask as _identity_mask
 except ImportError:
     _identity_mask = None
@@ -229,12 +234,18 @@ def _same_history_copy(source: Any, copied: Any) -> bool:
     return all(_same_history_copy(a, b) for a, b in zip(source, copied))
 
 
-def _is_history_tree(value: Any, seen: set[int]) -> bool:
+def _is_history_tree(value: Any, seen: set[int] | None) -> bool:
     """Require exact containers and reject repeated mutable references.
 
     Unlike store JSON validation, a snapshot must preserve Python aliases,
     arbitrary integers, non-finite floats and bytes without conversion.
     """
+    # Only the root can prove uniqueness across sibling subtrees.
+    if seen is None:
+        result = _plain_tree(value) if _plain_tree is not None else None
+        if result is not None:
+            return result
+        seen = set()
     kind = type(value)
     if kind is not list and kind is not dict:
         return _history_scalar(value)
@@ -262,7 +273,7 @@ def copy_history_tree(
     try:
         private = timeline is not None and timeline.exclusive and type(value) is list
         size = len(value) if private else None
-        if (private and timeline.tree_size == size) or _is_history_tree(value, set()):
+        if (private and timeline.tree_size == size) or _is_history_tree(value, None):
             copied = msgspec.to_builtins(value, builtin_types=(bytes,))
             if private and timeline.exclusive:
                 timeline.tree_size = size
