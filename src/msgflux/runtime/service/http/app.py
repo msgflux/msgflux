@@ -71,6 +71,7 @@ from msgflux.runtime.service.serialization import (
     _encode_event,
     encode_json,
     encode_snapshot,
+    snapshot_block_iter,
 )
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
@@ -403,10 +404,22 @@ def create_service_app(  # noqa: C901
                 **_projection_options(service.watch, limit is not None),
             ) as watcher:
                 # Live events are queued at attach, while durable history loads.
-                initial = _sse_frame(b"snapshot", encode_snapshot(watcher.snapshot))
-                watcher.release_snapshot()
-                yield initial
-                del initial
+                snapshot = watcher.snapshot
+                snapshot_blocks = snapshot_block_iter(snapshot)
+                if snapshot_blocks is not None:
+                    watcher.release_snapshot()
+                    del snapshot
+                    yield b"event: snapshot\r\ndata: "
+                    for block in snapshot_blocks:
+                        yield block
+                    del snapshot_blocks
+                    yield b"\r\n\r\n"
+                else:
+                    initial = _sse_frame(b"snapshot", encode_snapshot(snapshot))
+                    watcher.release_snapshot()
+                    del snapshot
+                    yield initial
+                    del initial
                 try:
                     async for event in watcher:
                         # Send immediately, amortizing ASGI writes only on backlog.

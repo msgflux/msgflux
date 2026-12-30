@@ -376,6 +376,22 @@ def _record_stream_append(messages, store, tracker, snapshot):
         owner.stream_verified = saved
 
 
+def _stream_chatml_validated(source, count, length):
+    """Return whether a validated ChatML cursor covers the settled prefix."""
+    return (
+        source.chatml_through == count == length
+        or source.reasoning_chatml_through == count == length
+    )
+
+
+def _copy_stream_chatml_prefix(target, source, count, length):
+    """Copy only the validated ChatML cursors across stream publication."""
+    if source.chatml_through == count == length:
+        target.chatml_through = source.chatml_through
+    if source.reasoning_chatml_through == count == length:
+        target.reasoning_chatml_through = source.reasoning_chatml_through
+
+
 def _publish_stream(
     messages,
     settled,
@@ -426,11 +442,12 @@ def _publish_stream(
         suffix = copy_history_tree(settled._owned_items[owner.stream_count :])
         if suffix is not None:
             source = messages._prefix
+            prefix_length = len(messages)
             # Equality alone cannot prove identity for the text size table.
             reuse_chatml = (
                 (borrowed or unchanged_copy)
                 and source.exclusive
-                and source.chatml_through == owner.stream_count == len(messages)
+                and _stream_chatml_validated(source, owner.stream_count, prefix_length)
                 and not any(
                     type(item) is not dict or ChatMessages._native_compaction(item)
                     for item in suffix
@@ -475,7 +492,9 @@ def _publish_stream(
                 # Only the original prefix is proven. Validate new records on
                 # demand and never share a table with a retained finalizer.
                 target = messages._prefix
-                target.chatml_through = source.chatml_through
+                _copy_stream_chatml_prefix(
+                    target, source, owner.stream_count, prefix_length
+                )
                 target.plain_end = source.plain_end
                 target.sized_upload = source.sized_upload
                 target.size_cache = source.size_cache

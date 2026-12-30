@@ -1369,14 +1369,14 @@ def test_shared_detach_reuses_exact_private_tree(monkeypatch, expose_suffix):
         settled[-1]["content"] = "retained"
 
     checked = []
-    original = history_copy._is_history_tree
+    original = history_copy.copy_history_tree
 
-    def record(value, seen):
-        if seen is None:
+    def record(value, *, timeline=None):
+        if timeline is None:
             checked.append(len(value))
-        return original(value, seen)
+        return original(value, timeline=timeline)
 
-    monkeypatch.setattr(history_copy, "_is_history_tree", record)
+    monkeypatch.setattr(history_copy, "copy_history_tree", record)
     settled[1]["content"] = "edited"
     assert checked == ([len(messages)] if expose_suffix else [])
     assert baseline["items"][1]["content"] != "edited"

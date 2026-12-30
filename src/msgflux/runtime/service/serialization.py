@@ -15,6 +15,76 @@ try:
 except ImportError:
     _native_eligible = None
 
+try:
+    from msgspec_ext.json_guard import json_size_step as _json_size_step
+    from msgspec_ext.json_guard import json_utf8_blocks as _json_utf8_blocks
+except ImportError:
+    _json_size_step = None
+    _json_utf8_blocks = None
+
+_SNAPSHOT_MINIMUM = 512
+_SNAPSHOT_BLOCK_BYTES = 64 * 1024
+
+
+def _snapshot_parts(snapshot: ThreadSnapshot):
+    """Return exact snapshot JSON parts, or None for the portable fallback."""
+    history = snapshot.messages
+    if (
+        _json_utf8_blocks is None
+        or _json_size_step is None
+        or type(history) is not ChatMessages
+    ):
+        return None
+    messages = history._native_observer_chatml_parts(_SNAPSHOT_MINIMUM)
+    if messages is None:
+        return None
+    prefix = (
+        b'{"thread_id":'
+        + msgspec.json.encode(snapshot.thread_id)
+        + b',"namespace":'
+        + msgspec.json.encode(snapshot.namespace)
+        + b',"messages":'
+    )
+    suffix = (
+        b',"active_runs":'
+        + encode_json(_portable(snapshot.active_runs, enc_hook=_encode_snapshot_value))
+        + b',"running_tools":'
+        + encode_json(
+            _portable(snapshot.running_tools, enc_hook=_encode_snapshot_value)
+        )
+        + b',"background_tasks":'
+        + encode_json(
+            _portable(snapshot.background_tasks, enc_hook=_encode_snapshot_value)
+        )
+        + b',"approvals":'
+        + encode_json(_portable(snapshot.approvals, enc_hook=_encode_snapshot_value))
+        + b',"version":1}'
+    )
+    return (prefix, *messages, suffix)
+
+
+def _parts_size(parts) -> int | None:
+    index = offset = total = 0
+    count = len(parts)
+    while index < count:
+        step = _json_size_step(parts, index, offset, 1 << 60)
+        if step is None:
+            return None
+        next_index, next_offset, length = step
+        if next_index == index and next_offset == offset and not length:
+            return None
+        index, offset = next_index, next_offset
+        total += length
+    return total
+
+
+def snapshot_block_iter(snapshot: ThreadSnapshot, block_size=_SNAPSHOT_BLOCK_BYTES):
+    """Yield snapshot SSE payload blocks without building one full JSON bytes."""
+    parts = _snapshot_parts(snapshot)
+    if parts is None or _parts_size(parts) is None:
+        return None
+    return _json_utf8_blocks(parts, block_size)
+
 
 def _encode_custom(value: Any) -> Any:
     if isinstance(value, ChatMessages):
@@ -77,9 +147,18 @@ def encode_snapshot(snapshot: ThreadSnapshot) -> bytes:
     """Encode a snapshot without materializing an intermediate JSON copy.
 
     The schema still supplies the wire version and validates the portable
-    record. Container conversion preserves JSON representations while sharing
-    immutable strings instead of decoding a second full history into memory.
+    record. Plain observer histories project directly into JSON blocks; all
+    other snapshots retain the portable msgspec conversion path.
     """
+    parts = _snapshot_parts(snapshot)
+    if parts is not None:
+        size = _parts_size(parts)
+        if size is not None:
+            blocks = _json_utf8_blocks(parts, size)
+            try:
+                return next(blocks)
+            except (StopIteration, UnicodeEncodeError):
+                pass
     history = snapshot.messages
     if isinstance(history, HistoryPage):
         snapshot = msgspec.structs.replace(
@@ -117,7 +196,13 @@ def _event_record(event: ExecutionEvent, data: Any) -> EventRecord:
     )
 
 
-__all__ = ["encode_json", "encode_snapshot", "event_record", "snapshot_record"]
+__all__ = [
+    "encode_json",
+    "encode_snapshot",
+    "event_record",
+    "snapshot_block_iter",
+    "snapshot_record",
+]
 
 
 def checkpoint_answer(checkpoint: dict) -> str | None:

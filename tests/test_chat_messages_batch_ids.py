@@ -484,13 +484,21 @@ def test_stream_clone_reuses_only_a_private_tree_check(monkeypatch):
     assert messages._prefix.tree_size == 1
     visited = []
     check = history_copy._is_history_tree
+    native = history_copy._copy_tree
 
-    def record(value, seen):
-        if value is messages._owned_items:
+    def record_native(value):
+        if native is not None and value is messages._owned_items:
+            visited.append(len(value))
+        return native(value) if native is not None else None
+
+    def record_slow(value, seen):
+        if seen is None and value is messages._owned_items:
             visited.append(len(value))
         return check(value, seen)
 
-    monkeypatch.setattr(history_copy, "_is_history_tree", record)
+    if native is not None:
+        monkeypatch.setattr(history_copy, "_copy_tree", record_native)
+    monkeypatch.setattr(history_copy, "_is_history_tree", record_slow)
     copied = messages._copy_for_stream()
     assert not visited
     assert copied._to_state() == snapshot

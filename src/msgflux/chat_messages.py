@@ -48,6 +48,49 @@ try:
 except ImportError:
     _project_chatml = None
 
+try:
+    from msgspec_ext.json_guard import chatml_json_parts as _chatml_json_parts
+except ImportError:
+    _chatml_json_parts = None
+
+
+def _native_project_chatml(records, cache, include_commentary, include_message_ids):
+    if _project_chatml is None:
+        return None
+    try:
+        if include_commentary or include_message_ids:
+            return _project_chatml(
+                records, cache, include_commentary, include_message_ids
+            )
+        return (
+            _project_chatml(records)
+            if cache is None
+            else _project_chatml(records, cache)
+        )
+    except TypeError:
+        # Older msgspec-ext releases only accept the original two arguments.
+        return None
+
+
+def _native_chatml_json_parts(
+    records, minimum, cache, include_commentary, include_message_ids
+):
+    if _chatml_json_parts is None:
+        return None
+    try:
+        if include_commentary or include_message_ids:
+            return _chatml_json_parts(
+                records, minimum, cache, include_commentary, include_message_ids
+            )
+        return (
+            _chatml_json_parts(records, minimum)
+            if cache is None
+            else _chatml_json_parts(records, minimum, cache)
+        )
+    except TypeError:
+        return None
+
+
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
 
@@ -931,9 +974,12 @@ class ChatMessages:
         # Once a complex occurrence appears, keep using the general encoder.
         prefix = self._prefix
         # Native thinking replay cannot borrow ChatML tool commentary.
-        field = "reasoning_through" if allow_reasoning else "simple_through"
-        if allow_commentary:
-            field = "chatml_through"
+        if allow_reasoning:
+            field = (
+                "reasoning_chatml_through" if allow_commentary else "reasoning_through"
+            )
+        else:
+            field = "chatml_through" if allow_commentary else "simple_through"
         start = getattr(prefix, field)
         if start is None:
             return None
@@ -988,13 +1034,38 @@ class ChatMessages:
             or not _ignores_chat_reasoning(reasoning_codec)
             or self._simple_projection(allow_reasoning=True, allow_commentary=True)
             is None
-            or self._prefix.plain_end is None
         ):
             return None
 
         return project_parts(self._owned_items, self._prefix, project, minimum)
 
-    def _projection_items(self, provider, api_mode, reasoning_codec, *, chatml=False):
+    def _native_observer_chatml_parts(self, minimum):
+        """Project a plain history into JSON parts with observer fields."""
+        if (
+            type(self) is not ChatMessages
+            or _chatml_json_parts is None
+            or type(self._owned_items) is not list
+            or len(self._owned_items) < _MIN_NATIVE_CHATML_ITEMS
+            or getattr(self.to_chatml, "__func__", None) is not ChatMessages.to_chatml
+            or self._simple_projection(allow_reasoning=False, allow_commentary=True)
+            is None
+        ):
+            return None
+        cache = self._prefix.projection_sizes()
+        parts = _native_chatml_json_parts(self._owned_items, minimum, cache, True, True)
+        if parts is None:
+            self._prefix.drop_sizes()
+        return parts
+
+    def _projection_items(
+        self,
+        provider,
+        api_mode,
+        reasoning_codec,
+        *,
+        chatml=False,
+        allow_commentary=False,
+    ):
         """Select a conversion path before exposing any private item."""
         if not self._can_borrow_projection(reasoning_codec):
             # Preserve snapshot and copy-hook ordering for mutable borrowers,
@@ -1006,7 +1077,8 @@ class ChatMessages:
             chatml and provider is not None and _ignores_chat_reasoning(reasoning_codec)
         )
         simple = self._simple_projection(
-            allow_reasoning=skip_reasoning, allow_commentary=skip_reasoning
+            allow_reasoning=skip_reasoning,
+            allow_commentary=skip_reasoning or allow_commentary,
         )
         if simple is None and not chatml:
             # Responses also accepts unphased commentary as plain text.
@@ -1458,31 +1530,39 @@ class ChatMessages:
         pending_reasoning: list[Mapping[str, Any]] = []
         pending_tool_commentary = False
         simple, items = (
-            self._projection_items(provider, api_mode, reasoning_codec, chatml=True)
+            self._projection_items(
+                provider,
+                api_mode,
+                reasoning_codec,
+                chatml=True,
+                allow_commentary=(
+                    include_commentary and provider is None and reasoning_codec is None
+                ),
+            )
             if _observer_items is None
             else (False, _observer_items)
         )
+        if (
+            simple
+            and _observer_items is None
+            and api_mode == "chat_completions"
+            and type(self._owned_items) is list
+            and len(self._owned_items) >= _MIN_NATIVE_CHATML_ITEMS
+        ):
+            cache = self._prefix.projection_sizes()
+            projected = _native_project_chatml(
+                self._owned_items,
+                cache,
+                include_commentary,
+                include_message_ids,
+            )
+            if projected is not None:
+                return projected
+            self._prefix.drop_sizes()
         if simple and not include_message_ids:
             # Consume the validated prefix from the same bounded iterator.
             # The regular loop handles commentary and tool grouping from here.
             end = self._prefix.plain_end
-            if (
-                end is not None
-                and not include_commentary
-                and api_mode == "chat_completions"
-                and _project_chatml is not None
-                and type(self._owned_items) is list
-                and len(self._owned_items) >= _MIN_NATIVE_CHATML_ITEMS
-            ):
-                cache = self._prefix.projection_sizes()
-                projected = (
-                    _project_chatml(self._owned_items)
-                    if cache is None
-                    else _project_chatml(self._owned_items, cache)
-                )
-                if projected is not None:
-                    return projected
-                self._prefix.drop_sizes()
             messages = [
                 {"role": item["role"], "content": item["content"]}
                 for item in (items if end is None else islice(items, end))

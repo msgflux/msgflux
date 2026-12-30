@@ -256,14 +256,19 @@ on the same thread.
 ## HTTP Snapshot Encoding
 
 The HTTP snapshot endpoint and the first SSE frame share `encode_snapshot()`.
-It converts the runtime snapshot with `msgspec.to_builtins()`, including the
-supported `ChatMessages` hook, then validates the `SnapshotRecord` schema before
-the final JSON encoding. The schema supplies the wire version and retains the
-same fields and nested JSON representations as the portable projection.
+On native `msgspec-ext` builds, plain observer histories project directly into
+JSON parts through the optional ChatML projector, and watch snapshots stream
+bounded UTF-8 blocks into the initial SSE frame without building the complete
+snapshot byte string. Other histories, custom methods and non-native installs
+fall back to the portable path: convert the runtime snapshot with
+`msgspec.to_builtins()`, including the supported `ChatMessages` hook, validate
+the `SnapshotRecord` schema, then encode JSON. The schema supplies the wire
+version and retains the same fields and nested JSON representations as the
+portable projection.
 
-This path avoids encoding the full history into temporary JSON and decoding
-another copy of its strings before sending it. The `snapshot_record()` helper
-remains available to consumers that need an independent portable record.
+The fast path avoids encoding the full history into temporary JSON and
+decoding another copy of its strings before sending it. The `snapshot_record()`
+helper remains available to consumers that need an independent portable record.
 
 Each observation still receives a complete snapshot. Snapshot capture,
 subscription ordering, bounded event queues, and detach behavior are unchanged.

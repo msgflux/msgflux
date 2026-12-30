@@ -16,6 +16,16 @@ except ImportError:
     _copy_flat = None
 
 try:
+    from msgspec_ext.json_guard import copy_plain_tree as _copy_tree
+except ImportError:
+    _copy_tree = None
+
+try:
+    from msgspec_ext.json_guard import same_plain_tree as _same_tree
+except ImportError:
+    _same_tree = None
+
+try:
     from msgspec_ext.json_guard import is_plain_tree as _plain_tree
 except ImportError:
     _plain_tree = None
@@ -59,7 +69,9 @@ def request_size_cache():
     if messages is None:
         return None
     prefix = messages._prefix
-    if not prefix.exclusive or prefix.chatml_through != len(messages._owned_items):
+    if not prefix.exclusive or prefix.reasoning_chatml_through != len(
+        messages._owned_items
+    ):
         return None
     prefix.sized_upload = True
     return prefix.size_cache
@@ -102,6 +114,7 @@ class HistoryPrefix(msgspec.Struct):
     simple_through: int | None = 0
     reasoning_through: int | None = 0
     chatml_through: int | None = 0
+    reasoning_chatml_through: int | None = 0
     # First tool or visibility marker needing individual ChatML conversion.
     plain_end: int | None = None
     # Checked length and latest effort, including the absence of any update.
@@ -146,7 +159,9 @@ class HistoryPrefix(msgspec.Struct):
             self.tools_closed_through = 0
         self.text_digests = None
         # Metadata on an appended response cannot affect the projected prefix.
-        if index < (self.chatml_through or 0):
+        if index < (self.chatml_through or 0) or index < (
+            self.reasoning_chatml_through or 0
+        ):
             self.drop_sizes()
         if index < self.unique_ids_through:
             self.unique_ids_through = 0
@@ -186,6 +201,7 @@ class HistoryPrefix(msgspec.Struct):
         self.simple_through = None
         self.reasoning_through = None
         self.chatml_through = None
+        self.reasoning_chatml_through = None
         self.effort = (0, None)
         self.compaction = (0, None)
 
@@ -208,6 +224,8 @@ def same_history_copy(source: Any, copied: Any) -> bool:
     Normalization can rewrite items. Plain equality also conflates bool and int,
     or differently signed zeroes. Reject opaque values without invoking hooks.
     """
+    if _same_tree is not None:
+        return _same_tree(source, copied)
     try:
         return _same_history_copy(source, copied)
     except RecursionError:
@@ -270,8 +288,16 @@ def copy_history_tree(
     value: list | dict, *, timeline: HistoryPrefix | None = None
 ) -> list | dict | None:
     """Return a detached tree, or decline without invoking user copy hooks."""
+    private = timeline is not None and timeline.exclusive and type(value) is list
+    if private and timeline.tree_size == len(value):
+        return msgspec.to_builtins(value, builtin_types=(bytes,))
+    if _copy_tree is not None and (type(value) is list or type(value) is dict):
+        copied = _copy_tree(value)
+        if copied is not None:
+            if private:
+                timeline.tree_size = len(value)
+            return copied
     try:
-        private = timeline is not None and timeline.exclusive and type(value) is list
         size = len(value) if private else None
         if (private and timeline.tree_size == size) or _is_history_tree(value, None):
             copied = msgspec.to_builtins(value, builtin_types=(bytes,))

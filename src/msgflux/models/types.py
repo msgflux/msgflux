@@ -10,6 +10,11 @@ import msgspec
 from msgflux.models.chat_extensions import validate_chat_speed
 from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
 
+try:
+    from msgspec_ext.json_guard import json_tree_size as _json_tree_size
+except ImportError:
+    _json_tree_size = None
+
 if TYPE_CHECKING:
     from msgflux.chat_messages import ChatMessages
     from msgflux.tools.catalog import ToolCatalogView
@@ -122,23 +127,39 @@ class ChatCompletionModel:
                 provider=getattr(self, "provider", None),
                 api_mode=getattr(self, "api_mode", None),
             )
-        to_items = getattr(messages, "to_items", None)
-        if payload is not messages:
-            to_items = getattr(payload, "to_items", None)
-        if callable(to_items):
-            payload = to_items()
+        from msgflux.chat_messages import ChatMessages  # noqa: PLC0415
+
+        if (
+            type(payload) is ChatMessages
+            and type(messages) is ChatMessages
+            and getattr(materialize, "__func__", None)
+            is ChatMessages.materialize_context
+            and getattr(payload.to_items, "__func__", None) is ChatMessages.to_items
+        ):
+            # materialize_context already built a private list for this call;
+            # avoid copying it a second time only for synchronous sizing.
+            messages_payload = payload._owned_items
+        else:
+            to_items = getattr(messages, "to_items", None)
+            if payload is not messages:
+                to_items = getattr(payload, "to_items", None)
+            messages_payload = to_items() if callable(to_items) else payload
+        payload_dict = {
+            "system_prompt": system_prompt,
+            "messages": messages_payload,
+            "tools": (tool_catalog.portable_schemas() if tool_catalog else None),
+        }
+        if _json_tree_size is not None:
+            size = _json_tree_size(payload_dict)
+            if size is not None:
+                return ContextTokenEstimate(
+                    input_tokens=max(1, (size + 2) // 3),
+                    source="heuristic",
+                )
         try:
-            encoded = msgspec.json.encode(
-                {
-                    "system_prompt": system_prompt,
-                    "messages": payload,
-                    "tools": (
-                        tool_catalog.portable_schemas() if tool_catalog else None
-                    ),
-                }
-            )
+            encoded = msgspec.json.encode(payload_dict)
         except (TypeError, ValueError):
-            encoded = repr((system_prompt, payload)).encode()
+            encoded = repr((system_prompt, messages_payload)).encode()
         # A conservative provider-independent estimate. Exact counters should
         # override this method rather than teaching Agent about tokenizers.
         return ContextTokenEstimate(

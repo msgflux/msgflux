@@ -626,8 +626,10 @@ class AgentModelRuntimeMixin:
             tool_catalog=tool_catalog,
             _apply_hooks=apply_hooks,
         )
-        portable_schemas = tool_catalog.portable_schemas() if tool_catalog else []
-        if is_subclass_of(self.generation_schema, ToolFlowControl) and portable_schemas:
+        if is_subclass_of(self.generation_schema, ToolFlowControl) and tool_catalog:
+            portable_schemas = tool_catalog.portable_schemas()
+            if not portable_schemas:
+                return system_prompt or None
             tools_template = self.generation_schema.tools_template
             inputs = {
                 "tool_schemas": portable_schemas,
