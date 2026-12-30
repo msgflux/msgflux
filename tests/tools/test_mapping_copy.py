@@ -92,6 +92,27 @@ def test_copy_mapping_keeps_semantics_without_optional_native_helpers(monkeypatc
     assert copied["alias"] is not source["shared"]
 
 
+def test_copy_mapping_preserves_root_mapping_subclass_deepcopy_hooks():
+    from msgflux.tools.definitions import ToolSpec
+
+    class Schema(dict):
+        def __deepcopy__(self, memo):
+            copied = Schema(self)
+            copied["copied"] = True
+            return copied
+
+    schema = Schema(type="object", properties={})
+    copied = _copy_mapping(schema, "schema")
+    assert isinstance(copied, Schema)
+    assert copied == {"type": "object", "properties": {}, "copied": True}
+    assert copied is not schema
+
+    spec = ToolSpec(name="lookup", parameters=schema)
+    converted = spec.to_chat_completion_tool()["function"]["parameters"]
+    assert isinstance(converted, Schema)
+    assert converted == {"type": "object", "properties": {}, "copied": True}
+
+
 @pytest.mark.parametrize("invalid", [None, [], "text", 1])
 def test_copy_mapping_rejects_non_mappings(invalid):
     with pytest.raises(TypeError, match="must be a mapping"):
