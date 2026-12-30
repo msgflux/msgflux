@@ -258,7 +258,7 @@ async def _run(args):
 
     results.append(
         await _measure_sync(
-            "ToolRegistry.catalog_view_warm",
+            "ToolRegistry.catalog_view",
             lambda: registry.catalog_view("thread"),
             rounds=args.rounds,
         )
