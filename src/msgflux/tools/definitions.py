@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, Dict, List, Mapping
 
 from msgspec import Struct
 
+from msgflux._private.history_copy import copy_history
 from msgflux.tools.runtime import _copy_mapping
 
 if TYPE_CHECKING:
@@ -129,7 +130,7 @@ class ToolSpec(Struct, kw_only=True):
         if self.description is not None:
             function["description"] = self.description
         if self.parameters is not None:
-            function["parameters"] = _copy_mapping(self.parameters, "parameters")
+            function["parameters"] = copy_history(self.parameters)
         if self.strict is not None:
             function["strict"] = self.strict
         return {"type": "function", "function": function}
@@ -200,7 +201,7 @@ class ToolCatalog(Struct, kw_only=True):
     @property
     def annotations(self) -> Dict[str, Dict[str, Any]]:
         return {
-            tool.name: _copy_mapping(tool.annotations, "annotations")
+            tool.name: copy_history(tool.annotations)
             for tool in self.portable_tools()
             if tool.annotations
         }

@@ -1,6 +1,5 @@
 """Provider-neutral contracts shared by Models, Agents, and ToolLibrary."""
 
-from copy import deepcopy
 from typing import Any, Mapping
 
 import msgspec
@@ -27,11 +26,8 @@ def _require_name(value: Any, subject: str) -> str:
 def _copy_mapping(value: Mapping[str, Any], subject: str) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         raise TypeError(f"`{subject}` must be a mapping")
-    # Exact dicts use the plain-tree fast path; mapping subclasses retain
-    # deepcopy semantics, including custom copy hooks and their result type.
-    if type(value) is not dict:
-        return deepcopy(value)
-    # Keep the detached root mapping before copy_history's shared-tree path.
+    # Normalize the root before copying. Read-only mappings may not support
+    # deepcopy and a custom root hook could return the caller's own mapping.
     return copy_history(dict(value))
 
 
