@@ -305,7 +305,7 @@ class _Builder:
                 and type(child) is list
                 and _MAX_DEPTH >= 64
                 and _native_eligible is not None
-                and _native_eligible(child, 1, 0)
+                and _native_eligible([child], 1, 0)
             ):
                 encoded = _encode_tools_list(child)
                 if encoded is not None:

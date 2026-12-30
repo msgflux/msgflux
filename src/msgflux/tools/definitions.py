@@ -115,7 +115,7 @@ class ToolSpec(Struct, kw_only=True):
                 else None
             ),
             strict=strict,
-            annotations=_copy_mapping(annotations, "annotations")
+            annotations=_copy_mapping(dict(annotations), "annotations")
             if annotations
             else None,
             defer_loading=defer_loading,

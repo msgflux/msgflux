@@ -21,30 +21,8 @@ class ToolRegistry(Module):
         super().__init__()
         self.library_id = _require_name(library_id, "library_id")
         self._definitions: dict[str, ToolDefinition] = {}
-        # Definitions are immutable registry entries. Cache their execution-free
-        # projections once per registry, keyed by reload state. Registry updates
-        # replace both the definition and its cached catalog entry.
-        self._catalog_entries: dict[tuple[str, bool], ToolCatalogEntry] = {}
         for definition in definitions:
             self.add(definition)
-
-    def _catalog_entry(
-        self, definition: ToolDefinition, *, loaded: bool
-    ) -> ToolCatalogEntry:
-        key = (definition.name, loaded)
-        entry = self._catalog_entries.get(key)
-        if entry is None:
-            entry = ToolCatalogEntry.from_definition(
-                definition,
-                library_id=self.library_id,
-                loaded=loaded,
-            )
-            self._catalog_entries[key] = entry
-        return entry
-
-    def _invalidate_catalog_entries(self, name: str) -> None:
-        self._catalog_entries.pop((name, False), None)
-        self._catalog_entries.pop((name, True), None)
 
     def add(self, definition: ToolDefinition) -> ToolRef:
         if not isinstance(definition, ToolDefinition):
@@ -53,9 +31,7 @@ class ToolRegistry(Module):
             raise ValueError(f"Tool `{definition.name}` is already registered")
         if not isinstance(definition.executor, Module):
             raise TypeError("Tool executors must inherit msgflux.nn.Module")
-        self._invalidate_catalog_entries(definition.name)
         self._definitions[definition.name] = definition
-        self._catalog_entry(definition, loaded=False)
         return self.ref(definition.name)
 
     def replace(self, definition: ToolDefinition) -> ToolDefinition:
@@ -72,9 +48,7 @@ class ToolRegistry(Module):
                 "Replacing a definition cannot change its executor; remove and "
                 "add the tool through ToolLibrary instead"
             )
-        self._invalidate_catalog_entries(definition.name)
         self._definitions[definition.name] = definition
-        self._catalog_entry(definition, loaded=False)
         return previous
 
     def remove(self, tool: ToolRef | str) -> ToolDefinition:
@@ -83,12 +57,10 @@ class ToolRegistry(Module):
             definition = self._definitions.pop(name)
         except KeyError as exc:
             raise ValueError(f"Tool `{name}` is not registered") from exc
-        self._invalidate_catalog_entries(name)
         return definition
 
     def clear(self) -> None:
         self._definitions.clear()
-        self._catalog_entries.clear()
 
     def get(self, tool: ToolRef | str) -> ToolDefinition:
         name = self._resolve_name(tool)
@@ -137,8 +109,9 @@ class ToolRegistry(Module):
             formatted = ", ".join(f"`{name}`" for name in sorted(non_deferred))
             raise ValueError(f"Only deferred tools can be loaded: {formatted}")
         entries = tuple(
-            self._catalog_entry(
+            ToolCatalogEntry.from_definition(
                 definition,
+                library_id=self.library_id,
                 loaded=definition.name in loaded,
             )
             for definition in self._definitions.values()

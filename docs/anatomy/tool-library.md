@@ -122,14 +122,13 @@ namespace, native bindings, tool kind, display metadata, and stable `ToolRef`.
 The view therefore contains enough information for a Model adapter without
 accessing an executor or reading `tool_config` again.
 
-Because definitions are immutable registry values, the registry caches each
-execution-free `ToolCatalogEntry` by tool name and loaded state. Replacing,
-removing or clearing a definition invalidates those cached projections.
-Callers that request mutable provider schemas, such as `portable_schemas()` or
-`to_function_schema()`, still receive fresh copies, so mutating a schema sent
-to a provider cannot change the catalog entry or definition. Plain JSON mapping
-copies use the shared fast history-copy path and retain deepcopy semantics for
-opaque values, aliases and custom containers.
+Each `catalog_view()` projects fresh, detached `ToolCatalogEntry` values from
+the registry's immutable definitions and thread-local loaded names. Mutating a
+nested schema or annotation in one view therefore cannot change the definition
+or another thread's view. Provider schema helpers such as `portable_schemas()`
+and `to_function_schema()` also return fresh copies. Plain JSON mapping copies
+use the shared fast history-copy path and retain deepcopy semantics for opaque
+values, aliases and custom containers.
 
 The library explicitly selects which registered definitions belong to its
 model-facing surface. A normal executable bucket appears as one public tool;

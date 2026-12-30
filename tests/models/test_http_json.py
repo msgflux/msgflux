@@ -372,6 +372,137 @@ def test_top_level_tools_fast_path_preserves_wire_bytes_and_float_spelling(
     assert body.size == len(expected)
 
 
+def test_top_level_tools_fast_path_matches_builder_fallback(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup",
+                "description": "ação😄" * 20,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "threshold": {"minimum": 1e-7},
+                        "scale": {"maximum": 1e20},
+                    },
+                },
+            },
+        }
+    ]
+    payload = {
+        **_payload(),
+        "messages": [
+            {"role": "user", "content": "x" * 300_000},
+            *({"role": "user", "content": "tail"} for _ in range(200)),
+        ],
+        "tools": tools,
+    }
+    fast = prepare_json(payload)
+    assert fast is not None
+    expected = b"".join(fast)
+    with monkeypatch.context() as fallback:
+        fallback.setattr(http, "_native_eligible", None)
+        plain = prepare_json(payload)
+    assert plain is not None
+    assert b"".join(plain) == expected
+    assert (
+        expected == httpx2.Request("POST", "https://example.org", json=payload).content
+    )
+
+    with monkeypatch.context() as declined:
+        declined.setattr(http, "_encode_tools_list", lambda _value: None)
+        slow = prepare_json(payload)
+    assert slow is not None
+    assert b"".join(slow) == expected
+
+
+def test_top_level_tools_fast_path_depth_matches_general_builder(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    def nested(depth):
+        value = {"type": "object"}
+        for _ in range(depth):
+            value = {"type": "object", "properties": {"nested": value}}
+        return value
+
+    for depth in range(55, 70):
+        payload = {
+            **_payload(),
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {"name": "deep", "parameters": nested(depth)},
+                }
+            ],
+        }
+        fast = prepare_json(payload)
+        with monkeypatch.context() as fallback:
+            fallback.setattr(http, "_native_eligible", None)
+            plain = prepare_json(payload)
+        assert (fast is None) == (plain is None), depth
+        if fast is not None:
+            assert b"".join(fast) == b"".join(plain)
+            assert (
+                b"".join(fast)
+                == httpx2.Request("POST", "https://example.org", json=payload).content
+            )
+
+
+def test_top_level_large_tools_fast_path_blocks_and_snapshot_detachment(monkeypatch):
+    from msgflux.models import _http_json as http
+
+    if http._native_eligible is None:
+        pytest.skip("Native JSON eligibility helper unavailable")
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": f"tool_{index}",
+                "description": "d" * 200,
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        f"field_{field}": {
+                            "type": "string",
+                            "description": "x" * 120,
+                        }
+                        for field in range(20)
+                    },
+                },
+            },
+        }
+        for index in range(100)
+    ]
+    payload = {
+        **_payload(),
+        "messages": [
+            {"role": "user", "content": "x" * 300_000},
+            *({"role": "user", "content": "tail"} for _ in range(200)),
+        ],
+        "tools": tools,
+    }
+    expected = httpx2.Request("POST", "https://example.org", json=payload).content
+    calls = []
+    original = http._encode_tools_list
+
+    def record(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(http, "_encode_tools_list", record)
+    body = prepare_json(payload)
+    assert body is not None and len(calls) == 1
+    assert calls[0] is tools
+    tools[0]["function"]["parameters"]["properties"]["field_0"]["type"] = "integer"
+    payload["messages"].clear()
+    assert b"".join(body) == expected
+    assert body.size == len(expected)
+    assert all(0 < len(block) <= http._BLOCK_BYTES for block in body)
+
+
 @pytest.mark.parametrize(
     "invalid",
     [
@@ -386,11 +517,19 @@ def test_top_level_tools_fast_path_preserves_wire_bytes_and_float_spelling(
         ],
     ],
 )
-def test_top_level_tools_fast_path_declines_non_plain_values(invalid):
+def test_top_level_tools_fast_path_declines_non_plain_values(invalid, monkeypatch):
     from msgflux.models import _http_json as http
 
     if http._native_eligible is None:
         pytest.skip("Native JSON eligibility helper unavailable")
+    calls = []
+    original = http._encode_tools_list
+
+    def record(value):
+        calls.append(value)
+        return original(value)
+
+    monkeypatch.setattr(http, "_encode_tools_list", record)
     payload = {
         **_payload(),
         "tools": [
@@ -401,6 +540,10 @@ def test_top_level_tools_fast_path_declines_non_plain_values(invalid):
         ],
     }
     assert prepare_json(payload) is None
+    if invalid == "\ud800":
+        assert len(calls) == 1
+    else:
+        assert calls == []
 
 
 @pytest.mark.parametrize(

@@ -534,7 +534,7 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
         parameters = function.get("parameters") or {"type": "object"}
         converted["input_schema"] = (
             _copy_mapping(parameters, "parameters")
-            if isinstance(parameters, Mapping)
+            if type(parameters) is dict
             else deepcopy(parameters)
         )
         if function.get("strict") is not None:

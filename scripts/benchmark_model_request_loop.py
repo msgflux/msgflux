@@ -91,15 +91,16 @@ async def _measure_async(label, func, *, rounds):
         gc.collect()
         probe = LoopLagProbe()
         probe.start()
+        started = time.perf_counter()
         try:
             result = await func()
+            walls.append((time.perf_counter() - started) * 1000.0)
             await asyncio.sleep(0.0005)
             del result
         finally:
             values = probe.stop()
             delays.extend(values)
             round_maxes.append(max(values, default=0.0))
-            walls.append((time.perf_counter() - probe.started) * 1000.0)
     return {
         "label": label,
         "rounds": rounds,

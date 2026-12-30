@@ -706,11 +706,7 @@ class GeminiChatCompletion(_BaseGemini, OpenAICompatibleChatCompletion):
                 native["description"] = function["description"]
             parameters = function.get("parameters")
             if isinstance(parameters, Mapping):
-                native["parameters"] = (
-                    _copy_mapping(parameters, "parameters")
-                    if isinstance(parameters, Mapping)
-                    else deepcopy(parameters)
-                )
+                native["parameters"] = _copy_mapping(parameters, "parameters")
             tools.append(native)
         return tools, GeminiChatCompletion._catalog_choice_value(catalog)
 

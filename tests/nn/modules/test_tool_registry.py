@@ -95,12 +95,19 @@ def test_registry_replace_preserves_executor_ownership():
         )
 
 
-def test_catalog_views_reuse_cached_entries_until_the_definition_changes():
+def test_catalog_views_detach_mutable_entries_until_the_definition_changes():
     definition = make_definition()
     registry = ToolRegistry("warehouse_tools", [definition])
     first = registry.catalog_view("thread_a")
     second = registry.catalog_view("thread_b")
-    assert first.entries[0] is second.entries[0]
+    assert first.entries[0] is not second.entries[0]
+    first.entries[0].input_schema["properties"]["sku"]["type"] = "integer"
+    first.entries[0].annotations["changed"] = True
+    assert second.entries[0].input_schema == definition.input_schema
+    assert definition.input_schema["properties"]["sku"]["type"] == "string"
+    assert registry.catalog_view("thread_a").entries[0].input_schema == (
+        definition.input_schema
+    )
 
     updated = msgspec.structs.replace(
         definition,
@@ -112,7 +119,6 @@ def test_catalog_views_reuse_cached_entries_until_the_definition_changes():
     )
     registry.replace(updated)
     changed = registry.catalog_view("thread_a")
-    assert changed.entries[0] is not first.entries[0]
     assert changed.entries[0].description == "Updated lookup."
     assert changed.entries[0].input_schema == updated.input_schema
 
@@ -359,3 +365,16 @@ def test_catalog_view_projects_portable_schemas_and_annotations():
         }
     ]
     assert view.annotations == {"lookup": {"sku": str}}
+
+
+def test_tool_spec_preserves_legacy_annotation_pair_conversion():
+    from msgflux.tools import ToolSpec
+
+    spec = ToolSpec.from_function_schema(
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+        },
+        annotations=[("sku", str)],
+    )
+    assert spec.annotations == {"sku": str}
