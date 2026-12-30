@@ -262,12 +262,19 @@ async def _measure_lock_endpoint(store, app, args):
     thread = threading.Thread(target=writer, daemon=True)
     thread.start()
     deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
+    saw_locked = False
+    while time.monotonic() < deadline and not done.is_set():
         if store._lock.acquire(blocking=False):
             store._lock.release()
             await asyncio.sleep(0.0005)
         else:
+            saw_locked = True
             break
+    if not saw_locked:
+        done.wait()
+        if writer_error:
+            raise writer_error[0]
+        raise RuntimeError("checkpoint writer finished before lock contention")
     probe = LoopLagProbe()
     probe.start()
     try:

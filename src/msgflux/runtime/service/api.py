@@ -576,7 +576,7 @@ class AgentService:
 
     async def _create_session(self, thread_id: str) -> AgentSession:
         self._require_open()
-        thread = await asyncio.to_thread(self.store.thread, thread_id)
+        thread = await self._run_read(self.store.thread, thread_id)
         factory = self._factories[thread.agent_id]
         session = factory(thread)
         if inspect.isawaitable(session):
@@ -587,7 +587,7 @@ class AgentService:
             raise ServiceConflictError("Factories must isolate Agents by thread")
         try:
             scope = session.scope(thread_id)
-            stored = await asyncio.to_thread(self.store.workspace_policy, thread_id)
+            stored = await self._run_read(self.store.workspace_policy, thread_id)
             selected = stored or initial_policy(thread_id, scope.workspace)
             session.workspace_policy_state = (
                 WorkspacePolicyState(
@@ -623,7 +623,7 @@ class AgentService:
         # On hits the policy lookup also checks that the thread is live.
         ready = self._cache.has_ready_session(thread_id)
         if not ready:
-            await asyncio.to_thread(self.store.thread, thread_id)
+            await self._run_read(self.store.thread, thread_id)
         lease = await self._cache.acquire(thread_id)
         try:
             session = lease.session
@@ -645,11 +645,11 @@ class AgentService:
     ) -> None:
         revision = state.current.revision
         if revision and type(self.store) is SQLiteServiceStore:
-            saved = await asyncio.to_thread(
+            saved = await self._run_read(
                 self.store._workspace_policy_after, thread_id, revision
             )
         else:
-            saved = await asyncio.to_thread(self.store.workspace_policy, thread_id)
+            saved = await self._run_read(self.store.workspace_policy, thread_id)
         if saved is not None and saved.revision > state.current.revision:
             state.current = clipped_policy(saved, state.workspace)
 
@@ -693,7 +693,7 @@ class AgentService:
     async def release_session(self, thread_id: str) -> bool:
         """Release idle owned resources; keep the logical thread and saved state."""
         self._require_open()
-        await asyncio.to_thread(self.store.thread, thread_id)
+        await self._run_read(self.store.thread, thread_id)
         return await self._cache.release(thread_id)
 
     async def thread_status(self, thread_id: str) -> ThreadStatus:
@@ -704,7 +704,7 @@ class AgentService:
                 account = worker.scope.account_name if worker is not None else None
                 state = session.workspace_policy_state
                 policy = state.current if state is not None else None
-            thread = await asyncio.to_thread(self.store.thread, thread_id)
+            thread = await self._run_read(self.store.thread, thread_id)
             scope = session.scope(
                 thread_id,
                 account_name=account or thread.account_name or self.default_account,
@@ -714,9 +714,7 @@ class AgentService:
                 with session.context(scope):
                     return thread_model_status(session.agent, scope)
 
-            model, provider, effort, capacity = await asyncio.to_thread(
-                read_model_status
-            )
+            model, provider, effort, capacity = await self._run_read(read_model_status)
             return ThreadStatus(
                 thread_id,
                 thread.account_name or self.default_account,
@@ -731,14 +729,18 @@ class AgentService:
     async def thread_reasoning_effort(self, thread_id: str) -> ThreadReasoningEffort:
         """Report current effort, queued effort and supported selections."""
         async with self._use_session(thread_id) as session:
-            return await reasoning_effort_status(self.store, thread_id, session)
+            return await reasoning_effort_status(
+                self.store, thread_id, session, run_read=self._run_read
+            )
 
     async def set_thread_reasoning_effort(
         self, thread_id: str, effort: str
     ) -> ThreadReasoningEffort:
         """Save a supported effort for newly admitted prompts in this thread."""
         async with self._use_session(thread_id) as session:
-            status = await reasoning_effort_status(self.store, thread_id, session)
+            status = await reasoning_effort_status(
+                self.store, thread_id, session, run_read=self._run_read
+            )
             if effort not in status.options:
                 raise ValueError("This model/API does not list that reasoning effort")
             async with self._lock:
@@ -850,45 +852,43 @@ class AgentService:
         exposes saved state or host configuration.
         """
         async with self._use_session(thread_id) as session:
-            async with self._lock:
-                store = session.checkpoint_store
-                list_runs = getattr(store, "list_runs", None)
-                if not callable(list_runs):
-                    return ()
+            store = session.checkpoint_store
+            list_runs = getattr(store, "list_runs", None)
+            if not callable(list_runs):
+                return ()
 
-                def read_summaries():
-                    summaries = []
-                    for item in list_runs(session.namespace, thread_id):
-                        # msgspec's strict conversion intentionally rejects integer to
-                        # float coercion, so normalize the one permitted provider form.
-                        record = dict(item)
-                        updated_at = record.get("updated_at")
-                        if isinstance(updated_at, int) and not isinstance(
-                            updated_at, bool
-                        ):
-                            record["updated_at"] = float(updated_at)
-                        summaries.append(
-                            msgspec.convert(record, type=RunSummary, strict=True)
-                        )
-                    return tuple(summaries)
+            def read_summaries():
+                summaries = []
+                for item in list_runs(session.namespace, thread_id):
+                    # msgspec's strict conversion intentionally rejects integer to
+                    # float coercion, so normalize the one permitted provider form.
+                    record = dict(item)
+                    updated_at = record.get("updated_at")
+                    if isinstance(updated_at, int) and not isinstance(updated_at, bool):
+                        record["updated_at"] = float(updated_at)
+                    summaries.append(
+                        msgspec.convert(record, type=RunSummary, strict=True)
+                    )
+                return tuple(summaries)
 
-                return await asyncio.to_thread(read_summaries)
+            return await self._run_read(read_summaries)
 
     async def thread_result(self, thread_id: str) -> RunResult:
         """Select the latest admission once and return its current run result."""
         self._require_open()
-        admission = await asyncio.to_thread(self.store.latest_admission, thread_id)
+        admission = await self._run_read(self.store.latest_admission, thread_id)
         if admission is None:
             raise KeyError(f"Thread {thread_id} has no admitted runs")
         return await self.run_result(thread_id, admission.receipt.run_id)
 
-    @staticmethod
-    async def _aload_checkpoint_state(store, namespace, thread_id, run_id):
-        if type(store) is SQLiteCheckpointStore:
+    async def _aload_checkpoint_state(self, store, namespace, thread_id, run_id):
+        if type(store) is SQLiteCheckpointStore and store._can_transfer_history():
             return await store._aload_checkpoint(namespace, thread_id, run_id)
         if hasattr(store, "aload_state"):
-            return await store.aload_state(namespace, thread_id, run_id)
-        return await asyncio.to_thread(store.load_state, namespace, thread_id, run_id)
+            return await self._run_async_read(
+                store.aload_state(namespace, thread_id, run_id)
+            )
+        return await self._run_read(store.load_state, namespace, thread_id, run_id)
 
     async def run_result(self, thread_id: str, run_id: str) -> RunResult:
         """Return the answer recorded for this run; unfinished runs have no output."""
@@ -896,13 +896,11 @@ class AgentService:
             checkpoint_answer,
         )
 
-        receipt = await asyncio.to_thread(self.receipt_for_run, thread_id, run_id)
+        receipt = await self._run_read(self.receipt_for_run, thread_id, run_id)
         if receipt.status != "completed":
             return RunResult(thread_id, run_id, receipt.status, error=receipt.error)
         async with self._use_session(thread_id) as session:
-            admission = await asyncio.to_thread(
-                self.store.get_for_run, thread_id, run_id
-            )
+            admission = await self._run_read(self.store.get_for_run, thread_id, run_id)
             store = session.checkpoint_store
             checkpoint = (
                 await self._aload_checkpoint_state(
@@ -923,97 +921,103 @@ class AgentService:
         validate_identifier(thread_id, "thread_id")
         validate_identifier(run_id, "run_id")
         async with self._use_session(thread_id) as session:
+            admission = await self._run_read(self.store.get_for_run, thread_id, run_id)
+            store = session.checkpoint_store
+            namespace_matches = (
+                admission is None or admission.namespace == session.namespace
+            )
+            checkpoint = (
+                await self._aload_checkpoint_state(
+                    store, session.namespace, thread_id, run_id
+                )
+                if store is not None and namespace_matches
+                else None
+            )
+            if admission is None and checkpoint is None:
+                raise KeyError(run_id)
+            receipt = admission.receipt if admission is not None else None
+            checkpoint_status = None
+            checkpoint_revision = None
+            approval_phase = None
+            approval_request_count = 0
+            checkpoint_reasons_extra = []
+            scope = None
+            if checkpoint is not None:
+                checkpoint_status = checkpoint.get("status")
+                if not isinstance(checkpoint_status, str):
+                    checkpoint_status = None
+                    checkpoint_reasons_extra.append(
+                        "The saved checkpoint status is malformed."
+                    )
+                if receipt is not None and receipt.status != checkpoint_status:
+                    checkpoint_reasons_extra.append(
+                        "Admission and checkpoint statuses differ."
+                    )
+                revision = checkpoint.get("_checkpoint", {}).get("revision")
+                checkpoint_revision = revision if type(revision) is int else None
+                approval_phase, approval_request_count, approval_reasons = (
+                    approval_evidence(checkpoint)
+                )
+                checkpoint_reasons_extra.extend(approval_reasons)
+                if checkpoint_status is not None:
+                    scope = session.scope(thread_id, run_id=run_id)
+
+            def read_evidence():
+                evidence_reasons = (
+                    list(
+                        checkpoint_reasons(
+                            session,
+                            checkpoint,
+                            thread_id,
+                            run_id,
+                            scope=scope,
+                        )
+                    )
+                    if checkpoint is not None and checkpoint_status is not None
+                    else []
+                )
+                background_tasks = (
+                    tuple(
+                        session.task_store.list_summaries(
+                            thread_id=thread_id, run_id=run_id
+                        )
+                    )
+                    if session.task_store is not None and namespace_matches
+                    else ()
+                )
+                return evidence_reasons, background_tasks
+
+            evidence_reasons, background_tasks = await self._run_read(read_evidence)
+            checkpoint_reasons_extra.extend(evidence_reasons)
             async with self._lock:
+                self._require_open()
                 local_worker = self._worker_for_run(thread_id, run_id) is not None
-                admission = await asyncio.to_thread(
-                    self.store.get_for_run, thread_id, run_id
-                )
-                store = session.checkpoint_store
-                namespace_matches = (
-                    admission is None or admission.namespace == session.namespace
-                )
-                checkpoint = (
-                    await self._aload_checkpoint_state(
-                        store, session.namespace, thread_id, run_id
-                    )
-                    if store is not None and namespace_matches
-                    else None
-                )
-                if admission is None and checkpoint is None:
-                    raise KeyError(run_id)
-                receipt = admission.receipt if admission is not None else None
-                requires_quiescence, reasons = admission_evidence(
-                    admission, session.namespace, self._owner_id, local_worker
-                )
-                checkpoint_status = None
-                checkpoint_revision = None
-                approval_phase = None
-                approval_request_count = 0
-                scope = None
-                if checkpoint is None:
-                    if (
-                        namespace_matches
-                        and receipt.status in {"running", "paused", "failed"}
-                        and not local_worker
-                    ):
-                        reasons.append("A started run has no checkpoint.")
-                else:
-                    checkpoint_status = checkpoint.get("status")
-                    if not isinstance(checkpoint_status, str):
-                        checkpoint_status = None
-                        reasons.append("The saved checkpoint status is malformed.")
-                    if receipt is not None and receipt.status != checkpoint_status:
-                        reasons.append("Admission and checkpoint statuses differ.")
-                    revision = checkpoint.get("_checkpoint", {}).get("revision")
-                    checkpoint_revision = revision if type(revision) is int else None
-                    approval_phase, approval_request_count, approval_reasons = (
-                        approval_evidence(checkpoint)
-                    )
-                    reasons.extend(approval_reasons)
-                    if checkpoint_status is not None:
-                        scope = session.scope(thread_id, run_id=run_id)
-
-                def read_evidence():
-                    evidence_reasons = (
-                        list(
-                            checkpoint_reasons(
-                                session,
-                                checkpoint,
-                                thread_id,
-                                run_id,
-                                scope=scope,
-                            )
-                        )
-                        if checkpoint is not None and checkpoint_status is not None
-                        else []
-                    )
-                    background_tasks = (
-                        tuple(
-                            session.task_store.list_summaries(
-                                thread_id=thread_id, run_id=run_id
-                            )
-                        )
-                        if session.task_store is not None and namespace_matches
-                        else ()
-                    )
-                    return evidence_reasons, background_tasks
-
-                evidence_reasons, background_tasks = await asyncio.to_thread(
-                    read_evidence
-                )
-                reasons.extend(evidence_reasons)
-                return RunInspection(
-                    run_id=run_id,
-                    receipt=receipt,
-                    checkpoint_status=checkpoint_status,
-                    checkpoint_revision=checkpoint_revision,
-                    local_worker=local_worker,
-                    requires_quiescence=requires_quiescence,
-                    approval_phase=approval_phase,
-                    approval_request_count=approval_request_count,
-                    background_tasks=background_tasks,
-                    reasons=tuple(dict.fromkeys(reasons)),
-                )
+            requires_quiescence, admission_reasons = admission_evidence(
+                admission, session.namespace, self._owner_id, local_worker
+            )
+            reasons = list(admission_reasons)
+            if checkpoint is None:
+                if (
+                    namespace_matches
+                    and receipt is not None
+                    and receipt.status in {"running", "paused", "failed"}
+                    and not local_worker
+                ):
+                    reasons.append("A started run has no checkpoint.")
+            else:
+                reasons.extend(checkpoint_reasons_extra)
+            return RunInspection(
+                run_id=run_id,
+                receipt=receipt,
+                checkpoint_status=checkpoint_status,
+                checkpoint_revision=checkpoint_revision,
+                local_worker=local_worker,
+                requires_quiescence=requires_quiescence,
+                approval_phase=approval_phase,
+                approval_request_count=approval_request_count,
+                background_tasks=background_tasks,
+                reasons=tuple(dict.fromkeys(reasons)),
+            )
 
     async def approval_reviews(
         self, thread_id: str, run_id: str
@@ -1433,6 +1437,27 @@ class AgentService:
                 cancelled = exc
         return work.result(), cancelled
 
+    async def _run_read(self, func, *args, **kwargs):
+        """Join one offloaded read before releasing its session or service lock."""
+        result, cancelled = await self._run_journal(func, *args, **kwargs)
+        if cancelled is not None:
+            raise cancelled
+        return result
+
+    async def _run_async_read(self, awaitable):
+        """Join a custom async read so cancellation cannot race resource release."""
+        task = asyncio.ensure_future(awaitable)
+        cancelled = None
+        while not task.done():
+            try:
+                await asyncio.wait((task,))
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        result = task.result()
+        if cancelled is not None:
+            raise cancelled
+        return result
+
     async def _produce(  # noqa: C901 - keep ownership and terminal cleanup together
         self, record: AdmissionRecord, worker: _Worker
     ) -> None:
@@ -1601,29 +1626,34 @@ class AgentService:
         current stack or a determination that it is stuck. Live labels disappear
         when their worker settles; admission status remains durable.
         """
-        async with self._lock:
-            receipt, worker = await self._activity_worker(thread_id, run_id)
-            if worker is None:
-                return RunActivity(
-                    thread_id=thread_id, run_id=run_id, status=receipt.status
-                )
-            return worker.activity.snapshot(
-                receipt, interrupted=worker.scope.abort_signal.aborted
+        receipt, worker = await self._activity_worker(thread_id, run_id)
+        if worker is None:
+            return RunActivity(
+                thread_id=thread_id, run_id=run_id, status=receipt.status
             )
+        return worker.activity.snapshot(
+            receipt, interrupted=worker.scope.abort_signal.aborted
+        )
 
     async def _activity_worker(self, thread_id, run_id):
-        """Resolve local ownership while the caller holds the service lock."""
+        """Read the receipt off-loop, then resolve local ownership briefly."""
         self._require_open()
-        receipt = await asyncio.to_thread(self.receipt_for_run, thread_id, run_id)
-        worker = self._workers.get((thread_id, receipt.request_id))
-        if (
-            worker is None
-            or worker.receipt.run_id != run_id
-            or worker.task is None
-            or worker.task.done()
-        ):
-            worker = None
-        return receipt, worker
+        receipt = None
+        for _ in range(2):
+            receipt = await self._run_read(self.receipt_for_run, thread_id, run_id)
+            async with self._lock:
+                self._require_open()
+                worker = self._workers.get((thread_id, receipt.request_id))
+                if (
+                    worker is None
+                    or worker.receipt.run_id != run_id
+                    or worker.task is None
+                    or worker.task.done()
+                ):
+                    worker = None
+                if worker is not None or receipt.status not in {"accepted", "running"}:
+                    return receipt, worker
+        return receipt, None
 
     async def run_tool_calls(
         self,
@@ -1634,15 +1664,14 @@ class AgentService:
     ) -> RunToolCalls:
         """Read bounded call previews without loading history or live sessions."""
         limit = self._activity_settings.limit(limit)
-        async with self._lock:
-            receipt, worker = await self._activity_worker(thread_id, run_id)
-            return RunToolCalls(
-                thread_id=thread_id,
-                run_id=run_id,
-                status=receipt.status,
-                local_worker=worker is not None,
-                tool_calls=worker.activity.tool_calls(limit) if worker else (),
-            )
+        receipt, worker = await self._activity_worker(thread_id, run_id)
+        return RunToolCalls(
+            thread_id=thread_id,
+            run_id=run_id,
+            status=receipt.status,
+            local_worker=worker is not None,
+            tool_calls=worker.activity.tool_calls(limit) if worker else (),
+        )
 
     async def _aread_receipt(
         self, thread_id: str, request_id: str, *, require_waitable: bool
@@ -1674,23 +1703,35 @@ class AgentService:
     async def wait(self, thread_id: str, request_id: str) -> AdmissionReceipt:
         """Wait for this attempt; cancelling the waiter leaves work running."""
         key = (thread_id, request_id)
-        worker = self._workers.get(key)
-        while worker is not None:
-            # Completion of a cancelled worker is not cancellation of its observer.
-            await asyncio.wait((worker.task,))
-            if worker.task.cancelled():
-                receipt = await self._aread_receipt(
-                    thread_id, request_id, require_waitable=False
-                )
-                if receipt.status not in {"accepted", "running"}:
-                    return receipt
-            # Preserve execution/settlement errors when no terminal receipt exists.
-            worker.task.result()
+        while True:
+            worker = self._workers.get(key)
+            if worker is not None:
+                # Completion of a cancelled worker is not cancellation of its observer.
+                await asyncio.wait((worker.task,))
+                if worker.task.cancelled():
+                    receipt = await self._aread_receipt(
+                        thread_id, request_id, require_waitable=False
+                    )
+                    if receipt.status not in {"accepted", "running"}:
+                        return receipt
+                # Preserve execution/settlement errors without a terminal receipt.
+                worker.task.result()
+                replacement = self._workers.get(key)
+                if replacement is not None and replacement is not worker:
+                    continue
+            receipt = await self._aread_receipt(
+                thread_id, request_id, require_waitable=True
+            )
+            if receipt.status not in {"accepted", "running"}:
+                return receipt
             replacement = self._workers.get(key)
-            if replacement is worker:
-                break
-            worker = replacement
-        return await self._aread_receipt(thread_id, request_id, require_waitable=True)
+            if (
+                replacement is not None
+                and replacement.task is not None
+                and not replacement.task.done()
+            ):
+                continue
+            raise ServiceRecoveryRequiredError("This service does not own that attempt")
 
     @_supports_chatml
     @asynccontextmanager

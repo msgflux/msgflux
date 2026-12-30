@@ -319,16 +319,26 @@ than a stack trace, proof of quiescence or a replacement for recovery inspection
 ## Service Read Offload
 
 Result, inspection, status, run-list, thread-list, health and activity reads
-keep blocking checkpoint and journal lookups off the service event loop. Built-in SQLite
-checkpoint reads use the cooperative reader, which releases the snapshot lock
-between manifest pages and retries if the saved state changes mid-read. Other
-checkpoint stores load in a worker thread, while journal lookups and metadata
-projections use the same off-loop path.
+keep blocking SQLite checkpoint and journal lookups off the service event loop
+for built-in stores. Built-in SQLite checkpoint reads use the cooperative
+reader, which releases the snapshot lock between manifest pages and closes
+partial progress on cancellation. If the saved snapshot changes mid-read, the
+reader discards partial progress and performs one regular read, so changing
+writers are not held back by a long cooperative scan.
 
-Final-answer projection scans ordinary trailing message records before falling
-back to the full ChatML projector for tool, reasoning or legacy shapes. It keeps
-the same answer contract and avoids hydrating the entire conversation on a
-common completed run. For a reproducible probe run:
+Other synchronous checkpoint stores and journal or metadata projections run in
+worker threads; custom stores that expose `aload_state` are awaited through
+their own async implementation. Offloaded reads are joined before releasing a
+session lease or the service lock, so cancellation cannot close resources while
+a worker still uses them. Custom store and agent hooks called from those
+workers must be thread-safe, as they already were for async Agent checkpoint
+writes.
+
+Final-answer projection scans ordinary trailing message records when the
+history has stable unique item IDs, before falling back to the full ChatML
+projector for tool, reasoning, legacy or malformed shapes. It keeps the same
+answer contract; complex or malformed checkpoints still use the projected path.
+For a reproducible probe run:
 
 ```bash
 uv run python scripts/benchmark_service_read_loop.py --rounds 3 --lock

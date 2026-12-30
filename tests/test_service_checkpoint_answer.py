@@ -1,12 +1,13 @@
 """Final-answer extraction preserves the projected ChatML contract."""
 
+import asyncio
 import threading
 from unittest.mock import Mock
 
 import pytest
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.data.stores import InMemoryCheckpointStore
+from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.nn import Agent
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 from msgflux.runtime.service.records import ServiceThread
@@ -45,9 +46,15 @@ def _reference_answer(checkpoint):
 
 
 def _checkpoint(items, **extra):
+    normalized = []
+    for index, item in enumerate(items):
+        if isinstance(item, dict) and "item_id" not in item:
+            normalized.append({**item, "item_id": f"item-{index}"})
+        else:
+            normalized.append(item)
     return {
         "status": "completed",
-        "messages": {"items": items, "metadata": {}},
+        "messages": {"items": normalized, "metadata": {}},
         **extra,
     }
 
@@ -205,6 +212,105 @@ def test_checkpoint_answer_preserves_explicit_response_text_override():
     assert checkpoint_answer(checkpoint) == "stored response"
 
 
+@pytest.mark.parametrize(
+    "content",
+    [
+        [{"type": "text", "text": 123}],
+        [{"type": "output_text", "text": 123}],
+        [{"type": "input_audio", "input_audio": "invalid"}],
+        [{"type": "text"}],
+        [{"type": "text", "text": "kept"}, {"type": "input_audio", "input_audio": {}}],
+    ],
+)
+def test_checkpoint_answer_malformed_parts_match_projected_oracle(content):
+    checkpoint = _checkpoint(
+        [
+            {"type": "message", "role": "user", "content": "question"},
+            {"type": "message", "role": "assistant", "content": content},
+        ]
+    )
+    assert checkpoint_answer(checkpoint) == _reference_answer(checkpoint)
+
+
+def test_checkpoint_answer_multiple_non_string_text_falls_back_to_typeerror():
+    checkpoint = _checkpoint(
+        [
+            {"type": "message", "role": "user", "content": "question"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "first"},
+                    {"type": "text", "text": 123},
+                ],
+            },
+        ]
+    )
+    with pytest.raises(TypeError):
+        checkpoint_answer(checkpoint)
+    with pytest.raises(TypeError):
+        _reference_answer(checkpoint)
+
+
+def test_checkpoint_answer_accepts_mapping_subclass_parts():
+    class Part(dict):
+        pass
+
+    checkpoint = _checkpoint(
+        [
+            {"type": "message", "role": "user", "content": "question"},
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [Part(type="text", text="mapped")],
+            },
+        ]
+    )
+    assert checkpoint_answer(checkpoint) == "mapped"
+    assert _reference_answer(checkpoint) == "mapped"
+
+
+def test_checkpoint_answer_duplicate_ids_fall_back_to_validation():
+    checkpoint = _checkpoint(
+        [
+            {
+                "type": "message",
+                "role": "user",
+                "content": "question",
+                "item_id": "same",
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": "answer",
+                "item_id": "same",
+            },
+        ]
+    )
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        checkpoint_answer(checkpoint)
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        _reference_answer(checkpoint)
+
+
+def test_checkpoint_answer_non_mapping_history_falls_back_to_projection_error():
+    checkpoint = _checkpoint(
+        [
+            "not-a-mapping",
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": "answer",
+                "item_id": "assistant",
+            },
+        ]
+    )
+    with pytest.raises(AttributeError):
+        checkpoint_answer(checkpoint)
+    with pytest.raises(AttributeError):
+        _reference_answer(checkpoint)
+
+
 def test_checkpoint_answer_falls_back_for_non_message_tail():
     checkpoint = _checkpoint(
         [
@@ -258,5 +364,126 @@ async def test_result_reads_leave_blocking_checkpoint_load_off_the_loop():
             thread is not main_thread for thread in worker_threads
         )
     finally:
+        await service.aclose()
+        service.store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("override", ["sync", "async"])
+async def test_result_reads_honor_sqlite_instance_overrides(tmp_path, override):
+    store = SQLiteCheckpointStore(tmp_path / "checkpoints.sqlite3")
+    agent = Agent(name="answer", model=Mock(model_type="chat_completion"))
+    agent.checkpoint_store = store
+    service = AgentService(store=SQLiteServiceStore())
+    service.store.bind_thread(ServiceThread("thread", "main"))
+    namespace = agent.get_module_name()
+    state = {
+        "status": "completed",
+        "messages": {
+            "items": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "stored",
+                    "item_id": "assistant",
+                }
+            ],
+            "metadata": {},
+        },
+    }
+    store.save_state(namespace, "thread", "run", state)
+    overridden = {
+        **state,
+        "messages": {
+            "items": [
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": "override",
+                    "item_id": "assistant",
+                }
+            ],
+            "metadata": {},
+        },
+    }
+    if override == "sync":
+        store.load_state = Mock(return_value=overridden)
+    else:
+
+        async def custom_aload_state(*_args):
+            return overridden
+
+        store.aload_state = custom_aload_state
+    record = service.store.admit("thread", "request", "prompt", namespace, run_id="run")
+    claimed = service.store._claim_receipt(record, "owner")
+    assert claimed is not None
+    service.store.finish(claimed, "owner", "completed")
+    service.register("main", lambda _thread: AgentSession(agent))
+    try:
+        result = await service.run_result("thread", "run")
+        assert result.output == "override"
+    finally:
+        await service.aclose()
+        service.store.close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_result_read_joins_worker_before_releasing_session():
+    store = InMemoryCheckpointStore()
+    agent = Agent(name="answer", model=Mock(model_type="chat_completion"))
+    agent.checkpoint_store = store
+    service = AgentService(store=SQLiteServiceStore())
+    service.store.bind_thread(ServiceThread("thread", "main"))
+    namespace = agent.get_module_name()
+    store.save_state(
+        namespace,
+        "thread",
+        "run",
+        {
+            "status": "completed",
+            "messages": {
+                "items": [
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "content": "done",
+                        "item_id": "assistant",
+                    }
+                ],
+                "metadata": {},
+            },
+        },
+    )
+    record = service.store.admit("thread", "request", "prompt", namespace, run_id="run")
+    claimed = service.store._claim_receipt(record, "owner")
+    assert claimed is not None
+    service.store.finish(claimed, "owner", "completed")
+    entered = threading.Event()
+    release = threading.Event()
+    original_load = store.load_state
+
+    def blocked_load(*args, **kwargs):
+        entered.set()
+        assert release.wait(2)
+        return original_load(*args, **kwargs)
+
+    store.load_state = blocked_load
+    service.register("main", lambda _thread: AgentSession(agent))
+    task = None
+    try:
+        task = asyncio.create_task(service.run_result("thread", "run"))
+        while not entered.is_set():
+            await asyncio.sleep(0)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        assert not task.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            await asyncio.gather(task, return_exceptions=True)
         await service.aclose()
         service.store.close()

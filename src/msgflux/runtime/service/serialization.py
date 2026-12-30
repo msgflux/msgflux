@@ -1,5 +1,6 @@
 """Convert runtime presentation state to portable service records."""
 
+from collections.abc import Mapping
 from typing import Any
 
 import msgspec
@@ -84,6 +85,11 @@ def snapshot_block_iter(snapshot: ThreadSnapshot, block_size=_SNAPSHOT_BLOCK_BYT
     if parts is None or _parts_size(parts) is None:
         return None
     return _json_utf8_blocks(parts, block_size)
+
+try:
+    from msgspec_ext.json_guard import unique_strings as _unique_strings
+except ImportError:
+    _unique_strings = None
 
 
 def _encode_custom(value: Any) -> Any:
@@ -207,32 +213,61 @@ __all__ = [
 
 _UNHANDLED_ANSWER = object()
 _SECTION_END = object()
+_MISSING = object()
 _TEXT_PART_TYPES = {"text", "image_url", "video_url", "file", "audio_url"}
 
 
-def _message_content_answer(content) -> str | None:
+def _valid_checkpoint_items(items: list) -> bool:
+    """Require the same stable item identities the hydration path validates."""
+    if _unique_strings is not None and _unique_strings(items, "item_id"):
+        return True
+    seen = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            return False
+        item_id = item.get("item_id")
+        if not isinstance(item_id, str) or not item_id or item_id in seen:
+            return False
+        seen.add(item_id)
+    return True
+
+
+def _message_content_answer(content) -> str | None | object:  # noqa: C901
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
         return str(content)
     converted = []
     for part in content:
-        if not isinstance(part, dict):
+        if not isinstance(part, Mapping):
             continue
         part_type = part.get("type")
         if part_type in _TEXT_PART_TYPES:
-            converted.append((part_type, part))
+            converted.append((part_type, part.get("text", _MISSING)))
         elif part_type in {"output_text", "input_text"}:
-            converted.append(("text", part))
-        elif part_type in {"input_image", "input_file", "input_audio"}:
-            converted.append(("other", part))
+            converted.append(("text", part.get("text", "")))
+        elif part_type in {"input_image", "input_file"}:
+            converted.append(("other", None))
+        elif part_type == "input_audio" and isinstance(
+            part.get("input_audio"), Mapping
+        ):
+            converted.append(("other", None))
     if len(converted) == 1 and converted[0][0] == "text":
-        return converted[0][1].get("text", "")
+        text = converted[0][1]
+        # The projector can yield a None/non-string content here; the answer
+        # scan skips that assistant record rather than returning it.
+        return text if isinstance(text, str) else None
     if not converted:
         return ""
-    text = "".join(
-        part.get("text", "") for part_type, part in converted if part_type == "text"
-    )
+    pieces = []
+    for part_type, value in converted:
+        if part_type != "text":
+            continue
+        normalized = "" if value is _MISSING else value
+        if not isinstance(normalized, str):
+            return _UNHANDLED_ANSWER
+        pieces.append(normalized)
+    text = "".join(pieces)
     return text if text else None
 
 
@@ -248,9 +283,9 @@ def _plain_message_answer(item) -> str | None | object:
 
 def _scan_checkpoint_answer(items: list) -> str | None | object:
     """Fast tail scan for ordinary message checkpoints; signal fallback otherwise."""
+    if not _valid_checkpoint_items(items):
+        return _UNHANDLED_ANSWER
     for item in reversed(items):
-        if not isinstance(item, dict):
-            return _UNHANDLED_ANSWER
         item_type = item.get("type")
         if item_type in {"turn", "model_configuration"}:
             continue
