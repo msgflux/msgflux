@@ -2,6 +2,7 @@
 
 from collections import OrderedDict, UserDict
 from copy import deepcopy
+from types import MappingProxyType
 
 import pytest
 
@@ -9,7 +10,7 @@ from msgflux._private import history_copy
 from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
 from msgflux.models.providers.anthropic import AnthropicChatCompletion
 from msgflux.tools import ToolCatalogEntry, ToolRef
-from msgflux.tools.runtime import _copy_mapping
+from msgflux.tools.runtime import ToolIntent, _copy_mapping
 
 
 def test_copy_mapping_preserves_plain_structures_bytes_tuples_and_aliases():
@@ -92,7 +93,24 @@ def test_copy_mapping_keeps_semantics_without_optional_native_helpers(monkeypatc
     assert copied["alias"] is not source["shared"]
 
 
-def test_copy_mapping_preserves_root_mapping_subclass_deepcopy_hooks():
+@pytest.mark.parametrize("wrap", [MappingProxyType, UserDict])
+def test_mapping_inputs_are_detached_plain_dicts(wrap):
+    from msgflux.tools.definitions import ToolSpec
+
+    original = {"type": "object", "properties": {"x": {"type": "string"}}}
+    source = wrap(original)
+    intent = ToolIntent(id="1", name="lookup", arguments=source)
+    spec = ToolSpec.from_function_schema(
+        {"type": "function", "function": {"name": "lookup", "parameters": source}}
+    )
+    for value in (intent.arguments, spec.parameters):
+        assert type(value) is dict
+        assert value == original
+        value["properties"]["x"]["type"] = "integer"
+        assert original["properties"]["x"]["type"] == "string"
+
+
+def test_mapping_inputs_normalize_root_but_projection_preserves_copy_hooks():
     from msgflux.tools.definitions import ToolSpec
 
     class Schema(dict):
@@ -103,8 +121,9 @@ def test_copy_mapping_preserves_root_mapping_subclass_deepcopy_hooks():
 
     schema = Schema(type="object", properties={})
     copied = _copy_mapping(schema, "schema")
-    assert isinstance(copied, Schema)
-    assert copied == {"type": "object", "properties": {}, "copied": True}
+    assert type(copied) is dict
+    assert copied == schema
+    assert copied["properties"] is not schema["properties"]
     assert copied is not schema
 
     spec = ToolSpec(name="lookup", parameters=schema)
