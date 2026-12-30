@@ -426,7 +426,10 @@ The SQLite writer keeps per-save CPU and I/O low:
   Once mutable references escape, the Agent must rehash the entire prefix
   on each append attempt. These repeated checks let CPython cache UTF-8
   on the original strings to avoid converting the same text on every save.
-  Both writers derive the same content addresses from canonical JSON.
+  Asynchronous Agent saves run this full rehash in a joined worker thread over
+  the borrowed state; if the plan no longer matches, the Agent detaches a full
+  state before falling back to a commit. Synchronous saves hash on the caller
+  thread. Both writers derive the same content addresses from canonical JSON.
 - When streaming resumes from a private SQLite history, the first asynchronous
   checkpoint copies the item list and new records. It shares the decoded
   prefix with the writer. Mutable access detaches those records before an

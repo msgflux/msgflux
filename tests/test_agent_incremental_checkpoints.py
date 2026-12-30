@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
 from itertools import pairwise
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -636,6 +637,47 @@ def test_append_detaches_only_new_messages_before_dispatch(
     assert manual.state()["messages"] == history._to_state()
 
 
+def test_exposed_async_append_plan_runs_in_worker_and_detaches_fallback(
+    checkpoint_store, monkeypatch
+):
+    from msgflux.nn.modules.agent import conversation
+
+    manual = _ManualRun(checkpoint_store, asynchronous=True)
+    history = manual.messages
+    history[1]["metadata"] = {"inner": ["before"]}
+    manual.save()
+    history.add_assistant("answer")
+    calls = []
+    original = conversation.plan_append
+
+    def record(*args, **kwargs):
+        calls.append(
+            (
+                threading.current_thread(),
+                args[2]["messages"]["items"] is history._owned_items,
+                kwargs.get("owner") is history._prefix,
+            )
+        )
+        return original(*args, **kwargs)
+
+    main_thread = threading.current_thread()
+    monkeypatch.setattr(conversation, "plan_append", record)
+    manual.save()
+    assert calls
+    assert all(thread is not main_thread for thread, _, _ in calls)
+    assert all(borrowed and owner for _, borrowed, owner in calls)
+    assert manual.appends[-1]["delta"] == 1
+    assert manual.state()["messages"]["items"][-1]["content"] == "answer"
+
+    history[1]["content"] = "edited prefix"
+    history.add_user("next")
+    calls.clear()
+    manual.save()
+    assert calls and all(thread is not main_thread for thread, _, _ in calls)
+    assert len(manual.appends) == 1
+    assert manual.state()["messages"]["items"][1]["content"] == "edited prefix"
+
+
 @pytest.mark.parametrize("custom", ["serializer", "builder"])
 def test_custom_snapshot_hooks_keep_detached_history(checkpoint_store, custom):
     manual = _ManualRun(checkpoint_store)
@@ -927,6 +969,7 @@ def test_stream_snapshot_handoff_is_one_shot(change):
         "_acheckpoint_save",
         "_acommit_checkpoint_state",
         "_prepare_checkpoint_write",
+        "_aprepare_checkpoint_write",
         "_build_checkpoint_state",
         "_attach_stream_checkpoint_finalizer",
     ],

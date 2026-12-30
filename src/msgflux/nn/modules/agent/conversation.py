@@ -5,6 +5,7 @@ import contextvars
 import warnings
 from contextlib import nullcontext
 from copy import deepcopy
+from functools import partial
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -1365,6 +1366,8 @@ class AgentConversationMixin:
             is AgentConversationMixin._stream_commit
             and getattr(self._prepare_checkpoint_write, "__func__", None)
             is AgentConversationMixin._checkpoint_planner
+            and getattr(self._aprepare_checkpoint_write, "__func__", None)
+            is AgentConversationMixin._acommit_checkpoint_prepare
             and getattr(self._build_checkpoint_state, "__func__", None)
             is AgentConversationMixin._checkpoint_builder
             and getattr(self._attach_stream_checkpoint_finalizer, "__func__", None)
@@ -1800,7 +1803,85 @@ class AgentConversationMixin:
             state["messages"] = messages._to_state()
         return state, None
 
+    async def _aprepare_checkpoint_write(
+        self,
+        messages: ChatMessages,
+        store,
+        run,
+        tracker,
+        *,
+        revision,
+        namespace: str,
+        thread_id: str,
+        run_id: str,
+        status: str,
+        task_result: Any = _TASK_RESULT_UNSET,
+        shared_items: list | None = None,
+    ):
+        """Detach exposed histories and hash them in a joined worker thread."""
+        if (
+            tracker is None
+            or shared_items is not None
+            or messages._prefix.exclusive
+            or not _native_snapshot(messages, self._build_checkpoint_state)
+            or getattr(self._prepare_checkpoint_write, "__func__", None)
+            is not AgentConversationMixin._checkpoint_planner
+        ):
+            return self._prepare_checkpoint_write(
+                messages,
+                store,
+                run,
+                tracker,
+                revision=revision,
+                namespace=namespace,
+                thread_id=thread_id,
+                run_id=run_id,
+                status=status,
+                task_result=task_result,
+                **({"shared_items": shared_items} if shared_items is not None else {}),
+            )
+        # Exposed histories need a full rehash for every append attempt. Keep
+        # the borrowed snapshot contract and hash the live prefix in a joined
+        # worker; a rejected plan detaches the full state before returning.
+        state = self._build_checkpoint_state(
+            messages,
+            status=status,
+            task_result=task_result,
+            _snapshot_items=messages._owned_items,
+        )
+        loop = asyncio.get_running_loop()
+        work = loop.run_in_executor(
+            None,
+            contextvars.copy_context().run,
+            partial(
+                plan_append,
+                store,
+                run,
+                state,
+                tracker,
+                namespace=namespace,
+                thread_id=thread_id,
+                run_id=run_id,
+                expected_revision=revision,
+                owner=messages._prefix,
+            ),
+        )
+        cancelled = None
+        while not work.done():
+            try:
+                await asyncio.wait((work,))
+            except asyncio.CancelledError as exc:
+                cancelled = exc
+        plan = work.result()
+        if cancelled is not None:
+            raise cancelled
+        if plan is not None:
+            return None, plan
+        state["messages"] = messages._to_state()
+        return state, None
+
     _checkpoint_planner = _prepare_checkpoint_write
+    _acommit_checkpoint_prepare = _aprepare_checkpoint_write
 
     def _checkpoint_save(
         self,
@@ -1975,7 +2056,7 @@ class AgentConversationMixin:
                 and not checkpoint_store._lock._is_owned()
                 else None
             )
-            state, plan = self._prepare_checkpoint_write(
+            state, plan = await self._aprepare_checkpoint_write(
                 messages,
                 checkpoint_store,
                 run,
