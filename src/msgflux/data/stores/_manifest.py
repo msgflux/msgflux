@@ -558,7 +558,7 @@ def _validate_entry(entry: Any, ref: str, index: int) -> None:
 
 def _copy_entry(entry: Any, index: int) -> Dict[str, Any]:
     """Validate an input entry and return an isolated JSON-native copy."""
-    if not isinstance(entry, Mapping):
+    if type(entry) is not dict and not isinstance(entry, Mapping):
         raise ValueError(f"Checkpoint manifest entry {index} must be a mapping")
     item_ref = entry.get("item_ref")
     item_id = entry.get("item_id")
@@ -567,6 +567,10 @@ def _copy_entry(entry: Any, index: int) -> Dict[str, Any]:
     if not isinstance(item_id, str) or not item_id:
         raise ValueError(f"Checkpoint manifest entry {index} has an invalid item_id")
 
+    # Detach each occurrence before consuming the next input. Keep the
+    # path-aware walker for custom mappings and invalid JSON values.
+    if type(entry) is dict and is_plain_json(entry):
+        return msgspec.to_builtins(entry)
     copied = _copy_json_value(entry, f"entry[{index}]")
     if not isinstance(copied, dict):  # a mapping always copies to a dict
         raise ValueError(f"Checkpoint manifest entry {index} must be a mapping")
