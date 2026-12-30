@@ -1688,3 +1688,20 @@ def test_chatml_native_guard_keeps_reasoning_replay_and_display_options(monkeypa
     chat.to_chatml(include_commentary=True, **options)
     chat.to_chatml(include_message_ids=True, **options)
     chat.to_chatml(provider="openrouter", reasoning_codec=OpenRouterReasoningCodec())
+
+
+def test_nested_history_guard_preserves_aliases_and_cycles(monkeypatch):
+    from msgflux._private import history_copy as hc
+
+    for guard in (hc._plain_tree, None, lambda _: None):
+        monkeypatch.setattr(hc, "_plain_tree", guard)
+        leaf = [b"bytes", 2**100, float("inf")]
+        tree = [{"a": leaf}]
+        detached = hc.copy_history_tree(tree)
+        assert detached == tree and detached[0]["a"] is not leaf
+        tree.append({"b": leaf})
+        assert hc.copy_history_tree(tree) is None
+        leaf.append(tree)
+        copied = hc.copy_history(tree)
+        assert copied[0]["a"] is copied[1]["b"]
+        assert copied[0]["a"][-1] is copied and copied is not tree

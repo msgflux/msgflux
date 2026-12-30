@@ -522,7 +522,13 @@ class ChatMessages:
             if baseline is not None:
                 count = max(count, len(baseline["items"]))
             if index < count:
-                self._owned_items[:count] = copy_history(self._owned_items[:count])
+                # Only lend the exact verified prefix. A partial slice must
+                # never replace the proof for a longer private timeline.
+                owner = self._prefix
+                self._owned_items[:count] = copy_history(
+                    self._owned_items[:count],
+                    timeline=owner if owner.tree_size == count else None,
+                )
                 self._shared_count = 0
                 self._stream_baseline = None
         elif baseline is not None:
