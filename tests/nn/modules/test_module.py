@@ -400,6 +400,20 @@ class TestModule:
         handle.remove()
         assert module.transform("value") == "value"
 
+    def test_method_dispatch_before_init_and_registered_value_precedence(self):
+        module = MethodHookModule.__new__(MethodHookModule)
+        assert module.transform("early") == "early"
+        assert module._normalize(" EARLY ") == "early"
+        module.__init__()
+        module.register_method_hook(
+            "transform", lambda mod, args, kwargs, output: output.upper()
+        )
+        # Registered values shadow class methods, even when the value is None.
+        module._buffers["transform"] = None
+        assert module.transform is None
+        del module._buffers["transform"]
+        assert module.transform("ready") == "READY"
+
     def test_register_method_hook_preserves_bound_method_semantics(self):
         """Test hooked methods still behave like bound methods."""
         module = MethodHookModule()
