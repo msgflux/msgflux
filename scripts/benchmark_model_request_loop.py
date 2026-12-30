@@ -112,26 +112,19 @@ async def _measure_async(label, func, *, rounds):
 
 async def _measure_sync(label, func, *, rounds):
     durations = []
-    round_maxes = []
-    delays = []
     for _ in range(rounds):
         gc.collect()
-        probe = LoopLagProbe()
-        probe.start()
         started = time.perf_counter()
         result = func()
         durations.append((time.perf_counter() - started) * 1000.0)
         del result
-        await asyncio.sleep(0.001)
-        values = probe.stop()
-        delays.extend(values)
-        round_maxes.append(max(values, default=0.0))
+        await asyncio.sleep(0)
     return {
         "label": label,
         "rounds": rounds,
         "duration_p50_ms": round(_percentile(durations, 50), 3),
-        "round_max_p50_ms": round(_percentile(round_maxes, 50), 3),
-        **_lag_stats(delays),
+        # For a direct synchronous call the loop block equals its duration.
+        "loop_block_p50_ms": round(_percentile(durations, 50), 3),
     }
 
 

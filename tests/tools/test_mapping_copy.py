@@ -75,6 +75,13 @@ def test_copy_mapping_preserves_opaque_copy_hooks_nan_and_cycles():
 def test_copy_mapping_keeps_semantics_without_optional_native_helpers(monkeypatch):
     monkeypatch.setattr(history_copy, "_copy_flat", None)
     monkeypatch.setattr(history_copy, "_plain_tree", None)
+    plain = {"a": {"b": [1, 2]}, "scalar": 3, "bytes": b"x"}
+    copied_plain = _copy_mapping(plain, "schema")
+    assert copied_plain == plain
+    assert copied_plain is not plain
+    assert copied_plain["a"] is not plain["a"]
+    assert copied_plain["a"]["b"] is not plain["a"]["b"]
+
     source = {"a": {"b": [1, 2]}, "shared": ["x"]}
     source["alias"] = source["shared"]
     copied = _copy_mapping(source, "schema")
@@ -135,3 +142,11 @@ def test_anthropic_tool_conversion_preserves_custom_mapping_and_defaults():
     assert AnthropicChatCompletion._convert_tool_schema(
         {"type": "function", "function": {"name": "x", "parameters": [1, 2]}}
     )["input_schema"] == deepcopy([1, 2])
+
+    user_dict = UserDict({"type": "object"})
+    converted_user = AnthropicChatCompletion._convert_tool_schema(
+        {"type": "function", "function": {"name": "x", "parameters": user_dict}}
+    )
+    assert converted_user["input_schema"] == user_dict
+    assert isinstance(converted_user["input_schema"], UserDict)
+    assert converted_user["input_schema"] is not user_dict

@@ -123,7 +123,7 @@ The view therefore contains enough information for a Model adapter without
 accessing an executor or reading `tool_config` again.
 
 Each `catalog_view()` projects fresh, detached `ToolCatalogEntry` values from
-the registry's immutable definitions and thread-local loaded names. Mutating a
+the registry's registered definitions and thread-local loaded names. Mutating a
 nested schema or annotation in one view therefore cannot change the definition
 or another thread's view. Provider schema helpers such as `portable_schemas()`
 and `to_function_schema()` also return fresh copies. Plain JSON mapping copies

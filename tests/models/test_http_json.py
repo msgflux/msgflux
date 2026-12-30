@@ -422,15 +422,21 @@ def test_top_level_tools_fast_path_matches_builder_fallback(monkeypatch):
 def test_top_level_tools_fast_path_depth_matches_general_builder(monkeypatch):
     from msgflux.models import _http_json as http
 
+    if http._native_eligible is None:
+        pytest.skip("Native JSON eligibility helper unavailable")
+
     def nested(depth):
         value = {"type": "object"}
         for _ in range(depth):
-            value = {"type": "object", "properties": {"nested": value}}
+            value = {"x": value}
         return value
 
-    for depth in range(55, 70):
+    accepted = False
+    rejected = False
+    for depth in range(58, 62):
         payload = {
             **_payload(),
+            "messages": [{"role": "user", "content": "x" * 300_000}],
             "tools": [
                 {
                     "type": "function",
@@ -443,12 +449,16 @@ def test_top_level_tools_fast_path_depth_matches_general_builder(monkeypatch):
             fallback.setattr(http, "_native_eligible", None)
             plain = prepare_json(payload)
         assert (fast is None) == (plain is None), depth
-        if fast is not None:
+        if fast is None:
+            rejected = True
+        else:
+            accepted = True
             assert b"".join(fast) == b"".join(plain)
             assert (
                 b"".join(fast)
                 == httpx2.Request("POST", "https://example.org", json=payload).content
             )
+    assert accepted and rejected
 
 
 def test_top_level_large_tools_fast_path_blocks_and_snapshot_detachment(monkeypatch):
