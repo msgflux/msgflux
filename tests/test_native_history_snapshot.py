@@ -1,5 +1,7 @@
 """Differential tests for optional native history and snapshot acceleration."""
 
+import json
+
 import msgspec
 import pytest
 
@@ -71,6 +73,26 @@ def test_snapshot_fast_path_matches_portable_fallback(monkeypatch):
     assert serialization.snapshot_block_iter(snapshot) is None
     fallback = serialization.encode_snapshot(snapshot)
     assert fallback == encoded
+
+
+def test_responses_projection_preserves_reasoning_in_observer_snapshot():
+    messages = ChatMessages(thread_id="thread", namespace="agent")
+    messages.add_user("question")
+    messages.add_reasoning("private")
+    messages.add_assistant("answer")
+    assert messages.to_responses_input()[0] == {
+        "type": "message",
+        "role": "user",
+        "content": "question",
+    }
+    assert messages._prefix.reasoning_chatml_through == len(messages)
+    snapshot = ThreadSnapshot("thread", namespace="agent", messages=messages)
+    encoded = json.loads(serialization.encode_snapshot(snapshot))
+    assert encoded["messages"] == messages.to_chatml(
+        include_commentary=True, include_message_ids=True
+    )
+    assert encoded["messages"][-1]["content"] == "answer"
+    assert encoded["messages"][-1]["reasoning_content"] == "private"
 
 
 def test_snapshot_fast_path_falls_back_for_phase_commentary(monkeypatch):

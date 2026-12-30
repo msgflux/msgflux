@@ -974,9 +974,12 @@ class ChatMessages:
         # Once a complex occurrence appears, keep using the general encoder.
         prefix = self._prefix
         # Native thinking replay cannot borrow ChatML tool commentary.
-        field = "reasoning_through" if allow_reasoning else "simple_through"
-        if allow_commentary:
-            field = "chatml_through"
+        if allow_reasoning:
+            field = (
+                "reasoning_chatml_through" if allow_commentary else "reasoning_through"
+            )
+        else:
+            field = "chatml_through" if allow_commentary else "simple_through"
         start = getattr(prefix, field)
         if start is None:
             return None

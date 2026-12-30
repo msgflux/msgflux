@@ -1403,7 +1403,7 @@ def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
         {"type": "function_call", "name": "lookup", "call_id": "a", "arguments": "{}"}
     )
     result = chat.to_chatml(**options)
-    assert chat._prefix.chatml_through == len(chat)
+    assert chat._prefix.reasoning_chatml_through == len(chat)
     assert result[-1]["tool_calls"][0]["id"] == "a"
     if intervening:
         assert "content" not in result[-1]
@@ -1550,7 +1550,7 @@ def test_responses_borrows_tools_but_detaches_reasoning_with_commentary():
     )
     codec = OpenAIResponsesReasoningCodec()
     result = chat.to_responses_input(reasoning_codec=codec)
-    assert chat._prefix.chatml_through == len(chat)
+    assert chat._prefix.reasoning_chatml_through == len(chat)
     assert result[2] == {"type": "message", "role": "assistant", "content": "checking"}
     result[1]["summary"][0]["text"] = "edited"
     assert (
@@ -1561,7 +1561,7 @@ def test_responses_borrows_tools_but_detaches_reasoning_with_commentary():
         {"type": "function_call_output", "call_id": "a", "output": {"nested": [1]}}
     )
     projected = chat.to_responses_input(reasoning_codec=codec)
-    assert chat._prefix.chatml_through is None
+    assert chat._prefix.reasoning_chatml_through is None
     assert chat[0]["role"] == "user"
     assert chat.to_responses_input(reasoning_codec=codec) == projected
 

@@ -69,7 +69,9 @@ def request_size_cache():
     if messages is None:
         return None
     prefix = messages._prefix
-    if not prefix.exclusive or prefix.chatml_through != len(messages._owned_items):
+    if not prefix.exclusive or prefix.reasoning_chatml_through != len(
+        messages._owned_items
+    ):
         return None
     prefix.sized_upload = True
     return prefix.size_cache
@@ -112,6 +114,7 @@ class HistoryPrefix(msgspec.Struct):
     simple_through: int | None = 0
     reasoning_through: int | None = 0
     chatml_through: int | None = 0
+    reasoning_chatml_through: int | None = 0
     # First tool or visibility marker needing individual ChatML conversion.
     plain_end: int | None = None
     # Checked length and latest effort, including the absence of any update.
@@ -156,7 +159,9 @@ class HistoryPrefix(msgspec.Struct):
             self.tools_closed_through = 0
         self.text_digests = None
         # Metadata on an appended response cannot affect the projected prefix.
-        if index < (self.chatml_through or 0):
+        if index < (self.chatml_through or 0) or index < (
+            self.reasoning_chatml_through or 0
+        ):
             self.drop_sizes()
         if index < self.unique_ids_through:
             self.unique_ids_through = 0
@@ -196,6 +201,7 @@ class HistoryPrefix(msgspec.Struct):
         self.simple_through = None
         self.reasoning_through = None
         self.chatml_through = None
+        self.reasoning_chatml_through = None
         self.effort = (0, None)
         self.compaction = (0, None)
 
