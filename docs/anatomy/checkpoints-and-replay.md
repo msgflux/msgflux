@@ -426,8 +426,10 @@ Subagents inherit their parent's store through the execution context.
 
 The SQLite writer keeps per-save CPU and I/O low:
 
-- New message payloads use MessagePack by default. The encoder accepts
-  exact `dict` and `list` containers with string keys and JSON scalars.
+- New message payloads use MessagePack by default. The built-in SQLite codecs
+  prepare each new payload once and reuse the temporary tree for both the
+  canonical content-addressed reference and the stored frame. The encoder
+  accepts exact `dict` and `list` containers with string keys and JSON scalars.
   Non-native values, non-finite floats and integers outside the MessagePack
   range use the existing JSON conversion. The writer can also select JSON
   for every new item with `item_codec="json"`.

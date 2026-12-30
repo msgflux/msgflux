@@ -85,6 +85,7 @@ from msgflux.data.stores._item_codec import (
     decode_item_blob,
     decode_validated_frame,
     encode_msgpack_item,
+    encode_msgpack_item_prepared,
     typed_item_decoder,
     validate_indexed_items,
     verified_item_frame,
@@ -94,9 +95,12 @@ from msgflux.data.stores._json import (
     _projected_payload,
     decode_json_text,
     encode_canonical_json,
+    encode_item_bytes_prepared,
     encode_json_text,
+    encode_json_text_prepared,
     extend_fingerprint,
     fingerprint_state,
+    prepare_encoding_payload,
 )
 from msgflux.data.stores._manifest import (
     MANIFEST_PAGE_SIZE,
@@ -674,6 +678,27 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 self._rollback_preserving_error(error)
             raise
 
+    def _prepared_encoder(self):
+        """Return one-prepare encoder only for the built-in codecs and ref."""
+        native_ref = getattr(
+            SQLiteCheckpointStore._native_item_ref,
+            "__func__",
+            SQLiteCheckpointStore._native_item_ref,
+        )
+        if getattr(self._item_ref, "__func__", self._item_ref) is not native_ref:
+            return None
+        if self._encode_item is encode_msgpack_item:
+            return encode_msgpack_item_prepared
+        if self._encode_item is encode_json_text:
+            return encode_json_text_prepared
+        return None
+
+    @staticmethod
+    def _encode_prepared_item(payload, encoder):
+        prepared = prepare_encoding_payload(payload)
+        item_ref = item_ref_from_bytes(encode_item_bytes_prepared(payload, prepared))
+        return item_ref, encoder(payload, prepared)
+
     def _prepare_append_items(
         self,
         namespace: str,
@@ -685,6 +710,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         """Split only new occurrences and reject payload-ref collisions."""
         entries: List[Dict[str, Any]] = []
         payloads: Dict[str, str | bytes] = {}
+        prepared_encoder = self._prepared_encoder()
         for offset, item in enumerate(items):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
@@ -692,8 +718,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 index=start_index + offset,
                 item=item,
             )
-            item_ref = self._item_ref(payload)
-            text = self._encode_item(payload)
+            if prepared_encoder is not None:
+                item_ref, text = self._encode_prepared_item(payload, prepared_encoder)
+            else:
+                item_ref = self._item_ref(payload)
+                text = self._encode_item(payload)
             staged = payloads.get(item_ref)
             if staged is not None and not same_payload_value(
                 self._deserialize_item(staged), self._deserialize_item(text)
@@ -1710,6 +1739,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         payload_size = 0
         item_ids: set[str] = set()
         incoming = (items[i] for i in range(start, len(items))) if start else items
+        prepared_encoder = self._prepared_encoder()
         for index, item in enumerate(incoming, start):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
@@ -1721,12 +1751,19 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             if item_id in item_ids:
                 raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
             item_ids.add(item_id)
-            item_ref = self._item_ref(payload)
+            if prepared_encoder is not None:
+                item_ref, encoded = self._encode_prepared_item(
+                    payload, prepared_encoder
+                )
+            else:
+                item_ref = self._item_ref(payload)
+                encoded = None
             _index_occurrence(entry, item_ref, payload)
             item_entries.append(entry)
             if not start and defer_inserts:
                 continue
-            encoded = self._encode_item(payload)
+            if encoded is None:
+                encoded = self._encode_item(payload)
             # Exact for BLOBs, conservative for non-ASCII JSON text.
             payload_size += len(encoded)
             if start:

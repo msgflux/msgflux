@@ -34,15 +34,8 @@ _MIN_TRANSIENT_CHARS = 512
 _MAX_TRANSIENT_CHARS = 256 * 1024
 
 
-def _encode_stored(payload: Any, *, sort_keys: bool) -> bytes | str:
-    """Encode a stored JSON document (item payload, state row, event).
-
-    Plain JSON values (exact dict/list/str/int/finite float/bool/None with str
-    keys) use msgspec, ~10x faster than ``json`` and decoding to the same
-    value. Anything else keeps the historical ``json.dumps(default=str)``
-    semantics (NaN, datetimes, sets, enums...).
-    """
-    prepared = _prepare(payload, transient=True)
+def _encode_prepared(prepared: Any, payload: Any, *, sort_keys: bool) -> bytes | str:
+    """Encode one already-prepared payload, preserving legacy JSON fallback."""
     if prepared is not _UNSUPPORTED:
         encoder = _SORTED_PAYLOAD_ENCODER if sort_keys else _PAYLOAD_ENCODER
         try:
@@ -52,15 +45,50 @@ def _encode_stored(payload: Any, *, sort_keys: bool) -> bytes | str:
     return json.dumps(payload, ensure_ascii=False, sort_keys=sort_keys, default=str)
 
 
+def _encode_stored(payload: Any, *, sort_keys: bool) -> bytes | str:
+    """Encode a stored JSON document (item payload, state row, event).
+
+    Plain JSON values (exact dict/list/str/int/finite float/bool/None with str
+    keys) use msgspec, ~10x faster than ``json`` and decoding to the same
+    value. Anything else keeps the historical ``json.dumps(default=str)``
+    semantics (NaN, datetimes, sets, enums...).
+    """
+    prepared = _prepare(payload, transient=True)
+    return _encode_prepared(prepared, payload, sort_keys=sort_keys)
+
+
+def prepare_encoding_payload(payload: Any, *, transient: bool = True) -> Any:
+    """Return one prepared tree reusable by canonical and storage encoders."""
+    return _prepare(payload, transient=transient)
+
+
 def encode_json_text(payload: Any, *, sort_keys: bool = False) -> str:
     """Return the stored JSON spelling, including legacy fallbacks."""
     encoded = _encode_stored(payload, sort_keys=sort_keys)
     return encoded.decode() if isinstance(encoded, bytes) else encoded
 
 
+def encode_json_text_prepared(
+    payload: Any, prepared: Any, *, sort_keys: bool = False
+) -> str:
+    """Encode one prepared payload without repeating transient preparation."""
+    encoded = _encode_prepared(prepared, payload, sort_keys=sort_keys)
+    return encoded.decode() if isinstance(encoded, bytes) else encoded
+
+
 def encode_item_bytes(payload: Any) -> bytes:
     """Hash native sorted bytes directly, keeping legacy fallback spelling."""
     encoded = _encode_stored(payload, sort_keys=True)
+    return (
+        encoded
+        if isinstance(encoded, bytes)
+        else encoded.encode("utf-8", "surrogatepass")
+    )
+
+
+def encode_item_bytes_prepared(payload: Any, prepared: Any) -> bytes:
+    """Encode canonical item bytes for a payload prepared once."""
+    encoded = _encode_prepared(prepared, payload, sort_keys=True)
     return (
         encoded
         if isinstance(encoded, bytes)

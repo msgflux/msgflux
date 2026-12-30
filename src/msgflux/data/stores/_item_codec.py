@@ -50,15 +50,20 @@ def typed_item_decoder():
     return msgspec.msgpack.Decoder(_ItemV1[value])
 
 
-def encode_msgpack_item(payload: dict[str, Any]) -> str | bytes:
-    """Keep JSON behavior for non-native values and integers outside MessagePack."""
-    prepared = _json._prepare(payload, transient=True)
+def encode_msgpack_item_prepared(payload: dict[str, Any], prepared: Any) -> str | bytes:
+    """Encode one prepared item, falling back to legacy JSON text."""
     if prepared is not _json._UNSUPPORTED:
         try:
             return _ENCODER.encode(_ItemV1(prepared))
         except (OverflowError, UnicodeEncodeError, msgspec.EncodeError):
             pass
     return _json.encode_json_text(payload)
+
+
+def encode_msgpack_item(payload: dict[str, Any]) -> str | bytes:
+    """Keep JSON behavior for non-native values and integers outside MessagePack."""
+    prepared = _json._prepare(payload, transient=True)
+    return encode_msgpack_item_prepared(payload, prepared)
 
 
 try:
