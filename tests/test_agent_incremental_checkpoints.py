@@ -1356,3 +1356,27 @@ def test_interrupt_preserves_shared_history_without_native_calls(pending):
     assert settled.close_interrupted_tool_calls() == 0
     assert settled._owned_items[0] is snapshot["items"][0]
     assert messages._to_state() == snapshot
+
+
+@pytest.mark.parametrize("expose_suffix", [False, True])
+def test_shared_detach_reuses_exact_private_tree(monkeypatch, expose_suffix):
+    from msgflux._private import history_copy
+
+    messages, _, _, _ = _private_stream_history()
+    settled, baseline = _borrow_stream(messages)
+    settled.add_assistant("reply")
+    if expose_suffix:
+        settled[-1]["content"] = "retained"
+
+    checked = []
+    original = history_copy._is_history_tree
+
+    def record(value, seen):
+        if seen is None:
+            checked.append(len(value))
+        return original(value, seen)
+
+    monkeypatch.setattr(history_copy, "_is_history_tree", record)
+    settled[1]["content"] = "edited"
+    assert checked == ([len(messages)] if expose_suffix else [])
+    assert baseline["items"][1]["content"] != "edited"
