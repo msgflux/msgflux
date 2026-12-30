@@ -255,12 +255,12 @@ on the same thread.
 
 ## HTTP Snapshot Encoding
 
-The HTTP snapshot endpoint and the first SSE frame share `encode_snapshot()`.
-On native `msgspec-ext` builds, plain observer histories project directly into
-JSON parts through the optional ChatML projector, and watch snapshots stream
-bounded UTF-8 blocks into the initial SSE frame without building the complete
-snapshot byte string. Other histories, custom methods and non-native installs
-fall back to the portable path: convert the runtime snapshot with
+The HTTP snapshot endpoint uses `encode_snapshot()`. On native `msgspec-ext`
+builds, plain observer histories project directly into JSON parts through the
+optional ChatML projector, and watch snapshots stream bounded UTF-8 blocks into
+the initial SSE frame without building the complete snapshot byte string.
+Other histories, custom methods and non-native installs fall back to the
+portable path in `encode_snapshot()`: convert the runtime snapshot with
 `msgspec.to_builtins()`, including the supported `ChatMessages` hook, validate
 the `SnapshotRecord` schema, then encode JSON. The schema supplies the wire
 version and retains the same fields and nested JSON representations as the
@@ -276,14 +276,15 @@ HTTP compression runs after serialization; it reduces transferred bytes while
 the decoded snapshot still occupies memory proportional to its contents.
 
 An HTTP observer calls `ThreadWatcher.release_snapshot()` once the initial
-frame has been serialized. The watcher can then continue consuming events
-without retaining that history. This explicit ownership release keeps the
-in-process `watcher.snapshot` behavior unchanged for other callers, including
-snapshots already retained by application code.
+snapshot blocks or fallback frame have been prepared, including when encoding
+raises or the request is cancelled. The watcher can then continue consuming
+events without retaining that history. This explicit ownership release keeps
+the in-process `watcher.snapshot` behavior unchanged for other callers,
+including snapshots already retained by application code.
 
-The snapshot endpoint and the first watch frame serialize their detached
-snapshot in a worker thread. If the request is cancelled while encoding, the
-handler joins the worker before releasing watcher state. HTTP compression keeps
+The snapshot endpoint and the first watch frame prepare their detached snapshot
+in a worker thread. If the request is cancelled while preparing it, the handler
+joins the worker before releasing watcher state. HTTP compression keeps
 small bodies synchronous and moves bodies of 64 KiB or more to a worker thread
 so large snapshots do not hold the service loop during gzip or zstd compression.
 Queued watch events are framed in batches of 32; after yielding 128 frames the

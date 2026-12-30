@@ -73,6 +73,45 @@ async def test_snapshot_route_and_watch_initial_encode_on_worker_thread(
 
 
 @pytest.mark.asyncio
+async def test_watch_streaming_snapshot_prepares_on_worker_and_releases(monkeypatch):
+    import msgflux.runtime.service.http.app as app_module
+    from msgflux.runtime.event_hub import ThreadWatcher
+
+    service, app, thread, _threads = await _seeded_service(monkeypatch)
+    main_thread = threading.current_thread()
+    threads = []
+    released = []
+    original_release = ThreadWatcher.release_snapshot
+
+    def record_release(self):
+        released.append(self.thread_id)
+        original_release(self)
+
+    def stream(_snapshot):
+        threads.append(threading.current_thread())
+
+        def blocks():
+            assert released == [thread.thread_id]
+            yield b'{"streamed":'
+            yield b"true}"
+
+        return blocks()
+
+    monkeypatch.setattr(ThreadWatcher, "release_snapshot", record_release)
+    monkeypatch.setattr(app_module, "snapshot_block_iter", stream)
+    try:
+        async with watch_chunks(app, thread.thread_id) as read:
+            assert await read() == b"event: snapshot\r\ndata: "
+            assert (await read()) + (await read()) == b'{"streamed":true}'
+            assert await read() == b"\r\n\r\n"
+        assert len(threads) == 1
+        assert threads[0] is not main_thread
+        assert released == [thread.thread_id]
+    finally:
+        await _close_service(service)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("encoding", ["zstd", "gzip"])
 async def test_large_snapshot_compression_runs_on_worker_thread(monkeypatch, encoding):
     import msgflux.runtime.service.http.compression as compression_module
@@ -242,7 +281,10 @@ async def test_alternating_small_and_large_compression_matches_worker_bytes(
 
 
 @pytest.mark.asyncio
-async def test_watch_releases_snapshot_when_initial_encoding_fails(monkeypatch):
+@pytest.mark.parametrize("failure", ["stream", "fallback"])
+async def test_watch_releases_snapshot_when_initial_encoding_fails(
+    monkeypatch, failure
+):
     import msgflux.runtime.service.http.app as app_module
     from msgflux.runtime.event_hub import ThreadWatcher
     from tests.service_asgi import scope_for
@@ -260,7 +302,11 @@ async def test_watch_releases_snapshot_when_initial_encoding_fails(monkeypatch):
     def fail(_snapshot):
         raise RuntimeError("snapshot encode failed")
 
-    monkeypatch.setattr(app_module, "encode_snapshot", fail)
+    if failure == "stream":
+        monkeypatch.setattr(app_module, "snapshot_block_iter", fail)
+    else:
+        monkeypatch.setattr(app_module, "snapshot_block_iter", lambda _snapshot: None)
+        monkeypatch.setattr(app_module, "encode_snapshot", fail)
     scope = scope_for(
         f"/v1/threads/{thread.thread_id}/watch",
         headers=[(b"authorization", f"Bearer {TOKEN}".encode())],
