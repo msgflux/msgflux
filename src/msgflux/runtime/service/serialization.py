@@ -86,6 +86,7 @@ def snapshot_block_iter(snapshot: ThreadSnapshot, block_size=_SNAPSHOT_BLOCK_BYT
         return None
     return _json_utf8_blocks(parts, block_size)
 
+
 try:
     from msgspec_ext.json_guard import unique_strings as _unique_strings
 except ImportError:

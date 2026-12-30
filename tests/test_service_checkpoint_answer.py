@@ -369,6 +369,53 @@ async def test_result_reads_leave_blocking_checkpoint_load_off_the_loop():
 
 
 @pytest.mark.asyncio
+async def test_result_offloads_checkpoint_answer_projection(monkeypatch):
+    from msgflux.runtime.service import serialization
+
+    store = InMemoryCheckpointStore()
+    agent = Agent(name="answer", model=Mock(model_type="chat_completion"))
+    agent.checkpoint_store = store
+    service = AgentService(store=SQLiteServiceStore())
+    service.store.bind_thread(ServiceThread("thread", "main"))
+    namespace = agent.get_module_name()
+    store.save_state(
+        namespace,
+        "thread",
+        "run",
+        {
+            "status": "completed",
+            "messages": {
+                "items": [{"type": "message", "role": "assistant", "content": "done"}],
+                "metadata": {},
+            },
+        },
+    )
+    record = service.store.admit("thread", "request", "prompt", namespace, run_id="run")
+    claimed = service.store._claim_receipt(record, "owner")
+    assert claimed is not None
+    service.store.finish(claimed, "owner", "completed")
+    main_thread = threading.current_thread()
+    worker_threads = []
+    original_answer = serialization.checkpoint_answer
+
+    def record_thread(checkpoint):
+        worker_threads.append(threading.current_thread())
+        return original_answer(checkpoint)
+
+    monkeypatch.setattr(serialization, "checkpoint_answer", record_thread)
+    service.register("main", lambda _thread: AgentSession(agent))
+    try:
+        result = await service.run_result("thread", "run")
+        assert result.output == "done"
+        assert worker_threads and all(
+            thread is not main_thread for thread in worker_threads
+        )
+    finally:
+        await service.aclose()
+        service.store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("override", ["sync", "async"])
 async def test_result_reads_honor_sqlite_instance_overrides(tmp_path, override):
     store = SQLiteCheckpointStore(tmp_path / "checkpoints.sqlite3")

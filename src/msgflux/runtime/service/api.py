@@ -914,7 +914,7 @@ class AgentService:
                 raise ServiceRecoveryRequiredError(
                     "Completed run has no final checkpoint"
                 )
-            answer = checkpoint_answer(checkpoint)
+            answer = await self._run_read(checkpoint_answer, checkpoint)
             return RunResult(thread_id, run_id, "completed", output=answer)
 
     async def inspect_run(self, thread_id: str, run_id: str) -> RunInspection:
