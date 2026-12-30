@@ -252,6 +252,10 @@ def _can_transfer_history(store, agent) -> bool:
     )
 
 
+def _detach_model_preference(state):
+    return {**state, "model_preference": deepcopy(state["model_preference"])}
+
+
 def _tracker_after_commit(
     committed, store, messages, status, *, stamp=None, snapshot=None
 ):
@@ -1818,6 +1822,11 @@ class AgentConversationMixin:
             atomic = run is not None and getattr(
                 checkpoint_store, "supports_atomic_commit", False
             )
+            stamp = (
+                self._snapshot_stamp(checkpoint_store, messages, status)
+                if atomic and expected_tracker is None
+                else None
+            )
             state, plan = self._prepare_checkpoint_write(
                 messages,
                 checkpoint_store,
@@ -1847,7 +1856,18 @@ class AgentConversationMixin:
                         run, expected_tracker, replacement, tail.base.revision
                     )
                 else:
-                    committed = checkpoint_store.commit_state(
+                    commit = checkpoint_store.commit_state
+                    options = {}
+                    if stamp is not None and stamp.matches(
+                        messages, state["messages"]["items"]
+                    ):
+                        # The builder already detached the verified history.
+                        # Keep the public store path for custom writers and
+                        # recheck the stamp after SQLite returns.
+                        state = _detach_model_preference(state)
+                        commit = checkpoint_store._commit_snapshot
+                        options["copy_state"] = False
+                    committed = commit(
                         namespace,
                         thread_id,
                         run_id,
@@ -1857,10 +1877,16 @@ class AgentConversationMixin:
                         event=event,
                         branch_id=run.branch_id,
                         head_item_id=run.head_item_id,
+                        **options,
                     )
                     advance_revision(run, committed.revision)
                     replacement = _tracker_after_commit(
-                        committed, checkpoint_store, messages, status
+                        committed,
+                        checkpoint_store,
+                        messages,
+                        status,
+                        stamp=stamp,
+                        snapshot=state,
                     )
                     commit_tracker(
                         run, expected_tracker, replacement, committed.revision
@@ -2095,7 +2121,7 @@ class AgentConversationMixin:
             # The built-in builder detached the timeline and extensions before
             # this await. Never pass live AgentRun extensions to the writer.
             params["extension_state"] = state["runtime"]["extensions"]
-            state = {**state, "model_preference": deepcopy(state["model_preference"])}
+            state = _detach_model_preference(state)
             if messages._prefix.exclusive:
                 params["saved"] = messages._prefix.saved
                 if messages._prefix.restore_token is not None:
