@@ -1380,3 +1380,59 @@ def test_shared_detach_reuses_exact_private_tree(monkeypatch, expose_suffix):
     settled[1]["content"] = "edited"
     assert checked == ([len(messages)] if expose_suffix else [])
     assert baseline["items"][1]["content"] != "edited"
+
+
+@pytest.mark.parametrize("change", ["none", "append", "edit", "replace", "writer"])
+def test_sync_sqlite_stamp_requires_unchanged_private_snapshot(
+    tmp_path, monkeypatch, change
+):
+    from msgflux._private import checkpoint_write
+
+    store = SQLiteCheckpointStore(path=str(tmp_path / "stamp.db"))
+    manual = _ManualRun(store)
+    messages = manual.messages
+    before = messages._to_state()
+    scans = []
+    compare = checkpoint_write.same_history_copy
+
+    def observe(*args):
+        scans.append(True)
+        return compare(*args)
+
+    def during_write(sql):
+        if sql == "BEGIN IMMEDIATE":
+            if change == "append":
+                messages.add_user("late")
+            elif change == "edit":
+                messages[1]["content"] = "edited"
+            elif change == "replace":
+                replacement = messages._to_state()
+                replacement["items"][1]["content"] = "replacement"
+                messages._hydrate_state(replacement, take_ownership=True)
+                messages._to_state()
+
+    if change == "writer":
+        writer = store._commit_snapshot
+
+        def custom_writer(*args, **kwargs):
+            assert kwargs["copy_state"] is True
+            return writer(*args, **kwargs)
+
+        monkeypatch.setattr(store, "_commit_snapshot", custom_writer)
+    monkeypatch.setattr(checkpoint_write, "same_history_copy", observe)
+    try:
+        store._conn.set_trace_callback(during_write)
+        manual.save()
+        store._conn.set_trace_callback(None)
+        assert manual.state()["messages"] == before
+        assert bool(scans) == (change in ("append", "replace", "writer"))
+        if change in ("append", "edit", "replace"):
+            assert messages._to_state() != before
+            assert messages._prefix.saved is None
+        else:
+            assert messages._prefix.saved is not None
+        messages.add_assistant("reply")
+        manual.save()
+        assert manual.state()["messages"] == messages._to_state()
+    finally:
+        store.close()
