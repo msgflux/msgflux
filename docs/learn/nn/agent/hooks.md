@@ -55,6 +55,7 @@ The Agent currently exposes these lifecycle boundaries:
 | `before_dispatch` | `BeforeToolDispatch` | May block a validated call or reduce background/detached dispatch to foreground. |
 | `after_tool` | `AfterTool` | May replace the result or error before it becomes a tool result. |
 | `transform_tool_output` | `AfterTool` | Transform the final tool payload after ordinary `after_tool` hooks, before `tool.end`. Failures clear the result and report a processing error. |
+| `resolve_continuation` | `ContinuationContext` | Runs before a model request or after a tool batch. An `end_turn` action with a `stop_reason` completes the turn silently. |
 | `resolve_tool_feedback` | `ToolFeedbackContext` | May continue the model loop or return an Agent result after a batch of tool outcomes. The first return decision stops this hook chain. |
 | `before_run_end` | `RunEndContext` | May inspect or replace the terminal outcome immediately before the final checkpoint. |
 | `after_run_end` | `RunEndContext` | May replace the caller's output after the final checkpoint. |

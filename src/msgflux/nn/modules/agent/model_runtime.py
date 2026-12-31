@@ -28,7 +28,7 @@ from msgflux.exceptions import (
 )
 from msgflux.generation.control_flow import ToolFlowControl
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.nn.events import emit_model_response_events
+from msgflux.nn.events import _SilentTurnEnd, emit_model_response_events
 from msgflux.nn.functional import adetached, await_for_event, detached, wait_for_event
 from msgflux.nn.hooks.events import (
     ConversationContext,
@@ -184,7 +184,7 @@ class AgentModelRuntimeMixin:
     ) -> Union[ModelResponse, ModelStreamResponse]:
         self._raise_if_background_task_interrupted()
         decision = self._resolve_continuation("before_request", messages, vars)
-        if decision.action == "return":
+        if decision.action != "continue":
             return _TerminalResponse(decision)
         effective_scope = scope or get_execution_context()["scope"]
         conversation = self._run_lifecycle_hooks(
@@ -267,7 +267,7 @@ class AgentModelRuntimeMixin:
     ) -> Union[ModelResponse, ModelStreamResponse]:
         self._raise_if_background_task_interrupted()
         decision = await self._aresolve_continuation("before_request", messages, vars)
-        if decision.action == "return":
+        if decision.action != "continue":
             return _TerminalResponse(decision)
         effective_scope = scope or get_execution_context()["scope"]
         conversation = await self._arun_lifecycle_hooks(
@@ -826,6 +826,38 @@ class AgentModelRuntimeMixin:
                 abort_signal.raise_if_aborted()
             await asyncio.sleep(_STREAM_READY_POLL_SECONDS)
 
+    def _prepare_completed_model_output(self, model_response, messages, *, silent):
+        if silent:
+            return None, None, None
+        if isinstance(model_response, (ModelResponse, ModelStreamResponse)):
+            raw_response = self._extract_raw_response(model_response)
+            response_type = model_response.response_type
+            reasoning = model_response.reasoning
+            metadata = getattr(model_response, "metadata", None)
+        else:  # returns tool result as response or tool call as response
+            raw_response = model_response
+            response_type = "tool_responses"
+            reasoning = None
+            metadata = None
+
+        response_item_start = len(messages) if isinstance(messages, ChatMessages) else 0
+        self._append_response_to_chat_messages(
+            messages,
+            raw_response,
+            response_type,
+            metadata,
+            reasoning=reasoning,
+            history_items=getattr(model_response, "history_items", None),
+        )
+        attach_response_metadata(
+            messages,
+            metadata,
+            after_index=response_item_start,
+        )
+        if response_type not in self._supported_outputs:
+            raise ValueError(f"Unsupported `response_type={response_type}`")
+        return raw_response, response_type, reasoning
+
     def _process_model_response_step(
         self,
         message: Union[str, Mapping[str, Any], Message],
@@ -881,38 +913,13 @@ class AgentModelRuntimeMixin:
                 model_response.reasoning,
             )
 
-        if isinstance(model_response, (ModelResponse, ModelStreamResponse)):
-            raw_response = self._extract_raw_response(model_response)
-            response_type = model_response.response_type
-            reasoning = model_response.reasoning
-        else:  # returns tool result as response or tool call as response
-            raw_response = model_response
-            response_type = "tool_responses"
-            reasoning = None
-
-        response_item_start = len(messages) if isinstance(messages, ChatMessages) else 0
-        self._append_response_to_chat_messages(
-            messages,
-            raw_response,
-            response_type,
-            getattr(model_response, "metadata", None)
-            if isinstance(model_response, (ModelResponse, ModelStreamResponse))
-            else None,
-            reasoning=reasoning,
-            history_items=getattr(model_response, "history_items", None),
+        silent = isinstance(model_response, _TerminalResponse) and model_response.silent
+        raw_response, response_type, reasoning = self._prepare_completed_model_output(
+            model_response, messages, silent=silent
         )
-        attach_response_metadata(
-            messages,
-            getattr(model_response, "metadata", None)
-            if isinstance(model_response, (ModelResponse, ModelStreamResponse))
-            else None,
-            after_index=response_item_start,
-        )
-        if response_type not in self._supported_outputs:
-            raise ValueError(f"Unsupported `response_type={response_type}`")
         forced = (
             not isinstance(model_response, ModelResponse)
-            or isinstance(model_response, _TerminalResponse)
+            or (isinstance(model_response, _TerminalResponse) and not silent)
             or getattr(model_response, "_steering_terminal", False)
         )
         if self._schedule_truncated_response_retry(
@@ -929,11 +936,16 @@ class AgentModelRuntimeMixin:
             if response_type == "text_generation" and not forced
             else raw_response
         )
-        response = self._prepare_response(
-            output, response_type, messages, message, vars, reasoning
+        response = (
+            None
+            if silent
+            else self._prepare_response(
+                output, response_type, messages, message, vars, reasoning
+            )
         )
         if not self._ready_to_complete(messages, vars, force=forced):
-            self._emit_intermediate_answer(response)
+            if not silent:
+                self._emit_intermediate_answer(response)
             return _SteeringContinuation(messages)
         try:
             run_end = self._run_run_end_hook(
@@ -948,12 +960,20 @@ class AgentModelRuntimeMixin:
             )
         except (Exception, asyncio.CancelledError) as error:
             raise _BeforeRunEndHookError(error) from error
-        checkpoint_messages = self._finalize_chat_turn(run_end.messages, raw_response)
+        silent_reason = model_response.metadata["stop_reason"] if silent else None
+        checkpoint_messages = self._finalize_chat_turn(
+            run_end.messages, raw_response, silent_reason=silent_reason
+        )
         self._checkpoint_save(
-            checkpoint_messages, vars, status="completed", task_result=run_end.output
+            checkpoint_messages,
+            vars,
+            status="completed",
+            task_result=None if silent else run_end.output,
         )
         self._publish_checkpoint_history(run_end.messages, checkpoint_messages)
         run_end = self._run_after_run_end_hook(run_end)
+        if silent_reason is not None:
+            return _SilentTurnEnd(silent_reason)
         return run_end.output
 
     async def _aprocess_model_response_step(
@@ -1017,38 +1037,13 @@ class AgentModelRuntimeMixin:
                 model_response.reasoning,
             )
 
-        if isinstance(model_response, (ModelResponse, ModelStreamResponse)):
-            raw_response = self._extract_raw_response(model_response)
-            response_type = model_response.response_type
-            reasoning = model_response.reasoning
-        else:  # returns tool result as response or tool call as response
-            raw_response = model_response
-            response_type = "tool_responses"
-            reasoning = None
-
-        response_item_start = len(messages) if isinstance(messages, ChatMessages) else 0
-        self._append_response_to_chat_messages(
-            messages,
-            raw_response,
-            response_type,
-            getattr(model_response, "metadata", None)
-            if isinstance(model_response, (ModelResponse, ModelStreamResponse))
-            else None,
-            reasoning=reasoning,
-            history_items=getattr(model_response, "history_items", None),
+        silent = isinstance(model_response, _TerminalResponse) and model_response.silent
+        raw_response, response_type, reasoning = self._prepare_completed_model_output(
+            model_response, messages, silent=silent
         )
-        attach_response_metadata(
-            messages,
-            getattr(model_response, "metadata", None)
-            if isinstance(model_response, (ModelResponse, ModelStreamResponse))
-            else None,
-            after_index=response_item_start,
-        )
-        if response_type not in self._supported_outputs:
-            raise ValueError(f"Unsupported `response_type={response_type}`")
         forced = (
             not isinstance(model_response, ModelResponse)
-            or isinstance(model_response, _TerminalResponse)
+            or (isinstance(model_response, _TerminalResponse) and not silent)
             or getattr(model_response, "_steering_terminal", False)
         )
         if self._schedule_truncated_response_retry(
@@ -1065,11 +1060,16 @@ class AgentModelRuntimeMixin:
             if response_type == "text_generation" and not forced
             else raw_response
         )
-        response = self._prepare_response(
-            output, response_type, messages, message, vars, reasoning
+        response = (
+            None
+            if silent
+            else self._prepare_response(
+                output, response_type, messages, message, vars, reasoning
+            )
         )
         if not await self._aready_to_complete(messages, vars, force=forced):
-            self._emit_intermediate_answer(response)
+            if not silent:
+                self._emit_intermediate_answer(response)
             return _SteeringContinuation(messages)
         try:
             run_end = await self._arun_run_end_hook(
@@ -1084,12 +1084,20 @@ class AgentModelRuntimeMixin:
             )
         except (Exception, asyncio.CancelledError) as error:
             raise _BeforeRunEndHookError(error) from error
-        checkpoint_messages = self._finalize_chat_turn(run_end.messages, raw_response)
+        silent_reason = model_response.metadata["stop_reason"] if silent else None
+        checkpoint_messages = self._finalize_chat_turn(
+            run_end.messages, raw_response, silent_reason=silent_reason
+        )
         await self._acheckpoint_save(
-            checkpoint_messages, vars, status="completed", task_result=run_end.output
+            checkpoint_messages,
+            vars,
+            status="completed",
+            task_result=None if silent else run_end.output,
         )
         self._publish_checkpoint_history(run_end.messages, checkpoint_messages)
         run_end = await self._arun_after_run_end_hook(run_end)
+        if silent_reason is not None:
+            return _SilentTurnEnd(silent_reason)
         return run_end.output
 
     # --- Tool Processing ---
@@ -1162,7 +1170,7 @@ class AgentModelRuntimeMixin:
                 decision = self._resolve_continuation(
                     "after_tools", messages, vars, intents, outcomes
                 )
-                if decision.action == "return":
+                if decision.action != "continue":
                     return _TerminalResponse(decision), messages
                 feedback = self._resolve_tool_feedback(
                     intents,
@@ -1255,7 +1263,7 @@ class AgentModelRuntimeMixin:
                 decision = await self._aresolve_continuation(
                     "after_tools", messages, vars, intents, outcomes
                 )
-                if decision.action == "return":
+                if decision.action != "continue":
                     return _TerminalResponse(decision), messages
                 feedback = await self._aresolve_tool_feedback(
                     intents,
@@ -1350,7 +1358,7 @@ class AgentModelRuntimeMixin:
                 decision = self._resolve_continuation(
                     "after_tools", messages, vars, tool_intents, tool_outcomes
                 )
-                if decision.action == "return":
+                if decision.action != "continue":
                     return _TerminalResponse(decision), messages
                 feedback = self._resolve_tool_feedback(
                     tool_intents,
@@ -1439,7 +1447,7 @@ class AgentModelRuntimeMixin:
                 decision = await self._aresolve_continuation(
                     "after_tools", messages, vars, tool_intents, tool_outcomes
                 )
-                if decision.action == "return":
+                if decision.action != "continue":
                     return _TerminalResponse(decision), messages
                 feedback = await self._aresolve_tool_feedback(
                     tool_intents,

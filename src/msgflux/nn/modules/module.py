@@ -54,6 +54,7 @@ from msgflux.models.response import (
     ModelStreamResponse,
     _stream_response_from_result,
 )
+from msgflux.nn.events import _SilentTurnEnd
 from msgflux.nn.hooks import Hook, RemovableHandle
 from msgflux.nn.hooks.events import RunEndContext
 from msgflux.nn.parameter import Parameter
@@ -1456,6 +1457,14 @@ class Module:
 
     @staticmethod
     def _emit_nested_run_completion(result: Any, *, scope: Any = None) -> None:
+        if isinstance(result, _SilentTurnEnd):
+            emit_event(EventType.TURN_END, scope=scope)
+            emit_event(
+                EventType.RUN_END,
+                {"outcome": "completed", "stop_reason": result.stop_reason},
+                scope=scope,
+            )
+            return
         emit_event(
             EventType.MESSAGE_START,
             {"buffered": False},
@@ -1515,6 +1524,10 @@ class Module:
                 release, _context = self._take_detached_event_context(result)
                 if release is not None:
                     release()
+            if isinstance(result, _SilentTurnEnd) and (
+                run_boundary or not _is_event_stream_root(self)
+            ):
+                return None
             return result
 
     async def _afinalize_detached_event_result(
@@ -1630,6 +1643,8 @@ class Module:
     def _call_impl_with_hooks(self, *args, **kwargs):
         if not (self._forward_hooks or self._forward_pre_hooks):
             result = self._call(*args, **kwargs)
+            if isinstance(result, _SilentTurnEnd):
+                return result
             return self._transform_module_output(result)
 
         for hook in self._forward_pre_hooks.values():
@@ -1643,12 +1658,17 @@ class Module:
                     )
 
         result = self._call(*args, **kwargs)
+        silent_result = result if isinstance(result, _SilentTurnEnd) else None
+        if silent_result is not None:
+            result = None
 
         for hook in self._forward_hooks.values():
             hook_result = hook(self, args, kwargs, result)
             if hook_result is not None:
                 result = hook_result
 
+        if silent_result is not None:
+            return silent_result
         return self._transform_module_output(result)
 
     def _transform_module_output(self, output: Any) -> Any:
@@ -1834,11 +1854,17 @@ class Module:
                 release, _context = self._take_detached_event_context(result)
                 if release is not None:
                     release()
+            if isinstance(result, _SilentTurnEnd) and (
+                run_boundary or not _is_event_stream_root(self)
+            ):
+                return None
             return result
 
     async def _acall_impl_with_hooks(self, *args, **kwargs):
         if not (self._forward_hooks or self._forward_pre_hooks):
             result = await self._acall(*args, **kwargs)
+            if isinstance(result, _SilentTurnEnd):
+                return result
             return await self._atransform_module_output(result)
 
         # Execute forward pre-hooks (sync or async)
@@ -1854,6 +1880,9 @@ class Module:
                     )
 
         result = await self._acall(*args, **kwargs)
+        silent_result = result if isinstance(result, _SilentTurnEnd) else None
+        if silent_result is not None:
+            result = None
 
         # Execute forward hooks (sync or async)
         for hook in self._forward_hooks.values():
@@ -1862,6 +1891,8 @@ class Module:
             if hook_result is not None:
                 result = hook_result
 
+        if silent_result is not None:
+            return silent_result
         return await self._atransform_module_output(result)
 
     async def _atransform_module_output(self, output: Any) -> Any:
@@ -2108,6 +2139,9 @@ class Module:
             raise combined_error from finalizer_error
 
     async def _afinalize_event_result(self, result: Any) -> Any:
+        if isinstance(result, _SilentTurnEnd):
+            self._emit_nested_run_completion(result)
+            return None
         stream_response = self._stream_response_from_result(result)
         terminal_transform = self._has_terminal_output_hooks()
         output_transformer = (
@@ -2151,6 +2185,10 @@ class Module:
             if stream_response is not None
             else {"content": output},
         )
+        silent_reason = getattr(stream_response, "_silent_completion_reason", None)
+        if silent_reason is not None:
+            self._emit_nested_run_completion(_SilentTurnEnd(silent_reason))
+            return None
         emit_event(EventType.TURN_END)
         outcome = (
             stream_response._final_status

@@ -95,8 +95,17 @@ def event_record(event: ExecutionEvent) -> EventRecord:
 __all__ = ["encode_json", "encode_snapshot", "event_record", "snapshot_record"]
 
 
+def _silent_turn(checkpoint: dict) -> bool:
+    for item in reversed(checkpoint.get("messages", {}).get("items", ())):
+        if item.get("type") == "turn":
+            return (item.get("metadata") or {}).get("silent") is True
+    return False
+
+
 def checkpoint_answer(checkpoint: dict) -> str | None:
     """Extract final assistant text, if present, from a completed checkpoint."""
+    if _silent_turn(checkpoint):
+        return None
     response_text = checkpoint.get("response_text")
     if isinstance(response_text, str):
         return response_text

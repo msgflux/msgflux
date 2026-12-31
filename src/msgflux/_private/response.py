@@ -538,6 +538,9 @@ class BaseStreamResponse(CoreResponse):
             continuation, "_settled_output", continuation.data
         )
         self._final_status = continuation._final_status
+        self._silent_completion_reason = getattr(
+            continuation, "_silent_completion_reason", None
+        )
         self.error = continuation.error
 
     async def _cleanup_unconsumed_continuation(

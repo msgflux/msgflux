@@ -7,6 +7,7 @@ import msgspec
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import TaskPauseRequestedError, _GuardInterrupt
+from msgflux.nn.events import _SilentTurnEnd
 from msgflux.runtime.agent_inbox.base import _USER_CONTENT_SOURCES
 from msgflux.runtime.agent_run import get_agent_run
 from msgflux.runtime.events import EventType, emit_event
@@ -49,12 +50,15 @@ class AgentSteeringMixin:
         emit_event(EventType.MESSAGE_START, {"buffered": False})
         emit_event(EventType.MESSAGE_END, {"content": response})
 
-    def _steering_stream_result(self, result):
+    def _attach_steering_stream_result(self, stream, result, prefix):
+        if isinstance(result, _SilentTurnEnd):
+            stream._silent_completion_reason = result.stop_reason
+            return
         # The original stream already carries the public presentation envelope.
         # A linked response contributes its value, not a second nested envelope.
         if self.config.get("return_messages", False) and isinstance(result, dict):
-            return result["response"]
-        return result
+            result = result["response"]
+        stream._set_continuation(result, output_prefix=prefix)
 
     def _open_steering(self):
         inbox = self._get_effective_agent_inbox()

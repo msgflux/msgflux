@@ -201,7 +201,7 @@ class ContinuationContext(AgentContext, frozen=True, kw_only=True):
     messages: Any
     intents: tuple[ToolIntent, ...] = ()
     outcomes: tuple[ToolOutcome, ...] = ()
-    action: Literal["continue", "return"] = "continue"
+    action: Literal["continue", "return", "end_turn"] = "continue"
     output: Any = None
     stop_reason: str | None = None
 

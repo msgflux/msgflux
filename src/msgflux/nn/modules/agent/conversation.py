@@ -1273,6 +1273,8 @@ class AgentConversationMixin:
         self,
         messages: Union[ChatMessages, List[Mapping[str, Any]]],
         raw_response: Union[str, Mapping[str, Any], ModelStreamResponse],
+        *,
+        silent_reason: str | None = None,
     ) -> Union[ChatMessages, List[Mapping[str, Any]]]:
         if not isinstance(messages, ChatMessages):
             return messages
@@ -1281,7 +1283,10 @@ class AgentConversationMixin:
             return messages
 
         finalized = self._stage_checkpoint_history(messages)
-        finalized.end_turn(event="complete")
+        metadata = (
+            {"silent": True, "stop_reason": silent_reason} if silent_reason else None
+        )
+        finalized.end_turn(event="complete", metadata=metadata)
         return finalized
 
     def _stream_snapshot_options(self, messages):
@@ -1478,10 +1483,7 @@ class AgentConversationMixin:
                         },
                         continuation=True,
                     )
-                    model_response._set_continuation(
-                        self._steering_stream_result(result),
-                        output_prefix=prefix,
-                    )
+                    self._attach_steering_stream_result(model_response, result, prefix)
                     return
                 settled = run_end.messages
                 close_turn(settled, final_state.status, final_state.error)
@@ -1548,10 +1550,7 @@ class AgentConversationMixin:
                         },
                         continuation=True,
                     )
-                    model_response._set_continuation(
-                        self._steering_stream_result(result),
-                        output_prefix=prefix,
-                    )
+                    self._attach_steering_stream_result(model_response, result, prefix)
                     return
                 settled = run_end.messages
                 close_turn(settled, final_state.status, final_state.error)
