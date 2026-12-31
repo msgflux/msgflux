@@ -1520,3 +1520,51 @@ async def test_terminal_event_agrees_with_exception_kind(mode, kind):
     assert events[-1].data["error"] == (
         "stop" if kind not in {"blank", "cancel"} else type(error).__name__
     )
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_terminal_event_skips_history_snapshot(monkeypatch, late):
+    from msgflux.nn.events import emit_model_response_events
+    from msgflux.runtime.events import _CURRENT_EVENT_SINK, _EventSink
+
+    response = ModelStreamResponse()
+    response.set_metadata({"timing": {"latency_ms": 12}})
+    response.add("answer")
+    response.finish()
+    snapshot = Mock(wraps=response.chat_accumulator.snapshot)
+    monkeypatch.setattr(response.chat_accumulator, "snapshot", snapshot)
+    if late:
+        response._run_consumer_finalizers()
+    events = []
+    token = _CURRENT_EVENT_SINK.set(_EventSink(events.append))
+    try:
+        emit_model_response_events(response)
+    finally:
+        _CURRENT_EVENT_SINK.reset(token)
+    response._run_consumer_finalizers()
+    response._run_consumer_finalizers()
+    snapshot.assert_not_called()
+    assert len(events) == 1
+    assert events[0].type == EventType.MODEL_RESPONSE
+    assert events[0].data == {
+        "response_type": "text_generation",
+        "timing": {"latency_ms": 12.0},
+    }
+
+
+def test_terminal_event_with_full_consumer_shares_one_snapshot(monkeypatch):
+    from msgflux.nn.events import emit_model_response_events
+
+    response = ModelStreamResponse()
+    snapshot = Mock(wraps=response.chat_accumulator.snapshot)
+    monkeypatch.setattr(response.chat_accumulator, "snapshot", snapshot)
+    states = []
+    response._add_consumer_finalizer(states.append)
+    emit_model_response_events(response)
+    response._add_consumer_finalizer(states.append)
+    response.add("answer")
+    response.finish()
+    response._run_consumer_finalizers()
+    snapshot.assert_called_once()
+    assert states[0] is states[1]
+    assert states[0].items[0]["content"] == "answer"

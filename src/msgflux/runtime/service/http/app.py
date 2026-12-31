@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from uuid import uuid4
 
 import msgspec
 
-from msgflux.data.stores.history import validate_history_window
+from msgflux._private.async_join import run_joined
+from msgflux.data.stores.history import _projection_options, validate_history_window
 from msgflux.exceptions import EventBufferOverflowError
 from msgflux.logger import logger
 from msgflux.runtime.approvals import ApprovalConflictError
@@ -63,11 +65,6 @@ from msgflux.runtime.service.http.records import (
     ThreadReasoningEffortRequest,
     WorkspacePolicyRequest,
 )
-from msgflux.runtime.service.http.serialization import (
-    encode_json,
-    encode_snapshot,
-    event_record,
-)
 from msgflux.runtime.service.http.telemetry import (
     annotate_http_result,
     annotate_http_route,
@@ -78,6 +75,12 @@ from msgflux.runtime.service.records import (
     ServiceConflictError,
     ServiceRecoveryRequiredError,
 )
+from msgflux.runtime.service.serialization import (
+    _encode_event,
+    encode_json,
+    encode_snapshot,
+    snapshot_block_iter,
+)
 from msgflux.runtime.service.subscriptions import (
     AgentSubscribeRequest,
     SubscribeRequest,
@@ -85,6 +88,7 @@ from msgflux.runtime.service.subscriptions import (
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
 _SSE_BATCH = 32
+_SSE_YIELD_EVENTS = _SSE_BATCH * 4
 _MCP_SERVER_FIELDS = (
     "name",
     "scope",
@@ -179,6 +183,25 @@ def _mcp_add_config(data: MCPAddServerRequest) -> dict:  # noqa: C901
     return config
 
 
+async def _encode_snapshot_off_loop(snapshot, encoder=None) -> bytes:
+    """Serialize a detached snapshot in a worker and join on cancellation."""
+    encode = encode_snapshot if encoder is None else encoder
+    return await run_joined(encode, snapshot)
+
+
+async def _yield_loop() -> None:
+    """Cooperative yield point used by the SSE watcher generator."""
+    await asyncio.sleep(0)
+
+
+def _prepare_watch_snapshot(snapshot):
+    """Prepare streamed snapshot blocks or one fallback frame in a worker."""
+    blocks = snapshot_block_iter(snapshot)
+    if blocks is not None:
+        return blocks, None
+    return None, encode_snapshot(snapshot)
+
+
 def _sse_frame(event: bytes, data: bytes) -> bytes:
     # Only fixed event names and compact msgspec JSON reach this helper.
     # JSON escapes CR and LF in strings, so each payload occupies one data line.
@@ -243,7 +266,7 @@ def create_service_app(  # noqa: C901
     @router.route("GET", "/v1/health")
     async def health() -> Response:
         # Check service availability without invoking a configured Agent factory.
-        service.threads()
+        await asyncio.to_thread(service.threads)
         return _response(HealthRecord(instance_id, default_agent=service.default_agent))
 
     @router.route("GET", "/v1/service/inspection")
@@ -350,9 +373,8 @@ def create_service_app(  # noqa: C901
 
     @router.route("GET", "/v1/threads")
     async def list_threads() -> Response:
-        return _response(
-            {"threads": [_thread_payload(thread) for thread in service.threads()]}
-        )
+        threads = await asyncio.to_thread(service.threads)
+        return _response({"threads": [_thread_payload(thread) for thread in threads]})
 
     @router.route("GET", "/v1/model-accounts")
     async def list_model_accounts() -> Response:
@@ -476,10 +498,14 @@ def create_service_app(  # noqa: C901
         limit: int | None = None,
         at_item_id: str | None = None,
     ) -> Response:
-        return _response(
-            await service.snapshot(thread_id, limit=limit, at_item_id=at_item_id),
-            encoder=encode_snapshot,
+        snapshot = await service.snapshot(
+            thread_id,
+            limit=limit,
+            at_item_id=at_item_id,
+            **_projection_options(service.snapshot, limit is not None),
         )
+        annotate_http_result(snapshot)
+        return Response(await _encode_snapshot_off_loop(snapshot))
 
     @router.route("GET", "/v1/threads/{thread_id}/runs")
     async def list_runs(thread_id: str) -> Response:
@@ -626,22 +652,44 @@ def create_service_app(  # noqa: C901
 
         async def records() -> AsyncGenerator[bytes, None]:
             async with service.watch(
-                thread_id, event_buffer_limit=event_buffer_limit, limit=limit
+                thread_id,
+                event_buffer_limit=event_buffer_limit,
+                limit=limit,
+                **_projection_options(service.watch, limit is not None),
             ) as watcher:
                 # Live events are queued at attach, while durable history loads.
-                initial = _sse_frame(b"snapshot", encode_snapshot(watcher.snapshot))
-                watcher.release_snapshot()
-                yield initial
-                del initial
+                try:
+                    snapshot_blocks, initial = await run_joined(
+                        _prepare_watch_snapshot, watcher.snapshot
+                    )
+                finally:
+                    watcher.release_snapshot()
+                if snapshot_blocks is not None:
+                    yield b"event: snapshot\r\ndata: "
+                    for block in snapshot_blocks:
+                        yield block
+                    del snapshot_blocks
+                    yield b"\r\n\r\n"
+                else:
+                    yield _sse_frame(b"snapshot", initial)
+                    del initial
+                pending = 0
                 try:
                     async for event in watcher:
                         # Send immediately, amortizing ASGI writes only on backlog.
-                        batch = [event, *watcher._take_ready(_SSE_BATCH - 1)]
-                        yield b"".join(
-                            _sse_frame(b"event", encode_json(event_record(item)))
-                            for item in batch
-                        )
-                        del batch
+                        ready = watcher._take_ready(_SSE_BATCH - 1)
+                        items = (event, *ready) if ready else (event,)
+                        frames = [
+                            _sse_frame(b"event", _encode_event(item)) for item in items
+                        ]
+                        frame = frames[0] if len(frames) == 1 else b"".join(frames)
+                        pending += len(frames)
+                        del frames, items, ready
+                        yield frame
+                        del frame
+                        if pending >= _SSE_YIELD_EVENTS:
+                            pending = 0
+                            await _yield_loop()
                 except EventBufferOverflowError:
                     yield _sse_frame(
                         b"error",
