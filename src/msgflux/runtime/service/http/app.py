@@ -78,7 +78,10 @@ from msgflux.runtime.service.records import (
     ServiceConflictError,
     ServiceRecoveryRequiredError,
 )
-from msgflux.runtime.service.subscriptions import SubscribeRequest
+from msgflux.runtime.service.subscriptions import (
+    AgentSubscribeRequest,
+    SubscribeRequest,
+)
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 
 _SSE_BATCH = 32
@@ -380,16 +383,7 @@ def create_service_app(  # noqa: C901
     @router.route("POST", "/v1/threads/{thread_id}/subscriptions")
     async def subscribe_thread(thread_id: str, data: SubscribeRequest) -> Response:
         subscription = await service.subscribe_thread(
-            thread_id,
-            server=data.server,
-            event=data.event,
-            source=data.source,
-            arguments=data.arguments,
-            filters=data.filters,
-            once=data.once,
-            expires_at=data.expires_at,
-            event_ttl=data.event_ttl,
-            min_interval=data.min_interval,
+            thread_id, **msgspec.structs.asdict(data)
         )
         return _response(subscription, 201)
 
@@ -401,6 +395,24 @@ def create_service_app(  # noqa: C901
     @router.route("DELETE", "/v1/threads/{thread_id}/subscriptions/{subscription_id}")
     async def unsubscribe_thread(thread_id: str, subscription_id: str) -> Response:
         await service.unsubscribe_thread(thread_id, subscription_id)
+        return Response(b"", 204)
+
+    @router.route("POST", "/v1/agents/{agent_id}/subscriptions")
+    async def subscribe_agent(agent_id: str, data: AgentSubscribeRequest) -> Response:
+        subscription = await service.subscribe_agent(
+            agent_id,
+            **msgspec.structs.asdict(data),
+        )
+        return _response(subscription, 201)
+
+    @router.route("GET", "/v1/agents/{agent_id}/subscriptions")
+    async def list_agent_subscriptions(agent_id: str) -> Response:
+        subscriptions = await service.list_agent_subscriptions(agent_id)
+        return _response({"subscriptions": subscriptions})
+
+    @router.route("DELETE", "/v1/agents/{agent_id}/subscriptions/{subscription_id}")
+    async def unsubscribe_agent(agent_id: str, subscription_id: str) -> Response:
+        await service.unsubscribe_agent(agent_id, subscription_id)
         return Response(b"", 204)
 
     @router.route("POST", "/v1/threads/{thread_id}/compact")

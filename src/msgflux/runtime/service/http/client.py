@@ -68,6 +68,8 @@ from msgflux.runtime.service.records import (
     ThreadStatus,
 )
 from msgflux.runtime.service.subscriptions import (
+    AgentSubscribeRequest,
+    AgentSubscription,
     SubscribeRequest,
     ThreadSubscription,
 )
@@ -129,6 +131,12 @@ class _ThreadSubscriptionsResponse(
     msgspec.Struct, frozen=True, forbid_unknown_fields=True
 ):
     subscriptions: tuple[ThreadSubscription, ...]
+
+
+class _AgentSubscriptionsResponse(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True
+):
+    subscriptions: tuple[AgentSubscription, ...]
 
 
 class RemoteThreadWatcher:
@@ -477,6 +485,61 @@ class AgentServiceClient:
             self._thread_path(thread_id)
             + "/subscriptions/"
             + _segment(subscription_id),
+        )
+
+    async def subscribe_agent(
+        self,
+        agent_id: str,
+        *,
+        server: str,
+        event: str,
+        source: str = "mcp",
+        arguments: dict | None = None,
+        filters: dict | None = None,
+        once: bool = False,
+        expires_at: float | None = None,
+        event_ttl: float | None = None,
+        min_interval: float = 0.0,
+        routing: Literal["inbox", "conversation"] = "inbox",
+        conversation_key: str = "data.thread",
+    ) -> AgentSubscription:
+        """Create a durable agent event subscription."""
+        request = AgentSubscribeRequest(
+            server=server,
+            event=event,
+            source=source,
+            arguments=arguments,
+            filters=filters,
+            once=once,
+            expires_at=expires_at,
+            event_ttl=event_ttl,
+            min_interval=min_interval,
+            routing=routing,
+            conversation_key=conversation_key,
+        )
+        return await self._json(
+            "POST",
+            self._agent_path(agent_id) + "/subscriptions",
+            AgentSubscription,
+            request,
+        )
+
+    async def list_agent_subscriptions(
+        self, agent_id: str
+    ) -> tuple[AgentSubscription, ...]:
+        """List durable subscriptions attached to an agent."""
+        result = await self._json(
+            "GET",
+            self._agent_path(agent_id) + "/subscriptions",
+            _AgentSubscriptionsResponse,
+        )
+        return result.subscriptions
+
+    async def unsubscribe_agent(self, agent_id: str, subscription_id: str) -> None:
+        """Delete one agent subscription by its opaque ID."""
+        await self._request(
+            "DELETE",
+            self._agent_path(agent_id) + "/subscriptions/" + _segment(subscription_id),
         )
 
     async def compact(
@@ -832,8 +895,16 @@ class AgentServiceClient:
         _raise_service_error(_error_payload(response), status_code=response.status_code)
 
     @staticmethod
-    def _thread_path(thread_id: str) -> str:
-        return "/v1/threads/" + _segment(thread_id)
+    def _resource_path(resource: str, resource_id: str) -> str:
+        return f"/v1/{resource}/" + _segment(resource_id)
+
+    @classmethod
+    def _thread_path(cls, thread_id: str) -> str:
+        return cls._resource_path("threads", thread_id)
+
+    @classmethod
+    def _agent_path(cls, agent_id: str) -> str:
+        return cls._resource_path("agents", agent_id)
 
 
 def _segment(value: str) -> str:

@@ -30,7 +30,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         description={
             "service": "Run, inspect, or restart a local authenticated AgentService.",
             "agents": (
-                "List agents or inspect their loaded defaults. "
+                "List agents, inspect defaults, or manage event subscriptions. "
                 "Use 'agents add --help' or 'agents mcp --help' for offline edits."
             ),
             "threads": (
@@ -57,7 +57,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             "subscriptions",
             "unsubscribe",
         ),
-        "agents": ("ls", "inspect"),
+        "agents": ("ls", "inspect", "subscribe", "subscriptions", "unsubscribe"),
     }
     parser.add_argument(
         "action", nargs="?", choices=actions[resource], default=actions[resource][0]
@@ -151,11 +151,14 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "registered event server name (subscribe only)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
         "--event",
-        help=_help_for(resource, "remote event name (subscribe only)", "threads"),
+        help=_help_for(
+            resource, "remote event name (subscribe only)", "threads", "agents"
+        ),
     )
     parser.add_argument(
         "--source",
@@ -163,6 +166,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "event source label (subscribe only; defaults to mcp)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
@@ -171,6 +175,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "JSON object of subscription arguments (subscribe only)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
@@ -179,6 +184,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "JSON object of event filters (subscribe only)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
@@ -188,6 +194,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "remove the subscription after one delivery (subscribe only)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
@@ -198,6 +205,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "absolute expiry as UNIX seconds (subscribe only)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
@@ -208,6 +216,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "lifetime of delivered events in seconds (subscribe only)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
@@ -218,6 +227,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "minimum delivery interval in seconds (subscribe only)",
             "threads",
+            "agents",
         ),
     )
     parser.add_argument(
@@ -226,6 +236,26 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "subscription ID (unsubscribe only)",
             "threads",
+            "agents",
+        ),
+    )
+    parser.add_argument(
+        "--routing",
+        choices=("inbox", "conversation"),
+        help=_help_for(
+            resource,
+            "agent event destination: inbox or conversation "
+            "(subscribe only; defaults to inbox)",
+            "agents",
+        ),
+    )
+    parser.add_argument(
+        "--conversation-key",
+        help=_help_for(
+            resource,
+            "event data dot path selecting the conversation "
+            "(subscribe only; defaults to data.thread)",
+            "agents",
         ),
     )
     source = parser.add_mutually_exclusive_group()
@@ -468,12 +498,15 @@ def _parse_json_object_option(value: str | None, flag: str):
 
 
 def _validate_subscribe_request(args: argparse.Namespace) -> None:
+    resource = args.resource
     if args.server is None or not args.server.strip():
-        raise SystemExit("threads subscribe requires a non-empty --server")
+        raise SystemExit(f"{resource} subscribe requires a non-empty --server")
     if args.event is None or not args.event.strip():
-        raise SystemExit("threads subscribe requires a non-empty --event")
+        raise SystemExit(f"{resource} subscribe requires a non-empty --event")
     if args.source is not None and not args.source.strip():
         raise SystemExit("--source must be a non-empty string")
+    if args.conversation_key is not None and not args.conversation_key.strip():
+        raise SystemExit("--conversation-key must be a non-empty string")
     args.arguments = _parse_json_object_option(args.arguments, "--arguments")
     args.filters = _parse_json_object_option(args.filters, "--filters")
     for flag, value in (
@@ -490,8 +523,9 @@ def _validate_subscribe_request(args: argparse.Namespace) -> None:
 
 
 def _validate_subscription_options(args: argparse.Namespace) -> None:
-    subscribe = args.resource == "threads" and args.action == "subscribe"
-    unsubscribe = args.resource == "threads" and args.action == "unsubscribe"
+    resource = args.resource
+    subscribe = resource in {"agents", "threads"} and args.action == "subscribe"
+    unsubscribe = resource in {"agents", "threads"} and args.action == "unsubscribe"
     subscribe_options = {
         "--server": args.server,
         "--event": args.event,
@@ -506,16 +540,28 @@ def _validate_subscription_options(args: argparse.Namespace) -> None:
     if not subscribe:
         for flag, value in subscribe_options.items():
             if value is not None:
-                raise SystemExit(f"{flag} is only accepted with threads subscribe")
+                raise SystemExit(f"{flag} is only accepted with {resource} subscribe")
     else:
         _validate_subscribe_request(args)
 
+    agent_subscribe = resource == "agents" and args.action == "subscribe"
+    for flag, value in (
+        ("--routing", args.routing),
+        ("--conversation-key", args.conversation_key),
+    ):
+        if value is not None and not agent_subscribe:
+            raise SystemExit(f"{flag} is only accepted with agents subscribe")
+
     if args.subscription_id is not None and not unsubscribe:
-        raise SystemExit("--subscription-id is only accepted with threads unsubscribe")
+        raise SystemExit(
+            f"--subscription-id is only accepted with {resource} unsubscribe"
+        )
     if unsubscribe and (
         args.subscription_id is None or not args.subscription_id.strip()
     ):
-        raise SystemExit("threads unsubscribe requires a non-empty --subscription-id")
+        raise SystemExit(
+            f"{resource} unsubscribe requires a non-empty --subscription-id"
+        )
 
 
 def _validate_result_wait(args: argparse.Namespace) -> None:
@@ -563,7 +609,7 @@ def _validate_target(args: argparse.Namespace) -> None:
         _validate_listing_target(args)
     elif args.resource == "agents":
         if args.agent_id is None or args.run_id is not None:
-            raise SystemExit("agents inspect requires exactly one AGENT_ID")
+            raise SystemExit(f"agents {args.action} requires exactly one AGENT_ID")
     elif args.resource == "runs":
         if args.thread_id is None or args.run_id is None:
             raise SystemExit(f"{args.action} requires THREAD_ID and RUN_ID")
@@ -669,11 +715,7 @@ async def _run_operation(args) -> None:
             await list_resources(client, args)
             return
         if args.resource == "agents":
-            from msgflux.runtime.service.local.agent_inspection import (  # noqa: PLC0415
-                inspect_registered_agent,
-            )
-
-            await inspect_registered_agent(client, args)
+            await _agents_operation(client, args)
             return
         if args.action == "result":
             from msgflux.runtime.service.local.results import (  # noqa: PLC0415
@@ -737,36 +779,49 @@ async def _thread_operation(client, args) -> None:
         await _interrupt_thread(client, args)
 
 
-async def _subscribe_thread(client, args) -> None:
-    subscription = await client.subscribe_thread(
-        args.thread_id,
-        server=args.server,
-        event=args.event,
-        source=args.source if args.source is not None else "mcp",
-        arguments=args.arguments,
-        filters=args.filters,
-        once=args.once,
-        expires_at=args.expires_at,
-        event_ttl=args.event_ttl,
-        min_interval=0.0 if args.min_interval is None else args.min_interval,
-    )
+def _subscription_options(args) -> dict:
+    return {
+        "server": args.server,
+        "event": args.event,
+        "source": args.source if args.source is not None else "mcp",
+        "arguments": args.arguments,
+        "filters": args.filters,
+        "once": args.once,
+        "expires_at": args.expires_at,
+        "event_ttl": args.event_ttl,
+        "min_interval": 0.0 if args.min_interval is None else args.min_interval,
+    }
+
+
+async def _subscribe_target(args, *, target_id: str, kind: str, subscribe) -> None:
+    options = _subscription_options(args)
+    if kind == "agent":
+        options["routing"] = args.routing if args.routing is not None else "inbox"
+        options["conversation_key"] = (
+            args.conversation_key
+            if args.conversation_key is not None
+            else "data.thread"
+        )
+    subscription = await subscribe(target_id, **options)
     if args.json:
         sys.stdout.write(msgspec_dumps(subscription) + "\n")
         return
     sys.stdout.write(
-        f"Subscribed thread {args.thread_id} to {subscription.server} event "
+        f"Subscribed {kind} {target_id} to {subscription.server} event "
         f"{subscription.event} (subscription_id={subscription.subscription_id}, "
         f"status={subscription.status}).\n"
     )
 
 
-async def _list_thread_subscriptions(client, args) -> None:
-    subscriptions = await client.list_thread_subscriptions(args.thread_id)
+async def _list_target_subscriptions(
+    args, *, target_id: str, kind: str, list_subscriptions
+) -> None:
+    subscriptions = await list_subscriptions(target_id)
     if args.json:
         sys.stdout.write(msgspec_dumps({"subscriptions": subscriptions}) + "\n")
         return
     if not subscriptions:
-        sys.stdout.write("No thread subscriptions.\n")
+        sys.stdout.write(f"No {kind} subscriptions.\n")
         return
     for subscription in subscriptions:
         sys.stdout.write(
@@ -776,13 +831,13 @@ async def _list_thread_subscriptions(client, args) -> None:
         )
 
 
-async def _unsubscribe_thread(client, args) -> None:
-    await client.unsubscribe_thread(args.thread_id, args.subscription_id)
+async def _unsubscribe_target(args, *, target_id: str, kind: str, unsubscribe) -> None:
+    await unsubscribe(target_id, args.subscription_id)
     if args.json:
         sys.stdout.write(
             msgspec_dumps(
                 {
-                    "thread_id": args.thread_id,
+                    f"{kind}_id": target_id,
                     "subscription_id": args.subscription_id,
                     "status": "unsubscribed",
                 }
@@ -791,9 +846,70 @@ async def _unsubscribe_thread(client, args) -> None:
         )
         return
     sys.stdout.write(
-        f"Unsubscribed thread {args.thread_id} from subscription "
-        f"{args.subscription_id}.\n"
+        f"Unsubscribed {kind} {target_id} from subscription {args.subscription_id}.\n"
     )
+
+
+async def _subscribe_thread(client, args) -> None:
+    await _subscribe_target(
+        args,
+        target_id=args.thread_id,
+        kind="thread",
+        subscribe=client.subscribe_thread,
+    )
+
+
+async def _list_thread_subscriptions(client, args) -> None:
+    await _list_target_subscriptions(
+        args,
+        target_id=args.thread_id,
+        kind="thread",
+        list_subscriptions=client.list_thread_subscriptions,
+    )
+
+
+async def _unsubscribe_thread(client, args) -> None:
+    await _unsubscribe_target(
+        args,
+        target_id=args.thread_id,
+        kind="thread",
+        unsubscribe=client.unsubscribe_thread,
+    )
+
+
+async def _agents_operation(client, args) -> None:
+    if args.action in {"subscribe", "subscriptions", "unsubscribe"}:
+        await _agent_subscription_operation(client, args)
+        return
+    from msgflux.runtime.service.local.agent_inspection import (  # noqa: PLC0415
+        inspect_registered_agent,
+    )
+
+    await inspect_registered_agent(client, args)
+
+
+async def _agent_subscription_operation(client, args) -> None:
+    if args.action == "subscribe":
+        await _subscribe_target(
+            args,
+            target_id=args.agent_id,
+            kind="agent",
+            subscribe=client.subscribe_agent,
+        )
+    elif args.action == "subscriptions":
+        await _list_target_subscriptions(
+            args,
+            target_id=args.agent_id,
+            kind="agent",
+            list_subscriptions=client.list_agent_subscriptions,
+        )
+    else:
+        await _unsubscribe_target(
+            args,
+            target_id=args.agent_id,
+            kind="agent",
+            unsubscribe=client.unsubscribe_agent,
+        )
 
 
 def _show_run_result(args, result) -> None:
