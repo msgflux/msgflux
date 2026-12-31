@@ -1004,6 +1004,47 @@ def test_transform_tool_catalog_changes_current_request_surface():
 
 
 @pytest.mark.asyncio
+async def test_async_agent_renders_once_after_transforming_tool_catalog():
+    order = []
+
+    def alpha() -> str:
+        """Return alpha."""
+        return "alpha"
+
+    def beta() -> str:
+        """Return beta."""
+        return "beta"
+
+    class ObservedAgent(Agent):
+        def get_system_prompt(self, vars=None, tool_catalog=None, **kwargs):
+            order.append(tuple(entry.name for entry in tool_catalog.tool_entries()))
+            return super().get_system_prompt(vars, tool_catalog, **kwargs)
+
+    async def select_alpha(ctx):
+        order.append("catalog")
+        return replace(ctx, catalog=ctx.catalog.with_tools(("alpha",)))
+
+    async def add_suffix(ctx):
+        order.append("prompt")
+        return replace(ctx, system_prompt=ctx.system_prompt + "!")
+
+    model = _RecordingModel()
+    agent = ObservedAgent(
+        name="agent",
+        model=model,
+        system_prompt="Hello {{ name }}",
+        tools=[alpha, beta],
+        hooks=[
+            Hook(event="transform_tool_catalog", handler=select_alpha),
+            Hook(event="transform_system_prompt", handler=add_suffix),
+        ],
+    )
+    assert await agent.acall("hello", vars={"name": "world"}) == "ok"
+    assert order == ["catalog", ("alpha",), "prompt"]
+    assert model.calls[0]["system_prompt"].startswith("Hello world!")
+
+
+@pytest.mark.asyncio
 async def test_async_transform_tool_catalog_preserves_canonical_entry_metadata():
     def alpha() -> str:
         """Return alpha."""

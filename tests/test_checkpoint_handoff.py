@@ -72,6 +72,21 @@ def test_one_shot_reuse_preserves_order_and_mutation_isolation(history, monkeypa
     assert fetch.called
 
 
+def test_partial_restore_cannot_be_reused_after_decoder_error(history, monkeypatch):
+    from msgflux.data.stores.providers import sqlite
+
+    expected = history.load_latest_run("service-test", "t")
+    transfer = _capture(history)
+    first = sqlite.decode_validated_frame(transfer.rows[-1][0])
+    decode = Mock(side_effect=[first, ValueError("decode failed")])
+    monkeypatch.setattr(sqlite, "decode_validated_frame", decode)
+    with pytest.raises(ValueError, match="decode failed"):
+        _read(history, transfer)
+    assert not transfer.rows and transfer.stamp is None
+    assert _read(history, transfer) == expected
+    assert decode.call_count == 2
+
+
 @pytest.mark.parametrize("other_connection", [True, False])
 def test_corruption_after_admission_cannot_be_masked(
     history, tmp_path, other_connection
@@ -356,6 +371,12 @@ def test_handoff_overflow_clears_previous_pages_and_still_checks_later_rows(
         "large",
         {"status": "completed", "messages": {"items": items}},
     )
+    # Legacy checkpoints still discover overflow during the transfer.
+    with history._conn:
+        history._conn.execute(
+            "UPDATE checkpoints SET state=json_remove(state, '$._messages.payload_size_hint')"
+            " WHERE run_id='large'"
+        )
     fetch = history._item_rows
     transfer = HistoryHandoff()
 
@@ -495,3 +516,90 @@ def test_missing_reference_in_repeated_batch_reports_first_missing_key(verified)
     with pytest.raises(ValueError, match="missing or corrupted") as error:
         list(verified._iter_message_items("service-test", "t", batch))
     assert str(error.value).endswith(repr(second))
+
+
+@pytest.mark.parametrize("custom", ["none", "capture", "consume", "python"])
+def test_admitted_msgpack_reuses_only_native_validation(history, monkeypatch, custom):
+    from msgflux.data.stores import _item_codec
+    from msgflux.data.stores.providers import sqlite
+
+    if custom == "python":
+        monkeypatch.setattr(_item_codec, "_msgpack_map", None)
+    expected = history.load_latest_run("service-test", "t")
+    with monkeypatch.context() as patch:
+        if custom == "capture":
+            patch.setattr(
+                history,
+                "_decode_item_payload",
+                Mock(wraps=history._decode_item_payload),
+            )
+        transfer = _capture(history)
+    if custom == "consume":
+        monkeypatch.setattr(
+            history, "_deserialize_item", Mock(wraps=history._deserialize_item)
+        )
+    fast = Mock(wraps=sqlite.decode_validated_frame)
+    full = Mock(wraps=sqlite.decode_item_blob)
+    monkeypatch.setattr(sqlite, "decode_validated_frame", fast)
+    monkeypatch.setattr(sqlite, "decode_item_blob", full)
+    assert _read(history, transfer) == expected
+    count = len(expected["messages"]["items"])
+    if custom in {"none", "python"}:
+        assert fast.call_count == count
+        full.assert_not_called()
+    else:
+        fast.assert_not_called()
+        assert full.call_count == count
+
+
+def test_admitted_json_keeps_text_decoder(tmp_path, monkeypatch):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "text.db", item_codec="json")
+    try:
+        _seed(store, count=3)
+        expected = store.load_latest_run("service-test", "t")
+        transfer = _capture(store)
+        assert transfer.rows
+        fast = Mock(wraps=sqlite.decode_validated_frame)
+        monkeypatch.setattr(sqlite, "decode_validated_frame", fast)
+        assert _read(store, transfer) == expected
+        fast.assert_not_called()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("gap", [False, True])
+def test_admission_buffers_only_unordered_suffix(history, monkeypatch, gap):
+    items = [{"role": "user", "content": str(i), "item_id": str(i)} for i in range(6)]
+    history.commit_state(
+        "service-test",
+        "t",
+        "distinct",
+        {"status": "completed", "messages": {"items": items}},
+    )
+    transfer = HistoryHandoff()
+    read = history._item_rows
+    missing = []
+
+    def mixed(namespace, thread_id, refs):
+        found = dict(read(namespace, thread_id, refs))
+        for ref in refs[:2]:
+            yield ref, found[ref]
+        assert len(transfer.rows) == 2
+        for ref in reversed(refs[2:]):
+            if gap and ref == refs[3]:
+                missing.append(ref)
+                continue
+            yield ref, found[ref]
+
+    monkeypatch.setattr(history, "_item_rows", mixed)
+    session = AgentSession(_agent(), checkpoint_store=history)
+    if gap:
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            AgentService._validate_new_input(session, "t", transfer)
+        assert str(error.value).endswith(repr(missing[0]))
+        assert transfer.stamp is None
+    else:
+        AgentService._validate_new_input(session, "t", transfer)
+        assert _read(history, transfer)["messages"]["items"] == items

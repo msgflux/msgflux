@@ -707,24 +707,20 @@ class AgentInputMixin:
         if not tool_specs:
             return ToolChoice(mode="none")
 
-        tool_names = {tool.name for tool in tool_specs}
-        adjusted_tool_choice = ToolChoice.coerce(tool_choice)
-        if (
-            adjusted_tool_choice.mode == "tool"
-            and adjusted_tool_choice.name not in tool_names
+        choice = ToolChoice.coerce(tool_choice)
+        if choice.mode != "tool" or any(
+            tool.name == choice.name for tool in tool_specs
         ):
-            adjusted_tool_choice = ToolChoice()
+            return choice
 
-        if adjusted_tool_choice != ToolChoice.coerce(tool_choice) and self.config.get(
-            "verbose", False
-        ):
+        adjusted_tool_choice = ToolChoice()
+        if self.config.get("verbose", False):
             cprint(
                 f"[{self.name}][tool_choice] Adjusted to `{adjusted_tool_choice}` "
                 "after tool filtering",
                 bc="y",
                 ls="b",
             )
-
         return adjusted_tool_choice
 
     # --- Message State Helpers ---

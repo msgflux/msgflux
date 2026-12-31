@@ -71,18 +71,36 @@ from msgflux._private.chat_items import (
     restore_item_occurrence,
     split_item_occurrence,
 )
-from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff
+from msgflux._private.checkpoint_handoff import (
+    _ENTRY_OVERHEAD,
+    HistoryHandoff,
+    current_handoff,
+)
 from msgflux._private.history_copy import StreamFormat, copy_history
 from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores._history_seek import HistoryPositions
-from msgflux.data.stores._item_codec import decode_item_blob, encode_msgpack_item
+from msgflux.data.stores._item_codec import (
+    capture_indexed_items,
+    decode_extended_item,
+    decode_item_blob,
+    decode_validated_frame,
+    encode_msgpack_item,
+    encode_msgpack_item_prepared,
+    typed_item_decoder,
+    validate_indexed_items,
+    verified_item_frame,
+)
 from msgflux.data.stores._json import (
     _hash_item,
+    _projected_payload,
     decode_json_text,
     encode_canonical_json,
+    encode_item_bytes_prepared,
     encode_json_text,
+    encode_json_text_prepared,
     extend_fingerprint,
     fingerprint_state,
+    prepare_encoding_payload,
 )
 from msgflux.data.stores._manifest import (
     MANIFEST_PAGE_SIZE,
@@ -101,6 +119,7 @@ from msgflux.data.stores.base import (
 )
 from msgflux.data.stores.history import (
     HistoryPage,
+    _supports_chatml,
     history_before,
     recent_history,
     validate_history_window,
@@ -123,6 +142,16 @@ from msgflux.data.stores.incremental import (
 from msgflux.data.stores.observation import make_page, validate_read
 from msgflux.data.stores.registry import register_store
 from msgflux.data.stores.types import CheckpointStoreType
+
+try:
+    from msgspec_ext.sqlite_guard import install as _install_sqlite_guard
+except ImportError:
+    _install_sqlite_guard = None
+
+try:
+    from msgspec_ext.json_guard import distinct_strings as _distinct_strings
+except ImportError:
+    _distinct_strings = None
 
 _UPSERT_STATE = """\
 INSERT INTO checkpoints
@@ -172,10 +201,38 @@ SELECT item FROM checkpoint_message_items
 WHERE namespace=? AND thread_id=? AND item_ref=?
 """
 
-_SELECT_ITEM_BATCH = """\
-SELECT refs.value, m.item FROM json_each(?) AS refs
+_ITEM_BATCH_FROM = """\
+FROM json_each(?) AS refs
 CROSS JOIN checkpoint_message_items AS m
 WHERE m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
+"""
+
+# A left join preserves missing positions. Only unproven rows cross into
+# Python. Keep the normal decoder's error precedence over missing references.
+_SELECT_UNVERIFIED_ITEMS = """
+SELECT refs.key, m.item FROM json_each(?) AS refs
+LEFT JOIN checkpoint_message_items AS m
+ON m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
+WHERE NOT msgspec_map(m.item, 1)
+"""
+
+_SELECT_ITEM_BATCH = "SELECT refs.key, m.item " + _ITEM_BATCH_FROM
+
+# SQLite can read a BLOB length without loading the payload. Large tool
+# results are cheaper to fetch individually than through the JSON join.
+_HISTORY_BATCH_BLOB_BYTES = 128 * 1024
+_SELECT_HISTORY_BATCH = (
+    "SELECT refs.key, CASE WHEN typeof(m.item)='blob' "
+    f"AND length(m.item)>{_HISTORY_BATCH_BLOB_BYTES} THEN NULL ELSE m.item END "
+    + _ITEM_BATCH_FROM
+)
+
+_SELECT_MISSING_REFS = """\
+SELECT refs.value FROM json_each(?) AS refs
+WHERE NOT EXISTS (
+    SELECT 1 FROM checkpoint_message_items AS m
+    WHERE m.namespace=? AND m.thread_id=? AND m.item_ref=refs.value
+)
 """
 
 _SELECT_MANIFEST_SEGMENT = """\
@@ -184,10 +241,26 @@ WHERE namespace=? AND thread_id=? AND segment_ref=?
 """
 
 _ITEM_BATCH_SIZE = 500
+# For small pages individual lookups avoid JSON encoding and cursor setup.
+_HISTORY_BATCH_THRESHOLD = 20
 _BASE_CACHE_SIZE = 1024
 _HEAD_CACHE_SIZE = 256
 _MAX_APPEND_BATCH = 64
 _READ_RETRY_SECONDS = 0.001
+
+
+def _index_occurrence(entry, ref, item):
+    """Keep projection hints identical for writes and prefix reconstruction."""
+    entry["item_ref"] = ref
+    if type(item.get("type")) is str and item["type"] == "turn":
+        entry["turn"] = True
+    return entry
+
+
+def _payload_size(messages):
+    # This hint can only decline a handoff. It never certifies stored data.
+    size = messages.get("payload_size_hint")
+    return size if type(size) is int and size >= 0 else 0
 
 
 def _manifest_proof(manifest, digest):
@@ -228,6 +301,7 @@ class _CommittedHistory(msgspec.Struct, frozen=True):
     changes: int
     data_version: int
     stream_format: StreamFormat
+    payload_size: int = 0
 
 
 # Limit retention even if a caller uses arbitrary text as an occurrence ID.
@@ -242,6 +316,7 @@ class _SnapshotPlan(msgspec.Struct, frozen=True):
     digest: Any = None
     window: tuple[str, str | None] | None = None
     entries: list[dict[str, str]] | None = None
+    payload_size: int = 0
 
 
 class _RestoreToken(msgspec.Struct, frozen=True, weakref=True, eq=False):
@@ -258,6 +333,7 @@ class _RestoredManifest(msgspec.Struct, frozen=True):
     changes: int
     data_version: int
     proof: str | None
+    payload_size: int = 0
 
 
 class _VerifiedArchive(msgspec.Struct, frozen=True):
@@ -427,6 +503,13 @@ def _locked(method):
     return wrapped
 
 
+def _missing_item_error(namespace, thread_id, item_ref):
+    return ValueError(
+        "Checkpoint message item is missing or corrupted: "
+        f"{namespace}/{thread_id}/{item_ref!r}"
+    )
+
+
 @register_store()
 class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     """SQLite-backed checkpoint store."""
@@ -453,7 +536,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             is SQLiteCheckpointStore._agent_load_implementation
             and getattr(self.load_latest_run, "__func__", None)
             is SQLiteCheckpointStore._agent_latest_implementation
+            and getattr(self.list_runs, "__func__", None)
+            is SQLiteCheckpointStore._agent_list_implementation
             and self._owns_decoded_items()
+            and getattr(self._denormalize_state, "__func__", None)
+            is SQLiteCheckpointStore._native_denormalize
+            and getattr(self._restore_steps, "__func__", None)
+            is SQLiteCheckpointStore._native_restore_steps
             and getattr(self._iter_message_items, "__func__", None)
             is SQLiteCheckpointStore._native_items
             and getattr(self._take_admitted_items, "__func__", None)
@@ -589,6 +678,27 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 self._rollback_preserving_error(error)
             raise
 
+    def _prepared_encoder(self):
+        """Return one-prepare encoder only for the built-in codecs and ref."""
+        native_ref = getattr(
+            SQLiteCheckpointStore._native_item_ref,
+            "__func__",
+            SQLiteCheckpointStore._native_item_ref,
+        )
+        if getattr(self._item_ref, "__func__", self._item_ref) is not native_ref:
+            return None
+        if self._encode_item is encode_msgpack_item:
+            return encode_msgpack_item_prepared
+        if self._encode_item is encode_json_text:
+            return encode_json_text_prepared
+        return None
+
+    @staticmethod
+    def _encode_prepared_item(payload, encoder):
+        prepared = prepare_encoding_payload(payload)
+        item_ref = item_ref_from_bytes(encode_item_bytes_prepared(payload, prepared))
+        return item_ref, encoder(payload, prepared)
+
     def _prepare_append_items(
         self,
         namespace: str,
@@ -600,6 +710,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         """Split only new occurrences and reject payload-ref collisions."""
         entries: List[Dict[str, Any]] = []
         payloads: Dict[str, str | bytes] = {}
+        prepared_encoder = self._prepared_encoder()
         for offset, item in enumerate(items):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
@@ -607,8 +718,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 index=start_index + offset,
                 item=item,
             )
-            item_ref = self._item_ref(payload)
-            text = self._encode_item(payload)
+            if prepared_encoder is not None:
+                item_ref, text = self._encode_prepared_item(payload, prepared_encoder)
+            else:
+                item_ref = self._item_ref(payload)
+                text = self._encode_item(payload)
             staged = payloads.get(item_ref)
             if staged is not None and not same_payload_value(
                 self._deserialize_item(staged), self._deserialize_item(text)
@@ -618,7 +732,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     f"{namespace}/{thread_id}/{item_ref!r}"
                 )
             payloads[item_ref] = text
-            entry["item_ref"] = item_ref
+            _index_occurrence(entry, item_ref, payload)
             entries.append(entry)
         return entries, payloads
 
@@ -1100,27 +1214,23 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 )
         else:
             updated_manifest = (
-                append_manifest(
+                self._append_manifest(
+                    namespace,
+                    thread_id,
                     manifest,
                     new_entries,
-                    lambda segment_ref: self._read_manifest_segment(
-                        namespace, thread_id, segment_ref
-                    ),
                     write_page,
-                    head_cache=self._head_cache,
+                    verified=True,
                 )
                 if new_entries
                 else dict(manifest)
             )
             normalized = compose_append_state(committed, manifest=updated_manifest)
-            if new_entries:
-                head_cache = self._head_cache
-                old_head = manifest.get("head")
-                if old_head != updated_manifest["head"]:
-                    head_cache.pop(old_head, None)
-                while len(head_cache) > _HEAD_CACHE_SIZE:
-                    head_cache.pop(next(iter(head_cache)))
 
+        # The transfer retains each occurrence, including repeated refs.
+        normalized["_messages"]["payload_size_hint"] = _payload_size(
+            previous_messages
+        ) + sum(len(payloads[entry["item_ref"]]) for entry in new_entries)
         _record_manifest_proof(normalized, hash_state)
         # Validate raw control metadata before SQLite's legacy default=str
         # serializer could erase a type distinction in the incremental API.
@@ -1200,6 +1310,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     if previous is not None and previous.base == old_base
                     else (0, 0)
                 ),
+                payload_size=_payload_size(normalized["_messages"]),
             )
         return _PublishedAppend(
             CheckpointTail(new_base, old_base.item_count, committed),
@@ -1329,6 +1440,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             path, check_same_thread=False, factory=_CheckpointConnection
         )
         self._has_json_each = True
+        self._conn.has_frame_guard = (
+            _install_sqlite_guard is not None and _install_sqlite_guard(self._conn)
+        )
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute(f"PRAGMA synchronous={mode}")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -1454,6 +1568,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     previous.manifest,
                     extended,
                     self._reused_archive_window(previous.manifest, state),
+                    payload_size=previous.payload_size,
                 )
 
         # Public histories are mutable, including nested tool arguments. IDs
@@ -1483,6 +1598,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 previous.manifest,
                 hash_state,
                 self._reused_archive_window(previous.manifest, state),
+                payload_size=previous.payload_size,
             )
         return _SnapshotPlan(digest=hash_state)
 
@@ -1493,7 +1609,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             restored, namespace, thread_id, items, private=private
         )
         if plan is not None:
-            return _SnapshotPlan(*plan)
+            return _SnapshotPlan(*plan, payload_size=restored.payload_size)
         if not (
             private
             and self._item_ref is SQLiteCheckpointStore._native_item_ref
@@ -1514,16 +1630,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
     @staticmethod
     def _fingerprinted_entries(items, digest, ids):
+        # One private buffer per traversal. Only immutable refs escape.
+        scratch = bytearray()
         for item in items:
-            # The timeline includes item_id, the payload does not. Reuse the
-            # validated temporary text without retaining it beyond this item.
-            payload = _hash_item(digest, item).copy()
-            del payload["item_id"]
+            ref = item_ref_from_bytes(_projected_payload(digest, item, scratch))
             key = item["item_id"]
             ids.add(key)
-            ref = item_ref_from_bytes(encode_canonical_json(payload))
-            del payload
-            yield {"item_ref": ref, "item_id": key}
+            yield _index_occurrence({"item_id": key}, ref, item)
 
     def _plan_restored_prefix(self, restored, namespace, thread_id, items, *, private):
         """Reproduce the restored descriptor before the first write."""
@@ -1587,14 +1700,22 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             pending = {}
             for index, entry in batch:
                 pending.setdefault(entry["item_ref"], index)
-            placeholders = ",".join("?" * len(pending))
-            rows = target.execute(
-                "SELECT item_ref FROM checkpoint_message_items "  # noqa: S608 - bound keys
-                f"WHERE namespace=? AND thread_id=? AND item_ref IN ({placeholders})",
-                (namespace, thread_id, *pending),
+            rows = self._json_batch_rows(
+                target, _SELECT_MISSING_REFS, namespace, thread_id, list(pending)
             )
-            for (ref,) in rows:
-                del pending[ref]
+            if rows is not None:
+                # Exhaust the lookup before writing through the same cursor.
+                pending = {ref: pending[ref] for (ref,) in rows}
+            else:
+                placeholders = ",".join("?" * len(pending))
+                rows = target.execute(
+                    "SELECT item_ref FROM checkpoint_message_items "  # noqa: S608 - bound keys
+                    "WHERE namespace=? AND thread_id=? "
+                    f"AND item_ref IN ({placeholders})",
+                    (namespace, thread_id, *pending),
+                )
+                for (ref,) in rows:
+                    del pending[ref]
             for ref, index in pending.items():
                 data = self._encode_item(item_payload(items[index]))
                 self._write_message_item(
@@ -1615,8 +1736,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ):
         """Build occurrence entries, deferring inserts for a batched lookup."""
         item_entries = []
+        payload_size = 0
         item_ids: set[str] = set()
         incoming = (items[i] for i in range(start, len(items))) if start else items
+        prepared_encoder = None if defer_inserts else self._prepared_encoder()
         for index, item in enumerate(incoming, start):
             payload, entry = split_item_occurrence(
                 namespace=namespace,
@@ -1628,9 +1751,21 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             if item_id in item_ids:
                 raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
             item_ids.add(item_id)
-            item_ref = self._item_ref(payload)
-            entry["item_ref"] = item_ref
+            if prepared_encoder is not None:
+                item_ref, encoded = self._encode_prepared_item(
+                    payload, prepared_encoder
+                )
+            else:
+                item_ref = self._item_ref(payload)
+                encoded = None
+            _index_occurrence(entry, item_ref, payload)
             item_entries.append(entry)
+            if not start and defer_inserts:
+                continue
+            if encoded is None:
+                encoded = self._encode_item(payload)
+            # Exact for BLOBs, conservative for non-ASCII JSON text.
+            payload_size += len(encoded)
             if start:
                 # A reused archive can certify the new run only if a colliding
                 # suffix row also contains the payload we intended to write.
@@ -1638,23 +1773,24 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     namespace,
                     thread_id,
                     item_ref,
-                    self._encode_item(payload),
+                    encoded,
                     now,
                     executor=target,
                 )
-            elif not defer_inserts:
+            else:
                 target.execute(
                     _UPSERT_MESSAGE_ITEM,
                     (
                         namespace,
                         thread_id,
                         item_ref,
-                        self._encode_item(payload),
+                        encoded,
                         now,
                         now,
                     ),
                 )
 
+            del encoded
         # A verified window excludes collisions with the prefix. The suffix
         # itself always goes through the duplicate check above.
         if start and item_ids and not verified_ids:
@@ -1664,7 +1800,28 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                         f"Duplicate ChatMessages item_id `{item['item_id']}`."
                     )
 
-        return item_entries
+        return item_entries, payload_size
+
+    def _append_manifest(
+        self, namespace, thread_id, prefix, entries, write_page, *, verified
+    ):
+        # Incremental writes validate the prior archive. A fresh run may use
+        # the same partial page only with an unchanged archive receipt.
+        cache = self._head_cache if verified else None
+        manifest = append_manifest(
+            prefix,
+            entries,
+            lambda ref: self._read_manifest_segment(namespace, thread_id, ref),
+            write_page,
+            head_cache=cache,
+        )
+        if cache is not None:
+            old_head = prefix.get("head")
+            if old_head != manifest["head"]:
+                cache.pop(old_head, None)
+            while len(cache) > _HEAD_CACHE_SIZE:
+                cache.pop(next(iter(cache)))
+        return manifest
 
     def _normalize_state(
         self,
@@ -1678,6 +1835,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         verified_ids: bool = False,
         check_existing: bool = False,
         prepared_entries=None,
+        prefix_size=0,
     ) -> Dict[str, Any]:
         normalized = dict(state)
         messages = normalized.pop("messages", None)
@@ -1691,8 +1849,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         target = executor or self._conn
         start = prefix["count"] if prefix is not None else 0
         item_entries = prepared_entries
+        payload_size = 0
         if item_entries is None:
-            item_entries = self._store_message_entries(
+            item_entries, payload_size = self._store_message_entries(
                 namespace,
                 thread_id,
                 items,
@@ -1712,6 +1871,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             normalized["_messages"] = {
                 "state": message_state,
                 "item_entries": item_entries,
+                "payload_size_hint": payload_size,
             }
             return normalized
 
@@ -1725,16 +1885,26 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 executor=target,
             )
 
-        if prefix is None:
+        if prepared_entries is not None:
+            # _fingerprinted_entries owns these validated string pairs.
+            # Keep the normal page writer and its corruption check.
+            manifest = _build_pages(prepared_entries, write_page)
+        elif prefix is None:
             manifest = build_manifest(item_entries, write_page)
         else:
-            manifest = append_manifest(
+            manifest = self._append_manifest(
+                namespace,
+                thread_id,
                 prefix,
                 item_entries,
-                lambda ref: self._read_manifest_segment(namespace, thread_id, ref),
                 write_page,
+                verified=verified_ids,
             )
-        normalized["_messages"] = {"state": message_state, "manifest": manifest}
+        normalized["_messages"] = {
+            "state": message_state,
+            "manifest": manifest,
+            "payload_size_hint": prefix_size + payload_size,
+        }
         return normalized
 
     def _history_stamp(self, namespace, thread_id, state_text):
@@ -1765,9 +1935,14 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         # The same payload may occur more than once. Decode each occurrence into
         # its own mutable item and release the raw rows as we go.
         restored = []
+        native = self._owns_decoded_items()
         while rows:
-            text, item_id = rows.pop()
-            item = self._deserialize_item(text)
+            text, item_id, validated = rows.pop()
+            item = (
+                decode_validated_frame(text).payload
+                if native and validated and type(text) is bytes
+                else self._deserialize_item(text)
+            )
             item["item_id"] = item_id
             restored.append(item)
         return restored
@@ -1782,6 +1957,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         *,
         needs_messages: Callable[[Mapping[str, Any]], bool] | None = None,
         capture: HistoryHandoff | None = None,
+        prefix=None,
     ) -> Dict[str, Any]:
         steps = self._restore_steps(
             namespace,
@@ -1789,6 +1965,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             state_text,
             needs_messages=needs_messages,
             capture=capture,
+            **({"prefix": prefix} if prefix is not None else {}),
         )
         return next(state for state in steps if state is not None)
 
@@ -1853,14 +2030,18 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             entries = self._reverse_history_entries(
                 namespace, thread_id, normalized_messages
             )
-            items = self._iter_message_items(
-                namespace, thread_id, entries, batch_size=MANIFEST_PAGE_SIZE
+            items = iter(
+                self._iter_message_items(
+                    namespace, thread_id, entries, batch_size=MANIFEST_PAGE_SIZE
+                )
             )
             restored = []
-            for index, item in enumerate(items, 1):
-                restored.append(item)
-                if index % MANIFEST_PAGE_SIZE == 0:
-                    yield None
+            while True:
+                start = len(restored)
+                restored.extend(islice(items, MANIFEST_PAGE_SIZE))
+                if len(restored) - start < MANIFEST_PAGE_SIZE:
+                    break
+                yield None
             restored.reverse()
         # Only publish after the last page. A restarted read must never
         # inherit a digest from a discarded partial timeline.
@@ -1886,6 +2067,9 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         state["messages"] = {**message_state, "items": restored}
         yield state
 
+    _native_denormalize = _denormalize_state
+    _native_restore_steps = _restore_steps
+
     def _remember_restored_manifest(self, namespace, thread_id, messages):
         manifest = messages.get("manifest")
         if (
@@ -1906,6 +2090,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 self._conn.total_changes,
                 self._data_version(),
                 proof,
+                payload_size=_payload_size(messages),
             )
             token = _RestoreToken()
             self._restore_tokens[token] = self._restored_manifest
@@ -1930,6 +2115,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         ):
             # The Agent reads the payloads once, cooperatively, after admission.
             return
+        if capture is not None and _payload_size(messages) >= capture.remaining:
+            # Skip an impossible transfer, never the archive validation.
+            capture.clear()
+            capture = None
         entries = self._reverse_history_entries(namespace, thread_id, messages)
         for batch in self._item_batches(entries, MANIFEST_PAGE_SIZE):
             refs = self._batch_item_refs(namespace, thread_id, batch)
@@ -1954,64 +2143,87 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     def _read_stamp(self, namespace, thread_id, text):
         return (self._history_stamp(namespace, thread_id, text), self._schema_version())
 
-    async def _aload_checkpoint(
-        self, namespace, thread_id, run_id=None, *, prevalidate=None, prefix=None
-    ):
-        """Release SQLite and the loop between pages, retrying changed snapshots."""
-        query, args = (
+    @staticmethod
+    def _checkpoint_query(namespace, thread_id, run_id):
+        return (
             (_SELECT_LATEST_STATE, (namespace, thread_id))
             if run_id is None
             else (_SELECT_STATE, (namespace, thread_id, run_id))
         )
+
+    @_locked
+    def _load_agent_checkpoint(self, namespace, thread_id, run_id, prefix):
+        """Capture the same private restore proof as the cooperative reader."""
+        query, args = self._checkpoint_query(namespace, thread_id, run_id)
+        if self._conn.in_transaction or not self._conn_can_reuse_history():
+            prefix = None
+        with self._read_snapshot():
+            row = self._conn.execute(query, args).fetchone()
+            if row is None:
+                return None
+            return self._denormalize_state(namespace, thread_id, row[0], prefix=prefix)
+
+    async def _aload_checkpoint(  # noqa: C901 - transactional page loop
+        self, namespace, thread_id, run_id=None, *, prevalidate=None, prefix=None
+    ):
+        """Release SQLite and the loop between pages."""
+        query, args = self._checkpoint_query(namespace, thread_id, run_id)
         steps = stamp = None
         borrowed = self._lock._is_owned()
-        while True:
-            # A full commit may be running on an executor thread.
-            if not self._lock.acquire(blocking=False):
-                await asyncio.sleep(_READ_RETRY_SECONDS)
-                continue
-            try:
-                can_yield = (
-                    not borrowed
-                    and not self._conn.in_transaction
-                    and self._conn_can_reuse_history()
-                )
-                with self._read_snapshot():
-                    row = self._conn.execute(query, args).fetchone()
-                    if row is None:
-                        return None
-                    current = (
-                        self._read_stamp(namespace, thread_id, row[0])
-                        if can_yield
-                        else None
+        try:
+            while True:
+                # A full commit may be running on an executor thread.
+                if not self._lock.acquire(blocking=False):
+                    await asyncio.sleep(_READ_RETRY_SECONDS)
+                    continue
+                try:
+                    can_yield = (
+                        not borrowed
+                        and not self._conn.in_transaction
+                        and self._conn_can_reuse_history()
                     )
-                    if current is None or (steps is not None and current != stamp):
-                        # Discard the partial timeline before one uninterrupted read.
-                        if steps is not None:
-                            steps.close()
-                        if prevalidate is not None:
+                    with self._read_snapshot():
+                        row = self._conn.execute(query, args).fetchone()
+                        if row is None:
                             return None
-                        return self._denormalize_state(namespace, thread_id, row[0])
-                    if steps is None:
-                        stamp = current
-                        if prevalidate is not None and not self._needs_prevalidation(
-                            row[0], prevalidate
-                        ):
-                            return None
-                        steps = self._restore_steps(
-                            namespace,
-                            thread_id,
-                            row[0],
-                            needs_messages=prevalidate,
-                            prefix=prefix,
-                            prevalidating=prevalidate is not None,
+                        current = (
+                            self._read_stamp(namespace, thread_id, row[0])
+                            if can_yield
+                            else None
                         )
-                    result = next(steps)
-                    if result is not None:
-                        return stamp if prevalidate is not None else result
-            finally:
-                self._lock.release()
-            await asyncio.sleep(0)
+                        if current is None or (steps is not None and current != stamp):
+                            # Discard partial progress before one regular read.
+                            if steps is not None:
+                                steps.close()
+                            if prevalidate is not None:
+                                return None
+                            return self._denormalize_state(namespace, thread_id, row[0])
+                        if steps is None:
+                            stamp = current
+                            if (
+                                prevalidate is not None
+                                and not self._needs_prevalidation(row[0], prevalidate)
+                            ):
+                                return None
+                            steps = self._restore_steps(
+                                namespace,
+                                thread_id,
+                                row[0],
+                                needs_messages=prevalidate,
+                                prefix=prefix,
+                                prevalidating=prevalidate is not None,
+                            )
+                        result = next(steps)
+                        if result is not None:
+                            return stamp if prevalidate is not None else result
+                finally:
+                    self._lock.release()
+                await asyncio.sleep(0)
+
+        except BaseException:
+            if steps is not None:
+                steps.close()
+            raise
 
     def _read_manifest_segment(
         self,
@@ -2049,17 +2261,50 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         timeline is accumulated.
         """
         owned = self._owns_decoded_items()
+        decode_frame = None
         for batch in self._item_batches(item_entries, batch_size):
             refs = self._batch_item_refs(namespace, thread_id, batch)
-            item_text = self._fetch_item_texts(namespace, thread_id, refs)
-            self._ensure_batch_refs_present(namespace, thread_id, refs, item_text)
-            for entry in batch:
-                item_ref = entry["item_ref"]
-                payload = self._decode_item_payload(
-                    namespace, thread_id, item_ref, item_text[item_ref]
-                )
+            indexed = (
+                self._indexed_texts(namespace, thread_id, refs)
+                if len(refs) == len(batch) and len(refs) > 1
+                else None
+            )
+            if indexed is None:
+                item_text = self._fetch_item_texts(namespace, thread_id, refs)
+                self._ensure_batch_refs_present(namespace, thread_id, refs, item_text)
+                indexed = [item_text[entry["item_ref"]] for entry in batch]
+                del item_text
+            for index, entry in enumerate(batch):
+                data = indexed[index]
+                if owned and type(data) is bytes:
+                    # The typed frame guarantees a fresh mapping. Bind lazily
+                    # so JSON-only reads never build the MessagePack schema.
+                    if decode_frame is None:
+                        decode_frame = typed_item_decoder().decode
+                    try:
+                        payload = decode_frame(data).payload
+                    except msgspec.ValidationError:
+                        payload = decode_extended_item(data)
+                else:
+                    payload = self._decode_item_payload(
+                        namespace, thread_id, entry["item_ref"], data
+                    )
+                indexed[index] = None
+                del data
                 yield restore_item_occurrence(payload, entry, owned=owned)
-            del item_text  # Release this batch before fetching the next.
+
+    def _indexed_texts(self, namespace, thread_id, refs):
+        rows = self._item_rows(namespace, thread_id, refs, indexed=True)
+        if rows is None:
+            return None
+        # SQL rows can arrive out of order. Check for gaps before decoding.
+        texts = [None] * len(refs)
+        for index, data in rows:
+            texts[index] = data
+        if None in texts:
+            present = {ref for ref, data in zip(refs, texts) if data is not None}
+            self._ensure_batch_refs_present(namespace, thread_id, refs, present)
+        return texts
 
     _native_items = _iter_message_items
 
@@ -2069,11 +2314,10 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             raise ValueError("Checkpoint message entry is corrupted")
         item_ref = entry.get("item_ref")
         if not isinstance(item_ref, str) or not item_ref:
-            raise ValueError(
-                "Checkpoint message item is missing or corrupted: "
-                f"{namespace}/{thread_id}/{item_ref!r}"
-            )
+            raise _missing_item_error(namespace, thread_id, item_ref)
         return item_ref
+
+    _native_entry_ref = _entry_ref
 
     def _batch_item_refs(
         self,
@@ -2083,6 +2327,13 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> List[str]:
         # Deduplicate in first occurrence order before materializing the list.
         entry_ref = self._entry_ref
+        if (
+            _distinct_strings is not None
+            and entry_ref is SQLiteCheckpointStore._native_entry_ref
+        ):
+            refs = _distinct_strings(batch, "item_ref")
+            if refs is not None:
+                return refs
         return list({entry_ref(namespace, thread_id, entry): None for entry in batch})
 
     def _fetch_item_texts(
@@ -2093,27 +2344,103 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> Dict[str, str | bytes]:
         return dict(self._item_rows(namespace, thread_id, refs))
 
-    def _item_rows(self, namespace: str, thread_id: str, refs: List[str]):
-        # Drive indexed lookups from the already distinct keys. IN builds
+    def _json_batch_rows(self, target, query, namespace, thread_id, refs):
+        # Drive indexed lookups from the supplied positions. IN builds
         # another temporary index for multiple bound parameters.
         if len(refs) > 1 and self._has_json_each:
             keys = msgspec.json.encode(refs).decode()
             # Older SQLite JSON readers can truncate strings at embedded NULs.
             if r"\u0000" not in keys:
                 try:
-                    return self._conn.execute(
-                        _SELECT_ITEM_BATCH, (keys, namespace, thread_id)
-                    )
+                    return target.execute(query, (keys, namespace, thread_id))
                 except sqlite3.OperationalError as exc:
                     if str(exc) != "no such table: json_each":
                         raise
                     self._has_json_each = False
+        return None
+
+    def _item_rows(
+        self, namespace: str, thread_id: str, refs: List[str], *, indexed=False
+    ):
+        rows = self._json_batch_rows(
+            self._conn, _SELECT_ITEM_BATCH, namespace, thread_id, refs
+        )
+        if indexed:
+            return rows
+        if rows is not None:
+            # json_each returns the original array index even across missing
+            # rows. Reuse the manifest string instead of decoding it again.
+            return ((refs[index], data) for index, data in rows)
         placeholders = ",".join("?" * len(refs))
         return self._conn.execute(
             "SELECT item_ref, item FROM checkpoint_message_items "  # noqa: S608 - only `?` placeholders
             f"WHERE namespace=? AND thread_id=? AND item_ref IN ({placeholders})",
             (namespace, thread_id, *refs),
         )
+
+    _native_item_rows = _item_rows
+
+    def _validate_guarded_rows(self, namespace, thread_id, refs):
+        rows = self._json_batch_rows(
+            self._conn, _SELECT_UNVERIFIED_ITEMS, namespace, thread_id, refs
+        )
+        if rows is None:
+            return False
+        missing = None
+        for index, data in rows:
+            if data is None:
+                if missing is None or index < missing:
+                    missing = index
+            else:
+                self._decode_item_payload(namespace, thread_id, refs[index], data)
+        if missing is not None:
+            raise _missing_item_error(namespace, thread_id, refs[missing])
+        return True
+
+    def _validate_indexed_batch(self, namespace, thread_id, refs, batch, capture):
+        if (
+            validate_indexed_items is None
+            or (
+                capture is not None
+                and (
+                    capture_indexed_items is None
+                    or len(batch) != len(refs)
+                    or type(batch) is not list
+                )
+            )
+            or self._conn.row_factory is not None
+            or getattr(self._item_rows, "__func__", None)
+            is not SQLiteCheckpointStore._native_item_rows
+        ):
+            return False
+        if capture is None and getattr(self._conn, "has_frame_guard", False):
+            return self._validate_guarded_rows(namespace, thread_id, refs)
+        rows = self._item_rows(namespace, thread_id, refs, indexed=True)
+        if rows is None:
+            return False
+
+        def validate(index, data):
+            self._decode_item_payload(namespace, thread_id, refs[index], data)
+            return True
+
+        if capture is None:
+            missing = validate_indexed_items(rows, len(refs), validate)
+        else:
+            # Distinct references map one-to-one to manifest positions.
+            missing, remaining, items = capture_indexed_items(
+                rows, batch, validate, capture.remaining, _ENTRY_OVERHEAD
+            )
+            if not remaining:
+                capture.clear()
+            else:
+                capture.remaining = remaining
+                if capture.rows:
+                    capture.rows.extend(items)
+                else:
+                    capture.rows = items
+        if missing is not None:
+            raise _missing_item_error(namespace, thread_id, refs[missing])
+        return True
 
     @staticmethod
     def _ensure_batch_refs_present(
@@ -2127,10 +2454,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             return
         for item_ref in refs:
             if item_ref not in item_text:
-                raise ValueError(
-                    "Checkpoint message item is missing or corrupted: "
-                    f"{namespace}/{thread_id}/{item_ref!r}"
-                )
+                raise _missing_item_error(namespace, thread_id, item_ref)
 
     def _decode_item_payload(
         self,
@@ -2141,10 +2465,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     ) -> Dict[str, Any]:
         payload = self._deserialize_item(text) if text is not None else None
         if type(payload) is not dict and not isinstance(payload, Mapping):
-            raise ValueError(
-                "Checkpoint message item is missing or corrupted: "
-                f"{namespace}/{thread_id}/{item_ref!r}"
-            )
+            raise _missing_item_error(namespace, thread_id, item_ref)
         return payload
 
     _native_payload = _decode_item_payload
@@ -2167,15 +2488,32 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         self, namespace, thread_id, batch, refs, capture: HistoryHandoff | None = None
     ) -> None:
         """Check each distinct payload once without rebuilding occurrences."""
-        found = set()
+        native = self._owns_decoded_items()
         remaining = capture.remaining if capture is not None else 0
+        if native and self._validate_indexed_batch(
+            namespace, thread_id, refs, batch, capture if remaining else None
+        ):
+            return
+        found = set()
         pending = {}
+        direct_limit = len(refs) if remaining and len(refs) == len(batch) else 0
+        captured = 0
         # Let the loop replace text on the next fetch. Dropping it sooner can
         # make glibc release and reacquire the same large pages on every row.
         for ref, text in self._item_rows(namespace, thread_id, refs):
-            self._decode_item_payload(namespace, thread_id, ref, text)
-            found.add(ref)
-            if capture is not None and remaining:
+            # Validation discards the decoded object. Keep the regular decoder
+            # for custom readers and any row the native guard cannot prove.
+            if not native or not verified_item_frame(text):
+                self._decode_item_payload(namespace, thread_id, ref, text)
+            if remaining:
+                # Transfer a unique, ordered prefix immediately. Only the
+                # suffix after the first mismatch needs a second pass.
+                if captured < direct_limit and ref == refs[captured]:
+                    capture.add(text, batch[captured].get("item_id"), validated=native)
+                    captured += 1
+                    remaining = capture.remaining
+                    continue
+                direct_limit = 0
                 # SQL order can differ from the manifest. Bound temporary rows
                 # by payload size before charging every occurrence in add().
                 remaining -= sys.getsizeof(text)
@@ -2185,10 +2523,15 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                     remaining = 0
                 else:
                     pending[ref] = text
-        self._ensure_batch_refs_present(namespace, thread_id, refs, found)
+            found.add(ref)
+        self._ensure_batch_refs_present(
+            namespace, thread_id, refs[captured:] if captured else refs, found
+        )
         if capture is not None and pending:
-            for entry in batch:
-                capture.add(pending[entry["item_ref"]], entry.get("item_id"))
+            for entry in islice(batch, captured, None):
+                capture.add(
+                    pending[entry["item_ref"]], entry.get("item_id"), validated=native
+                )
                 if not capture.remaining:
                     break
 
@@ -2719,7 +3062,11 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 committed,
                 now,
                 executor=cur,
-                **({"prefix": prefix} if prefix is not None else {}),
+                **(
+                    {"prefix": prefix, "prefix_size": plan.payload_size}
+                    if prefix is not None
+                    else {}
+                ),
                 **({"verified_ids": True} if window is not None else {}),
                 **(
                     {"prepared_entries": plan.entries}
@@ -2795,6 +3142,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                         if previous is not None and previous.manifest is prefix
                         else (0, 0)
                     ),
+                    payload_size=_payload_size(normalized["_messages"]),
                 )
                 if hash_state is not None and commit_base is not None
                 else None
@@ -2876,10 +3224,20 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 _SELECT_STATE,
                 (namespace, target_thread_id, target_run_id),
             ).fetchone()
+            # Only the native reader supplies a private tree. Wrapped readers
+            # can expose the source and still need the defensive copies.
+            owned = (
+                self._can_transfer_history()
+                and getattr(self._denormalize_state, "__func__", None)
+                is SQLiteCheckpointStore._native_denormalize
+                and getattr(self._restore_steps, "__func__", None)
+                is SQLiteCheckpointStore._native_restore_steps
+            )
             state = self._prepare_fork_state(
                 source_state,
                 at_item_id=at_item_id,
                 position=position,
+                **({"_owned": True} if owned else {}),
             )
             if status is not None:
                 state["status"] = status
@@ -2988,6 +3346,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
     _agent_load_implementation = load_state
     _agent_latest_implementation = load_latest_run
 
+    @_supports_chatml
     @_locked
     def load_history_page(
         self,
@@ -2996,6 +3355,7 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         *,
         limit: int,
         at_item_id: str | None = None,
+        _chatml: bool = False,
     ) -> HistoryPage:
         validate_history_window(limit, at_item_id)
         # Caller-owned transactions can roll back without changing the
@@ -3011,10 +3371,12 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
         )
         with self._read_snapshot():
             return self._load_history_page(
-                namespace, thread_id, limit, at_item_id, reusable
+                namespace, thread_id, limit, at_item_id, reusable, _chatml
             )
 
-    def _load_history_page(self, namespace, thread_id, limit, at_item_id, reusable):
+    def _load_history_page(
+        self, namespace, thread_id, limit, at_item_id, reusable, chatml
+    ):
         row = self._conn.execute(
             _SELECT_LATEST_STATE, (namespace, thread_id)
         ).fetchone()
@@ -3028,6 +3390,16 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 namespace, thread_id, limit=limit, at_item_id=at_item_id
             )
         restore = partial(self._restore_history_item, namespace, thread_id)
+        restore_batch = None
+        native = (
+            self._conn.row_factory is None
+            and self._owns_decoded_items()
+            and getattr(self._restore_history_item, "__func__", None)
+            is SQLiteCheckpointStore._native_history_item
+            and self._entry_ref is SQLiteCheckpointStore._native_entry_ref
+        )
+        if native and limit >= _HISTORY_BATCH_THRESHOLD and self._has_json_each:
+            restore_batch = partial(self._restore_history_batch, namespace, thread_id)
         if reusable and "manifest" in messages:
             _, manifest = resolve_manifest_layout(messages)
             return self._history_positions.read(
@@ -3037,9 +3409,58 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
                 restore,
                 limit,
                 at_item_id,
+                restore_batch=restore_batch,
+                skip_turns=chatml and native,
+                reuse_segments=(
+                    native
+                    and getattr(self._restore_history_batch, "__func__", None)
+                    is SQLiteCheckpointStore._native_history_batch
+                ),
             )
         refs = self._reverse_history_entries(namespace, thread_id, messages)
-        return recent_history(history_before(refs, at_item_id), limit, restore=restore)
+        return recent_history(
+            history_before(refs, at_item_id),
+            limit,
+            restore=restore,
+            restore_batch=restore_batch,
+            skip_turns=chatml and native,
+        )
+
+    def _restore_history_batch(self, namespace, thread_id, batch):
+        # Preserve occurrences, including repeated references. Consume the
+        # cursor directly instead of buffering all the raw payloads.
+        refs = [self._entry_ref(namespace, thread_id, entry) for entry in batch]
+        rows = self._json_batch_rows(
+            self._conn, _SELECT_HISTORY_BATCH, namespace, thread_id, refs
+        )
+        decode_frame = None
+        for index, entry in enumerate(batch):
+            if rows is not None:
+                position, data = next(rows, (None, None))
+                if position != index:
+                    # A gap or different query order requires individual
+                    # lookups from this point, in manifest order.
+                    rows = None
+                elif data is not None:
+                    # Batch admission requires the unmodified native decoder.
+                    # Bind once per cursor, and only for binary rows.
+                    if type(data) is bytes:
+                        if decode_frame is None:
+                            decode_frame = typed_item_decoder().decode
+                        try:
+                            payload = decode_frame(data).payload
+                        except msgspec.ValidationError:
+                            payload = decode_extended_item(data)
+                    else:
+                        payload = self._decode_item_payload(
+                            namespace, thread_id, refs[index], data
+                        )
+                    del data
+                    yield restore_item_occurrence(payload, entry, owned=True)
+                    continue
+            yield self._restore_history_item(namespace, thread_id, entry)
+
+    _native_history_batch = _restore_history_batch
 
     def _restore_history_item(self, namespace, thread_id, entry):
         # A turn may contain one item or many large tool results. Look up
@@ -3052,6 +3473,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
             namespace, thread_id, ref, row[0] if row is not None else None
         )
         return restore_item_occurrence(payload, entry)
+
+    _native_history_item = _restore_history_item
 
     def _reverse_history_entries(self, namespace, thread_id, messages):
         inline, manifest = resolve_manifest_layout(messages)
@@ -3098,6 +3521,8 @@ class SQLiteCheckpointStore(CheckpointStore, CheckpointStoreType):
 
         rows = self._conn.execute(query, tuple(params)).fetchall()
         return [{"run_id": r[0], "status": r[1], "updated_at": r[2]} for r in rows]
+
+    _agent_list_implementation = list_runs
 
     @_locked
     def delete_run(
