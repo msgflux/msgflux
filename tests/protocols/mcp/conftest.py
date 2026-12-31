@@ -30,7 +30,7 @@ async def live_mcp_client():
 
 
 @asynccontextmanager
-async def _http_client(script: str, *, page_size: int | None = None):
+async def _http_server(script: str, *, page_size: int | None = None):
     """Start a FastMCP script over HTTP and clean up its process."""
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
@@ -64,10 +64,7 @@ async def _http_client(script: str, *, page_size: int | None = None):
         else:
             raise TimeoutError("FastMCP HTTP server did not start")
 
-        async with MCPClient.from_http(
-            base_url=f"http://127.0.0.1:{port}/mcp", max_retries=1
-        ) as client:
-            yield client
+        yield f"http://127.0.0.1:{port}"
     finally:
         if process.returncode is None:
             process.terminate()
@@ -76,6 +73,21 @@ async def _http_client(script: str, *, page_size: int | None = None):
         except asyncio.TimeoutError:
             process.kill()
             await process.wait()
+
+
+@asynccontextmanager
+async def _http_client(script: str, *, page_size: int | None = None):
+    async with _http_server(script, page_size=page_size) as url:
+        async with MCPClient.from_http(base_url=f"{url}/mcp", max_retries=1) as client:
+            yield client
+
+
+@pytest_asyncio.fixture
+async def oauth_server():
+    async with _http_server(
+        str(Path(__file__).with_name("mcp_oauth_server.py"))
+    ) as url:
+        yield url
 
 
 @pytest_asyncio.fixture
