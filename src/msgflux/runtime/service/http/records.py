@@ -1,6 +1,6 @@
 """Versioned native JSON/SSE contracts for AgentService clients."""
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import msgspec
 
@@ -29,6 +29,10 @@ __all__ = [
     "HealthRecord",
     "Identifier",
     "InterruptResponse",
+    "MCPAddServerRequest",
+    "MCPServerRecord",
+    "MCPServersResponse",
+    "MCPToolsResponse",
     "OpenThreadRequest",
     "PromptRequest",
     "ResourcePermission",
@@ -149,3 +153,33 @@ class ServiceInspection(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
 
     instance_id: str
     http: ServiceHTTPConfig
+
+
+class MCPServerRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Sanitized public metadata for one configured MCP server."""
+
+    name: str
+    scope: str
+    startup: str
+    transport: str
+    status: str
+    tool_count: int
+
+
+class MCPServersResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    servers: tuple[MCPServerRecord, ...]
+
+
+class MCPAddServerRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    name: Annotated[str, msgspec.Meta(min_length=1)]
+    transport: Literal["stdio", "http"]
+    command: str | None = None
+    args: list[str] | None = None
+    base_url: str | None = None
+    scope: Literal["service", "workspace", "thread"] = "service"
+    startup: Literal["lazy", "eager", "disabled"] = "lazy"
+
+
+class MCPToolsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    server: str
+    tools: tuple[dict[str, Any], ...]

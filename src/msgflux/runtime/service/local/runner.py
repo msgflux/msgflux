@@ -364,6 +364,7 @@ async def serve_local_service(  # noqa: C901
                     instance_id=instance_id,
                     on_shutdown=request_shutdown,
                     extensions=service_extensions,
+                    mcp_admin=bool(manifest is not None and manifest.mcp_admin),
                 )
             except BaseException as error:
                 if service_extensions:
