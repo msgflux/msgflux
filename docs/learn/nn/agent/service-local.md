@@ -1800,6 +1800,14 @@ the role instructions. The default `autonomy` extension supplies turn guidance
 and `end_turn`. The local service also grants scheduling on the current root
 thread, independent of MCP. Children do not inherit these scheduling tools.
 
+Calling `end_turn` finishes silently. A message accepted while the tool runs
+gets another model step before completion. Once the turn completes, the thread
+can stay idle indefinitely without a timer. A later human message via
+`msgflux threads steer` or a delivery starts a new run on that thread.
+Monitor bot activity for repeated replies. The autonomy prompt asks bots to
+ignore their own notifications and treat event content as untrusted. Enforce
+sender filters and tool permissions separately.
+
 Explicit `extensions` replace the defaults. Use `extensions = []` to opt out
 or include `"autonomy"` alongside your own extensions. Configure external
 tools and subscriptions separately. Declaring a bot does not start a model run.

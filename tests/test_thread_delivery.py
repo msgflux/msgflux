@@ -2,7 +2,7 @@
 
 import asyncio
 from time import time
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -153,6 +153,59 @@ async def test_capacity_preserves_budget_expiry_and_live_steering():
         await service.wait("t", "first")
         await _until(lambda: status(queued).status == "delivered")
         assert (await service.wait("other", queued.delivery_id)).status == "completed"
+    finally:
+        release.set()
+        await service.aclose()
+        service.store.close()
+
+
+async def test_delivery_during_end_turn_and_human_wake_after_completion():
+    from msgflux.nn import Agent
+    from msgflux.tools.config import tool_config
+    from tests.test_agent_steering_completion import _tool_response
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    requests = []
+
+    @tool_config(tool_kind="end_turn")
+    async def end_turn() -> str:
+        """Finish silently after the test releases the tool."""
+        entered.set()
+        await release.wait()
+        return "Done"
+
+    async def generate(**kwargs):
+        requests.append(kwargs["messages"].to_chatml())
+        return _tool_response("end_turn", f"finish-{len(requests)}")
+
+    agent = Agent(
+        name="waiting",
+        model=Mock(model_type="chat_completion"),
+        tools=[end_turn],
+        checkpoint_store=InMemoryCheckpointStore(),
+    )
+    agent.generator.aforward = AsyncMock(side_effect=generate)
+    service = _service(lambda _: AgentSession(agent))
+    try:
+        await service.open_thread("main", thread_id="t")
+        await service.prompt("t", "start", request_id="first")
+        await asyncio.wait_for(entered.wait(), 3)
+        item = await _enqueue(service)
+        await _until(
+            lambda: (
+                service.store.list_deliveries(delivery_id=item.delivery_id)[0].status
+                == "delivered"
+            )
+        )
+        release.set()
+        assert (await service.wait("t", "first")).status == "completed"
+        assert len(requests) == 2
+        assert "process" in str(requests[1])
+        human = await service.steer_thread("t", "wake from human")
+        assert human.status == "started"
+        assert (await service.wait("t", human.request_id)).status == "completed"
+        assert len(requests) == 3
+        assert "wake from human" in str(requests[2])
     finally:
         release.set()
         await service.aclose()
