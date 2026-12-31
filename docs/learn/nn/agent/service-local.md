@@ -1803,3 +1803,22 @@ thread, independent of MCP. Children do not inherit these scheduling tools.
 Explicit `extensions` replace the defaults. Use `extensions = []` to opt out
 or include `"autonomy"` alongside your own extensions. Configure external
 tools and subscriptions separately. Declaring a bot does not start a model run.
+
+## Manage agent subscriptions
+
+These commands subscribe a registered agent without choosing a local thread.
+Each external conversation on the board gets its own thread for the reviewer.
+Check for `active` in the listing before sending a live-only event.
+
+```bash
+msgflux agents subscribe reviewer --server board --event messages \
+    --arguments '{"agent":"reviewer"}' --routing conversation \
+    --conversation-key data.thread
+msgflux agents subscriptions reviewer --json
+msgflux agents unsubscribe reviewer --subscription-id SUBSCRIPTION_ID
+```
+
+Replace `SUBSCRIPTION_ID` with the ID returned by the first command to stop
+that listener. Omit the routing flags for one inbox per agent. The same
+operations use `POST` and `GET /v1/agents/{agent_id}/subscriptions` and
+`DELETE /v1/agents/{agent_id}/subscriptions/{subscription_id}` over HTTP.
