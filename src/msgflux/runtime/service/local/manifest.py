@@ -18,6 +18,7 @@ from msgflux.coding.config import (
     validate_coding_catalog,
     validate_model_path,
 )
+from msgflux.coding.presets import get_coding_preset
 from msgflux.nn.extensions.discovery import AgentExtensionCatalog, ExtensionConfig
 from msgflux.runtime.service.extensions import (
     ServiceExtensionCatalog,
@@ -232,6 +233,15 @@ def load_extension_catalog(path: Path) -> AgentExtensionCatalog:
     return AgentExtensionCatalog(extensions)
 
 
+def _resolve_extensions(agent_id, agent, declaration, extension_catalog):
+    if agent.preset and "extensions" not in declaration:
+        agent.extensions.extend(get_coding_preset(agent.preset).extensions)
+    if len(agent.extensions) != len(set(agent.extensions)):
+        raise ValueError(f"Agent {agent_id!r} has duplicate extension names")
+    for name in agent.extensions:
+        extension_catalog.resolve(name)
+
+
 def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceManifest:
     """Parse and resolve the config without importing user factories."""
     manifest_path, raw, document = _read_config_document(path, cwd=cwd)
@@ -262,10 +272,9 @@ def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceMani
     for agent_id, agent in config.agents.items():
         validate_identifier(agent_id, "agent_id")
         _validate_agent(agent_id, agent, config.agents, manifest_path.parent)
-        if len(agent.extensions) != len(set(agent.extensions)):
-            raise ValueError(f"Agent {agent_id!r} has duplicate extension names")
-        for name in agent.extensions:
-            extension_catalog.resolve(name)
+        _resolve_extensions(
+            agent_id, agent, document["agents"][agent_id], extension_catalog
+        )
     coding_options = _resolve_coding_options(
         config, manifest_path.parent, manifest_path
     )

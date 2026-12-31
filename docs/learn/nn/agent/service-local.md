@@ -1775,3 +1775,30 @@ seconds and opaque resume cursors. Register adapters before service startup.
 Each adapter should validate requested sources and arguments, and release
 resources when its generator closes. The service applies the same filters,
 expiration and delivery rules as for MCP.
+
+## Start with a message-driven bot
+
+```toml
+[defaults]
+agent = "reviewer"
+model = "opencode-go/deepseek-v4.1-flash"
+
+[agents.reviewer]
+preset = "bot"
+description = "Check incoming reviews"
+
+[agents.triage]
+preset = "bot"
+prompt_file = "triage.md"
+```
+
+Both entries use the same Agent implementation as `coding` and `explorer`.
+Each has its own identity and threads. The bot preset starts without filesystem
+permissions, a workspace, or coding tools. The optional prompt file replaces
+the role instructions. The default `autonomy` extension supplies turn guidance
+and `end_turn`. The local service also grants scheduling on the current root
+thread, independent of MCP. Children do not inherit these scheduling tools.
+
+Explicit `extensions` replace the defaults. Use `extensions = []` to opt out
+or include `"autonomy"` alongside your own extensions. Configure external
+tools and subscriptions separately. Declaring a bot does not start a model run.

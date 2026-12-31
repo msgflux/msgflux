@@ -18,6 +18,7 @@ from uuid import uuid4
 import msgflux
 from msgflux.logger import logger
 from msgflux.runtime.service import AgentService, SQLiteServiceStore
+from msgflux.runtime.service.autonomy import autonomy_tools
 from msgflux.runtime.service.extensions import close_service_extensions
 from msgflux.runtime.service.local.agent_inspection import manifest_agent_configuration
 from msgflux.runtime.service.local.extension_factories import with_extensions
@@ -96,6 +97,9 @@ def _build_manifest_service(
                     raise RuntimeError("Coding session factory builder is unavailable")
                 factories[agent_id] = coding_builder(
                     options=manifest.coding_catalog.agents[agent_id],
+                    thread_tools=lambda thread_id: autonomy_tools(
+                        service, thread_id, servers={}
+                    ),
                     catalog=manifest.coding_catalog,
                     config_path=manifest.path,
                     runtime_dir=runtime_dir,

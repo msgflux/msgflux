@@ -120,6 +120,8 @@ def _load_prompt(
                 f"Unable to read prompt_file for agent {options.agent_id!r} "
                 f"from {config_path}: {exc}"
             ) from exc
+    if options.preset == "bot":
+        return custom_instructions or ""
     return system_prompt(
         str(working_directory),
         agent_name=options.agent_id,
@@ -130,7 +132,7 @@ def _load_prompt(
 
 
 async def _close_resources(
-    resources: tuple[Any, ...], workspace: AgentWorkspace
+    resources: tuple[Any, ...], workspace: AgentWorkspace | None
 ) -> None:
     seen: set[int] = set()
     errors = []
@@ -167,6 +169,7 @@ def create_coding_session_factory(
     runtime_dir: Path,
     agent_dir: Path | None = None,
     accounts=None,
+    thread_tools: Callable[[str], tuple] | None = None,
     extension_catalog: AgentExtensionCatalog | None = None,
 ) -> Callable[[ServiceThread], Awaitable[AgentSession]]:
     """Create a lazy, per-thread AgentSession factory for a coding entry."""
@@ -187,6 +190,7 @@ def create_coding_session_factory(
         runtime_dir=runtime_dir,
         agent_dir=agent_dir,
         accounts=accounts,
+        thread_tools=thread_tools,
         extension_catalog=extension_catalog,
     )
     return builder.create_session
@@ -202,6 +206,7 @@ class _CodingSessionBuilder:
         runtime_dir: Path,
         agent_dir: Path,
         accounts=None,
+        thread_tools: Callable[[str], tuple] | None = None,
         extension_catalog: AgentExtensionCatalog | None = None,
     ) -> None:
         self.options = options
@@ -210,6 +215,7 @@ class _CodingSessionBuilder:
         self.runtime_dir = runtime_dir
         self.agent_dir = agent_dir
         self.accounts = accounts
+        self.thread_tools = thread_tools
         self.extension_catalog = extension_catalog or AgentExtensionCatalog()
         for entry in catalog.agents.values():
             for name in entry.extensions:
@@ -219,20 +225,22 @@ class _CodingSessionBuilder:
         if not isinstance(thread, ServiceThread):
             raise TypeError("thread must be ServiceThread")
         working_directory = Path(thread.cwd or Path.cwd()).expanduser().resolve()
-        registry = SQLiteWorkspaceRegistry(self.runtime_dir / "workspaces.sqlite3")
-        try:
-            workspace = await AgentWorkspace.open(
-                LocalWorkspaceBackend(
-                    working_directory, registry=registry, allow_processes=True
-                ),
-                f"coding-{sha256(thread.thread_id.encode()).hexdigest()}",
-                permissions=coding_permission_set(self.options.permissions),
-                requirements=SandboxRequirements(),
-                write_guarantee="cooperative_compare",
-            )
-        except BaseException:
-            registry.close()
-            raise
+        workspace = registry = None
+        if self.options.preset != "bot" or self.options.permissions:
+            registry = SQLiteWorkspaceRegistry(self.runtime_dir / "workspaces.sqlite3")
+            try:
+                workspace = await AgentWorkspace.open(
+                    LocalWorkspaceBackend(
+                        working_directory, registry=registry, allow_processes=True
+                    ),
+                    f"coding-{sha256(thread.thread_id.encode()).hexdigest()}",
+                    permissions=coding_permission_set(self.options.permissions),
+                    requirements=SandboxRequirements(),
+                    write_guarantee="cooperative_compare",
+                )
+            except BaseException:
+                registry.close()
+                raise
         models: list[Any] = []
         tool_resources: list[Any] = []
         try:
@@ -246,6 +254,9 @@ class _CodingSessionBuilder:
                 models=models,
                 tool_resources=tool_resources,
                 interactive=thread.interactive,
+                extra_tools=self.thread_tools(thread.thread_id)
+                if self.thread_tools and "autonomy" in self.options.extensions
+                else (),
             )
             return AgentSession(
                 agent,
@@ -265,20 +276,23 @@ class _CodingSessionBuilder:
         selected: CodingAgentOptions,
         *,
         name: str,
-        workspace: AgentWorkspace,
+        workspace: AgentWorkspace | None,
         working_directory: Path,
         models: list[Any],
         tool_resources: list[Any],
         ancestors: frozenset[str] = frozenset(),
         parent: ToolLibraryHandle | None = None,
         interactive: bool = False,
+        extra_tools: tuple = (),
     ) -> Agent:
         if selected.agent_id in ancestors:
             raise ValueError(f"Subagent cycle detected at {selected.agent_id!r}")
-        workspace = workspace.with_permissions(
-            coding_permission_set(selected.permissions)
-        )
-        permissions = workspace_coding_permissions(workspace.permissions)
+        permissions = ()
+        if workspace is not None:
+            workspace = workspace.with_permissions(
+                coding_permission_set(selected.permissions)
+            )
+            permissions = workspace_coding_permissions(workspace.permissions)
         active = tuple(
             name
             for name in selected.tools_active
@@ -301,9 +315,14 @@ class _CodingSessionBuilder:
             owned_resources=tool_resources,
             supports_vision=_model_supports_vision(model),
         )
+        tools.extend(extra_tools)
         if parent is not None:
             tools.append(SendParentMessageTool(parent))
-        if interactive and not _model_has_native_commentary(model):
+        if (
+            selected.preset != "bot"
+            and interactive
+            and not _model_has_native_commentary(model)
+        ):
             tools.append(SendUserMessageTool())
         if selected.subagents:
             dispatcher = AgentTool()
@@ -365,7 +384,7 @@ class _CodingSessionBuilder:
         self,
         selected: CodingAgentOptions,
         *,
-        workspace: AgentWorkspace,
+        workspace: AgentWorkspace | None,
         working_directory: Path,
         models: list[Any],
         tool_resources: list[Any],

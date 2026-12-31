@@ -19,12 +19,21 @@ class CodingPreset(msgspec.Struct, frozen=True):
     permissions: tuple[str, ...] = ("read", "write", "execute")
     active: tuple[str, ...] = ("workspace",)
     deferred: tuple[str, ...] = ()
+    extensions: tuple[str, ...] = ()
 
 
 _PRESETS = {
     # Generic coding agent: the same defaults as an unspecified preset, without
     # extra instructions, description or usage guidance.
     "coding": CodingPreset(),
+    "bot": CodingPreset(
+        description="Handle messages and events using explicitly granted tools.",
+        instructions="Handle incoming messages and events. Reply on the originating "
+        "channel when appropriate. Do not invent senders or destinations.",
+        permissions=(),
+        active=(),
+        extensions=("autonomy",),
+    ),
     "explorer": CodingPreset(
         description=(
             "Locate relevant code, trace dependencies, research the web, and report "
