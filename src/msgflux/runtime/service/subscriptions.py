@@ -313,10 +313,23 @@ class SubscriptionManager:
             logger.warning("Subscription %s retrying after %s", sid, type(exc).__name__)
         return (exc.retry_after or 0) if isinstance(exc, EventSourceError) else 0
 
-    def _pages(self, sub, cursor):
+    async def _pages(self, sub, cursor):
         if sub.source not in self.sources:
             raise EventSourceError("Source not registered", retryable=False)
-        return self.sources[sub.source](sub, cursor)
+        source = self.sources[sub.source]
+        reconcile = getattr(source, "reconcile", None)
+        first = True
+        async with aclosing(source(sub, cursor)) as stream:
+            async for page in stream:
+                if reconcile is not None and (first or page.truncated):
+                    # The stream is open. A snapshot must not advance its cursor
+                    # or skip occurrences buffered while the adapter read state.
+                    recovered = await reconcile(sub, cursor)
+                    if recovered:
+                        yield EventPage(tuple(recovered), cursor)
+                first = False
+                yield page
+                cursor = page.cursor
 
     async def _retry(self, sub, cursor, last_sent):
         sid = sub.subscription_id

@@ -1906,3 +1906,32 @@ This adapter suspends the listener on access denial and waits at least
 30 seconds on a temporary outage. Other transient failures use exponential
 backoff with jitter. Fix the configuration and restart the service to retry
 a suspended listener, or unsubscribe it. The journal keeps its last cursor.
+
+### Reconcile state after a gap
+
+A source that cannot replay every change can provide a snapshot after
+opening its stream. Implement `reconcile` on the callable adapter.
+
+```python
+from msgflux.runtime.service import EventPage, SourceEvent
+
+class OrderFeed:
+    async def __call__(self, sub, cursor):
+        async with orders.watch(sub.server, cursor) as stream:
+            yield EventPage((), cursor)
+            async for page in stream:
+                yield page
+
+    async def reconcile(self, sub, cursor):
+        order = await orders.current(sub.server)
+        return [SourceEvent(order.version_id, order.updated_at, order.data)]
+```
+
+Here the package supplies the orders client. The first empty page signals
+that the stream is open. The service requests a snapshot at the first page
+of every connection and on any page marked `truncated=True`. It passes the
+last committed cursor. The returned events go through filtering, expiration,
+routing and deduplication before the live page. Use stable version IDs shared
+with the stream. Return an empty sequence if nothing changed. If reconciliation
+fails, the listener retains its last cursor. A snapshot can recover current
+state but cannot reconstruct every intermediate change.
