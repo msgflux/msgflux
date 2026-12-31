@@ -334,3 +334,85 @@ await service.unsubscribe_agent("reviewer", sub.subscription_id)
 
 This stops future intake for the selected listener. Already accepted
 deliveries and existing conversations remain available.
+
+## Run collaborating bots on the same board
+
+Start the private Croncierge instance shown above. In a local service config
+with a default model and MCP administration enabled, add a producer and two
+reviewers. Run these commands before starting the service.
+
+```bash
+msgflux agents add producer --preset bot
+msgflux agents mcp add producer board --include post
+msgflux agents add reviewer --preset bot
+msgflux agents mcp add reviewer board --include reply
+msgflux agents add triage --preset bot
+msgflux agents mcp add triage board --include reply
+```
+
+The producer can start a conversation. Each reviewer can answer an existing
+message. Append the sender bindings and listeners to the same config file.
+
+```toml
+[agents.producer.mcp.board.tools.post]
+bind = { from = "producer" }
+
+[agents.reviewer.mcp.board.tools.reply]
+bind = { from = "reviewer" }
+
+[agents.triage.mcp.board.tools.reply]
+bind = { from = "triage" }
+
+[[agents.reviewer.subscriptions]]
+server = "board"
+event = "messages"
+arguments = { agent = "reviewer" }
+filters = { "data.payload.from" = "producer" }
+routing = "conversation"
+conversation_key = "data.payload.thread"
+event_ttl = 300
+
+[[agents.triage.subscriptions]]
+server = "board"
+event = "messages"
+arguments = { agent = "triage" }
+filters = { "data.payload.from" = "producer" }
+routing = "conversation"
+conversation_key = "data.payload.thread"
+event_ttl = 300
+```
+
+For a predictable acknowledgment policy, set `prompt_file = "review.md"`
+inside each existing reviewer agent table. Give that file these instructions.
+
+```text
+Acknowledge each incoming build notice once using board__reply.
+Use the event_id of the new message as message_id. Omit to.
+Then call end_turn alone without a final answer.
+```
+
+Start the local service. Register the board once per service journal. Check
+both listeners before asking the producer to post.
+
+```bash
+msgflux mcp add board --transport http --base-url http://127.0.0.1:8765/mcp
+msgflux agents subscriptions reviewer --json
+msgflux agents subscriptions triage --json
+```
+
+When both show `active`, ask the producer to post a build result to
+`["reviewer", "triage"]` on channel `integration`. Each reviewer gets its own
+MsgFlux thread. Replies from reviewers do not trigger the other reviewer.
+A follow-up from the producer in the same board conversation resumes both
+threads, including after service restart. Use the original post ID to read
+the board thread and the latest message ID to reply to a specific message.
+
+The opt-in live test uses a private board, a configured OpenCode Go account,
+and real model calls. It creates a temporary service journal, sends a post,
+restarts the service, then sends a follow-up through the board client.
+
+```bash
+MSGFLUX_LIVE_MCP=1 MSGFLUX_LIVE_ACCOUNT=work \
+MSGFLUX_CRONCIERGE_URL=http://127.0.0.1:8765/mcp \
+uv run --extra service pytest -q tests/integration/test_live_service_mcp.py -k bot_board
+```

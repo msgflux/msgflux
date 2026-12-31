@@ -240,3 +240,141 @@ async def test_croncierge_post_wakes_agent_and_replies_in_same_thread():
         await service.aclose()
         await model.aclose()
         store.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("MSGFLUX_CRONCIERGE_URL"), reason="Requires a private test board"
+)
+async def test_bot_board_conversations_survive_restart(tmp_path):
+    from msgflux.runtime.service.local.runner import build_manifest_service
+
+    suffix = uuid4().hex[:8]
+    sender = f"producer_{suffix}"
+    reviewers = [f"review_{suffix}", f"triage_{suffix}"]
+    config = tmp_path / "config.toml"
+    (tmp_path / "review.md").write_text(
+        "You acknowledge build notifications. For each messages event call "
+        "board__reply exactly once. Use the incoming "
+        "event_id as message_id. Acknowledge the reported build. Omit to. "
+        "Then call end_turn alone without a final answer."
+    )
+    config.write_text(
+        f"""[defaults]
+agent = "{sender}"
+account = "{os.getenv("MSGFLUX_LIVE_ACCOUNT", "default")}"
+model = "opencode-go/deepseek-v4.1-flash"
+agent_dir = "state"
+
+[agents.{sender}]
+preset = "bot"
+[agents.{sender}.mcp.board]
+include_tools = ["post"]
+[agents.{sender}.mcp.board.tools.post]
+bind = {{ from = "{sender}" }}
+"""
+        + "".join(
+            f"""
+[agents.{name}]
+preset = "bot"
+prompt_file = "review.md"
+[agents.{name}.mcp.board]
+include_tools = ["reply"]
+[agents.{name}.mcp.board.tools.reply]
+bind = {{ from = "{name}" }}
+[[agents.{name}.subscriptions]]
+server = "board"
+event = "messages"
+arguments = {{ agent = "{name}" }}
+filters = {{ "data.payload.from" = "{sender}" }}
+routing = "conversation"
+conversation_key = "data.payload.thread"
+event_ttl = 300
+"""
+            for name in reviewers
+        )
+    )
+    routes = {}
+    for turn in range(2):
+        service = build_manifest_service(config, tmp_path / "runtime", tmp_path)
+        marker = f"Build {suffix} phase {turn + 1} passed"
+        try:
+            if not turn:
+                await service.mcp_registry.add(
+                    {
+                        "name": "board",
+                        "transport": "http",
+                        "base_url": os.environ["MSGFLUX_CRONCIERGE_URL"],
+                    }
+                )
+            await service.start()
+            async with asyncio.timeout(30):
+                for name in reviewers:
+                    while (await service.list_agent_subscriptions(name))[
+                        0
+                    ].status != "active":
+                        await asyncio.sleep(0.1)
+            assert not service._sessions
+            if not turn:
+                await service.open_thread(sender, thread_id="producer")
+                await service.prompt(
+                    "producer",
+                    f"Use board__post once on channel integration to {reviewers!r}. "
+                    f"Send exactly '{marker}' as message. Return only the resulting event_id.",
+                    request_id="send",
+                )
+                receipt = await asyncio.wait_for(service.wait("producer", "send"), 120)
+                result = await service.run_result("producer", receipt.run_id)
+                assert result.output, result
+                root = result.output.strip()
+            else:
+                async with service.mcp_registry.lease("board") as lease:
+                    sent = await lease.client.call_tool(
+                        "reply",
+                        {
+                            "from": sender,
+                            "message_id": root,
+                            "message": marker,
+                            "to": reviewers,
+                        },
+                    )
+                    assert not sent.isError, sent
+            await _wait_for_reviewers(service, reviewers, routes, turn)
+            async with service.mcp_registry.lease("board") as lease:
+                page = await lease.client.call_tool("read_thread", {"message_id": root})
+                assert not page.isError, page
+                messages = page.structuredContent["messages"]
+                assert len(messages) == 3 * (turn + 1), messages
+                post, *replies = messages[-3:]
+                assert post["from"] == sender and post["message"] == marker
+                assert {reply["from"] for reply in replies} == set(reviewers)
+                for reply in replies:
+                    assert reply["in_reply_to"] == post["message_id"]
+                    assert reply["message"].strip()
+        finally:
+            await service.aclose()
+            service.store.close()
+
+
+async def _wait_for_reviewers(service, reviewers, routes, turn):
+    async with asyncio.timeout(120):
+        for name in reviewers:
+            while True:
+                threads = [
+                    t.thread_id for t in service.store.threads() if t.agent_id == name
+                ]
+                if threads:
+                    assert threads == [routes.setdefault(name, threads[0])]
+                    rows = service.store._connection.execute(
+                        "SELECT delivery_id, status FROM service_deliveries WHERE thread_id=?",
+                        (routes[name],),
+                    ).fetchall()
+                    if len(rows) == turn + 1 and all(
+                        r["status"] == "delivered" for r in rows
+                    ):
+                        break
+                await asyncio.sleep(0.2)
+            for row in rows:
+                receipt = await service.wait(routes[name], row["delivery_id"])
+                assert receipt.status == "completed", receipt
+                result = await service.run_result(routes[name], receipt.run_id)
+                assert result.output is None, result
