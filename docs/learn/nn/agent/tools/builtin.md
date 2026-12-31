@@ -28,7 +28,7 @@ call and completes the checkpoint. Event consumers receive `run.end` with
 `outcome="completed"` and `stop_reason="end_turn"`. An accepted steering message
 gets a model request before the run can finish. Any previously published progress
 remains visible. The thread can receive new steering immediately, including
-[scheduled messages](../service-local.md#schedule-a-steering-message).
+[scheduled messages](../service-local.md#schedule-a-message).
 
 ## Send a progress message
 

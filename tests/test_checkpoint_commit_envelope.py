@@ -168,6 +168,7 @@ def test_sqlite_commit_validates_prior_payloads_in_bounded_batches(tmp_path):
             statement
             for statement in statements
             if "CROSS JOIN checkpoint_message_items" in statement
+            or "LEFT JOIN checkpoint_message_items" in statement
             or "SELECT item_ref, item FROM checkpoint_message_items" in statement
         ]
         assert len(payload_queries) == 3
@@ -565,6 +566,12 @@ def test_sqlite_batch_preserves_exact_keys_and_thread_scope(tmp_path):
             assert dict(store._item_rows(NAMESPACE, THREAD, batch)) == {
                 key: key for key in batch
             }
+        # A gap in the middle must not shift the following payload.
+        batch = [keys[0], "missing", keys[1]]
+        found = store._fetch_item_texts(NAMESPACE, THREAD, batch)
+        assert found == {keys[0]: keys[0], keys[1]: keys[1]}
+        if store._has_json_each:
+            assert all(key is batch[batch.index(key)] for key in found)
         entries = [{"item_ref": key} for key in [*keys[:3], "missing"]]
         with pytest.raises(ValueError, match=r"missing or corrupted.*'missing'"):
             list(store._iter_message_items(NAMESPACE, THREAD, entries))
@@ -639,5 +646,63 @@ def test_sqlite_revision_reads_each_segment_once_and_keeps_id_order(
             )
         assert _stored_state(store) == stored
         assert _commit_count(store) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("use_json", [False, True])
+def test_sqlite_restore_in_manifest_order_with_gaps_and_aliases(
+    tmp_path, monkeypatch, use_json
+):
+    store = SQLiteCheckpointStore(str(tmp_path / "restore.db"))
+    try:
+        _first_commit(store, state=_state(count=3))
+        entries = _stored_state(store)["_messages"]["item_entries"]
+        store._has_json_each = use_json
+        query = store._json_batch_rows
+
+        def reversed_rows(*args):
+            rows = query(*args)
+            return None if rows is None else reversed(list(rows))
+
+        monkeypatch.setattr(store, "_json_batch_rows", reversed_rows)
+        restored = list(store._iter_message_items(NAMESPACE, THREAD, entries))
+        assert [item["content"] for item in restored] == [
+            "hello-0",
+            "hello-1",
+            "hello-2",
+        ]
+        gap = [entries[0], {"item_ref": "missing"}, entries[2]]
+        with pytest.raises(ValueError, match=r"missing or corrupted.*'missing'"):
+            next(store._iter_message_items(NAMESPACE, THREAD, gap))
+        repeated = list(
+            store._iter_message_items(NAMESPACE, THREAD, [*entries, entries[0]])
+        )
+        assert repeated[0] == repeated[-1]
+        assert repeated[0] is not repeated[-1]
+    finally:
+        store.close()
+
+
+def test_batch_refs_keep_order_validation_and_custom_readers(tmp_path, monkeypatch):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(str(tmp_path / "refs.db"))
+    try:
+        batch = [{"item_ref": ref} for ref in ("ação", "a", "ação")]
+        assert store._batch_item_refs(NAMESPACE, THREAD, batch) == ["ação", "a"]
+        with pytest.raises(ValueError, match="Checkpoint message entry is corrupted"):
+            store._batch_item_refs(NAMESPACE, THREAD, [*batch, None])
+        with pytest.raises(ValueError, match="missing or corrupted"):
+            store._batch_item_refs(NAMESPACE, THREAD, [*batch, {"item_ref": ""}])
+
+        def unexpected(*_args):
+            raise AssertionError("Custom readers must handle every entry")
+
+        monkeypatch.setattr(sqlite, "_distinct_strings", unexpected)
+        monkeypatch.setattr(
+            store, "_entry_ref", lambda _ns, _tid, entry: entry["item_ref"].upper()
+        )
+        assert store._batch_item_refs(NAMESPACE, THREAD, batch) == ["AÇÃO", "A"]
     finally:
         store.close()

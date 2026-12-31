@@ -332,7 +332,9 @@ class MCPClient:
             {
                 "io.modelcontextprotocol/protocolVersion": self.MODERN_VERSION,
                 "io.modelcontextprotocol/clientInfo": self.client_info,
-                "io.modelcontextprotocol/clientCapabilities": {},
+                "io.modelcontextprotocol/clientCapabilities": {
+                    "elicitation": {"form": {}}
+                },
             }
         )
         if self._log_level is not None:
