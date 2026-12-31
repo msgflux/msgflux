@@ -825,11 +825,13 @@ def test_changed_owned_prefix_forces_snapshot(checkpoint_store, operation):
     assert manual.state()["messages"]["items"] == history.to_items()
 
 
-def _private_stream_history():
+def _private_stream_history(*, tool=False):
     from msgflux.data.stores._json import fingerprint_state
 
     messages = _history()
     messages.add_assistant("earlier")
+    if tool:
+        messages.add_tool("call", "result")
     items = messages._owned_items
     messages._prefix.saved = (len(items), fingerprint_state(items, 0)[1])
     snapshot = messages._to_state()
@@ -838,12 +840,27 @@ def _private_stream_history():
     return messages, settled, snapshot, settled._prefix
 
 
-@pytest.mark.parametrize("change", ["nested", "metadata", "append"])
+@pytest.mark.parametrize(
+    "change", ["nested", "metadata", "append", "annotation", "replace", "thread"]
+)
 def test_stream_publication_preserves_concurrent_edits(change):
     from msgflux.nn.modules.agent.conversation import _publish_stream
 
     messages, settled, snapshot, owner = _private_stream_history()
-    if change == "nested":
+    saved = messages._prefix.saved
+    if change == "annotation":
+        from msgflux._private.response_metadata import attach_response_metadata
+
+        attach_response_metadata(
+            messages, {"usage": {"output_tokens": 2}}, after_index=0
+        )
+    elif change == "replace":
+        other = messages._copy_for_stream()
+        other[1]["content"] = "replacement"
+        messages._replace_from(other)
+    elif change == "thread":
+        messages.thread_id = "external"
+    elif change == "nested":
         messages[1]["content"] = "external"
     elif change == "metadata":
         messages.metadata["receipt"] = "external"
@@ -852,7 +869,7 @@ def test_stream_publication_preserves_concurrent_edits(change):
     expected = messages._to_state()
     settled.add_assistant("new answer")
     with pytest.raises(RuntimeError, match="changed while its Agent stream was active"):
-        _publish_stream(messages, settled, snapshot, owner)
+        _publish_stream(messages, settled, snapshot, owner, copied_saved=saved)
     assert messages._to_state() == expected
 
 
@@ -1243,5 +1260,242 @@ def test_stream_uses_sqlite_id_window_once(tmp_path, monkeypatch, case):
         ids = [entry["item_id"] for entry in settled._owned_items]
         assert len(ids) == len(set(ids))
         assert (ids[-2] == key) == (case in {"inside", "stale"})
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["borrowed", "copied", "fallback", "exposed", "compacted"]
+)
+def test_stream_projection_cache_requires_private_unchanged_prefix(mode):
+    from msgflux.nn.modules.agent.conversation import _publish_stream, _StreamSnapshot
+
+    messages, settled, snapshot, owner = _private_stream_history(tool=True)
+    source = messages._prefix
+    count = len(messages)
+    assert messages._simple_projection(allow_commentary=True) is not None
+    source.sized_upload = True
+    table = source.projection_sizes()
+    upload = source.upload = object()
+    handoff = _StreamSnapshot(saved=source.saved)
+    if mode == "copied":
+        handoff.items = snapshot["items"]
+    if mode != "fallback":
+        snapshot = handoff.take(messages, source.saved)
+    if mode == "exposed":
+        messages[1]
+    settled.add_assistant("next")
+    if mode == "compacted":
+        settled.end_turn()
+        settled.add_compaction(
+            compacted_through_item_id=settled.latest_completed_turn_boundary()[
+                "item_id"
+            ],
+            views=[
+                {
+                    "format": "messages",
+                    "items": [{"role": "system", "content": "summary"}],
+                }
+            ],
+        )
+    messages._stream_baseline = None
+    _publish_stream(
+        messages,
+        settled,
+        snapshot,
+        owner,
+        borrowed=handoff.borrowed,
+        copied_saved=handoff.copied_saved,
+    )
+    target = messages._prefix
+    if mode in ("borrowed", "copied"):
+        assert target.chatml_through == count
+        assert target.plain_end == count - 1
+        assert target.sized_upload and target.size_cache is table
+        assert target.upload is upload and source.upload is None
+        assert settled._prefix.upload is None
+        assert source.size_cache is None and not source.sized_upload
+        assert settled._prefix.size_cache is None
+        assert (
+            list(messages._simple_projection(allow_commentary=True))
+            == settled._owned_items
+        )
+    else:
+        assert not target.sized_upload and target.size_cache is None
+        assert target.upload is None
+    assert messages.to_chatml() == settled.to_chatml()
+
+
+@pytest.mark.parametrize("expose", [False, True])
+def test_stream_carries_only_proven_closed_tool_prefix(expose):
+    from msgflux.chat_messages import _pending_tool_calls
+    from msgflux.nn.modules.agent.conversation import _publish_stream
+
+    messages, _, _, _ = _private_stream_history()
+    messages._prefix.tools_closed_through = len(messages)
+    settled, snapshot = _borrow_stream(messages)
+    owner = settled._prefix
+    assert owner.tools_closed_through == len(messages)
+    settled.add_user("next")
+    settled.append({"type": "function_call", "call_id": "pending"})
+    owner.tools_closed_through = len(settled) - 1
+    if expose:
+        settled[-1]["call_id"] = "edited"
+    _publish_stream(messages, settled, snapshot, owner, borrowed=True)
+    assert messages._prefix.tools_closed_through == (0 if expose else len(messages) - 1)
+    assert list(_pending_tool_calls(messages)) == ["edited" if expose else "pending"]
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_interrupt_preserves_shared_history_without_native_calls(pending):
+    messages, _, _, _ = _private_stream_history()
+    settled, snapshot = _borrow_stream(messages)
+    if pending:
+        settled.append({"type": "function_call", "call_id": "a"})
+    assert settled.close_interrupted_tool_calls() == int(pending)
+    assert settled.close_interrupted_tool_calls() == 0
+    assert settled._owned_items[0] is snapshot["items"][0]
+    assert messages._to_state() == snapshot
+
+
+@pytest.mark.parametrize("expose_suffix", [False, True])
+def test_shared_detach_reuses_exact_private_tree(monkeypatch, expose_suffix):
+    from msgflux._private import history_copy
+
+    messages, _, _, _ = _private_stream_history()
+    settled, baseline = _borrow_stream(messages)
+    settled.add_assistant("reply")
+    if expose_suffix:
+        settled[-1]["content"] = "retained"
+
+    checked = []
+    original = history_copy.copy_history_tree
+
+    def record(value, *, timeline=None):
+        if timeline is None:
+            checked.append(len(value))
+        return original(value, timeline=timeline)
+
+    monkeypatch.setattr(history_copy, "copy_history_tree", record)
+    settled[1]["content"] = "edited"
+    assert checked == ([len(messages)] if expose_suffix else [])
+    assert baseline["items"][1]["content"] != "edited"
+
+
+@pytest.mark.parametrize("change", ["none", "append", "edit", "replace", "writer"])
+def test_sync_sqlite_stamp_requires_unchanged_private_snapshot(
+    tmp_path, monkeypatch, change
+):
+    from msgflux._private import checkpoint_write
+
+    store = SQLiteCheckpointStore(path=str(tmp_path / "stamp.db"))
+    manual = _ManualRun(store)
+    messages = manual.messages
+    before = messages._to_state()
+    scans = []
+    compare = checkpoint_write.same_history_copy
+
+    def observe(*args):
+        scans.append(True)
+        return compare(*args)
+
+    def during_write(sql):
+        if sql == "BEGIN IMMEDIATE":
+            if change == "append":
+                messages.add_user("late")
+            elif change == "edit":
+                messages[1]["content"] = "edited"
+            elif change == "replace":
+                replacement = messages._to_state()
+                replacement["items"][1]["content"] = "replacement"
+                messages._hydrate_state(replacement, take_ownership=True)
+                messages._to_state()
+
+    if change == "writer":
+        writer = store._commit_snapshot
+
+        def custom_writer(*args, **kwargs):
+            assert kwargs["copy_state"] is True
+            return writer(*args, **kwargs)
+
+        monkeypatch.setattr(store, "_commit_snapshot", custom_writer)
+    monkeypatch.setattr(checkpoint_write, "same_history_copy", observe)
+    try:
+        store._conn.set_trace_callback(during_write)
+        manual.save()
+        store._conn.set_trace_callback(None)
+        assert manual.state()["messages"] == before
+        assert bool(scans) == (change in ("append", "replace", "writer"))
+        if change in ("append", "edit", "replace"):
+            assert messages._to_state() != before
+            assert messages._prefix.saved is None
+        else:
+            assert messages._prefix.saved is not None
+        messages.add_assistant("reply")
+        manual.save()
+        assert manual.state()["messages"] == messages._to_state()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "mode", ["warm", "cold", "edited", "stale", "wrapped", "listing", "transaction"]
+)
+def test_sync_thread_restore_reuses_only_private_sqlite_history(
+    tmp_path, monkeypatch, mode
+):
+    from msgflux.data.stores.providers import sqlite
+
+    path = tmp_path / "restore.db"
+    store = SQLiteCheckpointStore(path)
+    try:
+        initial = _ManualRun(store)
+        for index in range(140):
+            initial.messages.add_assistant(str(index))
+        initial.messages.end_turn(event="complete")
+        initial.save("running")
+        before = initial.state()["messages"]
+        if mode == "cold":
+            store.close()
+            store = SQLiteCheckpointStore(path)
+        if mode in ("wrapped", "listing"):
+            method = "list_runs" if mode == "listing" else "load_latest_run"
+            reader = Mock(wraps=getattr(store, method))
+            monkeypatch.setattr(store, method, reader)
+        if mode == "transaction":
+            store._conn.execute("BEGIN")
+        agent = _make_agent(store, [])
+        restored, _, _ = agent._continue_thread_from_checkpoint(
+            messages=ChatMessages(),
+            vars={},
+            model_preference=None,
+            thread_id=THREAD,
+            run_id="next",
+        )
+        if mode in ("wrapped", "listing"):
+            reader.assert_called_once()
+        if mode == "transaction":
+            assert store._conn.in_transaction
+            store._conn.rollback()
+        assert (restored._prefix.saved is not None) == (
+            mode in ("warm", "edited", "stale")
+        )
+        assert (restored._prefix.restore_token is not None) == (mode == "cold")
+        if mode == "edited":
+            restored[1]["content"] = "changed"
+            assert restored._prefix.saved is None
+        if mode == "stale":
+            with sqlite3.connect(path) as other:
+                other.execute("UPDATE checkpoints SET updated_at = updated_at + 1")
+        restored.begin_turn(turn_id="next")
+        restored.add_user("continue")
+        fingerprint = Mock(wraps=sqlite.fingerprint_state)
+        monkeypatch.setattr(sqlite, "fingerprint_state", fingerprint)
+        run = AgentRun(namespace=NS, thread_id=THREAD, run_id="next")
+        with execution_context(scope=_scope("next")), agent_run_context(run):
+            agent._checkpoint_save(restored, {})
+        assert fingerprint.called == (mode not in ("warm", "cold"))
+        assert store.load_state(NS, THREAD, "next")["messages"] == restored._to_state()
+        assert store.load_state(NS, THREAD, RUN)["messages"] == before
     finally:
         store.close()

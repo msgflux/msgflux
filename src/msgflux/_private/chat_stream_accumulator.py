@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import threading
-from copy import deepcopy
 from typing import Any, Mapping
 
+from msgflux._private.history_copy import copy_history
 from msgflux._private.stream_text import StreamText, append_text
 
 
@@ -31,12 +31,13 @@ class ChatStreamAccumulator:
     reaches a completion, failure, or interruption boundary.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, lock=None) -> None:
         self._items: list[dict[str, Any]] = []
         self._tool_calls: dict[int, dict[str, Any]] = {}
         self._reasoning_items: dict[str, dict[str, Any]] = {}
         self._response_messages: dict[int, dict[str, Any]] = {}
-        self._lock = threading.RLock()
+        self._lock = lock if lock is not None else threading.RLock()
+        self._output_item: dict[str, Any] | None = None
 
     def add_text(self, delta: str, *, role: str = "assistant") -> None:
         if not delta:
@@ -47,9 +48,58 @@ class ChatStreamAccumulator:
                 if current.get("role") == role and isinstance(
                     current.get("content"), (str, StreamText)
                 ):
+                    if current is self._output_item:
+                        self.detach_output()
                     _append_text(current, "content", delta)
                     return
             self._items.append({"type": "message", "role": role, "content": delta})
+
+    def detach_output(self) -> None:
+        """Freeze the history prefix before the two writers diverge."""
+        if self._output_item is not None:
+            self._output_item["content"] = self._output_item["content"].value()
+            self._output_item = None
+
+    def append_output(self, parts: list, delta: Any, *, history: bool) -> None:
+        """Append under the shared response lock, keeping one list while aligned."""
+        if delta is None:
+            return
+        if not isinstance(delta, (str, bytes)):
+            raise TypeError(
+                "ModelStreamResponse only supports `str` or `bytes` chunks, "
+                f"got `{type(delta).__name__}`."
+            )
+        first = parts[0]
+        if first is not None and not isinstance(
+            first, str if isinstance(delta, str) else bytes
+        ):
+            raise TypeError(
+                "ModelStreamResponse received mixed chunk types: "
+                f"`{type(first).__name__}` then `{type(delta).__name__}`."
+            )
+        record = history and isinstance(delta, str) and bool(delta)
+        last = self._items[-1] if self._items else None
+        if self._output_item is not None:
+            if record and last is self._output_item:
+                parts.append(delta)
+                return
+            self.detach_output()
+        if first is None:
+            parts[0] = delta
+            if record and (last is None or last.get("type") != "message"):
+                # The response already retains these fragments for data reads.
+                # StreamText snapshots compact this same list under our lock.
+                self._output_item = {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": StreamText(parts),
+                }
+                self._items.append(self._output_item)
+                return
+        else:
+            parts.append(delta)
+        if record:
+            self.add_text(delta)
 
     def begin_response_message(
         self,
@@ -72,7 +122,7 @@ class ChatStreamAccumulator:
                     "provider_state": {
                         "provider": provider,
                         "api_mode": api_mode,
-                        "data": deepcopy(dict(provider_state or {})),
+                        "data": copy_history(dict(provider_state or {})),
                     },
                 }
                 if phase is not None:
@@ -127,9 +177,9 @@ class ChatStreamAccumulator:
             if phase is not None:
                 item["phase"] = phase
             state = item["provider_state"]["data"]
-            state.update(deepcopy(dict(provider_state or {})))
+            state.update(copy_history(dict(provider_state or {})))
             if not item["content"] and content is not None:
-                item["content"] = deepcopy(content)
+                item["content"] = copy_history(content)
 
     def add_reasoning(
         self,
@@ -167,13 +217,13 @@ class ChatStreamAccumulator:
                     and isinstance(existing.get("data"), list)
                     and isinstance(provider_state, list)
                 ):
-                    existing["data"].extend(deepcopy(provider_state))
+                    existing["data"].extend(copy_history(provider_state))
                 else:
                     item["provider_state"] = {
                         "provider": provider,
                         **({"api_mode": api_mode} if api_mode is not None else {}),
                         **({"codec": codec} if codec is not None else {}),
-                        "data": deepcopy(provider_state),
+                        "data": copy_history(provider_state),
                     }
 
     def _select_reasoning_item(
@@ -268,13 +318,13 @@ class ChatStreamAccumulator:
                 item["provider_state"] = {
                     "provider": provider,
                     **({"api_mode": api_mode} if api_mode is not None else {}),
-                    "data": deepcopy(provider_state),
+                    "data": copy_history(provider_state),
                 }
             return item["arguments"]
 
     def add_item(self, item: Mapping[str, Any]) -> None:
         with self._lock:
-            self._items.append(deepcopy(dict(item)))
+            self._items.append(copy_history(dict(item)))
 
     def add_tool_commentary(self, content: str, *, item_id: str | None = None) -> None:
         """Retain Chat Completions content before its tool calls for replay."""
@@ -317,7 +367,7 @@ class ChatStreamAccumulator:
             state = {
                 "provider": provider,
                 "api_mode": api_mode,
-                "data": deepcopy(dict(provider_state)),
+                "data": copy_history(dict(provider_state)),
             }
             function_calls = [
                 item for item in self._items if item.get("type") == "function_call"
@@ -350,7 +400,27 @@ class ChatStreamAccumulator:
                             and item.get("role") == "assistant"
                         )
                     ]
+            if self._output_item is not target:
+                self._output_item = None
             target["provider_state"] = state
+
+    def _snapshot_items(self) -> list[dict[str, Any]]:
+        """Detach flat deltas under the accumulator lock without a copy memo."""
+        items = []
+        for item in self._items:
+            current = item.copy()
+            for key, value in item.items():
+                if type(key) is not str:
+                    return copy_history(self._items)
+                if type(value) is str or value is None:
+                    continue
+                if type(value) is StreamText or type(value) is _ToolArguments:
+                    current[key] = value.value()
+                else:
+                    # Copy the entire graph to preserve aliases and custom hooks.
+                    return copy_history(self._items)
+            items.append(current)
+        return items
 
     def snapshot(
         self,
@@ -360,7 +430,7 @@ class ChatStreamAccumulator:
     ) -> list[dict[str, Any]]:
         """Return a stable copy, filling values set directly by old providers."""
         with self._lock:
-            items = deepcopy(self._items)
+            items = self._snapshot_items()
         if fallback_reasoning and not any(
             item.get("type") == "reasoning" for item in items
         ):
