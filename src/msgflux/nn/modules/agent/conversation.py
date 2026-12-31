@@ -41,7 +41,7 @@ from msgflux._private.model_metadata import (
     model_configuration_from_history,
 )
 from msgflux._private.response_metadata import attach_response_metadata
-from msgflux.chat_messages import ChatMessages, _history_for_read
+from msgflux.chat_messages import ChatMessages, _history_for_read, _pending_tool_calls
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.data.stores._json import is_plain_json
 from msgflux.exceptions import (
@@ -52,7 +52,7 @@ from msgflux.exceptions import (
 from msgflux.models.configuration import ModelConfiguration
 from msgflux.models.gateway import ModelGateway
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_transport import native_item_types, pending_tool_calls
+from msgflux.models.tool_transport import native_item_types
 from msgflux.models.types import reasoning_effort_from_history
 from msgflux.nn.hooks.events import (
     NotificationContext,
@@ -124,6 +124,7 @@ def _select_checkpoint_state(
     *,
     allow_latest: bool = True,
     allow_current: bool = True,
+    prefix: HistoryPrefix | None = None,
 ) -> Mapping[str, Any] | None:
     current = (
         store.load_state(namespace, thread_id, run_id) if run_id is not None else None
@@ -140,12 +141,20 @@ def _select_checkpoint_state(
         return current if allow_current else None
     if selection == "fresh":
         return None
-    if selection == "source":
+    if prefix is not None:
+        state = store._load_agent_checkpoint(
+            namespace,
+            thread_id,
+            selected_run_id if selection == "source" else None,
+            prefix,
+        )
+    elif selection == "source":
         state = store.load_state(namespace, thread_id, selected_run_id)
-        if state is None:
-            raise _missing_origin_checkpoint(namespace, thread_id, selected_run_id)
-        return state
-    return store.load_latest_run(namespace, thread_id)
+    else:
+        return store.load_latest_run(namespace, thread_id)
+    if selection == "source" and state is None:
+        raise _missing_origin_checkpoint(namespace, thread_id, selected_run_id)
+    return state
 
 
 async def _aselect_checkpoint_state(
@@ -252,6 +261,10 @@ def _can_transfer_history(store, agent) -> bool:
     )
 
 
+def _detach_model_preference(state):
+    return {**state, "model_preference": deepcopy(state["model_preference"])}
+
+
 def _tracker_after_commit(
     committed, store, messages, status, *, stamp=None, snapshot=None
 ):
@@ -295,6 +308,7 @@ class _StreamSnapshot(msgspec.Struct):
     items: list | None = None
     saved: tuple[int, Any] | None = None
     borrowed: bool = False
+    copied_saved: tuple[int, Any] | None = None
     stream_window: tuple[IDWindow, StreamFormat] | None = None
 
     def record(self, store, tracker, saved):
@@ -307,6 +321,7 @@ class _StreamSnapshot(msgspec.Struct):
 
     def take(self, messages, saved):
         self.borrowed = False
+        self.copied_saved = None
         items, self.items = self.items, None
         expected, self.saved = self.saved, None
         if (
@@ -317,6 +332,9 @@ class _StreamSnapshot(msgspec.Struct):
             and messages._prefix.exclusive
             and len(items) == len(messages) == saved[0]
         ):
+            # Native tree copies preserve immutable string identities.
+            if messages._prefix.tree_size == len(items):
+                self.copied_saved = saved
             # Receipts and thread metadata may have changed during the await.
             return messages._state_with_items(items)
         if saved is not None and saved is expected and items is None:
@@ -358,13 +376,48 @@ def _record_stream_append(messages, store, tracker, snapshot):
         owner.stream_verified = saved
 
 
-def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
+def _stream_chatml_validated(source, count, length):
+    """Return whether a validated ChatML cursor covers the settled prefix."""
+    return (
+        source.chatml_through == count == length
+        or source.reasoning_chatml_through == count == length
+    )
+
+
+def _copy_stream_chatml_prefix(target, source, count, length):
+    """Copy only the validated ChatML cursors across stream publication."""
+    if source.chatml_through == count == length:
+        target.chatml_through = source.chatml_through
+    if source.reasoning_chatml_through == count == length:
+        target.reasoning_chatml_through = source.reasoning_chatml_through
+
+
+def _publish_stream(
+    messages,
+    settled,
+    snapshot,
+    owner,
+    *,
+    borrowed=False,
+    copied_saved=None,
+):
     """Check for competing edits, then publish an independent timeline."""
     native = owner is not None and _native_messages(messages)
+    unchanged_copy = False
     if native and messages._prefix.exclusive:
         # The comparison does not retain the borrowed list. Metadata and
         # context anchors still go through the normal snapshot builder.
-        current = messages._state_with_items(messages._owned_items)
+        items = messages._owned_items
+        # A private edit invalidates the saved token. Appends preserve it
+        # but change the length. Keep comparing all control fields either way.
+        unchanged_copy = (
+            copied_saved is not None
+            and messages._prefix.saved is copied_saved
+            and len(items) == copied_saved[0]
+        )
+        if unchanged_copy:
+            items = snapshot["items"]
+        current = messages._state_with_items(items)
     else:
         current = messages._to_state()
     if current != snapshot:
@@ -385,8 +438,21 @@ def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
     ):
         # The snapshot is no longer needed for conflict detection.
         # Hooks can retain settled, so never lend its new mutable items.
+        edits, closed = owner.edits, owner.tools_closed_through
         suffix = copy_history_tree(settled._owned_items[owner.stream_count :])
         if suffix is not None:
+            source = messages._prefix
+            prefix_length = len(messages)
+            # Equality alone cannot prove identity for the text size table.
+            reuse_chatml = (
+                (borrowed or unchanged_copy)
+                and source.exclusive
+                and _stream_chatml_validated(source, owner.stream_count, prefix_length)
+                and not any(
+                    type(item) is not dict or ChatMessages._native_compaction(item)
+                    for item in suffix
+                )
+            )
             items = snapshot.pop("items")
             items.extend(suffix)
             # A steering continuation immediately checkpoints this timeline.
@@ -411,6 +477,29 @@ def _publish_stream(messages, settled, snapshot, owner, *, borrowed=False):
             if borrowed:
                 # A retained finalizer or an older hook can still own this prefix.
                 messages._shared_count = owner.stream_count
+            # Native ID repair leaves call_id, id and type untouched.
+            # Never advance beyond the boundary captured before the copy.
+            if (
+                closed
+                and owner.exclusive
+                and owner.edits == edits
+                and messages._prefix.exclusive
+                and getattr(messages._restore_item_ids, "__func__", None)
+                is ChatMessages._native_restore_ids
+            ):
+                messages._prefix.tools_closed_through = closed
+            if reuse_chatml and source.exclusive and messages._prefix.exclusive:
+                # Only the original prefix is proven. Validate new records on
+                # demand and never share a table with a retained finalizer.
+                target = messages._prefix
+                _copy_stream_chatml_prefix(
+                    target, source, owner.stream_count, prefix_length
+                )
+                target.plain_end = source.plain_end
+                target.sized_upload = source.sized_upload
+                target.size_cache = source.size_cache
+                target.upload = source.upload
+                source.drop_sizes()
             if carry:
                 messages._prefix.saved = saved
             return
@@ -483,7 +572,7 @@ class AgentConversationMixin:
         if callable(supports) and not supports():
             return None
 
-        updated = reasoning_effort_from_history(_history_for_read(messages))
+        updated = reasoning_effort_from_history(messages)
         if updated is not None:
             return updated
         params = getattr(model, "sampling_run_params", None)
@@ -1198,7 +1287,7 @@ class AgentConversationMixin:
         ]
         messages.extend(trajectory_items)
 
-        existing_call_ids = set(pending_tool_calls(_history_for_read(messages)))
+        existing_call_ids = set(_pending_tool_calls(messages))
         get_tool_intents = getattr(model_response, "get_tool_intents", None)
         if callable(get_tool_intents):
             missing_calls = []
@@ -1239,7 +1328,7 @@ class AgentConversationMixin:
             return
 
         call_item_types = {"function_call", *native_item_types()}
-        open_call_ids = set(pending_tool_calls(_history_for_read(messages)))
+        open_call_ids = set(_pending_tool_calls(messages))
         normalized = ChatMessages(tool_response_messages).to_items()
         messages.extend(
             item
@@ -1335,6 +1424,9 @@ class AgentConversationMixin:
                 else messages._to_state()
             )
         borrowed = _stream_snapshot is not None and _stream_snapshot.borrowed
+        copied_saved = (
+            _stream_snapshot.copied_saved if _stream_snapshot is not None else None
+        )
         try:
             if borrowed and _stream_snapshot.stream_window is not None:
                 stream_messages = messages._copy_for_stream(
@@ -1428,7 +1520,12 @@ class AgentConversationMixin:
                         if borrowed:
                             messages._stream_baseline = None
                         _publish_stream(
-                            messages, settled, source_state, owner, borrowed=borrowed
+                            messages,
+                            settled,
+                            source_state,
+                            owner,
+                            borrowed=borrowed,
+                            copied_saved=copied_saved,
                         )
             finally:
                 if owner is not None:
@@ -1752,6 +1849,11 @@ class AgentConversationMixin:
             atomic = run is not None and getattr(
                 checkpoint_store, "supports_atomic_commit", False
             )
+            stamp = (
+                self._snapshot_stamp(checkpoint_store, messages, status)
+                if atomic and expected_tracker is None
+                else None
+            )
             state, plan = self._prepare_checkpoint_write(
                 messages,
                 checkpoint_store,
@@ -1781,7 +1883,22 @@ class AgentConversationMixin:
                         run, expected_tracker, replacement, tail.base.revision
                     )
                 else:
-                    committed = checkpoint_store.commit_state(
+                    commit = checkpoint_store.commit_state
+                    options = {}
+                    if stamp is not None and stamp.matches(
+                        messages, state["messages"]["items"]
+                    ):
+                        # The builder already detached the verified history.
+                        # Keep the public store path for custom writers and
+                        # recheck the stamp after SQLite returns.
+                        options = {
+                            "copy_state": False,
+                            "saved": stamp.owner.saved,
+                            "restore_token": stamp.owner.restore_token,
+                        }
+                        state = _detach_model_preference(state)
+                        commit = checkpoint_store._commit_snapshot
+                    committed = commit(
                         namespace,
                         thread_id,
                         run_id,
@@ -1791,10 +1908,16 @@ class AgentConversationMixin:
                         event=event,
                         branch_id=run.branch_id,
                         head_item_id=run.head_item_id,
+                        **options,
                     )
                     advance_revision(run, committed.revision)
                     replacement = _tracker_after_commit(
-                        committed, checkpoint_store, messages, status
+                        committed,
+                        checkpoint_store,
+                        messages,
+                        status,
+                        stamp=stamp,
+                        snapshot=state,
                     )
                     commit_tracker(
                         run, expected_tracker, replacement, committed.revision
@@ -2029,7 +2152,7 @@ class AgentConversationMixin:
             # The built-in builder detached the timeline and extensions before
             # this await. Never pass live AgentRun extensions to the writer.
             params["extension_state"] = state["runtime"]["extensions"]
-            state = {**state, "model_preference": deepcopy(state["model_preference"])}
+            state = _detach_model_preference(state)
             if messages._prefix.exclusive:
                 params["saved"] = messages._prefix.saved
                 if messages._prefix.restore_token is not None:
@@ -2205,6 +2328,20 @@ class AgentConversationMixin:
 
     # --- Checkpoint Resume ---
 
+    def _restore_prefix(self, checkpoint_store, owned):
+        return (
+            HistoryPrefix()
+            if owned
+            and type(checkpoint_store) is SQLiteCheckpointStore
+            and ChatMessages._hydrate_state is ChatMessages._hydrate_implementation
+            and ChatMessages._restore_item_ids is ChatMessages._native_restore_ids
+            and getattr(self._restore_thread_history, "__func__", None)
+            is AgentConversationMixin._restore_thread_history
+            and getattr(self._messages_for_restore, "__func__", None)
+            is AgentConversationMixin._messages_for_restore
+            else None
+        )
+
     def _continue_thread_from_checkpoint(
         self,
         *,
@@ -2226,6 +2363,7 @@ class AgentConversationMixin:
 
         namespace = self.get_module_name()
         owned = _can_transfer_history(checkpoint_store, self)
+        prefix = self._restore_prefix(checkpoint_store, owned)
         latest = _select_checkpoint_state(
             checkpoint_store,
             namespace,
@@ -2233,12 +2371,13 @@ class AgentConversationMixin:
             run_id,
             _get_history_origin(),
             allow_current=False,
+            prefix=prefix,
         )
         if latest is None:
             return messages, vars, model_preference
 
-        return self._restore_thread_history(
-            latest, thread_id, namespace, vars, model_preference, owned=owned
+        return self._finish_thread_restore(
+            latest, thread_id, namespace, vars, model_preference, owned, prefix
         )
 
     async def _acontinue_thread_from_checkpoint(
@@ -2262,16 +2401,7 @@ class AgentConversationMixin:
 
         namespace = self.get_module_name()
         owned = _can_transfer_history(checkpoint_store, self)
-        prefix = (
-            HistoryPrefix()
-            if owned
-            and type(checkpoint_store) is SQLiteCheckpointStore
-            and getattr(self._restore_thread_history, "__func__", None)
-            is AgentConversationMixin._restore_thread_history
-            and getattr(self._messages_for_restore, "__func__", None)
-            is AgentConversationMixin._messages_for_restore
-            else None
-        )
+        prefix = self._restore_prefix(checkpoint_store, owned)
         latest = await _aselect_checkpoint_state(
             checkpoint_store,
             namespace,
@@ -2284,6 +2414,13 @@ class AgentConversationMixin:
         if latest is None:
             return messages, vars, model_preference
 
+        return self._finish_thread_restore(
+            latest, thread_id, namespace, vars, model_preference, owned, prefix
+        )
+
+    def _finish_thread_restore(
+        self, latest, thread_id, namespace, vars, model_preference, owned, prefix
+    ):
         verified = (
             prefix is not None
             and prefix.restored_counts is not None
@@ -2304,7 +2441,7 @@ class AgentConversationMixin:
         if (
             prefix is not None
             and restored._prefix.exclusive
-            and restored._owned_items is latest["messages"]["items"]
+            and restored._owned_items is latest.get("messages", {}).get("items")
         ):
             # SQLite decodes each occurrence into independent containers.
             restored._prefix.tree_size = len(restored)

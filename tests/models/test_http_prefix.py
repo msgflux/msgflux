@@ -1,14 +1,17 @@
 """Reuse only verified, scope-local compressed history."""
 
 import asyncio
+import hashlib
 import zlib
 from concurrent.futures import ThreadPoolExecutor
 from weakref import ref
 
 import httpx2
+import msgspec
 import pytest
 
-from msgflux._private.history_copy import request_history
+from msgflux._private import history_copy
+from msgflux._private.history_copy import remember_history_text, request_history
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import AbortRequestedError
 from msgflux.models import _http_json, _http_prefix as prefixes
@@ -78,6 +81,61 @@ def test_append_edit_and_large_tail(cache, request_options):
         history.pop()
         send(transport, request_options)
         assert cache.get(key).digest == edited.digest
+
+
+@pytest.mark.parametrize("request_options", ["openai"], indirect=True)
+def test_zstd_prefix_flushes_each_input_block(cache, request_options):
+    transport = HTTPTransport()
+    with execution_context(thread_id="zstd-block"):
+        send(transport, request_options)
+        (key,) = cache.entries
+        prefix = cache.get(key)
+        decoder = _zstd().ZstdDecompressor()
+        lengths = [len(decoder.decompress(block)) for block in prefix.blocks]
+        assert sum(lengths) == prefix.length
+        assert max(lengths) <= _http_json._BLOCK_BYTES
+        assert not decoder.eof
+        request_options["json"]["messages"].append(
+            {"role": "assistant", "content": "tail"}
+        )
+        send(transport, request_options)
+        assert cache.get(key) is prefix
+
+
+def test_gzip_prefix_has_no_pending_block(cache, monkeypatch):
+    monkeypatch.setattr(prefixes, "_gzip_accelerator", lambda: None)
+    options = _options(
+        {"messages": [{"role": "user", "content": "history " * 50000}]},
+        "anthropic",
+        _ANTHROPIC,
+    )
+    transport = HTTPTransport()
+    with execution_context(thread_id="gzip-block"):
+        send(transport, options)
+        (key,) = cache.entries
+        prefix = cache.get(key)
+        assert prefix.state.copy().flush(zlib.Z_BLOCK) == b""
+        options["json"]["messages"].append({"role": "assistant", "content": "tail"})
+        send(transport, options)
+        assert cache.get(key) is prefix
+
+
+def test_accelerated_gzip_reuses_one_member(cache):
+    pytest.importorskip("isal.isal_zlib")
+    history = [{"role": "user", "content": "history 🌍 " * 50000}]
+    options = _options({"messages": history}, "anthropic", _ANTHROPIC)
+    transport = HTTPTransport()
+    with execution_context(thread_id="accelerated"):
+        send(transport, options)
+        (key,) = cache.entries
+        prefix = cache.get(key)
+        assert isinstance(prefix.state, prefixes._GzipBoundary)
+        history.append({"role": "assistant", "content": "short tail"})
+        send(transport, options)
+        assert cache.get(key) is prefix
+        history[0]["content"] = "edited 🌍 " * 50000
+        send(transport, options)
+        assert cache.get(key) is not prefix
 
 
 def test_partition_and_disable(cache, request_options, monkeypatch):
@@ -183,6 +241,14 @@ def test_hit_skips_json_escaping_for_unchanged_text(
             pytest.fail("attempted to serialize the unchanged long string")
 
         monkeypatch.setattr(_http_json, "_quoted_parts", unexpected_escape)
+        direct = _http_json._json_blocks
+        if direct is not None:
+
+            def check_replay(parts, limit):
+                assert all(type(part) is bytes for part in parts)
+                return direct(parts, limit)
+
+            monkeypatch.setattr(_http_json, "_json_blocks", check_replay)
         history.append({"content": "short new message"})
         send(transport, request_options)
 
@@ -278,6 +344,47 @@ def test_owned_text_is_verified_by_identity(cache, request_options):
         history[1]["content"] = "t" + text[1:]
         send(transport, request_options)
         assert cache.get(key) is not second
+
+
+@pytest.mark.parametrize("count", [1, 63, 64])
+def test_owned_text_partial_matches_and_guard_fallback(count, monkeypatch):
+    texts = tuple(f"text-{i}" for i in range(count))
+    external = texts[0].encode().decode()
+    assert external is not texts[0]
+    history = ChatMessages([{"role": "user", "content": text} for text in texts])
+    parts = (*texts, texts[0], external, b"metadata")
+    for guard in (history_copy._identity_mask, None, lambda *_: None):
+        monkeypatch.setattr(history_copy, "_identity_mask", guard)
+        with request_history(history):
+            with pytest.raises(StopIteration) as done:
+                next(remember_history_text(parts, inline_budget=1024))
+            key = done.value.value
+            assert key.inline_size is None
+            slots = key.resolve()
+            assert all(
+                slot is part for slot, part in zip(slots[:-2], parts[:-2], strict=True)
+            )
+            assert slots[-2:] == (None, None)
+
+
+@pytest.mark.parametrize("expose", [False, True])
+def test_owned_text_scan_rechecks_owner_after_yield(expose):
+    text = "nested" * 200
+    items = [{"role": "user", "content": str(i)} for i in range(128)]
+    items.append({"role": "user", "content": [{"type": "text", "text": text}]})
+    messages = ChatMessages(items)
+    with request_history(messages):
+        scan = remember_history_text((text,))
+        next(scan)
+        if expose:
+            messages[0]["content"] = "changed"
+        with pytest.raises(StopIteration) as result:
+            next(scan)
+        key = result.value.value
+        if expose:
+            assert key is None
+        else:
+            assert key.resolve()[0] is text
 
 
 def test_exposure_and_collection_release_owned_text(cache, request_options):
@@ -408,3 +515,63 @@ def test_native_tool_result_reuses_prefix_and_rechecks_signature(cache):
         thinking["signature"] = "sig-2"
         send(transport, options)
         assert cache.get(key) is not first
+
+
+@pytest.mark.parametrize("tail", [1, 255, 256, prefixes._HASH_CHARS])
+def test_fingerprint_matches_msgpack_chunks(tail, monkeypatch):
+    size = prefixes._HASH_CHARS
+    text = "a" * (size + tail)
+    binary = text.encode()
+    parts = (text, binary, "á", "short", b"short")
+    chunks = (binary[:size], binary[size:])
+    values = (
+        len(text),
+        *chunks,
+        ~len(binary),
+        *chunks,
+        1,
+        "á".encode(),
+        "short",
+        b"short",
+    )
+    expected = hashlib.sha256(b"".join(map(msgspec.msgpack.encode, values))).digest()
+    for reader in (prefixes._ascii_buffer, None):
+        monkeypatch.setattr(prefixes, "_ascii_buffer", reader)
+        iterator = prefixes._fingerprint(parts)
+        with pytest.raises(StopIteration) as result:
+            while True:
+                next(iterator)
+        assert result.value.value == expected
+
+
+@pytest.mark.parametrize("limit", ["bytes", "parts", "cache"])
+def test_exact_owned_prefix_checks_inline_edits(
+    cache, request_options, monkeypatch, limit
+):
+    transport = HTTPTransport()
+    history = request_options["json"]["messages"]
+    messages = ChatMessages(history)
+    with execution_context(thread_id="owned"), request_history(messages):
+        send(transport, request_options)
+        (key,) = cache.entries
+        first = cache.get(key)
+        assert first.digest is None
+        assert 0 < first.text.inline_size <= prefixes._MAX_INLINE_BYTES
+        history.append({"role": "assistant", "content": "tail"})
+        send(transport, request_options)
+        assert cache.get(key) is first
+        history[0]["role"] = "tool"
+        send(transport, request_options)
+        edited = cache.get(key)
+        assert edited is not first
+        assert first.text.resolve() is None
+        if limit == "cache":
+            cache.budget = cache.used
+        else:
+            monkeypatch.setattr(prefixes, "_MAX_INLINE_" + limit.upper(), 1)
+        history[0]["role"] = "user"
+        send(transport, request_options)
+        fallback = cache.get(key)
+        assert fallback.digest is not None
+        assert fallback.text.inline_size is None
+        assert fallback.weight + first.text.inline_size == first.weight

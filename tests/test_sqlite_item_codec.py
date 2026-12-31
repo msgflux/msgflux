@@ -73,6 +73,46 @@ def test_nested_unicode_and_numeric_boundaries():
     assert decode_item_blob(encode_msgpack_item(item)) == item
 
 
+def test_native_validation_only_skips_proven_frames(tmp_path, monkeypatch):
+    from msgflux.data.stores import _item_codec
+    from msgflux.data.stores.providers import sqlite
+
+    if _item_codec._msgpack_map is None:
+        pytest.skip("Requires the optional MessagePack guard")
+    store = SQLiteCheckpointStore(tmp_path / "frames.db")
+    try:
+        _seed(store, text="plain")
+        refs = [
+            row[0]
+            for row in store._conn.execute(
+                "SELECT item_ref FROM checkpoint_message_items"
+            )
+        ]
+        assert refs
+        seen = []
+
+        def observe(data):
+            seen.append(data)
+            return decode_item_blob(data)
+
+        monkeypatch.setattr(sqlite, "decode_item_blob", observe)
+        store._validate_item_batch("service-test", "t", [], refs)
+        assert not seen
+        # A valid array16 envelope is outside the compact guard regardless
+        # of whether the installed guard supports Unicode strings.
+        frame = b"\xdc\x00\x02" + msgspec.msgpack.encode([1, {"text": "ação"}])[1:]
+        assert decode_item_blob(frame) == {"text": "ação"}
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=?",
+                (frame,),
+            )
+        store._validate_item_batch("service-test", "t", [], refs)
+        assert len(seen) == len(refs)
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -221,3 +261,261 @@ def test_managed_checkpoints_default_to_messagepack(tmp_path, manager):
         assert store._conn.execute(
             "SELECT typeof(state) FROM checkpoints"
         ).fetchone() == ("text",)
+
+
+@pytest.mark.parametrize("boundary", [None, "99"])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_fork_only_consumes_private_decodes(tmp_path, monkeypatch, boundary, wrapped):
+    from msgflux.data.stores import base
+
+    store = SQLiteCheckpointStore(tmp_path / "fork.db")
+    source = ("service-test", "t", "previous")
+    try:
+        _seed(store)
+        original = store.load_state(*source)
+        exposed = []
+        decode = store._denormalize_state
+
+        def borrowed(*args, **kwargs):
+            state = decode(*args, **kwargs)
+            exposed.append(state)
+            return state
+
+        def unexpected_copy(value):
+            pytest.fail("native fork should not deep-copy a private decoded tree")
+
+        with monkeypatch.context() as patch:
+            if wrapped:
+                patch.setattr(store, "_denormalize_state", borrowed)
+            else:
+                patch.setattr(base, "deepcopy", unexpected_copy)
+            result = store.fork_run(
+                *source,
+                target_thread_id="copy",
+                target_run_id="fork",
+                at_item_id=boundary,
+            )
+        if wrapped:
+            assert exposed[0] == original
+        items = result["messages"]["items"]
+        assert items == original["messages"]["items"][: 100 if boundary else None]
+        items[0]["content"][0]["text"] = "changed"
+        assert store.load_state(*source) == original
+        assert (
+            store.load_state("service-test", "copy", "fork")["messages"]["items"][0]
+            == original["messages"]["items"][0]
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_validation_preserves_mixed_rows_and_first_missing_ref(
+    tmp_path, monkeypatch, indexed
+):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "validate.db")
+    try:
+        store.commit_state(
+            *_RUN, {"messages": {"items": [_message(i, str(i)) for i in range(3)]}}
+        )
+        refs = list(_rows(store))
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE item_ref=?",
+                ('{"text":"legacy"}', refs[1]),
+            )
+        if not indexed:
+            monkeypatch.setattr(sqlite, "validate_indexed_items", None)
+        store._validate_item_batch(*_RUN[:2], [], refs)
+        missing = [refs[0], "first", *refs[1:], "second"]
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            store._validate_item_batch(*_RUN[:2], [], missing)
+        assert str(error.value).endswith("/'first'")
+
+        # A decoder error must still surface before the missing-key check.
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE item_ref=?",
+                ("[]", refs[1]),
+            )
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            store._validate_item_batch(*_RUN[:2], [], missing)
+        assert str(error.value).endswith(repr(refs[1]))
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("repeat", [False, True])
+def test_capture_manifest_order_budget_and_repeated_refs(tmp_path, monkeypatch, repeat):
+    from msgflux._private.checkpoint_handoff import HistoryHandoff
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "capture.db")
+    try:
+        store.commit_state(
+            *_RUN, {"messages": {"items": [_message(i, str(i)) for i in range(3)]}}
+        )
+        refs = list(_rows(store))
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE item_ref=?",
+                ('{"text":"雪"}', refs[1]),
+            )
+        payloads = _rows(store)
+        # JSON decoding can populate the UTF-8 cache before handoff accounting.
+        store._decode_item_payload(*_RUN[:2], refs[1], payloads[refs[1]])
+        order = [2, 1, 2, 0] if repeat else [2, 1, 0]
+        batch = [
+            {"item_ref": refs[i], "item_id": f"ação😀-{pos}"}
+            for pos, i in enumerate(order)
+        ]
+        keys = store._batch_item_refs(*_RUN[:2], batch)
+        assert keys == [refs[2], refs[1], refs[0]]
+        expected = HistoryHandoff()
+        for entry in batch:
+            expected.add(payloads[entry["item_ref"]], entry["item_id"], validated=True)
+        cost = HistoryHandoff().remaining - expected.remaining
+        native = sqlite.capture_indexed_items
+        calls = []
+
+        def trace(rows, *args):
+            calls.append(True)
+            return native(reversed(list(rows)), *args)
+
+        if native is not None:
+            monkeypatch.setattr(sqlite, "capture_indexed_items", trace)
+        for budget in (cost + 1, cost, 1):
+            result = HistoryHandoff(remaining=budget)
+            store._validate_item_batch(*_RUN[:2], batch, keys, result)
+            assert result.rows == (expected.rows if budget > cost else [])
+            assert result.remaining == max(0, budget - cost)
+        if native is not None and store._has_json_each:
+            assert len(calls) == (0 if repeat else 3)
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item='[]' WHERE item_ref=?",
+                (refs[1],),
+            )
+        with pytest.raises(ValueError, match="missing or corrupted") as error:
+            store._validate_item_batch(
+                *_RUN[:2], batch, keys, HistoryHandoff(remaining=1)
+            )
+        assert str(error.value).endswith(repr(refs[1]))
+    finally:
+        store.close()
+
+
+def test_restore_binds_decoder_once_and_detaches_deep_repeated_payloads(
+    tmp_path, monkeypatch
+):
+    from msgflux.data.stores.providers import sqlite
+
+    store = SQLiteCheckpointStore(tmp_path / "deep.db")
+    try:
+        content = {"nested": [[[[[[["value"]]]]]]]}
+        items = [_message(i, content) for i in range(132)]
+        store.commit_state(*_RUN, {"messages": {"items": items}})
+        assert len(_rows(store)) == 1
+        decoder = sqlite.typed_item_decoder
+        calls = []
+
+        def bind():
+            calls.append(True)
+            return decoder()
+
+        monkeypatch.setattr(sqlite, "typed_item_decoder", bind)
+        restored = store.load_state(*_RUN)["messages"]["items"]
+        assert calls == [True]
+        assert restored == items
+        restored[0]["content"]["nested"].clear()
+        assert restored[1]["content"] == content
+
+        calls.clear()
+        page = store.load_history_page(*_RUN[:2], limit=32)
+        if store._has_json_each:
+            assert calls == [True]
+        assert page.items == tuple(items[-32:])
+        page.items[0]["content"]["nested"].clear()
+        assert page.items[1]["content"] == content
+    finally:
+        store.close()
+
+
+def _hint(store, run="run"):
+    row = store._conn.execute(
+        "SELECT state FROM checkpoints WHERE run_id=?", (run,)
+    ).fetchone()
+    return msgspec.json.decode(row[0])["_messages"]["payload_size_hint"]
+
+
+def test_payload_hint_counts_occurrences_and_resets_on_replacement(tmp_path):
+    store = SQLiteCheckpointStore(tmp_path / "hint.db")
+    try:
+        items = [_message(i, "repeated") for i in range(127)]
+        ack = store.commit_state(*_RUN, {"messages": {"items": items}})
+        size = len(next(iter(_rows(store).values())))
+        assert _hint(store) == 127 * size
+        store.append_state(
+            *_RUN, [_message(127, "repeated"), _message(128, "repeated")], base=ack.base
+        )
+        assert _hint(store) == 129 * size
+        store.commit_state(
+            *_RUN, {"messages": {"items": items[:2]}}, expected_revision=2
+        )
+        assert _hint(store) == 2 * size
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("fallback", [True, False])
+def test_oversized_history_skips_capture_but_validates_every_row(
+    tmp_path, monkeypatch, fallback
+):
+    from msgflux._private.checkpoint_handoff import HistoryHandoff
+    from msgflux.data.stores.providers import sqlite
+
+    if fallback:
+        monkeypatch.setattr(sqlite, "_install_sqlite_guard", None)
+    path = tmp_path / "budget.db"
+    store = SQLiteCheckpointStore(path)
+    items = [_message(0, "large" * 110000), _message(1, "small")]
+    try:
+        store.commit_state(*_RUN, {"status": "completed", "messages": {"items": items}})
+        assert _hint(store) > HistoryHandoff().remaining
+    finally:
+        store.close()
+    store = SQLiteCheckpointStore(path)
+    try:
+
+        def validate():
+            transfer = HistoryHandoff()
+            store._load_latest_for_validation(
+                *_RUN[:2], needs_messages=lambda _: False, capture=transfer
+            )
+            assert transfer.remaining == 0 and not transfer.rows
+
+        def unexpected(*args):
+            pytest.fail("should not start a transfer")
+
+        monkeypatch.setattr(sqlite, "capture_indexed_items", unexpected)
+        monkeypatch.setattr(HistoryHandoff, "add", unexpected)
+        queries = []
+        store._conn.set_trace_callback(queries.append)
+        validate()
+        store._conn.set_trace_callback(None)
+        assert any("msgspec_map(" in q for q in queries) == (
+            store._conn.has_frame_guard
+            and store._has_json_each
+            and sqlite.validate_indexed_items is not None
+        )
+        with store._conn:
+            store._conn.execute(
+                "UPDATE checkpoint_message_items SET item=? WHERE length(item)<100",
+                (b"bad",),
+            )
+        with pytest.raises(ValueError):
+            validate()
+    finally:
+        store.close()

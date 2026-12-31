@@ -414,7 +414,10 @@ class _FakeEmptyStreamProvider:
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_agent_accepts_completed_empty_fake_provider_stream(tmp_path, asynchronous):
+@pytest.mark.asyncio
+async def test_agent_accepts_completed_empty_fake_provider_stream(
+    tmp_path, asynchronous
+):
     agent = Agent(
         name="empty-stream-agent",
         model=_FakeEmptyStreamProvider(),
@@ -424,7 +427,7 @@ def test_agent_accepts_completed_empty_fake_provider_stream(tmp_path, asynchrono
 
     try:
         if asynchronous:
-            response = asyncio.run(agent.acall("hello"))
+            response = await agent.acall("hello")
         else:
             response = agent("hello")
 
@@ -434,8 +437,9 @@ def test_agent_accepts_completed_empty_fake_provider_stream(tmp_path, asynchrono
         assert response.response_type == "text_generation"
         assert response.data == ""
         assert response.metadata["provider"] == "fake"
+        assert [chunk async for chunk in response.consume()] == []
     finally:
-        asyncio.run(agent.aclose())
+        await agent.aclose()
 
 
 @pytest.mark.parametrize("mode", ["sync", "async"])

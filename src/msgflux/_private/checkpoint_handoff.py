@@ -15,7 +15,7 @@ _ENTRY_OVERHEAD = 96
 class HistoryHandoff(msgspec.Struct):
     """At most one pending history per service, never one per idle session."""
 
-    rows: list[tuple[str | bytes, str]] = msgspec.field(default_factory=list)
+    rows: list[tuple[str | bytes, str, bool]] = msgspec.field(default_factory=list)
     remaining: int = _HANDOFF_BYTES
     stamp: tuple | None = None
 
@@ -28,7 +28,9 @@ class HistoryHandoff(msgspec.Struct):
         minimum = min(sys.getsizeof(""), sys.getsizeof(b""))
         return count * (minimum + sys.getsizeof("") + _ENTRY_OVERHEAD) < _HANDOFF_BYTES
 
-    def add(self, text: str | bytes, item_id: str | None) -> None:
+    def add(
+        self, text: str | bytes, item_id: str | None, *, validated: bool = False
+    ) -> None:
         if not self.remaining:
             return
         cost = sys.getsizeof(text) + sys.getsizeof(item_id) + _ENTRY_OVERHEAD
@@ -36,7 +38,7 @@ class HistoryHandoff(msgspec.Struct):
             self.clear()
             return
         self.remaining -= cost
-        self.rows.append((text, item_id))
+        self.rows.append((text, item_id, validated))
 
     def clear(self) -> None:
         # Detach the list. A child task may have already taken it for decoding.

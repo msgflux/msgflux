@@ -294,20 +294,9 @@ class AgentModelRuntimeMixin:
             tool_filter=tool_filter,
             model_messages=model_messages,
             scope=effective_scope,
-            transform_tool_catalog=False,
-            transform_system_prompt=False,
+            defer_transforms=True,
         )
-        model_execution_params = await self._atransform_model_tool_catalog(
-            model_execution_params,
-            vars=vars,
-            scope=effective_scope,
-        )
-        model_execution_params.system_prompt = self._build_system_prompt(
-            vars=vars,
-            tool_catalog=model_execution_params.tool_catalog,
-            apply_hooks=False,
-        )
-        model_execution_params = await self._atransform_model_system_prompt(
+        model_execution_params = await self._afinalize_model_execution(
             model_execution_params,
             vars=vars,
             scope=effective_scope,
@@ -484,21 +473,10 @@ class AgentModelRuntimeMixin:
             model_preference=model_preference,
             tool_filter=tool_filter,
             drain_notifications=False,
-            transform_tool_catalog=False,
-            transform_system_prompt=False,
+            defer_transforms=True,
         )
         effective_scope = get_execution_context()["scope"]
-        model_execution_params = await self._atransform_model_tool_catalog(
-            model_execution_params,
-            vars=vars or {},
-            scope=effective_scope,
-        )
-        model_execution_params.system_prompt = self._build_system_prompt(
-            vars=vars or {},
-            tool_catalog=model_execution_params.tool_catalog,
-            apply_hooks=False,
-        )
-        model_execution_params = await self._atransform_model_system_prompt(
+        model_execution_params = await self._afinalize_model_execution(
             model_execution_params,
             vars=vars or {},
             scope=effective_scope,
@@ -514,18 +492,28 @@ class AgentModelRuntimeMixin:
         )
         return await self.model.awarmup_system_prompt(**params)
 
-    async def _atransform_model_system_prompt(
+    async def _afinalize_model_execution(
         self,
         model_execution_params: dotdict,
         *,
         vars: Mapping[str, Any],
-        scope: Optional[ExecutionScope] = None,
+        scope: ExecutionScope,
     ) -> dotdict:
+        # A catalog hook can change the schemas embedded in the prompt.
+        # Render once, after the final catalog is known.
+        model_execution_params = await self._atransform_model_tool_catalog(
+            model_execution_params, vars=vars, scope=scope
+        )
+        system_prompt = self._build_system_prompt(
+            vars=vars,
+            tool_catalog=model_execution_params.tool_catalog,
+            apply_hooks=False,
+        )
         prompt_ctx = await self._arun_lifecycle_hooks(
             "transform_system_prompt",
             ModelContext(
-                system_prompt=model_execution_params.system_prompt or "",
-                scope=scope or get_execution_context()["scope"],
+                system_prompt=system_prompt or "",
+                scope=scope,
                 vars=vars,
                 tool_catalog=model_execution_params.tool_catalog,
             ),
@@ -626,8 +614,10 @@ class AgentModelRuntimeMixin:
             tool_catalog=tool_catalog,
             _apply_hooks=apply_hooks,
         )
-        portable_schemas = tool_catalog.portable_schemas() if tool_catalog else []
-        if is_subclass_of(self.generation_schema, ToolFlowControl) and portable_schemas:
+        if is_subclass_of(self.generation_schema, ToolFlowControl) and tool_catalog:
+            portable_schemas = tool_catalog.portable_schemas()
+            if not portable_schemas:
+                return system_prompt or None
             tools_template = self.generation_schema.tools_template
             inputs = {
                 "tool_schemas": portable_schemas,
@@ -656,8 +646,7 @@ class AgentModelRuntimeMixin:
         drain_notifications: bool = True,
         scope: Optional[ExecutionScope] = None,
         model_messages: Any = None,
-        transform_tool_catalog: bool = True,
-        transform_system_prompt: bool = True,
+        defer_transforms: bool = False,
     ) -> Mapping[str, Any]:
         effective_scope = scope or get_execution_context()["scope"]
         if model_messages is None:
@@ -686,25 +675,23 @@ class AgentModelRuntimeMixin:
                 entry for entry in tool_entries if tool_filter_policy.allows(entry.name)
             ]
 
-        tool_catalog = tool_catalog.with_tools(entry.name for entry in tool_entries)
-        search_entry = tool_catalog.search_entry
-        if (
-            tool_filter_policy is not None
-            and search_entry is not None
-            and not tool_filter_policy.allows(search_entry.name)
-        ):
-            tool_catalog = msgspec.structs.replace(
-                tool_catalog,
-                entries=tuple(
-                    entry
-                    for entry in tool_catalog.entries
-                    if entry.catalog_role != "search"
-                ),
-            )
-        tool_catalog = tool_catalog.with_choice(
-            self._resolve_tool_choice(tool_choice, tool_entries)
-        )
-        if transform_tool_catalog:
+            tool_catalog = tool_catalog.with_tools(entry.name for entry in tool_entries)
+            search_entry = tool_catalog.search_entry
+            if search_entry is not None and not tool_filter_policy.allows(
+                search_entry.name
+            ):
+                tool_catalog = msgspec.structs.replace(
+                    tool_catalog,
+                    entries=tuple(
+                        entry
+                        for entry in tool_catalog.entries
+                        if entry.catalog_role != "search"
+                    ),
+                )
+        choice = self._resolve_tool_choice(tool_choice, tool_entries)
+        if choice != tool_catalog.choice:
+            tool_catalog = tool_catalog.with_choice(choice)
+        if not defer_transforms:
             tool_catalog = self._transform_model_tool_catalog(
                 tool_catalog,
                 messages=model_messages,
@@ -712,11 +699,11 @@ class AgentModelRuntimeMixin:
                 scope=effective_scope,
             )
         tool_catalog = tool_catalog if tool_catalog.visible_entries() else None
-        system_prompt = self._build_system_prompt(
-            vars=vars,
-            tool_catalog=tool_catalog,
-            apply_hooks=transform_system_prompt,
-        )
+        system_prompt = None
+        if not defer_transforms:
+            system_prompt = self._build_system_prompt(
+                vars=vars, tool_catalog=tool_catalog, apply_hooks=True
+            )
 
         model_execution_params = dotdict(
             messages=model_messages,

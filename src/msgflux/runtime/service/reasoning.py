@@ -6,13 +6,20 @@ from msgflux.models.profiles.catalog import discover_profiles
 from msgflux.runtime.service.records import ThreadReasoningEffort
 
 
-async def reasoning_effort_status(store, thread_id, session):
+async def reasoning_effort_status(store, thread_id, session, *, run_read=None):
     """Read the saved selection and discover levels for a fixed chat model."""
     agent = session.agent
     scope = session.scope(thread_id)
-    with session.context(scope):
-        current = agent.get_reasoning_effort(scope=scope)
-    desired = store.thread_effort(thread_id)
+
+    def read_inputs():
+        with session.context(scope):
+            current = agent.get_reasoning_effort(scope=scope)
+        return current, store.thread_effort(thread_id)
+
+    if run_read is None:
+        current, desired = await asyncio.to_thread(read_inputs)
+    else:
+        current, desired = await run_read(read_inputs)
     pending = desired if desired != current else None
     model = agent.model
     provider = getattr(model, "provider", None)
@@ -25,7 +32,10 @@ async def reasoning_effort_status(store, thread_id, session):
         and supports_effort()
     ):
         return ThreadReasoningEffort(current, pending, ())
-    profiles = await asyncio.to_thread(discover_profiles, (provider,))
+    if run_read is None:
+        profiles = await asyncio.to_thread(discover_profiles, (provider,))
+    else:
+        profiles = await run_read(discover_profiles, (provider,))
     profile = profiles.get(provider)
     entry = profile.models.get(model_id) if profile else None
     options = entry.capabilities.reasoning_efforts if entry else ()

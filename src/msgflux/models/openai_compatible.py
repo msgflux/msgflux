@@ -18,6 +18,7 @@ from msgflux.chat_messages import ChatMessages, _history_for_read
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import AbortRequestedError
 from msgflux.generation.control_flow import ToolFlowControl
+from msgflux.models._http_json import ChatMLUpload, prepare_chatml_upload
 from msgflux.models.base import BaseModel
 from msgflux.models.cache import ResponseCache, generate_cache_key
 from msgflux.models.chat_api import (
@@ -1875,30 +1876,23 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             },
         }
 
-    def _check_cache(self, **kwargs):
-        if self.enable_cache and self._response_cache:
-            scope = get_execution_context().get("scope")
-            cache_key = generate_cache_key(
-                **kwargs,
-                _sampling_run_params=self.sampling_run_params,
-                _chat_settings=self.chat_settings,
-                _account_name=getattr(scope, "account_name", None),
-            )
-            hit, cached_response = self._response_cache.get(cache_key)
-            if hit:
-                return cached_response
-        return None
+    def _lookup_cache(self, kwargs):
+        """Keep the logical request key local across transport preparation and I/O."""
+        if not self.enable_cache or self._response_cache is None:
+            return None, None
+        scope = get_execution_context().get("scope")
+        key = generate_cache_key(
+            **kwargs,
+            _sampling_run_params=self.sampling_run_params,
+            _chat_settings=self.chat_settings,
+            _account_name=getattr(scope, "account_name", None),
+        )
+        _, response = self._response_cache.get(key)
+        return key, response
 
-    def _store_cache(self, response, **kwargs):
-        if self.enable_cache and self._response_cache:
-            scope = get_execution_context().get("scope")
-            cache_key = generate_cache_key(
-                **kwargs,
-                _sampling_run_params=self.sampling_run_params,
-                _chat_settings=self.chat_settings,
-                _account_name=getattr(scope, "account_name", None),
-            )
-            self._response_cache.set(cache_key, response)
+    def _store_cache(self, key, response):
+        if key is not None and self.enable_cache and self._response_cache is not None:
+            self._response_cache.set(key, response)
 
     def _prepare_generate_kwargs(self, kwargs):
         """Prepare generation kwargs and derive the OpenAI transport schema.
@@ -1963,9 +1957,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         tool_routes = self._request_native_tool_routes(
             kwargs, kwargs.get("tool_catalog")
         )
-        cache_kwargs = dict(kwargs)
         cache_timer = ModelRequestTimer(source="cache")
-        cached = self._check_cache(**kwargs)
+        cache_key, cached = self._lookup_cache(kwargs)
         if cached is not None:
             response = copy(cached)
             response.metadata = deepcopy(cached.metadata)
@@ -1992,10 +1985,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             response.metadata.model.update(request_metadata)
         response.metadata.timing = request_timer.finish()
 
-        self._store_cache(
-            response,
-            **cache_kwargs,
-        )
+        self._store_cache(cache_key, response)
         return response
 
     async def _agenerate(self, **kwargs: Mapping[str, Any]) -> ModelResponse:
@@ -2003,9 +1993,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         tool_routes = self._request_native_tool_routes(
             kwargs, kwargs.get("tool_catalog")
         )
-        cache_kwargs = dict(kwargs)
         cache_timer = ModelRequestTimer(source="cache")
-        cached = self._check_cache(**kwargs)
+        cache_key, cached = self._lookup_cache(kwargs)
         if cached is not None:
             response = copy(cached)
             response.metadata = deepcopy(cached.metadata)
@@ -2032,14 +2021,38 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             response.metadata.model.update(request_metadata)
         response.metadata.timing = request_timer.finish()
 
-        self._store_cache(
-            response,
-            **cache_kwargs,
-        )
+        self._store_cache(cache_key, response)
         return response
 
     def _stream_generate(self, **kwargs: Mapping[str, Any]) -> ModelStreamResponse:
         return self.api_adapter.stream(self, **kwargs)
+
+    def _chat_reasoning_buffer(self) -> list[str] | StreamText:
+        # Visible deltas already live in the replay journal. Keep references
+        # until the final join. Hidden tool reasoning needs bounded batches.
+        return [] if self.return_reasoning else StreamText()
+
+    def _publish_stream_result(
+        self,
+        stream_response: ModelStreamResponse,
+        aggregator: ToolCallAggregator,
+        fragments: list[str] | StreamText,
+    ) -> None:
+        """Share one immutable reasoning value across enabled consumers."""
+        has_calls = bool(aggregator.tool_calls)
+        include_tool_reasoning = self.reasoning_in_tool_call and has_calls
+        reasoning = None
+        if self.return_reasoning or include_tool_reasoning:
+            reasoning = (
+                "".join(fragments) if isinstance(fragments, list) else fragments.value()
+            ) or None
+        if has_calls:
+            if include_tool_reasoning and reasoning:
+                aggregator.reasoning = reasoning
+            stream_response.data = aggregator
+            if not stream_response.first_chunk_event.is_set():
+                stream_response.first_chunk_event.set()
+        stream_response.reasoning = reasoning if self.return_reasoning else None
 
     def _stream_chat_completions_generate(  # noqa: C901
         self, **kwargs: Mapping[str, Any]
@@ -2050,8 +2063,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         metadata = self._build_response_metadata(None)
         if effective_effort is not None:
             metadata.model.reasoning_effort = effective_effort
-        reasoning_tool_call = ""
-        reasoning_accumulated = ""
+        reasoning = self._chat_reasoning_buffer()
         reasoning_stream_started = False
         pending_content: list[str] = []
         has_tools = bool(kwargs.get("tools"))
@@ -2092,11 +2104,10 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                         )
 
                     if reasoning_chunk:
-                        if self.reasoning_in_tool_call:
-                            reasoning_tool_call += reasoning_chunk
+                        if self.return_reasoning or self.reasoning_in_tool_call:
+                            reasoning.append(reasoning_chunk)
                         if self.return_reasoning:
                             request_timer.mark_first_output()
-                            reasoning_accumulated += reasoning_chunk
                             reasoning_stream_started = True
                             self._stream_add_reasoning_chunk(
                                 stream_response,
@@ -2134,12 +2145,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             self._finish_chat_completion_content(
                 stream_response, pending_content, aggregator
             )
-            if aggregator.tool_calls:
-                if reasoning_tool_call:
-                    aggregator.reasoning = reasoning_tool_call
-                stream_response.data = aggregator
-                stream_response.first_chunk_event.set()
-            stream_response.reasoning = reasoning_accumulated or None
+            self._publish_stream_result(stream_response, aggregator, reasoning)
             self._set_stop_metadata(metadata, finish_reason=finish_reason)
         except Exception as e:
             final_status = (
@@ -2171,8 +2177,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         metadata = self._build_response_metadata(None)
         if effective_effort is not None:
             metadata.model.reasoning_effort = effective_effort
-        reasoning_tool_call = ""
-        reasoning_accumulated = ""
+        reasoning = self._chat_reasoning_buffer()
         reasoning_stream_started = False
         pending_content: list[str] = []
         has_tools = bool(kwargs.get("tools"))
@@ -2219,11 +2224,10 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
                         )
 
                     if reasoning_chunk:
-                        if self.reasoning_in_tool_call:
-                            reasoning_tool_call += reasoning_chunk
+                        if self.return_reasoning or self.reasoning_in_tool_call:
+                            reasoning.append(reasoning_chunk)
                         if self.return_reasoning:
                             request_timer.mark_first_output()
-                            reasoning_accumulated += reasoning_chunk
                             reasoning_stream_started = True
                             self._stream_add_reasoning_chunk(
                                 stream_response,
@@ -2264,12 +2268,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             self._finish_chat_completion_content(
                 stream_response, pending_content, aggregator
             )
-            if aggregator.tool_calls:
-                if reasoning_tool_call:
-                    aggregator.reasoning = reasoning_tool_call
-                stream_response.data = aggregator
-                stream_response.first_chunk_event.set()
-            stream_response.reasoning = reasoning_accumulated or None
+            self._publish_stream_result(stream_response, aggregator, reasoning)
             self._set_stop_metadata(metadata, finish_reason=finish_reason)
         except asyncio.CancelledError as error:
             cancellation_error = error
@@ -2675,18 +2674,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         state: dict[str, Any],
     ) -> None:
         self._flush_responses_content(stream_response, aggregator, state)
-        has_calls = bool(aggregator.tool_calls)
-        include_tool_reasoning = self.reasoning_in_tool_call and has_calls
-        reasoning = None
-        if self.return_reasoning or include_tool_reasoning:
-            reasoning = state["reasoning"].value() or None
-        if has_calls:
-            if include_tool_reasoning and reasoning:
-                aggregator.reasoning = reasoning
-            stream_response.data = aggregator
-            if not stream_response.first_chunk_event.is_set():
-                stream_response.first_chunk_event.set()
-        stream_response.reasoning = reasoning if self.return_reasoning else None
+        self._publish_stream_result(stream_response, aggregator, state["reasoning"])
         stream_response.reasoning_summary = (
             state["reasoning_summary"].value() or None
             if self.return_reasoning
@@ -2819,12 +2807,35 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         prefilling: Optional[str],
         tool_catalog: "Optional[Union[ToolCatalog, ToolCatalogView]]",
         *,
+        _stream: bool = False,
         logprobs: Optional[bool] = None,
         top_logprobs: Optional[int] = None,
         extra_body: Optional[Dict[str, Any]] = None,
         extra_body_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        updated_effort = reasoning_effort_from_history(_history_for_read(messages))
+        updated_effort = reasoning_effort_from_history(messages)
+        if (
+            _stream
+            and type(messages) is ChatMessages
+            and messages._prefix.sized_upload
+            and not prefilling
+            and not self.chat_extensions
+            and self.provider is not None
+            and type(self.api_adapter) is OpenAIChatCompletionsAPI
+            and type(self.chat_transport) is HTTPChatTransport
+            and type(self.chat_transport.http) is HTTPTransport
+            and self.chat_transport.http._owns_client
+            and self.chat_transport.http._owns_async_client
+            and getattr(self._project_chat_history, "__func__", None)
+            is OpenAICompatibleChatCompletion._project_chat_history
+        ):
+            # Provider wrappers still receive the original history for session
+            # routing. Only the standard adapter may see a detached upload.
+            upload = prepare_chatml_upload(
+                messages, self.reasoning_codec, system_prompt
+            )
+            if upload is not None:
+                messages = upload
         params = self.api_adapter.build_generation_params(
             self,
             messages,
@@ -2851,6 +2862,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         return params
 
     def _project_chat_history(self, messages, system_prompt):
+        if type(messages) is ChatMLUpload:
+            return messages
         if isinstance(messages, ChatMessages):
             messages = messages.to_chatml(
                 provider=self.provider,
@@ -3087,7 +3100,8 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
         *,
         native_deferred: bool = False,
     ) -> Dict[str, Any]:
-        function = deepcopy(entry.to_function_schema()["function"])
+        # to_function_schema already detaches the nested parameters container.
+        function = entry.to_function_schema()["function"]
         tool = {"type": "function", **function}
         tool.setdefault("parameters", None)
         tool.setdefault("strict", False)
@@ -3279,6 +3293,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             system_prompt,
             prefilling,
             None if is_flow_control else tool_catalog,
+            _stream=stream is True,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             extra_body=extra_body,
@@ -3367,6 +3382,7 @@ class OpenAICompatibleChatCompletion(OpenAICompatibleModel, ChatCompletionModel)
             system_prompt,
             prefilling,
             None if is_flow_control else tool_catalog,
+            _stream=stream is True,
             logprobs=logprobs,
             top_logprobs=top_logprobs,
             extra_body=extra_body,

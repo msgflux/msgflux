@@ -435,7 +435,7 @@ class AnthropicThinkingCodec(OpenAICompatibleReasoningCodec):
 # Capture the implementations so an overridden callback still gets an eager
 # snapshot even if it is installed on a built-in class.
 _REPLAY_METHODS = {
-    cls: (cls.encode_chat_message, cls.encode_responses_item)
+    cls: (cls.encode_chat_message, cls.encode_responses_item, cls.matches_state)
     for cls in (
         ReasoningCodec,
         OpenAICompatibleReasoningCodec,
@@ -451,6 +451,14 @@ _REPLAY_METHODS = {
 }
 
 
+def _ignores_chat_reasoning(codec: ReasoningCodec | None) -> bool:
+    """Only called after the built-in replay methods have been verified."""
+    return (
+        codec is not None
+        and type(codec).encode_chat_message is _REPLAY_METHODS[ReasoningCodec][0]
+    )
+
+
 def _can_stream_replay(codec: ReasoningCodec | None) -> bool:
     if codec is None:
         return True
@@ -461,4 +469,5 @@ def _can_stream_replay(codec: ReasoningCodec | None) -> bool:
         and not vars(codec)
         and cls.encode_chat_message is methods[0]
         and cls.encode_responses_item is methods[1]
+        and cls.matches_state is methods[2]
     )
