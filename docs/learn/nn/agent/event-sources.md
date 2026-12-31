@@ -147,3 +147,17 @@ Do not also configure an Authorization header through `headers_env`.
 Rotate with `set_event_token` or remove with
 `accounts.remove_event_token(url, "ci")`. Changes apply on the next
 connection. Neither operation changes the credentials used by models.
+
+## Verify recovery with a live bot
+
+With `mcp-server-filesystem` on your PATH and an OpenCode Go account named
+`work`, run this opt-in test from the repository root. It makes a paid model call.
+
+```bash
+MSGFLUX_LIVE_ACCOUNT=work MSGFLUX_LIVE_MCP=1 uv run --extra service pytest -q tests/integration/test_live_service_mcp.py -k sse_window
+```
+
+The local SSE endpoint replays an event after the service restarts. The test
+checks that the service resumes with `Last-Event-ID`, combines two distinct
+events into one delivery and wakes the bot once. The bot must read a random
+marker through the filesystem MCP server to complete the test.
