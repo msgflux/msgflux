@@ -31,7 +31,9 @@ def _prompt_parser() -> argparse.ArgumentParser:
             "msgflux threads result THREAD_ID [--wait]; "
             "msgflux threads interrupt/stop THREAD_ID; "
             "msgflux threads delete THREAD_ID; "
+            "msgflux deliveries list/inspect/retry [DELIVERY_ID]; "
             "msgflux agents ls; msgflux agents inspect AGENT_ID; "
+            "msgflux agents status; msgflux agents activity AGENT_ID; "
             "msgflux threads ls; msgflux threads watch THREAD_ID; "
             "msgflux threads steer THREAD_ID -m MESSAGE; "
             "msgflux config get/set/unset/validate; "
@@ -222,7 +224,7 @@ def _dispatch_administration(args: list[str]) -> bool:
 
         mcp_main(args[1:])
         return True
-    if args and args[0] in {"runs", "threads", "agents"}:
+    if args and args[0] in {"runs", "threads", "agents", "deliveries"}:
         from msgflux.runtime.service.local.cli import (  # noqa: PLC0415
             main as service_main,
         )

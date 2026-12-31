@@ -1983,3 +1983,31 @@ before grouping and the agent rate limit counts individual accepted events.
 SQLite commits the batch and its member IDs together. The same dispatcher
 handles windows and scheduled messages. Once claimed, a batch is immutable,
 including during a retry. Restarting the service preserves pending windows.
+
+## Inspect and retry deliveries
+
+Use these commands to find deliveries that exhausted their retry budget.
+Inspect the error code, thread and attempt count before correcting the
+underlying issue.
+
+```bash
+msgflux deliveries list --failed --limit 20
+msgflux deliveries inspect DELIVERY_ID --json
+msgflux deliveries retry DELIVERY_ID
+```
+
+Replace `DELIVERY_ID` with a listed ID. Retry requeues an unexpired dead
+letter using its original identity. It never authorizes pending actions or
+resumes blocked execution. Only delivery failures appear in `--failed`.
+A model failure after admission belongs to the run.
+
+```bash
+msgflux agents status
+msgflux agents activity reviewer --limit 10 --json
+```
+
+The first command shows active runs, listeners, listeners retrying,
+outstanding deliveries and dead letters per registration. The second reads
+the reviewer's ten most recently updated deliveries. Lists default to 50
+items and accept limits between 1 and 200. All commands support `--json`.
+The journal views omit message bodies, event payloads and exception text.

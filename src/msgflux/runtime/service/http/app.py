@@ -301,6 +301,29 @@ def create_service_app(  # noqa: C901
     async def list_agents() -> Response:
         return _response(AgentsResponse(agents=service.agents()))
 
+    @router.route("GET", "/v1/agents/status")
+    async def agents_status() -> Response:
+        return _response({"agents": await service.agents_status()})
+
+    @router.route("GET", "/v1/agents/{agent_id}/activity")
+    async def agent_activity(agent_id: str, *, limit: int = 50) -> Response:
+        return _response(
+            {"deliveries": await service.agent_activity(agent_id, limit=limit)}
+        )
+
+    @router.route("GET", "/v1/deliveries")
+    async def list_deliveries(*, failed: bool = False, limit: int = 50) -> Response:
+        items = await service.list_deliveries(failed=failed, limit=limit)
+        return _response({"deliveries": items})
+
+    @router.route("GET", "/v1/deliveries/{delivery_id}")
+    async def inspect_delivery(delivery_id: str) -> Response:
+        return _response(await service.inspect_delivery(delivery_id))
+
+    @router.route("POST", "/v1/deliveries/{delivery_id}/retry")
+    async def retry_delivery(delivery_id: str) -> Response:
+        return _response(await service.retry_delivery(delivery_id), 202)
+
     @router.route("GET", "/v1/agents/{agent_id}/inspection")
     async def inspect_agent(agent_id: str) -> Response:
         try:

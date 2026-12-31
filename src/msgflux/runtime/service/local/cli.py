@@ -16,6 +16,7 @@ from msgflux._private.event_loop import new_event_loop
 from msgflux.runtime.service.activity import (
     validate_tool_call_limit,
 )
+from msgflux.runtime.service.delivery import validate_delivery_limit
 from msgflux.utils.errors import exception_message
 from msgflux.utils.msgspec import msgspec_dumps
 
@@ -38,6 +39,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
                 "thread results."
             ),
             "runs": "List runs, inspect recovery, resume, or read final results.",
+            "deliveries": "List, inspect, or retry durable service deliveries.",
         }[resource],
     )
     actions = {
@@ -57,24 +59,42 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             "subscriptions",
             "unsubscribe",
         ),
-        "agents": ("ls", "inspect", "subscribe", "subscriptions", "unsubscribe"),
+        "agents": (
+            "ls",
+            "inspect",
+            "status",
+            "activity",
+            "subscribe",
+            "subscriptions",
+            "unsubscribe",
+        ),
+        "deliveries": ("list", "inspect", "retry"),
     }
     parser.add_argument(
         "action", nargs="?", choices=actions[resource], default=actions[resource][0]
     )
-    parser.set_defaults(resource=resource, agent_id=None, thread_id=None, run_id=None)
+    parser.set_defaults(
+        resource=resource,
+        agent_id=None,
+        thread_id=None,
+        run_id=None,
+        delivery_id=None,
+    )
     parser.add_argument(
         "--json",
         action="store_true",
         help="JSON output for operation commands",
     )
-    parser.add_argument(
-        "agent_id" if resource == "agents" else "thread_id",
-        nargs="?",
-        help="agent ID"
-        if resource == "agents"
-        else _help_for(resource, "thread ID", "runs", "threads"),
-    )
+    if resource == "deliveries":
+        parser.add_argument("delivery_id", nargs="?", help="delivery ID")
+    else:
+        parser.add_argument(
+            "agent_id" if resource == "agents" else "thread_id",
+            nargs="?",
+            help="agent ID"
+            if resource == "agents"
+            else _help_for(resource, "thread ID", "runs", "threads"),
+        )
     parser.add_argument("run_id", nargs="?", help=_help_for(resource, "run ID", "runs"))
     parser.add_argument(
         "--stop-timeout",
@@ -119,6 +139,22 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             resource,
             "recent tool calls to show with --tools (defaults to server setting: 10)",
             "runs",
+        )
+        if resource == "runs"
+        else _help_for(
+            resource,
+            "maximum entries to return (1-200; defaults to 50)",
+            "deliveries",
+            "agents",
+        ),
+    )
+    parser.add_argument(
+        "--failed",
+        action="store_true",
+        help=_help_for(
+            resource,
+            "list only failed deliveries",
+            "deliveries",
         ),
     )
     parser.add_argument(
@@ -412,6 +448,8 @@ def _validate_options(args: argparse.Namespace) -> None:
         "subscribe",
         "subscriptions",
         "unsubscribe",
+        "list",
+        "retry",
     }:
         raise SystemExit(
             "--json is only accepted with operation and observation commands"
@@ -420,6 +458,7 @@ def _validate_options(args: argparse.Namespace) -> None:
         raise SystemExit("--model is only accepted with the init action")
 
     _validate_activity_options(args)
+    _validate_delivery_options(args)
     _validate_result_wait(args)
     _validate_schedule(args)
     _normalize_scheduled_steer(args)
@@ -454,12 +493,36 @@ def _validate_activity_options(args):
     if args.tools and not (args.resource == "runs" and args.action == "activity"):
         raise SystemExit("--tools is only accepted with runs activity")
     if args.limit is not None:
+        if (args.resource == "deliveries" and args.action == "list") or (
+            args.resource == "agents" and args.action == "activity"
+        ):
+            _delivery_limit(args)
+            return
+        if args.resource == "deliveries":
+            raise SystemExit("--limit is only accepted with deliveries list")
         if not args.tools:
             raise SystemExit("--limit requires runs activity --tools")
         try:
             validate_tool_call_limit(args.limit)
         except ValueError as error:
             raise SystemExit(str(error)) from error
+
+
+def _validate_delivery_options(args):
+    if args.failed and not (args.resource == "deliveries" and args.action == "list"):
+        raise SystemExit("--failed is only accepted with deliveries list")
+
+
+def _delivery_limit(args):
+    limit = getattr(args, "limit", None)
+    if limit is None:
+        return 50
+
+    try:
+        validate_delivery_limit(limit)
+    except ValueError as error:
+        raise SystemExit(f"--{error}") from error
+    return limit
 
 
 def _validate_schedule(args: argparse.Namespace) -> None:
@@ -612,14 +675,31 @@ def _validate_schedule_target(args: argparse.Namespace) -> bool:
     return False
 
 
+def _validate_agents_target(args: argparse.Namespace) -> None:
+    if args.action == "status":
+        if args.agent_id is not None or args.run_id is not None:
+            raise SystemExit("agents status does not accept an AGENT_ID")
+    elif args.agent_id is None or args.run_id is not None:
+        raise SystemExit(f"agents {args.action} requires exactly one AGENT_ID")
+
+
+def _validate_deliveries_target(args: argparse.Namespace) -> None:
+    if args.action == "list":
+        if args.delivery_id is not None or args.run_id is not None:
+            raise SystemExit("deliveries list does not accept a DELIVERY_ID")
+    elif args.delivery_id is None or args.run_id is not None:
+        raise SystemExit(f"deliveries {args.action} requires exactly one DELIVERY_ID")
+
+
 def _validate_target(args: argparse.Namespace) -> None:
     if _validate_schedule_target(args):
         return
     if args.action == "ls":
         _validate_listing_target(args)
     elif args.resource == "agents":
-        if args.agent_id is None or args.run_id is not None:
-            raise SystemExit(f"agents {args.action} requires exactly one AGENT_ID")
+        _validate_agents_target(args)
+    elif args.resource == "deliveries":
+        _validate_deliveries_target(args)
     elif args.resource == "runs":
         if args.thread_id is None or args.run_id is None:
             raise SystemExit(f"{args.action} requires THREAD_ID and RUN_ID")
@@ -724,8 +804,13 @@ async def _run_operation(args) -> None:
 
             await list_resources(client, args)
             return
-        if args.resource == "agents":
-            await _agents_operation(client, args)
+        if args.resource in {"deliveries", "agents"}:
+            operation = (
+                _deliveries_operation
+                if args.resource == "deliveries"
+                else _agents_operation
+            )
+            await operation(client, args)
             return
         if args.action == "result":
             from msgflux.runtime.service.local.results import (  # noqa: PLC0415
@@ -888,7 +973,115 @@ async def _unsubscribe_thread(client, args) -> None:
     )
 
 
+async def _deliveries_operation(client, args) -> None:
+    if args.action == "list":
+        deliveries = await client.list_deliveries(
+            failed=bool(getattr(args, "failed", False)),
+            limit=_delivery_limit(args),
+        )
+        _write_deliveries("deliveries", deliveries, as_json=args.json)
+    elif args.action == "inspect":
+        _show_delivery(
+            await client.inspect_delivery(args.delivery_id),
+            as_json=args.json,
+        )
+    else:
+        delivery = await client.retry_delivery(args.delivery_id)
+        if args.json:
+            sys.stdout.write(msgspec_dumps(delivery) + "\n")
+        else:
+            sys.stdout.write(
+                f"Retried delivery {_human_value(delivery.delivery_id)} "
+                f"(status={_human_value(delivery.status)}).\n"
+            )
+
+
+def _human_value(value) -> str:
+    from msgflux._private.cli_output import escape_human_text  # noqa: PLC0415
+
+    return escape_human_text(str(value))
+
+
+def _write_deliveries(name, deliveries, *, as_json) -> None:
+    from msgflux.runtime.service.local.listing import _write_listing  # noqa: PLC0415
+
+    rows = [msgspec.to_builtins(delivery) for delivery in deliveries]
+    _write_listing(
+        name,
+        rows,
+        (
+            ("delivery_id", "DELIVERY_ID"),
+            ("thread_id", "THREAD_ID"),
+            ("agent_id", "AGENT_ID"),
+            ("source", "SOURCE"),
+            ("status", "STATUS"),
+            ("attempts", "ATTEMPTS"),
+            ("available_at", "AVAILABLE_AT"),
+            ("next_attempt", "NEXT_ATTEMPT"),
+        ),
+        as_json=as_json,
+    )
+
+
+def _show_delivery(delivery, *, as_json) -> None:
+    if as_json:
+        sys.stdout.write(msgspec_dumps(delivery) + "\n")
+        return
+    for attribute, label in (
+        ("delivery_id", "Delivery"),
+        ("thread_id", "Thread"),
+        ("agent_id", "Agent"),
+        ("source", "Source"),
+        ("status", "Status"),
+        ("attempts", "Attempts"),
+        ("available_at", "Available at"),
+        ("expires_at", "Expires at"),
+        ("next_attempt", "Next attempt"),
+        ("last_error", "Last error"),
+        ("run_id", "Run"),
+        ("updated_at", "Updated at"),
+    ):
+        value = getattr(delivery, attribute)
+        text = "-" if value is None else _human_value(value)
+        sys.stdout.write(f"{label}: {text}\n")
+
+
+async def _agents_status(client, args) -> None:
+    statuses = await client.agents_status()
+    from msgflux.runtime.service.local.listing import _write_listing  # noqa: PLC0415
+
+    rows = [msgspec.to_builtins(status) for status in statuses]
+    _write_listing(
+        "agents",
+        rows,
+        (
+            ("agent_id", "AGENT"),
+            ("active_runs", "ACTIVE_RUNS"),
+            ("subscriptions", "SUBSCRIPTIONS"),
+            ("retrying", "RETRYING"),
+            ("pending", "PENDING"),
+            ("dead_letters", "DEAD_LETTERS"),
+            ("last_activity", "LAST_ACTIVITY"),
+        ),
+        as_json=args.json,
+    )
+
+
+async def _agent_activity(client, args) -> None:
+    deliveries = await client.agent_activity(
+        args.agent_id,
+        limit=_delivery_limit(args),
+    )
+    _write_deliveries("deliveries", deliveries, as_json=args.json)
+
+
 async def _agents_operation(client, args) -> None:
+    if args.action == "status":
+        await _agents_status(client, args)
+        return
+    if args.action == "activity":
+        await _agent_activity(client, args)
+        return
     if args.action in {"subscribe", "subscriptions", "unsubscribe"}:
         await _agent_subscription_operation(client, args)
         return
@@ -1098,23 +1291,12 @@ async def _interrupt_thread(client, args) -> None:
         sys.stdout.write(f"No active run to interrupt for thread {args.thread_id}.\n")
 
 
-def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> None:
-    raw = sys.argv[1:] if argv is None else argv
-    if resource == "agents" and raw and raw[0] in {"add", "mcp"}:
-        from msgflux.runtime.service.local.agent_config_cli import (  # noqa: PLC0415
-            main as edit_agents,
-        )
-
-        return edit_agents(raw)
-    args = _parser(resource).parse_args(_normalize_threads_schedules(raw, resource))
-    _validate_options(args)
-    actions = {
+def _service_actions(resource):
+    return {
         "stop": _run_operation if resource == "threads" else _stop,
         "down": _stop,
         "delete": _run_operation,
-        "inspect": _run_operation
-        if resource in {"runs", "agents"}
-        else _inspect_service,
+        "inspect": _run_operation if resource == "runs" else _inspect_service,
         "resume": _run_operation,
         "interrupt": _run_operation,
         "watch": _run_operation,
@@ -1128,6 +1310,48 @@ def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> No
         "subscriptions": _run_operation,
         "unsubscribe": _run_operation,
     }
+
+
+def _restart_command(args):
+    if args.restart_timeout is not None and args.restart_timeout <= 0:
+        raise SystemExit("--restart-timeout must be positive")
+    from msgflux.runtime.service.local.discovery import (  # noqa: PLC0415
+        restart_local_service,
+    )
+
+    async def restart() -> None:
+        client = await restart_local_service(
+            args.factory,
+            config=args.config,
+            runtime_dir=args.runtime_dir,
+            cwd=args.cwd,
+            restart_timeout=args.restart_timeout or 30,
+        )
+        try:
+            health = await client.health()
+            sys.stdout.write(
+                f"Restarted AgentService {health.instance_id} at {client.base_url}\n"
+            )
+        finally:
+            await client.aclose()
+
+    asyncio.run(restart())
+
+
+def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> None:
+    raw = sys.argv[1:] if argv is None else argv
+    if resource == "agents" and raw and raw[0] in {"add", "mcp"}:
+        from msgflux.runtime.service.local.agent_config_cli import (  # noqa: PLC0415
+            main as edit_agents,
+        )
+
+        return edit_agents(raw)
+    args = _parser(resource).parse_args(_normalize_threads_schedules(raw, resource))
+    _validate_options(args)
+    if resource in {"agents", "deliveries"}:
+        asyncio.run(_run_operation(args))
+        return
+    actions = _service_actions(resource)
     if args.action in actions:
         asyncio.run(actions[args.action](args))
         return
@@ -1138,30 +1362,7 @@ def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> No
         _initialize_config(args)
         return
     if args.action == "restart":
-        if args.restart_timeout is not None and args.restart_timeout <= 0:
-            raise SystemExit("--restart-timeout must be positive")
-        from msgflux.runtime.service.local.discovery import (  # noqa: PLC0415
-            restart_local_service,
-        )
-
-        async def restart() -> None:
-            client = await restart_local_service(
-                args.factory,
-                config=args.config,
-                runtime_dir=args.runtime_dir,
-                cwd=args.cwd,
-                restart_timeout=args.restart_timeout or 30,
-            )
-            try:
-                health = await client.health()
-                sys.stdout.write(
-                    f"Restarted AgentService {health.instance_id} "
-                    f"at {client.base_url}\n"
-                )
-            finally:
-                await client.aclose()
-
-        asyncio.run(restart())
+        _restart_command(args)
         return
     if args.cwd is not None:
         os.chdir(args.cwd.expanduser().resolve())

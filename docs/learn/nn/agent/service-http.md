@@ -1409,3 +1409,34 @@ automatic reconnect loop. `await session.inspect_run(run_id)` returns the same i
 record as the embedded CodingSession. `session.aclose()` is an optional no-op because the facade
 borrows its client and owns no background tasks; a UI can close its active watch
 context on shutdown, while the host closes the shared HTTP client.
+
+## Delivery operations
+
+Use the authenticated client to inspect the journal without loading agent
+sessions. This example shows listener health and each failed delivery's
+last error code.
+
+```python
+for status in await client.agents_status():
+    print(status.agent_id, status.retrying, status.dead_letters)
+for item in await client.list_deliveries(failed=True, limit=20):
+    print(item.delivery_id, item.last_error)
+```
+
+After addressing the failure, retry a selected ID and read its journal
+state. The retry response confirms queueing. The agent may still be waiting
+for an approval or recovery.
+
+```python
+await client.retry_delivery(delivery_id)
+print(await client.inspect_delivery(delivery_id))
+print(await client.agent_activity("reviewer", limit=10))
+```
+
+| Method | Path | Result |
+| --- | --- | --- |
+| GET | `/v1/deliveries?failed=true&limit=20` | Recent dead letters. Omit `failed` for all statuses. |
+| GET | `/v1/deliveries/{delivery_id}` | Metadata for one delivery. |
+| POST | `/v1/deliveries/{delivery_id}/retry` | HTTP 202 on requeue, 409 for an ineligible delivery. |
+| GET | `/v1/agents/status` | Worker, listener and journal counts per registered agent. |
+| GET | `/v1/agents/{agent_id}/activity?limit=10` | Recent deliveries across that agent's threads. |
