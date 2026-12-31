@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import re
 from dataclasses import dataclass
+from datetime import datetime
 from time import time
 from typing import TYPE_CHECKING
 
@@ -14,6 +16,24 @@ from msgflux.logger import logger
 
 if TYPE_CHECKING:
     from msgflux.runtime.service.api import AgentService
+
+
+def parse_schedule(value: str) -> float:
+    """Resolve relative times on the service clock, requiring explicit offsets."""
+    if not isinstance(value, str):
+        raise TypeError("schedule must be a string")
+    now = time()
+    match = re.fullmatch(r"([1-9][0-9]{0,8})([smhd])", value)
+    if match:
+        unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+        return now + int(match[1]) * unit
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError("Expected a positive duration or ISO timestamp") from exc
+    if stamp.tzinfo is None or stamp.timestamp() <= now:
+        raise ValueError("Expected a future ISO timestamp with a timezone")
+    return stamp.timestamp()
 
 
 @dataclass(frozen=True, slots=True)

@@ -32,6 +32,7 @@ from msgflux.runtime.service import (
 from msgflux.runtime.service.activity import (
     validate_tool_call_limit,
 )
+from msgflux.runtime.service.delivery import ThreadDelivery
 from msgflux.runtime.service.http.records import (
     ActiveRunsResponse,
     AgentsResponse,
@@ -50,6 +51,8 @@ from msgflux.runtime.service.http.records import (
     PromptRequest,
     ResumeRequest,
     RunsResponse,
+    ScheduleRequest,
+    SchedulesResponse,
     ServiceInspection,
     ShutdownRequest,
     ShutdownResponse,
@@ -537,21 +540,64 @@ class AgentServiceClient:
         result = await self._json("POST", path, InterruptResponse)
         return result.interrupted
 
-    async def steer_thread(self, thread_id: str, content: str) -> ThreadSteerResult:
+    async def steer_thread(
+        self,
+        thread_id: str,
+        content: str,
+        *,
+        schedule: str | None = None,
+    ):
         """Queue into a live run or admit a new prompt on an idle thread.
 
         The server decides atomically. Nothing is retried here: after an
         uncertain transport failure, inspect the thread instead of resending.
+        Supplying ``schedule`` delegates to the scheduled steering contract.
         """
         if not isinstance(content, str):
             raise TypeError("content must be a string")
         if not content.strip():
             raise ValueError("`content` must be a non-empty string")
+        if schedule is not None:
+            return await self.schedule_thread(thread_id, content, schedule)
         return await self._json(
             "POST",
             self._thread_path(thread_id) + "/steer",
             ThreadSteerResult,
-            SteerRequest(content),
+            {"content": content},
+        )
+
+    async def schedule_thread(self, thread_id: str, content: str, schedule: str):
+        """Schedule steering content for a thread at a relative or ISO time."""
+        if not isinstance(content, str):
+            raise TypeError("content must be a string")
+        if not content.strip():
+            raise ValueError("`content` must be a non-empty string")
+        if not isinstance(schedule, str):
+            raise TypeError("schedule must be a string")
+        if not schedule.strip():
+            raise ValueError("`schedule` must be a non-empty string")
+        return await self._json(
+            "POST",
+            self._thread_path(thread_id) + "/schedules",
+            ThreadDelivery,
+            ScheduleRequest(content=content, schedule=schedule),
+        )
+
+    async def list_schedules(self, thread_id: str):
+        """List pending thread deliveries in service order."""
+        result = await self._json(
+            "GET",
+            self._thread_path(thread_id) + "/schedules",
+            SchedulesResponse,
+        )
+        return result.schedules
+
+    async def cancel_schedule(self, thread_id: str, delivery_id: str):
+        """Cancel one pending schedule without affecting other deliveries."""
+        return await self._json(
+            "DELETE",
+            self._thread_path(thread_id) + "/schedules/" + _segment(delivery_id),
+            ThreadDelivery,
         )
 
     async def steer(self, thread_id: str, run_id: str, content: str) -> dict[str, Any]:

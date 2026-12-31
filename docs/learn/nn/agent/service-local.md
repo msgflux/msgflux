@@ -1693,3 +1693,29 @@ implicitly retry started Agent inputs or assert quiescence of surviving external
 commands. Existing checkpoint, workspace, command-receipt and approval recovery
 checks remain authoritative. A trusted factory/host can perform explicit recovery
 before serving clients; network clients cannot manufacture `worker_stopped` evidence.
+
+## Schedule a message
+
+```bash
+msgflux threads steer thread_123 "Check deployment status" --schedule 10m
+msgflux threads schedules list thread_123
+msgflux threads schedules cancel thread_123 DELIVERY_ID
+```
+
+The first command persists one message and returns its delivery ID. The next
+two commands inspect outstanding messages and cancel a pending delivery by ID.
+Use a positive whole number followed by `s`, `m`, `h` or `d`, or a future
+ISO timestamp with an offset such as `2030-01-02T09:00:00-03:00`.
+
+The service resolves delays on its own clock. At delivery it steers an active
+run or starts an idle thread. A busy thread can delay delivery. The CLI can
+exit immediately. After service downtime, a file-backed journal resumes
+overdue messages on startup. Each scheduling request creates a new delivery.
+
+```python
+delivery = await client.schedule_thread("thread_123", "Check deployment", "10m")
+await client.cancel_schedule("thread_123", delivery.delivery_id)
+```
+
+This example uses an authenticated AgentServiceClient to create and cancel a
+one-shot schedule. Embedded hosts can use the same methods on AgentService.

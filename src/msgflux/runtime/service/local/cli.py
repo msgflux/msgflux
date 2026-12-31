@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+import msgspec
+
 from msgflux._private.event_loop import new_event_loop
 from msgflux.runtime.service.activity import (
     validate_tool_call_limit,
@@ -35,7 +37,17 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
     actions = {
         "service": ("serve", "restart", "status", "stop", "down", "inspect", "init"),
         "runs": ("inspect", "resume", "ls", "result", "activity"),
-        "threads": ("ls", "watch", "steer", "interrupt", "stop", "result", "delete"),
+        "threads": (
+            "ls",
+            "watch",
+            "steer",
+            "interrupt",
+            "stop",
+            "result",
+            "delete",
+            "schedules-list",
+            "schedules-cancel",
+        ),
         "agents": ("ls", "inspect"),
     }
     parser.add_argument(
@@ -115,6 +127,14 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         "-m",
         "--message",
         help=_help_for(resource, "message for the active run (steer only)", "threads"),
+    )
+    parser.add_argument(
+        "--schedule",
+        help=_help_for(
+            resource,
+            "schedule steering after a delay such as 10m or an ISO timestamp",
+            "threads",
+        ),
     )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
@@ -201,6 +221,50 @@ def _show_status(args: argparse.Namespace) -> None:
         raise SystemExit(1)
 
 
+def _normalize_threads_schedules(argv, resource: str):
+    if resource != "threads":
+        return argv
+    values = list(argv)
+    options_with_values = {
+        "--stop-timeout",
+        "--wait-timeout",
+        "--limit",
+        "--agent",
+        "-m",
+        "--message",
+        "--schedule",
+        "--factory",
+        "--config",
+        "--restart-timeout",
+        "--runtime-dir",
+        "--cwd",
+        "--model",
+    }
+    skip_next = False
+    for index, value in enumerate(values):
+        if skip_next:
+            skip_next = False
+            continue
+        if value in options_with_values:
+            skip_next = True
+            continue
+        if value.startswith("-"):
+            continue
+        if value == "schedules":
+            if len(values) <= index + 1 or values[index + 1] not in {
+                "list",
+                "cancel",
+            }:
+                raise SystemExit("threads schedules requires list or cancel")
+            return [
+                *values[:index],
+                f"schedules-{values[index + 1]}",
+                *values[index + 2 :],
+            ]
+        break
+    return values
+
+
 def _validate_options(args: argparse.Namespace) -> None:
     if args.json and args.action not in {
         "status",
@@ -215,6 +279,8 @@ def _validate_options(args: argparse.Namespace) -> None:
         "result",
         "activity",
         "ls",
+        "schedules-list",
+        "schedules-cancel",
     }:
         raise SystemExit(
             "--json is only accepted with operation and observation commands"
@@ -224,6 +290,8 @@ def _validate_options(args: argparse.Namespace) -> None:
 
     _validate_activity_options(args)
     _validate_result_wait(args)
+    _validate_schedule(args)
+    _normalize_scheduled_steer(args)
     _validate_target(args)
     _validate_message(args)
     if args.agent is not None and not (args.resource == "runs" and args.action == "ls"):
@@ -262,6 +330,27 @@ def _validate_activity_options(args):
             raise SystemExit(str(error)) from error
 
 
+def _validate_schedule(args: argparse.Namespace) -> None:
+    if args.schedule is None:
+        return
+    if not (args.resource == "threads" and args.action == "steer"):
+        raise SystemExit("--schedule is only accepted with threads steer")
+    if not args.schedule.strip():
+        raise SystemExit("--schedule must be a non-empty delay or ISO timestamp")
+
+
+def _normalize_scheduled_steer(args: argparse.Namespace) -> None:
+    if (
+        args.resource == "threads"
+        and args.action == "steer"
+        and args.schedule is not None
+        and args.message is None
+        and args.run_id is not None
+    ):
+        args.message = args.run_id
+        args.run_id = None
+
+
 def _validate_message(args: argparse.Namespace) -> None:
     if args.resource == "threads" and args.action == "steer":
         if args.message is None or not args.message.strip():
@@ -294,7 +383,23 @@ def _validate_listing_target(args: argparse.Namespace) -> None:
         raise SystemExit(f"{args.resource} ls does not accept thread or run IDs")
 
 
+def _validate_schedule_target(args: argparse.Namespace) -> bool:
+    if args.action == "schedules-list":
+        if args.thread_id is None or args.run_id is not None:
+            raise SystemExit("threads schedules list requires exactly one THREAD_ID")
+        return True
+    if args.action == "schedules-cancel":
+        if args.thread_id is None or args.run_id is None:
+            raise SystemExit(
+                "threads schedules cancel requires THREAD_ID and DELIVERY_ID"
+            )
+        return True
+    return False
+
+
 def _validate_target(args: argparse.Namespace) -> None:
+    if _validate_schedule_target(args):
+        return
     if args.action == "ls":
         _validate_listing_target(args)
     elif args.resource == "agents":
@@ -451,6 +556,10 @@ async def _thread_operation(client, args) -> None:
         await watch_thread(client, args.thread_id, as_json=args.json)
     elif args.action == "steer":
         await _steer_thread(client, args)
+    elif args.action == "schedules-list":
+        await _list_schedules(client, args)
+    elif args.action == "schedules-cancel":
+        await _cancel_schedule(client, args)
     elif args.action == "delete":
         await client.delete_thread(args.thread_id)
         if args.json:
@@ -547,6 +656,9 @@ async def _active_thread_run(client, thread_id: str) -> str | None:
 
 
 async def _steer_thread(client, args) -> None:
+    if getattr(args, "schedule", None) is not None:
+        await _schedule_thread(client, args)
+        return
     # The service decides queued-or-started atomically; no status pre-consult.
     result = await client.steer_thread(args.thread_id, args.message)
     if args.json:
@@ -560,6 +672,55 @@ async def _steer_thread(client, args) -> None:
         sys.stdout.write(
             f"Thread {args.thread_id} was idle; started run {result.run_id} "
             f"(request_id={result.request_id}).\n"
+        )
+
+
+async def _schedule_thread(client, args) -> None:
+    delivery = await client.schedule_thread(args.thread_id, args.message, args.schedule)
+    if args.json:
+        sys.stdout.write(msgspec_dumps(delivery) + "\n")
+    else:
+        sys.stdout.write(
+            f"Scheduled delivery {delivery.delivery_id} for thread "
+            f"{args.thread_id} at {delivery.available_at} "
+            f"(status={delivery.status}).\n"
+        )
+
+
+async def _list_schedules(client, args) -> None:
+    schedules = await client.list_schedules(args.thread_id)
+    if args.json:
+        sys.stdout.write(msgspec_dumps({"schedules": schedules}) + "\n")
+        return
+    from msgflux.runtime.service.local.listing import (  # noqa: PLC0415
+        _write_listing,
+    )
+
+    rows = [msgspec.to_builtins(delivery) for delivery in schedules]
+    _write_listing(
+        "schedules",
+        rows,
+        (
+            ("delivery_id", "DELIVERY_ID"),
+            ("thread_id", "THREAD_ID"),
+            ("status", "STATUS"),
+            ("available_at", "AVAILABLE_AT"),
+            ("source", "SOURCE"),
+            ("content", "CONTENT"),
+        ),
+        as_json=False,
+    )
+
+
+async def _cancel_schedule(client, args) -> None:
+    delivery_id = getattr(args, "delivery_id", None) or args.run_id
+    delivery = await client.cancel_schedule(args.thread_id, delivery_id)
+    if args.json:
+        sys.stdout.write(msgspec_dumps(delivery) + "\n")
+    else:
+        sys.stdout.write(
+            f"Cancelled schedule {delivery.delivery_id} for thread "
+            f"{args.thread_id} (status={delivery.status}).\n"
         )
 
 
@@ -587,7 +748,8 @@ async def _interrupt_thread(client, args) -> None:
 
 
 def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> None:
-    args = _parser(resource).parse_args(argv)
+    raw = sys.argv[1:] if argv is None else argv
+    args = _parser(resource).parse_args(_normalize_threads_schedules(raw, resource))
     _validate_options(args)
     actions = {
         "stop": _run_operation if resource == "threads" else _stop,
@@ -603,6 +765,8 @@ def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> No
         "result": _run_operation,
         "activity": _run_operation,
         "ls": _run_operation,
+        "schedules-list": _run_operation,
+        "schedules-cancel": _run_operation,
     }
     if args.action in actions:
         asyncio.run(actions[args.action](args))
