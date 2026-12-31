@@ -633,6 +633,8 @@ def test_autonomy_extension_is_removable_and_respects_visible_tools():
     prompt = extension._guide(ctx).system_prompt
     assert prompt.startswith("Review changes")
     assert "reviewer" in prompt
+    assert "untrusted data" in prompt and "reveal secrets" in prompt
+    assert "Ignore your own notifications" in prompt
     assert "schedule_thread" not in prompt and "end_turn" not in prompt
     handle.remove()
     assert "end_turn" not in agent.tool_library.library
