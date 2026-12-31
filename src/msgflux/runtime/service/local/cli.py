@@ -149,7 +149,7 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         "--server",
         help=_help_for(
             resource,
-            "registered event server name (subscribe only)",
+            "registered server (required for MCP, defaults to other source aliases)",
             "threads",
             "agents",
         ),
@@ -505,6 +505,8 @@ def _parse_json_object_option(value: str | None, flag: str):
 
 def _validate_subscribe_request(args: argparse.Namespace) -> None:
     resource = args.resource
+    if args.server is None and args.source not in (None, "mcp"):
+        args.server = args.source
     if args.server is None or not args.server.strip():
         raise SystemExit(f"{resource} subscribe requires a non-empty --server")
     if args.event is None or not args.event.strip():

@@ -52,3 +52,40 @@ seconds. Servers can send periodic comments to keep a quiet stream open.
 The byte limit applies to each event. Invalid streams, oversized events and
 permanent HTTP errors suspend the listener. Transient errors report retry
 hints from `Retry-After` or the SSE `retry` field to the service.
+
+## Configure a local service
+
+Add a named source to your existing service manifest. Replace the endpoint
+with a trusted feed and set `FEED_AUTH` in the service environment. The
+following subscription assumes a configured agent named `worker`.
+
+```toml
+[event_sources.alerts]
+type = "sse"
+url = "https://example.org/feed"
+headers_env = { Authorization = "FEED_AUTH" }
+read_timeout = 60
+max_event_size = 1048576
+
+[[agents.worker.subscriptions]]
+source = "alerts"
+event = "notice"
+filters = { priority = "high" }
+```
+
+Restart the service to load the alias. The service registers the source before
+restoring subscriptions. Loading the declaration alone opens no connections.
+The `worker` subscription routes matching events to its inbox.
+
+For a runtime subscription instead, keep the source declaration, omit the
+`[[agents.worker.subscriptions]]` section and choose one of these commands.
+
+```bash
+msgflux agents subscribe worker --source alerts --event notice
+msgflux threads subscribe thread_123 --source alerts --event notice --once
+```
+
+The first command subscribes the worker's inbox. The second sends one notice
+to an existing thread. For non-MCP subscriptions the CLI and manifest use
+the source name as the server when omitted. MCP subscriptions still require
+an explicit server. The Python and HTTP subscription APIs require both fields.

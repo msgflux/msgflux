@@ -128,6 +128,8 @@ def _build_manifest_service(
             default_account=manifest.defaults.account,
             accounts=accounts,
         )
+        for name, source in manifest.event_sources.items():
+            service.register_event_source(name, source.create())
         for agent_id, factory in factories.items():
             service.register(
                 agent_id,

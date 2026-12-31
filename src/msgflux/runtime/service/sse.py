@@ -64,6 +64,15 @@ class SSEConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 raise ValueError("Invalid or reserved SSE header or environment name")
             reserved.add(key.lower())
 
+    def create(self) -> SSEEventSource:
+        """Build a separate connection pool for this source alias."""
+        return SSEEventSource(
+            self.url,
+            headers_env=self.headers_env,
+            read_timeout=self.read_timeout,
+            max_event_size=self.max_event_size,
+        )
+
     def headers(self, cursor: str | None) -> dict:
         headers = {}
         for key, env in self.headers_env.items():
