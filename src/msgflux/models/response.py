@@ -16,6 +16,7 @@ class ModelResponse(BaseResponse):
         "moderation",
         "structured",
         "decision",
+        "extraction",
         "tool_call",
         "transcript",
         "text_classification",

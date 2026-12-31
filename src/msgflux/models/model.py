@@ -8,6 +8,7 @@ if TYPE_CHECKING:
 from msgflux.models.types import (
     ChatCompletionModel,
     DecisionModel,
+    ExtractionModel,
     ImageClassifierModel,
     ImageEmbedderModel,
     ImageTextToImageModel,
@@ -108,6 +109,18 @@ class Model:
                 ``openai/gpt-6-luna``, ``gemini/gemini-decision-1``).
         """
         return cls._create_model("decision", model_path, **kwargs)
+
+    @classmethod
+    def extraction(cls, model_path: str, **kwargs) -> ExtractionModel:
+        """Create an extraction model client (System One extraction class).
+
+        Args:
+            model_path:
+                ``provider/model_id`` path (e.g.
+                ``cloudflare/@cf/cloudflare/clairic``,
+                ``openrouter/cloudflare/clairic``).
+        """
+        return cls._create_model("extraction", model_path, **kwargs)
 
     @classmethod
     def text_classifier(cls, model_path: str, **kwargs) -> TextClassifierModel:
