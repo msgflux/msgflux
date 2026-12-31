@@ -92,6 +92,54 @@ async def test_watch_batches_only_ready_frames_in_order(watch_response):
             )
 
 
+@pytest.mark.asyncio
+async def test_watch_yields_after_queued_sse_batch(watch_response, monkeypatch):
+    import asyncio
+
+    import msgflux.runtime.service.http.app as app_module
+    from msgflux.runtime.event_hub import get_event_hub
+    from msgflux.runtime.events import ExecutionEvent
+
+    yields = []
+    original_yield = app_module._yield_loop
+
+    async def record_yield():
+        yields.append(True)
+        await original_yield()
+
+    monkeypatch.setattr(app_module, "_yield_loop", record_yield)
+    _, thread, app = watch_response
+    async with watch_chunks(app, thread.thread_id) as read:
+        try:
+            assert b"event: snapshot" in await read()
+            assert yields == []
+            for i in range(app_module._SSE_YIELD_EVENTS + 1):
+                get_event_hub().publish(
+                    thread.thread_id,
+                    ExecutionEvent("message.delta", "now", {"delta": str(i)}, "run"),
+                )
+            async with asyncio.timeout(2):
+                chunks = [
+                    await read()
+                    for _ in range(
+                        app_module._SSE_YIELD_EVENTS // app_module._SSE_BATCH
+                    )
+                ]
+            assert all(
+                chunk.count(b"event: event") == app_module._SSE_BATCH
+                for chunk in chunks
+            )
+            assert yields == []
+            async with asyncio.timeout(2):
+                tail = await read()
+            assert tail.count(b"event: event") == 1
+            assert len(yields) == 1
+        finally:
+            get_event_hub().publish(
+                thread.thread_id, ExecutionEvent("run.end", "now", run_id="run")
+            )
+
+
 def _service(factory=None):
     service = AgentService(store=SQLiteServiceStore())
     calls = []
@@ -801,3 +849,22 @@ async def test_receipt_poll_does_not_block_loop_on_journal_lock(monkeypatch, wai
         await writer
         await service.aclose()
         store.close()
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_sse_event_matches_detached_record(monkeypatch, native):
+    from msgflux.runtime.events import ExecutionEvent
+    from msgflux.runtime.service import serialization as wire
+
+    if not native:
+        monkeypatch.setattr(wire, "_native_eligible", None)
+    for data in (
+        {"delta": "olá\r\n🌊", "nested": [{"value": 1}]},
+        {"score": float("nan"), "raw": b"abc", "pair": (1, 2)},
+        {"keys": {1: "first", "1": "last"}},
+    ):
+        event = ExecutionEvent("message.delta", "now", data, "run", ("child",))
+        detached = wire.event_record(event)
+        encoded = wire._encode_event(event)
+        data.clear()
+        assert encoded == wire.encode_json(detached)

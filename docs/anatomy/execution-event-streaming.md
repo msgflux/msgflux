@@ -255,15 +255,20 @@ on the same thread.
 
 ## HTTP Snapshot Encoding
 
-The HTTP snapshot endpoint and the first SSE frame share `encode_snapshot()`.
-It converts the runtime snapshot with `msgspec.to_builtins()`, including the
-supported `ChatMessages` hook, then validates the `SnapshotRecord` schema before
-the final JSON encoding. The schema supplies the wire version and retains the
-same fields and nested JSON representations as the portable projection.
+The HTTP snapshot endpoint uses `encode_snapshot()`. On native `msgspec-ext`
+builds, plain observer histories project directly into JSON parts through the
+optional ChatML projector, and watch snapshots stream bounded UTF-8 blocks into
+the initial SSE frame without building the complete snapshot byte string.
+Other histories, custom methods and non-native installs fall back to the
+portable path in `encode_snapshot()`: convert the runtime snapshot with
+`msgspec.to_builtins()`, including the supported `ChatMessages` hook, validate
+the `SnapshotRecord` schema, then encode JSON. The schema supplies the wire
+version and retains the same fields and nested JSON representations as the
+portable projection.
 
-This path avoids encoding the full history into temporary JSON and decoding
-another copy of its strings before sending it. The `snapshot_record()` helper
-remains available to consumers that need an independent portable record.
+The fast path avoids encoding the full history into temporary JSON and
+decoding another copy of its strings before sending it. The `snapshot_record()`
+helper remains available to consumers that need an independent portable record.
 
 Each observation still receives a complete snapshot. Snapshot capture,
 subscription ordering, bounded event queues, and detach behavior are unchanged.
@@ -271,10 +276,26 @@ HTTP compression runs after serialization; it reduces transferred bytes while
 the decoded snapshot still occupies memory proportional to its contents.
 
 An HTTP observer calls `ThreadWatcher.release_snapshot()` once the initial
-frame has been serialized. The watcher can then continue consuming events
-without retaining that history. This explicit ownership release keeps the
-in-process `watcher.snapshot` behavior unchanged for other callers, including
-snapshots already retained by application code.
+snapshot blocks or fallback frame have been prepared, including when encoding
+raises or the request is cancelled. The watcher can then continue consuming
+events without retaining that history. This explicit ownership release keeps
+the in-process `watcher.snapshot` behavior unchanged for other callers,
+including snapshots already retained by application code.
+
+The snapshot endpoint and the first watch frame prepare their detached snapshot
+in a worker thread. If the request is cancelled while preparing it, the handler
+joins the worker before releasing watcher state. HTTP compression keeps
+small bodies synchronous and moves bodies of 64 KiB or more to a worker thread
+so large snapshots do not hold the service loop during gzip or zstd compression.
+Queued watch events are framed in batches of 32; after yielding 128 frames the
+stream yields once so a large backlog cannot monopolize the loop while the
+consumer stays ahead of burst producers.
+
+For a reproducible probe run:
+
+```bash
+uv run python scripts/benchmark_service_http_loop.py --rounds 3
+```
 
 ## Nested Agents And Background Tasks
 
@@ -310,6 +331,35 @@ acquiring a session or loading checkpoint state. Ages use a monotonic clock;
 event timestamps retain the original event clock. The projection disappears
 with its worker. It is diagnostic evidence about observed boundaries rather
 than a stack trace, proof of quiescence or a replacement for recovery inspection.
+
+## Service Read Offload
+
+Result, inspection, status, run-list, thread-list, health and activity reads
+move ordinary SQLite checkpoint and journal lookups off the service event loop
+for built-in stores. Built-in SQLite checkpoint reads use the cooperative
+reader, which releases the snapshot lock between manifest pages and closes
+partial progress on cancellation. If the saved snapshot changes mid-read or
+history cannot be reused, the reader discards partial progress and performs its
+fallback regular read synchronously while holding the store lock; only the
+normal page path yields between pages.
+
+Other synchronous checkpoint stores and journal or metadata projections run in
+worker threads; custom stores that expose `aload_state` are awaited through
+their own async implementation. Offloaded reads are joined before releasing a
+session lease or the service lock, so cancellation cannot close resources while
+a worker still uses them. Custom store and agent hooks called from those
+workers must be thread-safe, as they already were for async Agent checkpoint
+writes.
+
+Final-answer projection scans ordinary trailing message records when the
+history has stable unique item IDs, before falling back to the full ChatML
+projector for tool, reasoning, legacy or malformed shapes. It keeps the same
+answer contract; complex or malformed checkpoints still use the projected path.
+For a reproducible probe run:
+
+```bash
+uv run python scripts/benchmark_service_read_loop.py --rounds 3 --lock
+```
 
 ## Durability Boundary
 

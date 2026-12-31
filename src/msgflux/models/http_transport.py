@@ -16,7 +16,7 @@ import msgspec
 
 from msgflux.exceptions import ModelProviderHTTPError
 from msgflux.models._http_compression import CompressedUpload, request_encoding
-from msgflux.models._http_json import AsyncJSONBody, prepare_json
+from msgflux.models._http_json import AsyncJSONBody, ChatMLUpload, prepare_json
 from msgflux.models.model_credentials import ResolvedModelCredentials
 from msgflux.telemetry.model import trace_model_request
 
@@ -377,6 +377,8 @@ class HTTPTransport:
                 }
         kwargs: dict[str, Any] = {"headers": headers}
         if json is not None:
+            if type(json) is dict and type(json.get("messages")) is ChatMLUpload:
+                json = {**json, "messages": json["messages"].materialize()}
             kwargs["json"] = json
         if data is not None:
             kwargs["data"] = data

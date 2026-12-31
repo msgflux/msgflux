@@ -16,12 +16,33 @@ import msgspec
 
 from msgflux._private.history_copy import HistoryPrefix
 
+try:
+    from msgspec_ext.json_guard import eligible as _native_eligible
+except ImportError:  # Universal wheels and older msgspec-ext releases.
+    _native_eligible = None
+
+try:
+    from msgspec_ext.json_guard import omit_string as _omit_string
+except ImportError:
+    _omit_string = None
+
 _PAYLOAD_ENCODER = msgspec.json.Encoder()
 _SORTED_PAYLOAD_ENCODER = msgspec.json.Encoder(order="sorted")
 
 _UNSUPPORTED = object()
 _MIN_TRANSIENT_CHARS = 512
 _MAX_TRANSIENT_CHARS = 256 * 1024
+
+
+def _encode_prepared(prepared: Any, payload: Any, *, sort_keys: bool) -> bytes | str:
+    """Encode one already-prepared payload, preserving legacy JSON fallback."""
+    if prepared is not _UNSUPPORTED:
+        encoder = _SORTED_PAYLOAD_ENCODER if sort_keys else _PAYLOAD_ENCODER
+        try:
+            return encoder.encode(prepared)
+        except (UnicodeEncodeError, msgspec.EncodeError, OverflowError):
+            pass
+    return json.dumps(payload, ensure_ascii=False, sort_keys=sort_keys, default=str)
 
 
 def _encode_stored(payload: Any, *, sort_keys: bool) -> bytes | str:
@@ -33,13 +54,12 @@ def _encode_stored(payload: Any, *, sort_keys: bool) -> bytes | str:
     semantics (NaN, datetimes, sets, enums...).
     """
     prepared = _prepare(payload, transient=True)
-    if prepared is not _UNSUPPORTED:
-        encoder = _SORTED_PAYLOAD_ENCODER if sort_keys else _PAYLOAD_ENCODER
-        try:
-            return encoder.encode(prepared)
-        except (UnicodeEncodeError, msgspec.EncodeError, OverflowError):
-            pass
-    return json.dumps(payload, ensure_ascii=False, sort_keys=sort_keys, default=str)
+    return _encode_prepared(prepared, payload, sort_keys=sort_keys)
+
+
+def prepare_encoding_payload(payload: Any, *, transient: bool = True) -> Any:
+    """Return one prepared tree reusable by canonical and storage encoders."""
+    return _prepare(payload, transient=transient)
 
 
 def encode_json_text(payload: Any, *, sort_keys: bool = False) -> str:
@@ -48,9 +68,27 @@ def encode_json_text(payload: Any, *, sort_keys: bool = False) -> str:
     return encoded.decode() if isinstance(encoded, bytes) else encoded
 
 
+def encode_json_text_prepared(
+    payload: Any, prepared: Any, *, sort_keys: bool = False
+) -> str:
+    """Encode one prepared payload without repeating transient preparation."""
+    encoded = _encode_prepared(prepared, payload, sort_keys=sort_keys)
+    return encoded.decode() if isinstance(encoded, bytes) else encoded
+
+
 def encode_item_bytes(payload: Any) -> bytes:
     """Hash native sorted bytes directly, keeping legacy fallback spelling."""
     encoded = _encode_stored(payload, sort_keys=True)
+    return (
+        encoded
+        if isinstance(encoded, bytes)
+        else encoded.encode("utf-8", "surrogatepass")
+    )
+
+
+def encode_item_bytes_prepared(payload: Any, prepared: Any) -> bytes:
+    """Encode canonical item bytes for a payload prepared once."""
+    encoded = _encode_prepared(prepared, payload, sort_keys=True)
     return (
         encoded
         if isinstance(encoded, bytes)
@@ -93,8 +131,13 @@ def is_plain_json(value: Any) -> bool:
 
 
 def _prepare(value: Any, *, transient: bool) -> Any:
+    remaining = _MAX_TRANSIENT_CHARS if transient else 0
+    if _native_eligible is not None and _native_eligible(
+        value, _MIN_TRANSIENT_CHARS, remaining
+    ):
+        return value
     try:
-        return _JSONInput(_MAX_TRANSIENT_CHARS if transient else 0).prepare(value)
+        return _JSONInput(remaining).prepare(value)
     except RecursionError:
         return _UNSUPPORTED
 
@@ -161,15 +204,29 @@ def _apply_patches(value, patches):
     return result
 
 
-def _hash_item(digest, item, *, transient: bool = True):
+def _hash_item(digest, item, *, transient: bool = True, scratch=None):
     """Update the digest and lend the validated input for immediate encoding."""
     prepared = _prepare(item, transient=transient)
     if prepared is _UNSUPPORTED:
         raise ValueError("Automatic checkpoint hashing requires plain JSON items")
-    encoded = encode_canonical_json(prepared)
+    if scratch is None:
+        encoded = encode_canonical_json(prepared)
+    else:
+        _SORTED_PAYLOAD_ENCODER.encode_into(prepared, scratch)
+        encoded = scratch
     digest.update(len(encoded).to_bytes(8, "big"))
     digest.update(encoded)
     return prepared
+
+
+def _projected_payload(digest, item, scratch: bytearray) -> bytes | bytearray:
+    """Hash the occurrence before projecting its payload into private scratch."""
+    prepared = _hash_item(digest, item, scratch=scratch if _omit_string else None)
+    if _omit_string is not None and _omit_string(scratch, b'"item_id"'):
+        return scratch
+    payload = prepared.copy()
+    del payload["item_id"]
+    return encode_canonical_json(payload)
 
 
 def fingerprint_items(

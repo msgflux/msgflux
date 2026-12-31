@@ -1,8 +1,10 @@
+from collections import UserDict
 from copy import deepcopy
 
 import pytest
 
 from msgflux.chat_messages import ChatMessages
+from msgflux.models.types import reasoning_effort_from_history
 from msgflux.models.reasoning import OpenRouterReasoningCodec
 from msgflux.runtime import AbortSignal
 from msgflux.runtime.context import (
@@ -70,6 +72,38 @@ def test_chat_messages_inherit_thread_context():
 
     assert chat.thread_id == "user_42"
     assert chat.namespace == "support"
+
+
+def test_private_effort_tracks_appends_and_resets_on_exposure():
+    chat = ChatMessages()
+    chat.add_user("hello")
+    assert reasoning_effort_from_history(chat) is None
+    assert chat._prefix.effort == (1, None)
+    chat.append({"type": "model_configuration", "reasoning_effort": "low"})
+    assert reasoning_effort_from_history(chat) == "low"
+    chat.add_user("next")
+    assert reasoning_effort_from_history(chat) == "low"
+    chat.append({"type": "model_configuration", "reasoning_effort": "high"})
+    assert reasoning_effort_from_history(chat) == "high"
+    assert chat._prefix.effort == (len(chat), "high")
+    retained = chat[-1]
+    assert chat._prefix.effort == (0, None)
+    retained["reasoning_effort"] = "medium"
+    assert reasoning_effort_from_history(chat) == "medium"
+    del retained["reasoning_effort"]
+    assert reasoning_effort_from_history(chat) == "low"
+
+
+def test_effort_survives_mapping_inputs_and_rechecks_restored_history():
+    config = {"type": "model_configuration", "reasoning_effort": "high"}
+    assert reasoning_effort_from_history([UserDict(config), None]) == "high"
+    chat = ChatMessages([config])
+    assert reasoning_effort_from_history(chat) == "high"
+    chat._hydrate_state(
+        ChatMessages([{"role": "user", "content": "hi"}])._to_state(),
+        take_ownership=True,
+    )
+    assert reasoning_effort_from_history(chat) is None
 
 
 def test_chat_messages_state_roundtrip():
@@ -845,6 +879,52 @@ def test_custom_materialization_and_observer_history_keep_their_own_sources():
     assert chat.to_chatml(_observer_items=observer)[-1]["content"] == "page"
 
 
+@pytest.mark.parametrize("updates", [False, True])
+def test_native_responses_prefix_resumes_at_first_unhandled_item(monkeypatch, updates):
+    import msgflux.chat_messages as module
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+    from msgflux.utils.msgspec import msgspec_dumps
+
+    native = module._project_map_prefix
+    if native is None:
+        pytest.skip("native map projection unavailable")
+    chat = ChatMessages()
+    chat.begin_turn()
+    chat.add_user("question")
+    chat.add_reasoning("internal")
+    chat.add_assistant("checking")
+    chat.append(
+        {"type": "function_call", "call_id": "a", "name": "search", "arguments": "{}"}
+    )
+    chat.append({"type": "function_call_output", "call_id": "a", "output": ""})
+    chat.add_user("next")
+    chat.add_assistant("answer")
+    chat.append({"type": "model_configuration", "reasoning_effort": "high"})
+    chat.add_reasoning(
+        provider="openai", provider_state={"type": "reasoning", "summary": []}
+    )
+    chat.add_assistant("done")
+    consumed = []
+
+    def track(*args):
+        n, rows = native(*args)
+        consumed.append(n)
+        return n, rows
+
+    kwargs = {
+        "reasoning_updates": updates,
+        "reasoning_codec": OpenAIResponsesReasoningCodec(),
+    }
+    monkeypatch.setattr(module, "_project_map_prefix", track)
+    projected = chat.to_responses_input(**kwargs)
+    assert consumed == [8 if updates else 9]
+    monkeypatch.setattr(module, "_project_map_prefix", None)
+    expected = chat.to_responses_input(**kwargs)
+    assert msgspec_dumps(projected) == msgspec_dumps(expected)
+    projected[0]["content"] = "changed"
+    assert chat.to_responses_input(**kwargs) == expected
+
+
 def test_simple_projection_validates_only_appends_across_formats(monkeypatch):
     chat = ChatMessages()
     _completed_turn(chat, "question", "answer")
@@ -1039,3 +1119,589 @@ def test_turns_detach_custom_copy_result_and_ignore_orphan_events():
     assert calls == [chat[1]]
     turn["events"][0]["metadata"]["steps"].clear()
     assert chat[1]["metadata"]["steps"] == [1]
+
+
+def test_flat_history_copy_preserves_identity_aliases_and_timeline_proofs(monkeypatch):
+    from msgflux._private import history_copy as hc
+
+    values = {"text": "ação", "count": 2**100, "data": b"data", "score": -0.0}
+    original = hc._copy_flat
+    for helper in (original, None):
+        monkeypatch.setattr(hc, "_copy_flat", helper)
+        copied = hc.copy_history(values)
+        assert copied is not values
+        assert all(copied[key] is value for key, value in values.items())
+        copied.clear()
+        assert len(values) == 4
+
+        shared = [values]
+        nested = hc.copy_history({"a": shared, "b": shared})
+        assert nested["a"] is nested["b"] and nested["a"] is not shared
+        assert nested["a"][0] is not values
+
+        prefix = hc.HistoryPrefix()
+        assert hc.copy_history([], timeline=prefix) == []
+        assert prefix.tree_size == 0
+
+
+@pytest.mark.parametrize("complex_history", [False, True])
+def test_extract_only_chatml_keeps_reasoning_for_other_codecs(
+    monkeypatch, complex_history
+):
+    from msgflux.models.reasoning import (
+        OllamaReasoningCodec,
+        OpenAICompatibleReasoningCodec,
+    )
+
+    chat = ChatMessages()
+    if complex_history:
+        chat.add_user([{"type": "text", "text": "question"}])
+    else:
+        chat.add_user("question")
+    chat.add_reasoning(
+        "private", provider="openrouter", provider_state=[{"nested": [1]}]
+    )
+    chat.add_assistant("answer")
+    before = chat.to_items()
+    copied = []
+    copy = chat._safe_copy
+
+    def record(item):
+        if isinstance(item, dict):
+            copied.append(item.get("type"))
+        return copy(item)
+
+    monkeypatch.setattr(chat, "_safe_copy", record)
+    codec = OpenAICompatibleReasoningCodec()
+    options = {"provider": "opencode-go", "reasoning_codec": codec}
+    output = chat.to_chatml(**options)
+    assert output[-1] == {"role": "assistant", "content": "answer"}
+    assert "reasoning" not in copied
+    assert chat.to_chatml(reasoning_codec=codec)[-1]["reasoning_content"] == "private"
+    assert (
+        chat.to_chatml(provider="ollama", reasoning_codec=OllamaReasoningCodec())[-1][
+            "thinking"
+        ]
+        == "private"
+    )
+    replay = chat.to_chatml(
+        provider="openrouter", reasoning_codec=OpenRouterReasoningCodec()
+    )
+    replay[-1]["reasoning_details"][0]["nested"].clear()
+    assert chat.to_items() == before
+    assert chat.to_chatml(**options) == output
+    assert chat[0]["role"] == "user"
+    assert chat.to_chatml(**options) == output
+
+
+def test_extract_only_chatml_preserves_cache_key_across_compaction_and_append():
+    from msgflux.models.cache import ResponseCache, generate_cache_key
+    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+
+    chat = ChatMessages()
+    boundary = _completed_turn(chat, "old", "obsolete")
+    chat.add_compaction(
+        compacted_through_item_id=boundary,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    chat.add_user("question")
+    chat.add_reasoning("private")
+    chat.add_assistant("answer")
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+    }
+    expected = [
+        {"role": "system", "content": "summary"},
+        {"role": "user", "content": "question"},
+        {"role": "assistant", "content": "answer"},
+    ]
+    cache = ResponseCache()
+    cache.set(generate_cache_key(messages=expected), "cached")
+
+    def lookup():
+        return cache.get(generate_cache_key(messages=chat.to_chatml(**options)))
+
+    assert lookup() == (True, "cached")
+    chat.add_reasoning("not replayed")
+    assert lookup() == (True, "cached")
+    chat.add_user("follow-up")
+    assert lookup() == (False, None)
+
+
+def test_compaction_position_tracks_appends_edits_and_exposure():
+    chat = ChatMessages()
+    boundary = _completed_turn(chat, "question", "answer")
+    assert chat.latest_compaction() is None
+    assert chat._prefix.compaction == (len(chat), None)
+
+    chat.add_compaction(
+        compacted_through_item_id=boundary,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    index = len(chat) - 1
+    chat.add_user("next")
+    assert chat.to_chatml()[0]["content"] == "summary"
+    assert chat._prefix.compaction == (len(chat), index)
+    chat.latest_compaction()["views"].clear()
+    assert chat.to_chatml()[0]["content"] == "summary"
+
+    chat._prefix.invalidate_item(index)
+    assert chat._prefix.compaction == (0, None)
+    assert chat.latest_compaction()["type"] == "compaction"
+    operation = chat[index]
+    assert chat._prefix.compaction == (0, None)
+    operation["type"] = "turn"
+    assert chat.latest_compaction() is None
+    operation["type"] = "compaction"
+    assert chat.to_chatml()[0]["content"] == "summary"
+
+
+def test_compaction_lookup_preserves_custom_predicate(monkeypatch):
+    chat = ChatMessages()
+    chat.add_user("first")
+    assert chat.latest_compaction() is None
+    monkeypatch.setattr(chat, "_is_compaction_operation", lambda item: True)
+    assert chat.latest_compaction()["content"] == "first"
+
+
+def test_compaction_boundary_lookup_rechecks_ids_and_drops_exposed_positions():
+    chat = ChatMessages()
+    first = _completed_turn(chat, "one", "first")
+    index = len(chat) - 1
+    chat.add_compaction(
+        compacted_through_item_id=first,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    second = _completed_turn(chat, "two", "second")
+    assert chat.to_chatml()[0]["content"] == "summary"
+    assert chat._prefix.last_item_index == index
+    assert len(chat.through_item(second)) == len(chat)
+    assert chat._prefix.last_item_index == len(chat) - 1
+    assert len(chat.through_item(first)) == index + 1
+    chat._prefix.invalidate_item(index + 1)
+    assert chat._prefix.last_item_index == index
+    chat._prefix.invalidate_item(index)
+    assert chat._prefix.last_item_index is None
+    assert chat.to_chatml()[0]["content"] == "summary"
+    boundary = chat[index]
+    assert chat._prefix.last_item_index is None
+    boundary["item_id"] = "replaced"
+    with pytest.raises(ValueError, match="Unknown ChatMessages item_id"):
+        chat.to_chatml()
+    boundary["item_id"] = first
+    assert chat.to_chatml()[0]["content"] == "summary"
+    assert chat._prefix.last_item_index is None
+
+
+def test_restored_boundary_search_limits_reverse_lookup_to_validated_prefix():
+    chat = ChatMessages()
+    first = _completed_turn(chat, "old", "first")
+    second = _completed_turn(chat, "recent", "second")
+    chat.add_compaction(
+        compacted_through_item_id=second,
+        views=[
+            {"format": "messages", "items": [{"role": "system", "content": "summary"}]}
+        ],
+    )
+    restored = ChatMessages()
+    restored._hydrate_state(chat._to_state(), take_ownership=True)
+    size = len(restored)
+    assert restored._prefix.unique_ids_through == size
+    assert restored.to_chatml() == [{"role": "system", "content": "summary"}]
+    assert len(restored.through_item(first)) < size
+    third = _completed_turn(restored, "new", "third")
+    assert restored._prefix.unique_ids_through == size
+    assert len(restored.through_item(third)) == len(restored)
+    restored._prefix.invalidate_item(size)
+    assert restored._prefix.unique_ids_through == size
+    restored._prefix.invalidate_item(0)
+    assert restored._prefix.unique_ids_through == 0
+    assert restored._item_index(second) == size - 2
+
+
+def test_restored_boundary_search_preserves_first_match_after_exposure():
+    source = ChatMessages()
+    boundary = _completed_turn(source, "old", "first")
+    chat = ChatMessages()
+    chat._hydrate_state(source._to_state(), take_ownership=True)
+    assert chat._item_index(boundary) == len(chat) - 1
+    chat[0]["item_id"] = boundary
+    assert chat._prefix.unique_ids_through == 0
+    assert chat._item_index(boundary) == 0
+
+
+def test_custom_restore_cannot_authorize_reverse_lookup(monkeypatch):
+    chat = ChatMessages()
+    monkeypatch.setattr(chat, "_restore_item_ids", lambda items: True)
+    chat._hydrate_state(
+        {"items": [{"item_id": "dup"}, {"item_id": "dup"}]}, take_ownership=True
+    )
+    assert chat._item_index("dup") == 0
+
+
+@pytest.mark.parametrize("provider", [None, "openai", "other"])
+def test_chatml_message_projection_keeps_matching_provider_fields(provider):
+    chat = ChatMessages()
+    chat.add_user("question")
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "answer",
+            "provider_state": {
+                "provider": "openai",
+                "data": {"content": "stale", "extra": {"values": [1]}},
+            },
+        }
+    )
+    answer = {"role": "assistant", "content": "answer"}
+    if provider == "openai":
+        answer["extra"] = {"values": [1]}
+    assert chat.to_chatml(provider=provider) == [
+        {"role": "user", "content": "question"},
+        answer,
+    ]
+
+
+@pytest.mark.parametrize("intervening", [False, True])
+@pytest.mark.parametrize("with_ids", [False, True])
+@pytest.mark.parametrize("with_phase", [False, True])
+def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
+    intervening, with_ids, with_phase
+):
+    from msgflux.models.cache import generate_cache_key
+    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+
+    chat = ChatMessages()
+    chat.add_user("question")
+    chat.add_reasoning("private")
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "checking",
+            "visibility": "commentary",
+        }
+    )
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+        "include_commentary": with_phase,
+        "include_message_ids": with_ids,
+    }
+    assert ("phase" in chat.to_chatml(**options)[-1]) == with_phase
+    if intervening:
+        chat.add_assistant("later")
+    chat.append(
+        {"type": "function_call", "name": "lookup", "call_id": "a", "arguments": "{}"}
+    )
+    result = chat.to_chatml(**options)
+    assert chat._prefix.reasoning_chatml_through == len(chat)
+    assert result[-1]["tool_calls"][0]["id"] == "a"
+    if intervening:
+        assert "content" not in result[-1]
+        assert result[-2]["content"] == "later"
+    else:
+        assert result[-1]["content"] == "checking"
+        assert result[-1].get("phase") == ("commentary" if with_phase else None)
+        assert ("message_id" in result[-1]) == with_ids
+
+    # Native thinking replay must validate independently of extract-only ChatML.
+    assert chat._simple_projection(allow_reasoning=True) is None
+    assert chat.to_chatml(**options) == result
+    assert chat[0]["role"] == "user"
+    eager = chat.to_chatml(**options)
+    assert eager == result
+    assert generate_cache_key(messages=result) == generate_cache_key(messages=eager)
+
+
+def test_configuration_keeps_private_projection_and_detaches_updates():
+    chat = ChatMessages(
+        [
+            {"role": "assistant", "content": "answer"},
+            {"type": "model_configuration", "reasoning_effort": "low"},
+            {"type": "model_configuration", "reasoning_effort": "high"},
+            {"role": "user", "content": "next"},
+        ]
+    )
+    expected = chat.to_chatml(_observer_items=chat.to_items())
+    assert chat.to_chatml() == expected
+    assert chat._prefix.simple_through == len(chat)
+    assert len(chat.to_responses_input()) == 2
+    result = chat.to_responses_input(reasoning_updates=True)
+    assert result[1] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "high"},
+    }
+    result[1]["reasoning"]["effort"] = "low"
+    assert (
+        chat.to_responses_input(reasoning_updates=True)[1]["reasoning"]["effort"]
+        == "high"
+    )
+
+
+def test_plain_chatml_prefix_stops_before_first_tool_and_keeps_outputs_detached():
+    chat = ChatMessages()
+    _completed_turn(chat, "question", "answer")
+    first = chat.to_chatml()
+    first[0]["content"] = "external"
+    assert chat.to_chatml()[0]["content"] == "question"
+    boundary = len(chat)
+    for name in ("a", "b"):
+        chat.append(
+            {"type": "function_call", "call_id": name, "name": name, "arguments": "{}"}
+        )
+    chat.add_tool("a", "one")
+    chat.add_tool("b", "two")
+    chat.add_user("follow-up")
+    expected = chat.to_chatml(_observer_items=chat.to_items())
+    assert chat.to_chatml() == expected
+    assert chat._prefix.plain_end == boundary
+    assert chat.to_chatml(include_message_ids=True) == chat.to_chatml(
+        _observer_items=chat.to_items(), include_message_ids=True
+    )
+    chat[0]["metadata"] = {}
+    assert chat.to_chatml() == expected
+
+
+def test_grouped_calls_preserve_provider_state_and_reasoning_boundaries():
+    chat = ChatMessages()
+    for call_id in ("a", "b", "c"):
+        if call_id == "c":
+            chat.add_reasoning("next step")
+        chat.append(
+            {
+                "type": "function_call",
+                "call_id": call_id,
+                "name": "lookup",
+                "arguments": "",
+                "provider_state": {
+                    "provider": "openrouter",
+                    "data": {"extra": {"signature": call_id}, "id": "old"},
+                },
+            }
+        )
+    messages = chat.to_chatml(provider="openrouter")
+    first, second = messages
+    assert [call["id"] for call in first["tool_calls"]] == ["a", "b"]
+    assert first["tool_calls"][1]["function"]["arguments"] == "{}"
+    assert second["reasoning_content"] == "next step"
+    assert second["tool_calls"][0]["id"] == "c"
+    first["tool_calls"][1]["extra"]["signature"] = "changed"
+    again = chat.to_chatml(provider="openrouter")
+    assert again[0]["tool_calls"][1]["extra"]["signature"] == "b"
+    assert "extra" not in chat.to_chatml(provider="openai")[0]["tool_calls"][1]
+
+
+def test_responses_empty_provider_data_preserves_native_content():
+    part = {"type": "text", "text": "answer"}
+    chat = ChatMessages(
+        [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [part],
+                "provider_state": {
+                    "provider": "openai",
+                    "api_mode": "responses",
+                    "data": {},
+                },
+            }
+        ]
+    )
+    native = chat.to_responses_input()[0]["content"]
+    assert native == [part]
+    native[0]["text"] = "edited"
+    assert chat.to_responses_input()[0]["content"][0]["text"] == "answer"
+    assert chat.to_responses_input(provider="other")[0]["content"] == [
+        {"type": "input_text", "text": "answer"}
+    ]
+
+
+def test_responses_borrows_tools_but_detaches_reasoning_with_commentary():
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+
+    chat = ChatMessages()
+    chat.add_user("question")
+    chat.add_reasoning(
+        provider="openai",
+        provider_state={
+            "type": "reasoning",
+            "summary": [{"type": "summary_text", "text": "thought"}],
+        },
+    )
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "checking",
+            "visibility": "commentary",
+        }
+    )
+    chat.append(
+        {"type": "function_call", "call_id": "a", "name": "lookup", "arguments": "{}"}
+    )
+    codec = OpenAIResponsesReasoningCodec()
+    result = chat.to_responses_input(reasoning_codec=codec)
+    assert chat._prefix.reasoning_chatml_through == len(chat)
+    assert result[2] == {"type": "message", "role": "assistant", "content": "checking"}
+    result[1]["summary"][0]["text"] = "edited"
+    assert (
+        chat.to_responses_input(reasoning_codec=codec)[1]["summary"][0]["text"]
+        == "thought"
+    )
+    chat.append(
+        {"type": "function_call_output", "call_id": "a", "output": {"nested": [1]}}
+    )
+    projected = chat.to_responses_input(reasoning_codec=codec)
+    assert chat._prefix.reasoning_chatml_through is None
+    assert chat[0]["role"] == "user"
+    assert chat.to_responses_input(reasoning_codec=codec) == projected
+
+
+def test_responses_skips_only_stateless_reasoning_for_builtin_codec(monkeypatch):
+    from msgflux.models.cache import ResponseCache, generate_cache_key
+    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+
+    chat = ChatMessages()
+    chat.add_reasoning("local")
+    native = {"type": "reasoning", "id": "rs_1", "summary": []}
+    chat.add_reasoning(provider="openai", provider_state=native)
+    codec = OpenAIResponsesReasoningCodec()
+    copied = []
+    copy = chat._safe_copy
+
+    def record(item):
+        copied.append(item)
+        return copy(item)
+
+    monkeypatch.setattr(chat, "_safe_copy", record)
+    result = chat.to_responses_input(reasoning_codec=codec)
+    assert len(copied) == 1
+    assert result == [native]
+    cache = ResponseCache()
+    cache.set(generate_cache_key(messages=[native]), "hit")
+    assert cache.get(generate_cache_key(messages=result)) == (True, "hit")
+    assert chat.to_responses_input()[0]["content"] == "local"
+
+    seen = []
+    original = OpenAIResponsesReasoningCodec.matches_state
+
+    def match(self, state, **kwargs):
+        seen.append(state)
+        return original(self, state, **kwargs)
+
+    monkeypatch.setattr(OpenAIResponsesReasoningCodec, "matches_state", match)
+    assert chat.to_responses_input(reasoning_codec=codec) == result
+    assert len(seen) == 2 and seen[0] is None
+
+
+def test_native_chatml_tool_groups_match_python_and_detach(monkeypatch):
+    import msgflux.chat_messages as chat_module
+    from msgflux.models.cache import generate_cache_key
+    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+
+    if chat_module._project_chatml is None:
+        pytest.skip("Native ChatML projection unavailable")
+    chat = ChatMessages()
+    for _ in range(chat_module._MIN_NATIVE_CHATML_ITEMS):
+        chat.add_user("question")
+    chat.add_reasoning("private")
+    chat.append(
+        {
+            "type": "message",
+            "role": "assistant",
+            "content": "checking",
+            "visibility": "commentary",
+        }
+    )
+    for key in ("a", "b"):
+        chat.append(
+            {
+                "type": "function_call",
+                "name": "lookup",
+                "call_id": key,
+                "arguments": "{}",
+            }
+        )
+    chat.add_tool("a", "first")
+    chat.add_tool("b", "second")
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+    }
+    native = chat_module._project_chatml
+    seen = []
+
+    def project(items):
+        result = native(items)
+        seen.append(result is not None)
+        return result
+
+    monkeypatch.setattr(chat_module, "_project_chatml", project)
+    result = chat.to_chatml(**options)
+    assert seen == [True]
+    assert result[-3]["content"] == "checking"
+    assert len(result[-3]["tool_calls"]) == 2
+    with monkeypatch.context() as fallback:
+        fallback.setattr(chat_module, "_project_chatml", None)
+        expected = chat.to_chatml(**options)
+    assert result == expected
+    assert generate_cache_key(messages=result) == generate_cache_key(messages=expected)
+    result[-3]["tool_calls"][0]["function"]["name"] = "changed"
+    assert chat.to_chatml(**options) == expected
+    chat.append({"type": "function_call", "name": "lookup", "call_id": "c"})
+    assert (
+        chat.to_chatml(**options)[-1]["tool_calls"][0]["function"]["arguments"] == "{}"
+    )
+    assert seen[-1] is False
+
+
+def test_chatml_native_guard_keeps_reasoning_replay_and_display_options(monkeypatch):
+    import msgflux.chat_messages as chat_module
+    from msgflux.models.reasoning import (
+        OpenAICompatibleReasoningCodec,
+        OpenRouterReasoningCodec,
+    )
+
+    def unexpected(items):
+        pytest.fail("This projection requires the Python converter")
+
+    monkeypatch.setattr(chat_module, "_project_chatml", unexpected)
+    monkeypatch.setattr(chat_module, "_MIN_NATIVE_CHATML_ITEMS", 1)
+    chat = ChatMessages()
+    chat.add_reasoning("private")
+    chat.append(
+        {"type": "function_call", "name": "lookup", "call_id": "a", "arguments": "{}"}
+    )
+    options = {
+        "provider": "opencode-go",
+        "reasoning_codec": OpenAICompatibleReasoningCodec(),
+    }
+    chat.to_chatml(include_commentary=True, **options)
+    chat.to_chatml(include_message_ids=True, **options)
+    chat.to_chatml(provider="openrouter", reasoning_codec=OpenRouterReasoningCodec())
+
+
+def test_nested_history_guard_preserves_aliases_and_cycles(monkeypatch):
+    from msgflux._private import history_copy as hc
+
+    for guard in (hc._plain_tree, None, lambda _: None):
+        monkeypatch.setattr(hc, "_plain_tree", guard)
+        leaf = [b"bytes", 2**100, float("inf")]
+        tree = [{"a": leaf}]
+        detached = hc.copy_history_tree(tree)
+        assert detached == tree and detached[0]["a"] is not leaf
+        tree.append({"b": leaf})
+        assert hc.copy_history_tree(tree) is None
+        leaf.append(tree)
+        copied = hc.copy_history(tree)
+        assert copied[0]["a"] is copied[1]["b"]
+        assert copied[0]["a"][-1] is copied and copied is not tree
