@@ -221,3 +221,30 @@ The MsgFlux thread ID is independent of the board conversation ID. Use the
 without MCP Apps. Polling follows the server's suggested interval, which was
 30 seconds in the live test. A one-shot subscription ends on acceptance into
 the delivery journal, before model execution finishes.
+
+## Select managed tools for a preset
+
+A service preset can borrow a registered server by name. In the service TOML,
+put its selection under the agent that needs the tools.
+
+```toml
+[defaults]
+agent = "worker"
+model = "openai/example"
+
+[agents.worker]
+preset = "explorer"
+
+[agents.worker.mcp.board]
+include_tools = ["read", "search"]
+```
+
+This example gives the worker `board__read` and `board__search` from the
+registered `board` server. The names in the configuration are the original
+MCP tool names. Loading the file does not connect to the server. The first
+session needs the server to be registered and available.
+
+Use either a nonempty `include_tools` allowlist or `exclude_tools` to hide
+specific names. An empty server table exposes all its tools, including new
+tools discovered later. A subagent uses only its own selections. Custom
+factories continue to declare their references in Python.

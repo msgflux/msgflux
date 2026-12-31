@@ -10,6 +10,7 @@ from typing import Literal
 import msgspec
 
 from msgflux.coding.presets import get_coding_preset
+from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.runtime.permissions import PermissionSet
 from msgflux.utils.validation import validate_model_path
 
@@ -124,6 +125,7 @@ class CodingAgentOptions(msgspec.Struct, frozen=True, forbid_unknown_fields=True
     instructions: str | None = None
     extensions: tuple[str, ...] = ()
     preset: str | None = None
+    mcp_servers: tuple[MCPServerRef, ...] = ()
 
 
 def coding_agent_options(
@@ -139,6 +141,7 @@ def coding_agent_options(
     prompt_file: Path | None = None,
     subagents: tuple[str, ...] = (),
     extensions: tuple[str, ...] | None = None,
+    mcp_servers: tuple[MCPServerRef, ...] = (),
 ) -> CodingAgentOptions:
     """Resolve explicit settings over builtin defaults for Python or TOML callers."""
     defaults = get_coding_preset(preset) if preset is not None else None
@@ -175,6 +178,7 @@ def coding_agent_options(
         else defaults.extensions
         if defaults
         else (),
+        mcp_servers=mcp_servers,
     )
     return resolve_coding_agent_options(options)
 

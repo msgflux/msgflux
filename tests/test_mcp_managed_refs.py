@@ -322,3 +322,78 @@ async def test_service_context_is_available_during_factory_and_reset_after():
     assert registry.lease_calls[0][2] == "ctx-thread"
     await lease.aclose()
     await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_preset_manifest_binds_filtered_parent_and_child(tmp_path, monkeypatch):
+    from msgflux.coding.factory import create_coding_session_factory
+    from msgflux.runtime.service.local.manifest import load_service_manifest
+
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[defaults]
+agent = "main"
+model = "openai/test"
+[agents.main]
+preset = "coding"
+subagents = ["reader"]
+[agents.main.mcp.board]
+include_tools = ["reply"]
+[agents.reader]
+preset = "explorer"
+[agents.reader.mcp.board]
+exclude_tools = ["reply"]
+""")
+    catalog = load_service_manifest(path).coding_catalog
+    monkeypatch.setattr(
+        "msgflux.coding.factory._create_model",
+        lambda options: SimpleNamespace(model_type="chat_completion"),
+    )
+    factory = create_coding_session_factory(
+        options=catalog.agents["main"],
+        catalog=catalog,
+        config_path=path,
+        runtime_dir=tmp_path / "runtime",
+        agent_dir=tmp_path / "state",
+    )
+    registry = FakeRegistry()
+    registry.add_server("board", [_tool_info("reply"), _tool_info("read")])
+    service = AgentService(store=SQLiteServiceStore())
+    service.mcp_registry = registry
+    service.register("main", factory)
+    try:
+        thread = await service.open_thread("main", cwd=str(tmp_path))
+        assert not registry.leases
+        lease = await service.acquire_session(thread.thread_id)
+        try:
+            library = lease.session.agent.tool_library
+            child = library.get_tool_definition("reader").executor.impl
+            assert library.get_mcp_tool_names() == ["board__reply"]
+            assert child.tool_library.get_mcp_tool_names() == ["board__read"]
+        finally:
+            await lease.aclose()
+    finally:
+        await service.aclose()
+        service.store.close()
+    assert registry.exits == ["board", "board"]
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        "include_tools = []",
+        "include_tools = ['a']\nexclude_tools = ['b']",
+        "exclude_tools = [' read']",
+        "command = 'forbidden'",
+    ],
+)
+def test_preset_mcp_filters_fail_closed(tmp_path, setting):
+    from msgflux.runtime.service.local.manifest import load_service_manifest
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[defaults]\nagent='worker'\nmodel='openai/test'\n"
+        "[agents.worker]\npreset='coding'\n[agents.worker.mcp.board]\n" + setting
+    )
+    with pytest.raises(ValueError):
+        load_service_manifest(path)
