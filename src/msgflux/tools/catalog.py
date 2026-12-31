@@ -178,6 +178,50 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         return {"type": "function", "function": function}
 
     @classmethod
+    def _project(
+        cls,
+        definition: Any,
+        templates: dict[str, ToolCatalogEntry],
+        *,
+        library_id: str,
+        loaded: bool,
+    ) -> ToolCatalogEntry:
+        # Definitions are frozen, but metadata and schema contents can change.
+        template = templates.get(definition.name)
+        metadata = definition.metadata
+        if (
+            template is None
+            or template.ref.library_id is not library_id
+            or template.strict is not metadata.get("strict")
+            or template.namespace is not metadata.get("execution_namespace")
+            or template.catalog_role is not metadata.get("catalog_role")
+            or (loaded and not template.deferred)
+        ):
+            entry = cls.from_definition(
+                definition, library_id=library_id, loaded=loaded
+            )
+            template = entry.__copy__()
+            # Never retain a request's mutable payloads or loading state.
+            msgspec.structs.force_setattr(template, "input_schema", {})
+            msgspec.structs.force_setattr(template, "annotations", {})
+            msgspec.structs.force_setattr(template, "loaded", False)
+            templates[definition.name] = template
+            return entry
+
+        entry = template.__copy__()
+        msgspec.structs.force_setattr(
+            entry,
+            "input_schema",
+            _copy_mapping(definition.input_schema, "input_schema"),
+        )
+        msgspec.structs.force_setattr(
+            entry, "annotations", _copy_annotations(definition.annotations)
+        )
+        if loaded:
+            msgspec.structs.force_setattr(entry, "loaded", True)
+        return entry
+
+    @classmethod
     def from_definition(
         cls,
         definition: Any,
