@@ -222,6 +222,28 @@ without MCP Apps. The listener prefers push, so new messages can arrive immediat
 When polling, it uses the server’s suggested interval. A one-shot subscription ends on acceptance into
 the delivery journal, before model execution finishes.
 
+## Fix an argument per agent
+
+A trusted service configuration can supply a top-level field for every call
+to a managed tool. For example, two agents can use the same board client
+and send replies under different names.
+
+```toml
+[agents.alice.mcp.board]
+include_tools = ["reply"]
+
+[agents.alice.mcp.board.tools.reply]
+bind = { from = "alice" }
+```
+
+Assuming `alice` is a preset agent, the service removes `from` from the
+model-facing properties and required fields of `board__reply`. The borrowed
+client supplies `"alice"` even when a call explicitly passes another value.
+The server's shared schema stays unchanged. Bound fields must be declared
+in the tool's top-level `properties`. Unknown tools or fields fail session
+initialization. Use scalar TOML values and keep credentials out of this file.
+The server must enforce authorization for the underlying account.
+
 ## Select managed tools for a preset
 
 A service preset can borrow a registered server by name. In the service TOML,

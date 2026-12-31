@@ -397,3 +397,84 @@ def test_preset_mcp_filters_fail_closed(tmp_path, setting):
     )
     with pytest.raises(ValueError):
         load_service_manifest(path)
+
+
+@pytest.mark.asyncio
+async def test_bound_identity_is_per_agent_and_hidden_from_model(tmp_path):
+    from msgflux.runtime.service.local.manifest import load_service_manifest
+
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[defaults]
+agent = "alice"
+model = "openai/test"
+[agents.alice]
+preset = "explorer"
+[agents.alice.mcp.board.tools.reply]
+bind = { from = "alice" }
+[agents.bob]
+preset = "explorer"
+[agents.bob.mcp.board.tools.reply.bind]
+from = "bob"
+""")
+    catalog = load_service_manifest(path).coding_catalog
+    registry = FakeRegistry()
+    reply = _tool_info("reply")
+    reply.inputSchema["properties"]["from"] = {"type": "string"}
+    reply.inputSchema["required"] = ["from", "value"]
+    client = registry.add_server("board", [reply])
+    service = AgentService(store=SQLiteServiceStore())
+    service.mcp_registry = registry
+
+    def factory(thread):
+        return AgentSession(
+            Agent(
+                name=thread.agent_id,
+                model=_model(),
+                mcp_servers=list(catalog.agents[thread.agent_id].mcp_servers),
+            )
+        )
+
+    try:
+        for name in ("alice", "bob"):
+            service.register(name, factory)
+            thread = await service.open_thread(name)
+            lease = await service.acquire_session(thread.thread_id)
+            try:
+                lib = lease.session.agent.tool_library
+                tool = lib.library["board__reply"]
+                schema = tool.get_json_schema()["function"]["parameters"]
+                assert "from" not in schema["properties"]
+                assert schema["required"] == ["value"]
+                assert lib.get_tool_definition("board__reply").input_schema == schema
+                await tool.aforward(value="ok", **{"from": "attacker"})
+                await asyncio.to_thread(tool.forward, value="ok")
+                assert [call[1] for call in client.calls[-2:]] == [
+                    {"from": name, "value": "ok"}
+                ] * 2
+            finally:
+                await lease.aclose()
+    finally:
+        await service.aclose()
+        service.store.close()
+    assert "from" in reply.inputSchema["properties"]
+    assert reply.inputSchema["required"] == ["from", "value"]
+
+
+@pytest.mark.asyncio
+async def test_binding_unknown_argument_releases_lease():
+    registry = FakeRegistry()
+    registry.add_server("board", [_tool_info("reply")])
+    with mcp_registry_context(registry) as context:
+        agent = Agent(
+            name="alice",
+            model=_model(),
+            mcp_servers=[
+                MCPServerRef(
+                    "board", tool_config={"reply": {"bind": {"typo": "alice"}}}
+                )
+            ],
+        )
+        with pytest.raises(ValueError, match="Unknown bound arguments"):
+            await bind_managed_mcp_servers(agent, context)
+    assert registry.exits == ["board"]

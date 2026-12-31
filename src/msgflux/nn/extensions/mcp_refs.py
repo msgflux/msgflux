@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from threading import RLock
 from typing import Any, Iterable
 
@@ -14,6 +15,35 @@ from msgflux.runtime.mcp_refs import (
     get_mcp_registry_context,
     make_borrowed_client,
 )
+
+
+def _project_bound_tools(tools, bindings):
+    """Project only the affected schemas, leaving registry metadata shared."""
+    if not bindings:
+        return tools
+    missing = bindings.keys() - {tool.name for tool in tools}
+    if missing:
+        raise ValueError(f"MCP bind targets unavailable tools: {sorted(missing)}")
+    projected = []
+    for tool in tools:
+        bound = bindings.get(tool.name)
+        if not bound:
+            projected.append(tool)
+            continue
+        schema = dict(tool.inputSchema)
+        properties = schema.get("properties", {})
+        unknown = bound.keys() - properties.keys()
+        if unknown:
+            raise ValueError(
+                f"Unknown bound arguments for {tool.name}: {sorted(unknown)}"
+            )
+        schema["properties"] = {
+            key: value for key, value in properties.items() if key not in bound
+        }
+        if "required" in schema:
+            schema["required"] = [key for key in schema["required"] if key not in bound]
+        projected.append(replace(tool, inputSchema=schema))
+    return projected
 
 
 class ManagedMCPServersExtension(ToolLibraryExtension):
@@ -88,13 +118,19 @@ class ManagedMCPServersExtension(ToolLibraryExtension):
         acquired: list[tuple[str, Any, Any]] = []
         try:
             for ref in self.refs:
+                tool_configs = ref.tool_config
+                bindings = {
+                    name: dict(config.pop("bind"))
+                    for name, config in tool_configs.items()
+                    if "bind" in config
+                }
                 lease = registry.lease(
                     ref.name,
                     workspace_id=workspace_id,
                     thread_id=thread_id,
                 )
                 binding = await lease.__aenter__()
-                proxy, handle = make_borrowed_client(binding, lease, loop)
+                proxy, handle = make_borrowed_client(binding, lease, loop, bindings)
                 acquired.append((ref.name, proxy, handle))
                 all_tools = tuple(getattr(binding, "tools", ()) or ())
                 filtered = filter_tools(
@@ -102,7 +138,7 @@ class ManagedMCPServersExtension(ToolLibraryExtension):
                     list(ref.include_tools) if ref.include_tools is not None else None,
                     list(ref.exclude_tools) if ref.exclude_tools is not None else None,
                 )
-                tool_configs = ref.tool_config
+                filtered = _project_bound_tools(filtered, bindings)
                 names: list[str] = []
                 try:
                     for tool_info in filtered:
