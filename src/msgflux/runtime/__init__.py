@@ -64,6 +64,7 @@ from msgflux.runtime.event_hub import (
 )
 from msgflux.runtime.events import EventType, ExecutionEvent
 from msgflux.runtime.isolation import SandboxCapabilities, SandboxRequirements
+from msgflux.runtime.mcp_refs import MCPServerRef, mcp_registry_context
 from msgflux.runtime.permissions import PermissionSet, ResourcePermission
 from msgflux.runtime.recovery import AgentTaskRecovery, TaskRecoveryReport
 from msgflux.runtime.resources import RuntimeResources
@@ -169,6 +170,8 @@ __all__ = [
     "ServiceConflictError",
     "ServiceRecoveryRequiredError",
     "AgentWorkspace",
+    "MCPServerRef",
+    "mcp_registry_context",
     "WorkspacePolicy",
     "CommandInspection",
     "CommandReceipt",

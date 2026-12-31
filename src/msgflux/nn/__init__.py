@@ -57,6 +57,7 @@ __all__ = [
     "Speaker",
     "SkillsExtension",
     "MCPServersExtension",
+    "MCPServerRef",
     "ToolLibraryExtension",
     "ToolLibraryExtensionHandle",
     "ToolDispatch",
@@ -108,6 +109,8 @@ def __getattr__(name: str):
         value = getattr(import_module("msgflux.nn.extensions"), name)
     elif name == "Parameter":
         value = getattr(import_module("msgflux.nn.parameter"), name)
+    elif name == "MCPServerRef":
+        value = getattr(import_module("msgflux.runtime.mcp_refs"), name)
     elif name == "ContextBinding":
         value = getattr(import_module("msgflux.tools.specs"), name)
     elif name in _MODULE_EXPORTS:

@@ -1,0 +1,78 @@
+"""Opt in with MSGFLUX_LIVE_MCP=1 and mcp-server-filesystem on PATH."""
+
+import asyncio
+import os
+from uuid import uuid4
+
+import httpx2
+import pytest
+
+from msgflux import Model
+from msgflux.data.stores import InMemoryCheckpointStore
+from msgflux.accounts import Accounts
+from msgflux.nn import Agent, MCPServerRef
+from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
+from msgflux.runtime.service.http import AgentServiceClient, create_service_app
+
+pytestmark = [
+    pytest.mark.asyncio,
+    pytest.mark.skipif(
+        os.getenv("MSGFLUX_LIVE_MCP") != "1", reason="Live MCP and inference"
+    ),
+]
+
+
+async def test_filesystem_through_service(tmp_path):
+    account = os.getenv("MSGFLUX_LIVE_ACCOUNT", "default")
+    store = SQLiteServiceStore()
+    service = AgentService(store=store, default_account=account)
+    model = Model.chat_completion(
+        "opencode-go/deepseek-v4.1-flash",
+        credential_resolver=Accounts().resolver("opencode-go", account_name=account),
+        max_tokens=1024,
+    )
+    service.register(
+        "reader",
+        lambda thread: AgentSession(
+            Agent(
+                name="reader",
+                model=model,
+                checkpoint_store=InMemoryCheckpointStore(),
+                mcp_servers=[MCPServerRef("files", include_tools=["read_text_file"])],
+            )
+        ),
+    )
+    app = create_service_app(service, token="live", mcp_admin=True)
+    try:
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as http:
+            client = AgentServiceClient("http://live", token="live", client=http)
+            await client.add_mcp_server(
+                {
+                    "name": "files",
+                    "transport": "stdio",
+                    "command": "mcp-server-filesystem",
+                    "args": [str(tmp_path)],
+                }
+            )
+            assert (await client.mcp_server("files"))["status"] == "disconnected"
+            for thread in ("first", "second"):
+                marker = uuid4().hex
+                path = tmp_path / "probe.txt"
+                path.write_text(marker)
+                await service.open_thread("reader", thread_id=thread)
+                await service.prompt(
+                    thread,
+                    f"Read the file {path} with your read_text_file tool. Return only its exact contents.",
+                    request_id="probe",
+                )
+                receipt = await asyncio.wait_for(service.wait(thread, "probe"), 120)
+                result = await service.run_result(thread, receipt.run_id)
+                assert marker in (result.output or ""), (receipt, result)
+                assert await service.release_session(thread)
+                assert (await client.mcp_server("files"))["status"] == "connected"
+            await client.disconnect_mcp_server("files")
+            await client.remove_mcp_server("files")
+    finally:
+        await service.aclose()
+        await model.aclose()
+        store.close()

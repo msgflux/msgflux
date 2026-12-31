@@ -53,6 +53,7 @@ from msgflux.runtime.agent_inbox import (
 from msgflux.runtime.background import BackgroundTaskDispatcher
 from msgflux.runtime.context import get_execution_context
 from msgflux.runtime.events import EventType, emit_event
+from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.tasks import InMemoryTaskStore
 from msgflux.tools.definitions import ToolCatalog
 from msgflux.tools.handles import ToolLibraryHandle
@@ -112,8 +113,24 @@ class ToolLibrary(ToolLibraryExecutionMixin, Module, metaclass=AutoParams):
             self.register_extension(extension.name, extension)
         for tool in tools:
             self.add(tool)
-        if mcp_servers:
-            self.register_extension("mcp_servers", MCPServersExtension(mcp_servers))
+        plain_servers = []
+        mcp_refs = []
+        for server in mcp_servers or ():
+            if isinstance(server, MCPServerRef):
+                mcp_refs.append(server)
+            else:
+                plain_servers.append(server)
+        if plain_servers:
+            self.register_extension("mcp_servers", MCPServersExtension(plain_servers))
+        if mcp_refs:
+            from msgflux.nn.extensions.mcp_refs import (  # noqa: PLC0415
+                ManagedMCPServersExtension,
+            )
+
+            self.register_extension(
+                "mcp_servers_refs",
+                ManagedMCPServersExtension(mcp_refs),
+            )
 
     def get_handle(self) -> ToolLibraryHandle:
         if self._handle is None:
@@ -511,6 +528,8 @@ class ToolLibrary(ToolLibraryExecutionMixin, Module, metaclass=AutoParams):
         self.captured_executors.clear()
         self.registry.clear()
         for mcp_data in self.mcp_clients.values():
+            if mcp_data.get("borrowed"):
+                continue
             F.wait_for(mcp_data["client"].disconnect)
         self.mcp_clients.clear()
         if self._background_dispatcher is not None:

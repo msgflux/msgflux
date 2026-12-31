@@ -38,6 +38,7 @@ from msgflux.nn.parameter import Parameter
 from msgflux.runtime.context import (
     get_execution_context,
 )
+from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.tools.catalog import ToolCatalogView
 from msgflux.utils.msgspec import StructFactory, is_optional_field
 from msgflux.utils.validation import is_subclass_of
@@ -119,7 +120,7 @@ class AgentConfigurationMixin:
     def _set_tools(
         self,
         tools: Optional[List[Callable]] = None,
-        mcp_servers: Optional[List[Mapping[str, Any]]] = None,
+        mcp_servers: Optional[List[Union[Mapping[str, Any], MCPServerRef]]] = None,
     ):
         tools = list(tools or [])
         self.tool_library = ToolLibrary(

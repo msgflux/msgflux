@@ -1,5 +1,6 @@
 """Embedded Agent service and durable admission journal."""
 
+from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.runtime.service.api import AgentService, AgentSession
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
 from msgflux.runtime.service.extensions import (
@@ -38,6 +39,7 @@ __all__ = [
     "AgentConfiguration",
     "AgentInspection",
     "AgentSession",
+    "MCPServerRef",
     "ServiceExtension",
     "ServiceExtensionCatalog",
     "ServiceExtensionConfig",
