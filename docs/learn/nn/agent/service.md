@@ -702,3 +702,18 @@ The built-in coding factory already supports this contract.
 Legacy bindings with no recorded model remain readable and return `model=None`.
 Registration inspection describes defaults; the thread binding describes the
 selection saved for that conversation.
+
+### Measure dormant threads
+
+Run the benchmark from a development checkout with the service and test dependencies installed.
+
+```bash
+uv run --extra service python tests/benchmarks/dormant_service.py
+```
+
+The script samples process RSS, SQLite files, asyncio tasks and loaded sessions
+after registering 1,000 factories, opening 10,000 threads and scheduling 5,000
+future deliveries. Counts are cumulative and include the benchmark task. The
+factories reject unexpected activation. No model or external listener runs.
+Compare stages in the same process because RSS includes interpreter and SQLite
+allocations and may remain elevated after shutdown.
