@@ -573,7 +573,11 @@ def create_service_app(  # noqa: C901
     close_callback = (
         close_resources if close_service or installation.extensions else None
     )
-    startup_callback = installation.startup if installation.extensions else None
+
+    async def startup_callback():
+        await service.start()
+        if installation.extensions:
+            await installation.startup()
 
     async def app(scope, receive, send):
         if scope["type"] == "http":
