@@ -78,6 +78,9 @@ doc = [
 [project.scripts]
 msgflux = "msgflux.cli:main"
 
+[project.entry-points."msgflux.agent_extensions"]
+autonomy = "msgflux.nn.extensions.prompt:AutonomyExtension"
+
 [project.urls]
 Homepage = "https://github.com/msgflux/msgflux"
 Documentation = "https://github.com/msgflux/msgflux"

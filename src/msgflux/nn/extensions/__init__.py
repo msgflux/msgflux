@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     )
     from msgflux.nn.extensions.feedback import DefaultToolFeedbackExtension
     from msgflux.nn.extensions.prompt import (
+        AutonomyExtension,
         CurrentDateExtension,
         FewShotExamplesExtension,
         ToolUsageGuidanceExtension,
@@ -65,6 +66,7 @@ __all__ = [
     "CompactionPolicy",
     "CONTEXT_COMPACTION_CAPABILITY",
     "BackgroundTasksExtension",
+    "AutonomyExtension",
     "CurrentDateExtension",
     "FewShotExamplesExtension",
     "SkillsExtension",
@@ -132,6 +134,7 @@ _LAZY_IMPORTS = {
         "msgflux.nn.extensions.feedback",
         "DefaultToolFeedbackExtension",
     ),
+    "AutonomyExtension": ("msgflux.nn.extensions.prompt", "AutonomyExtension"),
     "CurrentDateExtension": (
         "msgflux.nn.extensions.prompt",
         "CurrentDateExtension",
