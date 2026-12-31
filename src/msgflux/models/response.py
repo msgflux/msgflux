@@ -15,6 +15,7 @@ class ModelResponse(BaseResponse):
         "image_text_generation",
         "moderation",
         "structured",
+        "decision",
         "tool_call",
         "transcript",
         "text_classification",

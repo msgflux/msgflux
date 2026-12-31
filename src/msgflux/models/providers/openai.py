@@ -1,4 +1,6 @@
+import json
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Union
 
@@ -15,6 +17,19 @@ from msgflux.models.chat_context import OpenAIResponsesContextAdapter
 from msgflux.models.chat_extensions import (
     ChatRequestContext,
     ChatSpeedExtension,
+)
+from msgflux.models.decision.api import (
+    DecisionAPIAdapter,
+    PreparedDecisionRequest,
+    normalize_questions,
+)
+from msgflux.models.decision.base import DecisionHTTPModel
+from msgflux.models.decision.primitives import (
+    ChoiceAnswer,
+    NoulAnswer,
+    RawAnswer,
+    RefusalAnswer,
+    ScoreAnswer,
 )
 from msgflux.models.http_transport import HTTPTransport
 from msgflux.models.model_credentials import ModelCredentialResolver
@@ -1343,3 +1358,268 @@ class OpenAIModeration(OpenAICompatibleHTTPModel, ModerationModel):
         """
         response = await self._agenerate(input=data, model=self.model_id)
         return response
+
+
+def _openai_instruction_text(instructions: Any, criteria: Any = None) -> str:
+    if isinstance(instructions, str):
+        text = instructions
+    else:
+        text = json.dumps(instructions, ensure_ascii=False)
+    if criteria is not None:
+        text = f"{text}\nCriteria: {json.dumps(criteria, ensure_ascii=False)}"
+    return text
+
+
+def _openai_description(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _openai_question(name: str, question: Any) -> Dict[str, Any]:
+    question_type = question.question_type
+    instructions = _openai_instruction_text(question.instructions)
+    if question_type == "noul":
+        return {
+            "type": "predicate",
+            "name": name,
+            "instructions": _openai_instruction_text(
+                question.instructions, question.criteria
+            ),
+        }
+    if question_type == "choice":
+        choices = []
+        for label, description in question.criteria.items():
+            item: Dict[str, Any] = {"value": label}
+            rendered = _openai_description(description)
+            if rendered is not None:
+                item["description"] = rendered
+            choices.append(item)
+        return {
+            "type": "choice",
+            "name": name,
+            "instructions": instructions,
+            "choices": choices,
+        }
+    if question_type == "score":
+        levels = []
+        for index, level in enumerate(question.criteria):
+            levels.append(
+                {
+                    "label": str(index),
+                    "description": _openai_description(level)
+                    if isinstance(level, str)
+                    else json.dumps(level, ensure_ascii=False),
+                }
+            )
+        return {
+            "type": "score",
+            "name": name,
+            "instructions": instructions,
+            "levels": levels,
+        }
+    raise ValueError(
+        f"OpenAI Decisions API does not support {question_type!r} questions"
+    )
+
+
+_OPENAI_CONTENT_PART_TYPES = {
+    "text",
+    "input_text",
+    "image_url",
+    "input_image",
+    "input_json",
+    "input_audio",
+    "video_url",
+    "file",
+}
+
+
+def _openai_input(state: Any) -> Any:  # noqa: C901
+    if isinstance(state, str):
+        return state
+
+    def convert_part(part: Mapping[str, Any]) -> Dict[str, Any]:
+        part_type = part.get("type")
+        if part_type in {"text", "input_text"}:
+            return {"type": "input_text", "text": part.get("text", "")}
+        if part_type in {"image_url", "input_image"}:
+            image = part.get("image_url")
+            url = image.get("url") if isinstance(image, Mapping) else image
+            if url is None:
+                url = part.get("image_url")
+            if not isinstance(url, str):
+                raise ValueError("OpenAI Decisions image parts require a URL")
+            converted: Dict[str, Any] = {"type": "input_image", "image_url": url}
+            detail = image.get("detail") if isinstance(image, Mapping) else None
+            detail = detail or part.get("detail")
+            if detail is not None:
+                converted["detail"] = detail
+            return converted
+        if part_type in {"input_audio", "video_url", "file"}:
+            raise ValueError(
+                "OpenAI Decisions API does not accept audio, video, or file "
+                f"inputs ({part_type!r})"
+            )
+        if part_type == "input_json":
+            return {"type": "input_json", "data": part.get("data")}
+        return {"type": "input_text", "text": json.dumps(part, ensure_ascii=False)}
+
+    if (
+        isinstance(state, list)
+        and state
+        and all(
+            isinstance(item, str)
+            or (
+                isinstance(item, Mapping)
+                and item.get("type") in _OPENAI_CONTENT_PART_TYPES
+            )
+            for item in state
+        )
+    ):
+        parts = []
+        for item in state:
+            if isinstance(item, str):
+                parts.append({"type": "input_text", "text": item})
+            else:
+                parts.append(convert_part(item))
+        content = parts
+    else:
+        content = [{"type": "input_json", "data": state}]
+    return [{"role": "user", "content": content}]
+
+
+class OpenAIDecisionAPI(DecisionAPIAdapter):
+    """OpenAI ``POST /decisions`` wire protocol."""
+
+    name = "openai_decisions"
+    endpoint = "/decisions"
+
+    def prepare_request(
+        self,
+        owner: Any,
+        *,
+        state: Any,
+        questions: Mapping[str, Any],
+        extra_body: Mapping[str, Any] | None = None,
+        extra_headers: Mapping[str, str] | None = None,
+    ) -> PreparedDecisionRequest:
+        normalized = normalize_questions(questions)
+        params: Dict[str, Any] = {
+            "model": owner.model_id,
+            "input": _openai_input(state),
+            "questions": [
+                _openai_question(name, question)
+                for name, question in normalized.items()
+            ],
+        }
+        if extra_body:
+            params["extra_body"] = dict(extra_body)
+        if extra_headers:
+            params["extra_headers"] = {str(k): str(v) for k, v in extra_headers.items()}
+        return PreparedDecisionRequest(
+            api=self.name,
+            endpoint=self.endpoint,
+            params=params,
+        )
+
+    def decode_response(  # noqa: C901
+        self,
+        owner: Any,
+        payload: Any,
+        *,
+        questions: Mapping[str, Any],
+    ) -> dotdict:
+        if not isinstance(payload, Mapping):
+            raise ValueError("OpenAI Decisions response must be a JSON object")
+        raw_answers = payload.get("answers")
+        if not isinstance(raw_answers, list):
+            raise ValueError("OpenAI Decisions response must contain answers list")
+        question_names = list(questions)
+        decoded: Dict[str, Any] = {}
+        for index, answer in enumerate(raw_answers):
+            if not isinstance(answer, Mapping):
+                raise ValueError("OpenAI Decisions answer must be an object")
+            name = answer.get("name")
+            if not name:
+                if index >= len(question_names):
+                    raise ValueError("OpenAI Decisions answer has no name")
+                name = question_names[index]
+            if name not in questions:
+                raise ValueError(f"OpenAI Decisions answered unknown question {name!r}")
+            answer_type = answer.get("type")
+            if answer_type == "predicate":
+                decoded[name] = NoulAnswer(
+                    noul=float(answer["probability"]),
+                    confidence=answer.get("confidence"),
+                )
+            elif answer_type == "choice":
+                probabilities = None
+                raw_probabilities = answer.get("probabilities")
+                if isinstance(raw_probabilities, list):
+                    probabilities = {
+                        str(entry["value"]): float(entry["probability"])
+                        for entry in raw_probabilities
+                    }
+                decoded[name] = ChoiceAnswer(
+                    choice=answer.get("choice"),
+                    probabilities=probabilities,
+                    confidence=answer.get("confidence"),
+                )
+            elif answer_type == "score":
+                probabilities = None
+                legend = None
+                raw_probabilities = answer.get("probabilities")
+                if isinstance(raw_probabilities, list):
+                    probabilities = {
+                        int(entry["value"]): float(entry["probability"])
+                        for entry in raw_probabilities
+                    }
+                    legend = {
+                        int(entry["value"]): entry.get("label")
+                        for entry in raw_probabilities
+                    }
+                decoded[name] = ScoreAnswer(
+                    score=float(answer["score"]),
+                    probabilities=probabilities,
+                    legend=legend,
+                    confidence=answer.get("confidence"),
+                )
+            elif answer_type == "refusal":
+                decoded[name] = RefusalAnswer()
+            else:
+                decoded[name] = RawAnswer(
+                    type=str(answer_type or "unknown"),
+                    payload=dict(answer),
+                )
+        missing = set(questions) - set(decoded)
+        if missing:
+            raise ValueError(
+                "OpenAI Decisions response is missing answers for questions: "
+                f"{', '.join(sorted(missing))}"
+            )
+        return dotdict(
+            {
+                "answers": dotdict(decoded),
+                "model": payload.get("model") or owner.model_id,
+                "usage": payload.get("usage"),
+            }
+        )
+
+
+@register_model
+class OpenAIDecision(DecisionHTTPModel):
+    """OpenAI Decisions API (``gpt-6-luna`` decisions).
+
+    ``POST /v1/decisions``. Supports text, images, and JSON input, conversation
+    history with tool calls as input evidence, and up to 400 questions per
+    request. Uses ``noul`` as ``predicate``, folded ``criteria``, and returns
+    typed answers plus per-question refusals.
+    """
+
+    provider = "openai"
+    display_name = "OpenAI"
+    api_key_env = "OPENAI_API_KEY"
+    api_adapter = OpenAIDecisionAPI()
