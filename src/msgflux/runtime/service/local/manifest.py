@@ -20,6 +20,7 @@ from msgflux.coding.config import (
 )
 from msgflux.coding.presets import get_coding_preset
 from msgflux.nn.extensions.discovery import AgentExtensionCatalog, ExtensionConfig
+from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.runtime.service.extensions import (
     ServiceExtensionCatalog,
     ServiceExtensionConfig,
@@ -74,6 +75,24 @@ class _ToolsConfig(msgspec.Struct, forbid_unknown_fields=True):
     deferred: list[str] | None = None
 
 
+class _AgentMCP(msgspec.Struct, forbid_unknown_fields=True):
+    include_tools: tuple[str, ...] | None = None
+    exclude_tools: tuple[str, ...] | None = None
+
+    def reference(self, server: str) -> MCPServerRef:
+        if self.include_tools is not None and self.exclude_tools is not None:
+            raise ValueError("Choose either include_tools or exclude_tools")
+        # An empty allowlist would mean all tools to the existing MCP filter.
+        if self.include_tools == ():
+            raise ValueError("include_tools must not be empty")
+        for tool in self.include_tools or self.exclude_tools or ():
+            if tool != tool.strip():
+                raise ValueError("MCP tool names cannot have surrounding whitespace")
+        return MCPServerRef(
+            server, include_tools=self.include_tools, exclude_tools=self.exclude_tools
+        )
+
+
 class _AgentConfig(msgspec.Struct, forbid_unknown_fields=True):
     preset: str | None = None
     factory: str | None = None
@@ -85,6 +104,7 @@ class _AgentConfig(msgspec.Struct, forbid_unknown_fields=True):
     subagents: list[str] = msgspec.field(default_factory=list)
     tools: _ToolsConfig | None = None
     extensions: list[str] = msgspec.field(default_factory=list)
+    mcp: dict[str, _AgentMCP] = msgspec.field(default_factory=dict)
 
     @property
     def harness(self) -> str | None:
@@ -332,6 +352,9 @@ def _resolve_coding_options(
             prompt_file=prompt_file,
             subagents=tuple(agent.subagents),
             extensions=tuple(agent.extensions),
+            mcp_servers=tuple(
+                entry.reference(name) for name, entry in agent.mcp.items()
+            ),
             permissions=(
                 tuple(agent.permissions) if agent.permissions is not None else None
             ),
@@ -367,6 +390,7 @@ def _validate_agent(
                     agent.tools,
                 )
             )
+            or agent.mcp
             or agent.subagents
             or agent.permissions is not None
         ):

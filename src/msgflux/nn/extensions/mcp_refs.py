@@ -180,6 +180,8 @@ class ManagedMCPServersExtension(ToolLibraryExtension):
                 raise errors[0]
             raise ExceptionGroup("Managed MCP lease release failed", errors)
 
+    aclose = arelease
+
     def _remove_tools(self, library) -> None:
         with self._lock:
             tool_names = tuple(reversed(self._tool_names))

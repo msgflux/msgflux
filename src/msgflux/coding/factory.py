@@ -25,6 +25,7 @@ from msgflux.coding.presets import get_coding_preset
 from msgflux.coding.prompts import system_prompt
 from msgflux.nn.extensions.discovery import AgentExtensionCatalog
 from msgflux.nn.extensions.installation import AgentExtensionInstallation
+from msgflux.nn.extensions.mcp_refs import ManagedMCPServersExtension
 from msgflux.nn.modules.agent import Agent
 from msgflux.runtime.isolation import SandboxRequirements
 from msgflux.runtime.service import AgentSession, ServiceThread
@@ -60,6 +61,13 @@ _TOOL_FACTORIES: dict[str, Callable[[], Any]] = {
     "web_fetch": WebFetchTool,
     "web_search": WebSearchTool,
 }
+
+
+def _agent_workspace(workspace: AgentWorkspace | None, selected: CodingAgentOptions):
+    if workspace is None:
+        return None, ()
+    scoped = workspace.with_permissions(coding_permission_set(selected.permissions))
+    return scoped, workspace_coding_permissions(scoped.permissions)
 
 
 def _tool_instances(
@@ -258,6 +266,13 @@ class _CodingSessionBuilder:
                 if self.thread_tools and "autonomy" in self.options.extensions
                 else (),
             )
+            # AgentService binds the root. Nested agents share its workspace,
+            # but each child must borrow and release its own filtered view.
+            for resource in tool_resources:
+                if isinstance(resource, ManagedMCPServersExtension):
+                    await resource.bind(
+                        workspace_id=workspace.workspace_id if workspace else thread.cwd
+                    )
             return AgentSession(
                 agent,
                 on_close=lambda: _close_resources(
@@ -287,12 +302,7 @@ class _CodingSessionBuilder:
     ) -> Agent:
         if selected.agent_id in ancestors:
             raise ValueError(f"Subagent cycle detected at {selected.agent_id!r}")
-        permissions = ()
-        if workspace is not None:
-            workspace = workspace.with_permissions(
-                coding_permission_set(selected.permissions)
-            )
-            permissions = workspace_coding_permissions(workspace.permissions)
+        workspace, permissions = _agent_workspace(workspace, selected)
         active = tuple(
             name
             for name in selected.tools_active
@@ -349,11 +359,14 @@ class _CodingSessionBuilder:
                 "truncated_response_retries": 2,
             },
             tools=tools,
+            mcp_servers=list(selected.mcp_servers),
             workspace=workspace,
             agent_dir=self.agent_dir
             if selected.agent_id == self.options.agent_id
             else None,
         )
+        if parent is not None and selected.mcp_servers:
+            tool_resources.append(agent.tool_library.extensions["mcp_servers_refs"])
         for child in self._build_children(
             selected,
             workspace=workspace,
