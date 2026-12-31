@@ -804,12 +804,12 @@ async def _run_operation(args) -> None:
 
             await list_resources(client, args)
             return
-        if args.resource in {"deliveries", "agents"}:
-            operation = (
-                _deliveries_operation
-                if args.resource == "deliveries"
-                else _agents_operation
-            )
+        operation = {
+            "events": _events_operation,
+            "deliveries": _deliveries_operation,
+            "agents": _agents_operation,
+        }.get(args.resource)
+        if operation:
             await operation(client, args)
             return
         if args.action == "result":
@@ -970,6 +970,23 @@ async def _unsubscribe_thread(client, args) -> None:
         target_id=args.thread_id,
         kind="thread",
         unsubscribe=client.unsubscribe_thread,
+    )
+
+
+async def _events_operation(client, args):
+    from msgflux.runtime.service.local.listing import _write_listing  # noqa: PLC0415
+
+    rows = [msgspec.to_builtins(row) for row in await client.event_source_status()]
+    columns = (
+        "source",
+        "subscriptions",
+        "active",
+        "retrying",
+        "suspended",
+        "last_event",
+    )
+    _write_listing(
+        "sources", rows, [(k, k.upper()) for k in columns], as_json=args.json
     )
 
 

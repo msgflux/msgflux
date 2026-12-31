@@ -301,6 +301,10 @@ def create_service_app(  # noqa: C901
     async def list_agents() -> Response:
         return _response(AgentsResponse(agents=service.agents()))
 
+    @router.route("GET", "/v1/events/status")
+    async def event_source_status() -> Response:
+        return _response({"sources": await service.event_source_status()})
+
     @router.route("GET", "/v1/agents/status")
     async def agents_status() -> Response:
         return _response({"agents": await service.agents_status()})

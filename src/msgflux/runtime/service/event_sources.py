@@ -6,11 +6,24 @@ import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+import msgspec
+
 from msgflux.runtime.service.records import ServiceConflictError
 from msgflux.runtime.service.store import validate_identifier
 
 if TYPE_CHECKING:
     from msgflux.runtime.service.subscriptions import EventSource
+
+
+class EventSourceStatus(msgspec.Struct, frozen=True):
+    """Listener counts and last receipt time in this process. No credentials."""
+
+    source: str
+    subscriptions: int
+    active: int
+    retrying: int
+    suspended: int
+    last_event: float | None
 
 
 class EventSourceError(Exception):

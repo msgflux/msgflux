@@ -89,3 +89,30 @@ The first command subscribes the worker's inbox. The second sends one notice
 to an existing thread. For non-MCP subscriptions the CLI and manifest use
 the source name as the server when omitted. MCP subscriptions still require
 an explicit server. The Python and HTTP subscription APIs require both fields.
+
+## Configure, preview and monitor feeds
+
+```bash
+msgflux events add builds --type sse --url https://ci.example.com/feed \
+  --header-env Authorization=CI_AUTH
+msgflux events list
+msgflux events inspect builds --json
+msgflux events listen builds --event build.failed --limit 1 --json
+```
+
+These commands use the local service config. Pass `--config PATH` to
+choose another file. The first adds a named endpoint. Set `CI_AUTH` to
+the complete Authorization header value, including any scheme. The next
+two display metadata without URLs or credentials. The last opens its own
+stream, prints the first matching payload and exits without creating an
+agent or changing the service cursor. Treat previews as sensitive output.
+
+```bash
+msgflux events status --json
+```
+
+After restarting the service, use this command to query the authenticated
+`GET /v1/events/status` route. It reports registered sources, listener
+counts by state and the last event receipt time in this process. A source
+with no listeners stays idle. One connection can serve multiple listeners.
+The Python service and HTTP client expose `await client.event_source_status()`.
