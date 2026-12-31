@@ -168,7 +168,9 @@ class ServiceInspection(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
     http: ServiceHTTPConfig
 
 
-class MCPServerRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class MCPServerRecord(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True
+):
     """Sanitized public metadata for one configured MCP server."""
 
     name: str
@@ -177,13 +179,17 @@ class MCPServerRecord(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     transport: str
     status: str
     tool_count: int
+    schema_cache: bool = False
+    schema_ttl: float = 86400.0
 
 
 class MCPServersResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     servers: tuple[MCPServerRecord, ...]
 
 
-class MCPAddServerRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+class MCPAddServerRequest(
+    msgspec.Struct, frozen=True, forbid_unknown_fields=True, omit_defaults=True
+):
     name: Annotated[str, msgspec.Meta(min_length=1)]
     transport: Literal["stdio", "http"]
     command: str | None = None
@@ -191,6 +197,8 @@ class MCPAddServerRequest(msgspec.Struct, frozen=True, forbid_unknown_fields=Tru
     base_url: str | None = None
     scope: Literal["service", "workspace", "thread"] = "service"
     startup: Literal["lazy", "eager", "disabled"] = "lazy"
+    schema_cache: bool = False
+    schema_ttl: float = 86400.0
 
 
 class MCPToolsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):

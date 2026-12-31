@@ -304,6 +304,18 @@ class SQLiteServiceStore:
                         name TEXT PRIMARY KEY, config BLOB NOT NULL
                     )"""
                 )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_mcp_catalogs (
+                        name TEXT NOT NULL REFERENCES service_mcp_servers(name)
+                            ON DELETE CASCADE,
+                        cache_key BLOB NOT NULL, expires_at REAL NOT NULL,
+                        tools BLOB NOT NULL, PRIMARY KEY(name, cache_key)
+                    )"""
+                )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_mcp_catalog_expiry
+                    ON service_mcp_catalogs(expires_at)"""
+                )
                 self._connection.commit()
                 if str(path) != ":memory:":
                     _enable_wal(self._connection)
@@ -328,6 +340,28 @@ class SQLiteServiceStore:
                     "SELECT config FROM service_mcp_servers ORDER BY name"
                 )
             ]
+
+    def _mcp_catalog(self, name: str, key: bytes, now: float) -> bytes | None:
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT tools FROM service_mcp_catalogs
+                WHERE name=? AND cache_key=? AND expires_at>?""",
+                (name, key, now),
+            ).fetchone()
+        return row[0] if row is not None else None
+
+    def _save_mcp_catalog(
+        self, name: str, key: bytes, tools: bytes, now: float, ttl: float
+    ) -> None:
+        with self._lock, self._connection:
+            self._connection.execute(
+                "DELETE FROM service_mcp_catalogs WHERE expires_at<=?", (now,)
+            )
+            self._connection.execute(
+                """INSERT OR REPLACE INTO service_mcp_catalogs
+                (name, cache_key, expires_at, tools) VALUES (?, ?, ?, ?)""",
+                (name, key, now + ttl, tools),
+            )
 
     def _add_mcp_server(self, config: dict) -> None:
         data = msgspec.json.encode(config)

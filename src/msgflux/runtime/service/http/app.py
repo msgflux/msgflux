@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import math
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from uuid import uuid4
 
@@ -97,6 +98,7 @@ _MCP_SERVER_FIELDS = (
     "status",
     "tool_count",
 )
+_MCP_SCHEMA_FIELDS = ("schema_cache", "schema_ttl")
 _MCP_TOOL_FIELDS = (
     "name",
     "description",
@@ -121,11 +123,11 @@ def _mcp_server_record(item) -> MCPServerRecord:
         field not in item for field in _MCP_SERVER_FIELDS
     ):
         raise RuntimeError("MCP registry returned malformed server metadata")
-    return msgspec.convert(
-        {field: item[field] for field in _MCP_SERVER_FIELDS},
-        type=MCPServerRecord,
-        strict=True,
-    )
+    payload = {field: item[field] for field in _MCP_SERVER_FIELDS}
+    for field in _MCP_SCHEMA_FIELDS:
+        if field in item and item[field] is not None:
+            payload[field] = item[field]
+    return msgspec.convert(payload, type=MCPServerRecord, strict=True)
 
 
 def _mcp_tool_payload(tool) -> dict:
@@ -180,6 +182,13 @@ def _mcp_add_config(data: MCPAddServerRequest) -> dict:  # noqa: C901
             raise ValueError("MCP HTTP transport requires base_url")
         if "command" in config or "args" in config:
             raise ValueError("MCP HTTP transport does not accept command or args")
+    ttl = data.schema_ttl
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError("schema_ttl must be a finite positive number of seconds")
+    if data.schema_cache:
+        config["schema_cache"] = True
+    if ttl != 86400.0:
+        config["schema_ttl"] = ttl
     return config
 
 

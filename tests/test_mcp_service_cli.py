@@ -464,3 +464,128 @@ def test_manifest_explicit_mcp_admin_opt_in(tmp_path):
     )
     with pytest.raises(ValueError):
         load_service_manifest(config)
+
+
+class _SchemaRegistry(_Registry):
+    def list(self):
+        return [
+            {
+                **super().list()[0],
+                "schema_cache": True,
+                "schema_ttl": 120.5,
+                "command": "should-not-leak",
+            }
+        ]
+
+
+@pytest.mark.asyncio
+async def test_schema_cache_status_fields_are_sanitized_and_defaults_omitted():
+    registry = _SchemaRegistry()
+    app = _app(registry, admin=True)
+    async with asgi_client(app) as client:
+        status = await client.get("/v1/mcp/servers/demo", headers=_AUTH)
+        assert status.status_code == 200
+        assert status.json()["schema_cache"] is True
+        assert status.json()["schema_ttl"] == 120.5
+        assert "should-not-leak" not in status.text
+        listed = await client.get("/v1/mcp/servers", headers=_AUTH)
+        assert listed.json()["servers"][0]["schema_cache"] is True
+        assert listed.json()["servers"][0]["schema_ttl"] == 120.5
+
+
+@pytest.mark.asyncio
+async def test_schema_cache_add_options_and_ttl_validation():
+    registry = _Registry()
+    app = _app(registry, admin=True)
+    async with asgi_client(app) as client:
+        added = await client.post(
+            "/v1/mcp/servers",
+            headers=_AUTH,
+            json={
+                "name": "cached",
+                "transport": "stdio",
+                "command": "x",
+                "schema_cache": True,
+                "schema_ttl": 30.5,
+            },
+        )
+        assert added.status_code == 204
+        assert registry.calls[-1] == (
+            "add",
+            {
+                "name": "cached",
+                "transport": "stdio",
+                "command": "x",
+                "scope": "service",
+                "startup": "lazy",
+                "schema_cache": True,
+                "schema_ttl": 30.5,
+            },
+        )
+        for ttl in (0, -1, "bad"):
+            response = await client.post(
+                "/v1/mcp/servers",
+                headers=_AUTH,
+                json={
+                    "name": "bad",
+                    "transport": "stdio",
+                    "command": "x",
+                    "schema_ttl": ttl,
+                },
+            )
+            assert response.status_code == 422
+    assert len(registry.calls) == 1
+
+
+def test_cli_schema_cache_options_and_status_output(monkeypatch, capsys):
+    class _StatusFakeClient(_FakeClient):
+        async def mcp_server(self, name):
+            return {
+                **(await self.mcp_servers())[0],
+                "schema_cache": True,
+                "schema_ttl": 45.0,
+            }
+
+    fake = _StatusFakeClient()
+    _patch_client(monkeypatch, fake)
+    cli_main(
+        [
+            "mcp",
+            "add",
+            "demo",
+            "--command",
+            "x",
+            "--schema-cache",
+            "--schema-ttl",
+            "45",
+            "--json",
+        ]
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "name": "demo",
+        "status": "added",
+    }
+    assert fake.calls[-1] == (
+        "add",
+        {
+            "name": "demo",
+            "transport": "stdio",
+            "scope": "service",
+            "startup": "lazy",
+            "command": "x",
+            "schema_cache": True,
+            "schema_ttl": 45.0,
+        },
+    )
+    cli_main(["mcp", "status", "demo"])
+    output = capsys.readouterr().out
+    assert "schema_cache: True" in output
+    assert "schema_ttl: 45.0" in output
+    cli_main(["mcp", "status", "demo", "--json"])
+    status = json.loads(capsys.readouterr().out)
+    assert status["schema_cache"] is True
+    assert status["schema_ttl"] == 45.0
+    for ttl in ("0", "-1", "nan", "inf", "nope"):
+        with pytest.raises(SystemExit) as caught:
+            mcp_cli.main(["add", "demo", "--command", "x", "--schema-ttl", ttl])
+        assert caught.value.code == 2
