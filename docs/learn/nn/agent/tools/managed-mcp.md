@@ -248,3 +248,29 @@ Use either a nonempty `include_tools` allowlist or `exclude_tools` to hide
 specific names. An empty server table exposes all its tools, including new
 tools discovered later. A subagent uses only its own selections. Custom
 factories continue to declare their references in Python.
+
+### Edit selections from the CLI
+
+With a default model already configured, create a preset entry and select
+tools from an existing server.
+
+```bash
+msgflux agents add reader --preset explorer --description "Review board updates"
+msgflux agents mcp add reader board --include read --include search
+msgflux agents mcp list reader
+msgflux agents mcp tools reader board
+```
+
+These commands edit and inspect the local TOML. The last command shows the
+configured filter. To replace it, pass one or more `--include` flags or one
+or more `--exclude` flags. Use `--config PATH` to select a different file
+and `--json` for machine-readable output.
+
+```bash
+msgflux agents mcp tools reader board --include read
+msgflux agents mcp remove reader board
+```
+
+The first command narrows access to `read`. The second removes this agent's
+reference and leaves the server registered for other agents. Restart the
+service after editing to apply the changes.

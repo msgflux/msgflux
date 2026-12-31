@@ -29,7 +29,10 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         prog=f"msgflux {resource}",
         description={
             "service": "Run, inspect, or restart a local authenticated AgentService.",
-            "agents": "List agents or inspect their loaded registration defaults.",
+            "agents": (
+                "List agents or inspect their loaded defaults. "
+                "Use 'agents add --help' or 'agents mcp --help' for offline edits."
+            ),
             "threads": (
                 "List, watch, steer, interrupt, subscribe, delete, or read "
                 "thread results."
@@ -970,6 +973,12 @@ async def _interrupt_thread(client, args) -> None:
 
 def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> None:
     raw = sys.argv[1:] if argv is None else argv
+    if resource == "agents" and raw and raw[0] in {"add", "mcp"}:
+        from msgflux.runtime.service.local.agent_config_cli import (  # noqa: PLC0415
+            main as edit_agents,
+        )
+
+        return edit_agents(raw)
     args = _parser(resource).parse_args(_normalize_threads_schedules(raw, resource))
     _validate_options(args)
     actions = {
