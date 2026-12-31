@@ -1748,7 +1748,8 @@ subscription = await client.subscribe_thread(
 
 This authenticated client request asks the service to wake the thread on the
 next fresh tick. MCP requires a default-account thread and a server with
-poll delivery. A listener can be retrying while the source is unavailable.
+push or poll delivery. The listener prefers push and can fall back to poll
+before activation. A listener can be retrying while the source is unavailable.
 The journal records each accepted event before advancing the page cursor.
 Recovery depends on server replay support. External payloads are untrusted
 input and should never authorize tool execution.

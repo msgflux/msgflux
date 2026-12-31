@@ -87,7 +87,7 @@ class MCPEvent:
 
 @dataclass(slots=True)
 class MCPEventPage:
-    """Poll response with a watermark covering all events on this page."""
+    """Poll batch or push frame with a watermark covering all events on this page."""
 
     events: list[MCPEvent]
     truncated: bool

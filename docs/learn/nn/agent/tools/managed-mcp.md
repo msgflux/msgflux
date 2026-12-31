@@ -208,7 +208,7 @@ msgflux threads subscribe inbox --server board --event messages \
     --arguments '{"agent":"reviewer"}' --once
 ```
 
-Allow the listener to complete its first poll before sending a test message.
+Allow the listener to activate the stream or finish its first poll before sending a test message.
 A separate client can call the board's `post` tool with these arguments.
 
 ```json
@@ -218,8 +218,8 @@ A separate client can call the board's `post` tool with these arguments.
 The MsgFlux thread ID is independent of the board conversation ID. Use the
 `event_id` from the post receipt as `message_id` for `read_thread` or as
 `thread` for `show_board`. The latter has a text representation for clients
-without MCP Apps. Polling follows the server's suggested interval, which was
-30 seconds in the live test. A one-shot subscription ends on acceptance into
+without MCP Apps. The listener prefers push, so new messages can arrive immediately.
+When polling, it uses the server’s suggested interval. A one-shot subscription ends on acceptance into
 the delivery journal, before model execution finishes.
 
 ## Select managed tools for a preset

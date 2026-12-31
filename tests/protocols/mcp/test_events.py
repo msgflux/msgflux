@@ -178,7 +178,7 @@ async def test_poll_drains_backlog_then_reports_gap(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_event_pages_rejects_push_only_event_type():
+async def test_explicit_poll_rejects_push_only_event_type():
     push_only = {**ORDER_CREATED, "delivery": ["push"]}
     transport = ScriptedTransport(
         {
@@ -190,13 +190,14 @@ async def test_event_pages_rejects_push_only_event_type():
     await client.connect()
 
     with pytest.raises(MCPError):
-        async for _ in client.event_pages("order.created"):
+        async for _ in client.event_pages("order.created", delivery="poll"):
             pass
 
     assert methods(transport) == ["server/discover", "events/list"]
 
 
-def test_http_event_arguments_mirror_valid_headers_only():
+@pytest.mark.parametrize("method", ["events/poll", "events/stream"])
+def test_http_event_arguments_mirror_valid_headers_only(method):
     transport = HTTPTransport("https://example.org/mcp")
     valid = MCPEventType(**ORDER_CREATED)
     bad = MCPEventType(**{**ORDER_SHIPPED, "inputSchema": {"x-mcp-header": "bad"}})
@@ -204,7 +205,7 @@ def test_http_event_arguments_mirror_valid_headers_only():
     params = MCPClient(transport)._modern_params(
         {"name": valid.name, "arguments": {"region": "eu"}}
     )
-    headers = transport._request_headers("events/poll", params, {})
+    headers = transport._request_headers(method, params, {})
     assert headers["Mcp-Name"] == valid.name
     assert headers["Mcp-Param-region"] == "eu"
     assert "Mcp-Param-region" not in transport._request_headers(

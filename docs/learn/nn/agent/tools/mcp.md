@@ -253,8 +253,12 @@ confirm that a remote tool stopped executing.
 The [MCP Events extension](https://modelcontextprotocol.io/extensions/events/overview)
 is in beta. On a connected MCP `2026-07-28` client, `supports_events` tells you
 whether the server advertised the extension. MsgFlux can discover all event
-types and consume those offering `poll` delivery over stdio or Streamable HTTP.
-Push-only and webhook-only types raise `MCPError` on the first read.
+types and consume push or poll events over stdio and Streamable HTTP.
+Both `subscribe_event()` and `event_pages()` default to `delivery="auto"`.
+They prefer push and fall back to poll if push is unavailable or fails before
+activation and the descriptor offers poll. Set `delivery="push"` or
+`delivery="poll"` to require a particular mode. Webhook-only event types
+raise `MCPError` on the first read.
 
 ???+ example
 
@@ -281,7 +285,7 @@ Push-only and webhook-only types raise `MCPError` on the first read.
                 print(event.eventId, event.timestamp, event.data)
     ```
 
-Polling starts on the first read. Leaving the context closes the iterator.
+The subscription starts on the first read. Leaving the context closes the iterator.
 The standalone client runs no background worker and stores no durable state.
 Without a cursor, polling starts from now.
 
@@ -295,7 +299,8 @@ Without a cursor, polling starts from now.
     ```python
     async def consume(client, cursor, process, save_cursor):
         async for page in client.event_pages(
-            "order.created", cursor=cursor, max_events=50, max_age_ms=300_000
+            "order.created", delivery="poll", cursor=cursor,
+            max_events=50, max_age_ms=300_000
         ):
             if page.truncated:
                 print("Possible gap in order history")
@@ -310,3 +315,12 @@ A truncated page can require reconciliation with upstream state. Polling
 respects the server's suggested interval with a default `min_poll_ms` of
 1,000 milliseconds and drains advancing backlogs immediately. On failure,
 restart the iterator with the last saved cursor.
+
+In push mode, activation and heartbeat pages can carry new cursors even
+without events. Each occurrence produces a page containing one event.
+A missing heartbeat for three negotiated intervals, a terminated stream, or
+a backlog exceeding 64 queued frames ends the stream with an error. After
+activation the client leaves recovery to the caller. Close page iterators
+with `contextlib.aclosing` if you stop reading early. Closing a subscription
+cancels its stdio request or closes its HTTP stream without disconnecting
+other subscriptions.
