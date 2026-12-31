@@ -39,6 +39,7 @@ from msgflux.runtime.service.delivery import (
     ThreadDelivery,
     validate_delivery_limit,
 )
+from msgflux.runtime.service.event_sources import EventSourceStatus
 from msgflux.runtime.service.http.records import (
     ActiveRunsResponse,
     AgentsResponse,
@@ -136,6 +137,10 @@ def _raise_sse_error(data: str) -> NoReturn:
 
 class _DeliveriesResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     deliveries: tuple[DeliveryInfo, ...]
+
+
+class _SourceStatusResponse(msgspec.Struct, frozen=True):
+    sources: tuple[EventSourceStatus, ...]
 
 
 class _AgentsStatusResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -709,6 +714,10 @@ class AgentServiceClient:
             ThreadSteerResult,
             {"content": content},
         )
+
+    async def event_source_status(self) -> tuple[EventSourceStatus, ...]:
+        response = await self._json("GET", "/v1/events/status", _SourceStatusResponse)
+        return response.sources
 
     async def agents_status(self) -> tuple[AgentDeliveryStatus, ...]:
         response = await self._json("GET", "/v1/agents/status", _AgentsStatusResponse)

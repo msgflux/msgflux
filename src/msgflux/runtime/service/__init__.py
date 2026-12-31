@@ -10,7 +10,11 @@ from msgflux.runtime.service.delivery import (
     DeliveryPolicy,
     ThreadDelivery,
 )
-from msgflux.runtime.service.event_sources import EventSourceError, EventSourceRegistry
+from msgflux.runtime.service.event_sources import (
+    EventSourceError,
+    EventSourceRegistry,
+    EventSourceStatus,
+)
 from msgflux.runtime.service.extensions import (
     ServiceExtension,
     ServiceExtensionCatalog,
@@ -53,6 +57,7 @@ __all__ = [
     "CoalescePolicy",
     "AgentSubscription",
     "EventSourceRegistry",
+    "EventSourceStatus",
     "EventSourceError",
     "EventSource",
     "EventPage",

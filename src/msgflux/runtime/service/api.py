@@ -58,7 +58,7 @@ from msgflux.runtime.service.delivery import (
     ThreadDelivery,
     parse_schedule,
 )
-from msgflux.runtime.service.event_sources import EventSourceRegistry
+from msgflux.runtime.service.event_sources import EventSourceRegistry, EventSourceStatus
 from msgflux.runtime.service.inspection import (
     admission_evidence,
     approval_evidence,
@@ -2102,6 +2102,11 @@ class AgentService:
         )
         self._deliveries.start()
         return result
+
+    async def event_source_status(self) -> tuple[EventSourceStatus, ...]:
+        """Inspect registered listeners without activating an agent or a stream."""
+        self._require_open()
+        return self._subscriptions.status()
 
     def register_event_source(
         self, name: str, source: EventSource, *, owned: bool = False

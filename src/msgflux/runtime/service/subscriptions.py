@@ -19,7 +19,7 @@ import msgspec
 from msgflux.logger import logger
 from msgflux.runtime.context import new_thread_id
 from msgflux.runtime.service.coalescing import CoalescePolicy
-from msgflux.runtime.service.event_sources import EventSourceError
+from msgflux.runtime.service.event_sources import EventSourceError, EventSourceStatus
 from msgflux.runtime.service.records import ServiceThread
 from msgflux.runtime.service.store import validate_identifier
 
@@ -150,6 +150,21 @@ class SubscriptionManager:
 
         self.ready: set[str] = set()
         self._manifest = None
+        self._listeners: dict[str, str] = {}
+        self._last_event: dict[str, float] = {}
+
+    def status(self):
+        counts = {name: [0, 0, 0, 0] for name in self.sources}
+        for sid, name in self._listeners.items():
+            row = counts.setdefault(name, [0, 0, 0, 0])
+            row[0] += 1
+            row[1] += sid in self.ready
+            row[2] += sid in self.retrying
+            row[3] += sid in self.suspended
+        return tuple(
+            EventSourceStatus(name, *values, self._last_event.get(name))
+            for name, values in sorted(counts.items())
+        )
 
     def configure(self, subscriptions):
         """Reconcile only at startup, after host event sources are registered."""
@@ -194,6 +209,7 @@ class SubscriptionManager:
         if sub.expires_at is not None and sub.expires_at <= time():
             self._remove(sub)
             return
+        self._listeners[sid] = sub.source
         self.tasks[sid] = asyncio.create_task(
             self._listen(sub, cursor, last_sent),
             name=f"subscription-{sid}",
@@ -294,6 +310,7 @@ class SubscriptionManager:
         # Cancellation can precede the first instruction of a new task.
         for sid in ids:
             self.suspended.discard(sid)
+            self._listeners.pop(sid, None)
             self.tasks.pop(sid, None)
 
     async def _listen(self, sub, cursor, last_sent):
@@ -308,6 +325,8 @@ class SubscriptionManager:
         finally:
             self.retrying.discard(sid)
             self.ready.discard(sid)
+            if sid not in self.suspended:
+                self._listeners.pop(sid, None)
             self.tasks.pop(sid, None)
 
     def _retry_after(self, sid, exc):
@@ -351,6 +370,7 @@ class SubscriptionManager:
                         self.retrying.discard(sid)
                         self.ready.add(sid)
                         if page.events:
+                            self._last_event[sub.source] = time()
                             delay = 1
                         last_sent = await self._consume_page(sub, page, last_sent)
                         if sub.once and last_sent is not None:
