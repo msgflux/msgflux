@@ -61,7 +61,7 @@ def emit_model_response_events(
                 )
             )
 
-        response._add_consumer_finalizer(emit_terminal_response)
+        response._add_consumer_finalizer(emit_terminal_response, metadata_only=True)
         return
 
     for event in getattr(response, "events", ()):

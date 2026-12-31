@@ -569,3 +569,24 @@ def test_native_cache_preserves_request_route(model):
         response = model("run", tool_catalog=renamed_catalog(name))
         assert response.data.get_intents()[0].name == name
     assert model._execute_model.call_count == 2
+
+
+def test_interrupted_adapter_receives_detached_call(monkeypatch):
+    from msgflux.models.tool_transport import history_adapter
+
+    history = ChatMessages([deepcopy(CALL)])
+    history._prefix.tree_size = len(history)
+    snapshot = history._share_checkpoint_items()
+    assert snapshot is not None
+    adapter = type(history_adapter(CALL))
+    original = adapter.interrupted
+    retained = []
+
+    def interrupt(self, item, reason):
+        retained.append(item)
+        return original(self, item, reason)
+
+    monkeypatch.setattr(adapter, "interrupted", interrupt)
+    assert history.close_interrupted_tool_calls() == 1
+    retained[0]["action"]["commands"].clear()
+    assert snapshot[0]["action"]["commands"] == CALL["action"]["commands"]

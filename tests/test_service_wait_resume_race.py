@@ -10,18 +10,24 @@ from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.models.response import ModelResponse
 from msgflux.nn import Agent
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
+from msgflux.runtime.workspace.api import AgentWorkspace
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["completed", "paused"])
-async def test_wait_follows_run_resumed_before_receipt_is_observed(tmp_path, outcome):
+@pytest.mark.parametrize("with_workspace", [False, True])
+async def test_wait_follows_run_resumed_before_receipt_is_observed(
+    tmp_path, outcome, with_workspace
+):
     first_entered, pause, second_entered, finish = (asyncio.Event() for _ in range(4))
     checkpoints = SQLiteCheckpointStore(tmp_path / "checkpoints.sqlite3")
     journal = SQLiteServiceStore(tmp_path / "service.sqlite3")
+    workspace = AgentWorkspace.local(tmp_path) if with_workspace else None
     agent = Agent(
         name="wait-resume-agent",
         model=Mock(model_type="chat_completion"),
         checkpoint_store=checkpoints,
+        workspace=workspace,
     )
     calls = 0
 
