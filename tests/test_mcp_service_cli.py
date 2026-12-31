@@ -473,6 +473,7 @@ class _SchemaRegistry(_Registry):
                 **super().list()[0],
                 "schema_cache": True,
                 "schema_ttl": 120.5,
+                "idle_timeout": 15,
                 "command": "should-not-leak",
             }
         ]
@@ -487,6 +488,7 @@ async def test_schema_cache_status_fields_are_sanitized_and_defaults_omitted():
         assert status.status_code == 200
         assert status.json()["schema_cache"] is True
         assert status.json()["schema_ttl"] == 120.5
+        assert status.json()["idle_timeout"] == 15
         assert "should-not-leak" not in status.text
         listed = await client.get("/v1/mcp/servers", headers=_AUTH)
         assert listed.json()["servers"][0]["schema_cache"] is True
@@ -507,6 +509,7 @@ async def test_schema_cache_add_options_and_ttl_validation():
                 "command": "x",
                 "schema_cache": True,
                 "schema_ttl": 30.5,
+                "idle_timeout": 120,
             },
         )
         assert added.status_code == 204
@@ -520,6 +523,7 @@ async def test_schema_cache_add_options_and_ttl_validation():
                 "startup": "lazy",
                 "schema_cache": True,
                 "schema_ttl": 30.5,
+                "idle_timeout": 120,
             },
         )
         for ttl in (0, -1, "bad"):
@@ -558,6 +562,8 @@ def test_cli_schema_cache_options_and_status_output(monkeypatch, capsys):
             "--schema-cache",
             "--schema-ttl",
             "45",
+            "--idle-timeout",
+            "5",
             "--json",
         ]
     )
@@ -575,6 +581,7 @@ def test_cli_schema_cache_options_and_status_output(monkeypatch, capsys):
             "command": "x",
             "schema_cache": True,
             "schema_ttl": 45.0,
+            "idle_timeout": 5,
         },
     )
     cli_main(["mcp", "status", "demo"])

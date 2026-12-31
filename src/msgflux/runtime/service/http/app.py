@@ -98,7 +98,7 @@ _MCP_SERVER_FIELDS = (
     "status",
     "tool_count",
 )
-_MCP_SCHEMA_FIELDS = ("schema_cache", "schema_ttl")
+_MCP_OPTIONAL_FIELDS = ("schema_cache", "schema_ttl", "idle_timeout")
 _MCP_TOOL_FIELDS = (
     "name",
     "description",
@@ -124,7 +124,7 @@ def _mcp_server_record(item) -> MCPServerRecord:
     ):
         raise RuntimeError("MCP registry returned malformed server metadata")
     payload = {field: item[field] for field in _MCP_SERVER_FIELDS}
-    for field in _MCP_SCHEMA_FIELDS:
+    for field in _MCP_OPTIONAL_FIELDS:
         if field in item and item[field] is not None:
             payload[field] = item[field]
     return msgspec.convert(payload, type=MCPServerRecord, strict=True)
@@ -182,6 +182,10 @@ def _mcp_add_config(data: MCPAddServerRequest) -> dict:  # noqa: C901
             raise ValueError("MCP HTTP transport requires base_url")
         if "command" in config or "args" in config:
             raise ValueError("MCP HTTP transport does not accept command or args")
+    if data.idle_timeout is not None:
+        if not math.isfinite(data.idle_timeout) or data.idle_timeout <= 0:
+            raise ValueError("idle_timeout must be a finite positive number of seconds")
+        config["idle_timeout"] = data.idle_timeout
     ttl = data.schema_ttl
     if not math.isfinite(ttl) or ttl <= 0:
         raise ValueError("schema_ttl must be a finite positive number of seconds")

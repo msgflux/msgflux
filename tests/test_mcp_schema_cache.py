@@ -161,3 +161,62 @@ async def test_changed_schema_fails_closed_and_refreshes_snapshot(clients, monke
     finally:
         await registry.aclose()
         store.close()
+
+
+async def test_idle_disconnect_without_persistent_catalog_resets_on_use(clients):
+    registry = mcp_registry.MCPRegistry()
+    await registry.add({"name": "files", "command": "demo", "idle_timeout": 0.02})
+    try:
+        async with registry.tool_lease("files") as snapshot:
+            async with snapshot.acquire() as first:
+                await asyncio.sleep(0.06)
+                first.disconnect.assert_not_awaited()
+            # Event subscriptions own ordinary registry leases for the stream.
+            async with registry.lease("files") as events:
+                assert events.client is first
+                await asyncio.sleep(0.06)
+                first.disconnect.assert_not_awaited()
+            async with asyncio.timeout(2):
+                while not first.disconnect.await_count:
+                    await asyncio.sleep(0.005)
+            async with snapshot.acquire() as second:
+                assert second is not first
+        assert len(clients) == 2
+    finally:
+        await registry.aclose()
+    first.disconnect.assert_awaited_once()
+    second.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("action", ["disconnect", "remove", "aclose"])
+async def test_idle_timers_scoped_and_cancelled_on_shutdown(clients, action):
+    registry = mcp_registry.MCPRegistry()
+    await registry.add(
+        {
+            "name": "files",
+            "command": "demo",
+            "scope": "thread",
+            "idle_timeout": 60,
+        }
+    )
+    for tid in ("a", "b", "a"):
+        async with registry.lease("files", thread_id=tid):
+            pass
+    assert len(clients) == 2
+    timers = [entry.idle for entry in registry._entries.values()]
+    if action == "aclose":
+        await registry.aclose()
+    else:
+        await getattr(registry, action)("files")
+    assert all(handle.cancelled() for handle in timers)
+    assert not registry._entries
+    await registry.aclose()
+    for client in clients:
+        client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.parametrize("value", [0, -1, True, float("nan"), float("inf")])
+async def test_invalid_idle_timeout(value):
+    registry = mcp_registry.MCPRegistry()
+    with pytest.raises(ValueError, match="idle_timeout"):
+        await registry.add({"name": "files", "command": "demo", "idle_timeout": value})

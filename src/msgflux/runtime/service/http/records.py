@@ -181,6 +181,7 @@ class MCPServerRecord(
     tool_count: int
     schema_cache: bool = False
     schema_ttl: float = 86400.0
+    idle_timeout: float | None = None
 
 
 class MCPServersResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -199,6 +200,7 @@ class MCPAddServerRequest(
     startup: Literal["lazy", "eager", "disabled"] = "lazy"
     schema_cache: bool = False
     schema_ttl: float = 86400.0
+    idle_timeout: float | None = None
 
 
 class MCPToolsResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
