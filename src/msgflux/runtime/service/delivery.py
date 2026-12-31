@@ -41,16 +41,27 @@ def parse_schedule(value: str) -> float:
     return stamp.timestamp()
 
 
+class _DeliveryCapacityError(ServiceBusyError):
+    """Admission deferred before starting a new worker."""
+
+
 class DeliveryPolicy(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """Bound retries per delivery cycle. Times are measured in seconds."""
 
     max_attempts: int = 8
     initial_delay: float = 1.0
     max_delay: float = 60.0
+    max_active_runs: int = 32
+    max_agent_event_runs: int = 4
 
     def __post_init__(self):
         if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= 100:
             raise ValueError("max_attempts must be between 1 and 100")
+        for limit in (self.max_active_runs, self.max_agent_event_runs):
+            if type(limit) is not int or limit < 1:
+                raise ValueError(
+                    "Delivery concurrency limits must be positive integers"
+                )
         for value in (self.initial_delay, self.max_delay):
             if (
                 type(value) not in (int, float)
@@ -184,6 +195,8 @@ class DeliveryDispatcher:
             )
             run_id = result.run_id
             status = "delivered"
+        except _DeliveryCapacityError:
+            failure = "capacity"
         except Exception as error:
             # A committed prompt is authoritative even when the caller failed
             # before receiving its receipt. Never turn that into another prompt.

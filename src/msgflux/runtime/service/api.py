@@ -56,6 +56,7 @@ from msgflux.runtime.service.delivery import (
     DeliveryInfo,
     DeliveryPolicy,
     ThreadDelivery,
+    _DeliveryCapacityError,
     parse_schedule,
 )
 from msgflux.runtime.service.event_sources import EventSourceRegistry, EventSourceStatus
@@ -2233,14 +2234,19 @@ class AgentService:
         return await self._steer_thread(thread_id, content)
 
     def _check_agent_capacity(self, delivery: ThreadDelivery | None):
-        if not delivery or not delivery.payload or len(self._workers) < 4:
+        if delivery is None:
+            return
+        if len(self._workers) >= self.delivery_policy.max_active_runs:
+            raise _DeliveryCapacityError("Service at delivery capacity")
+        limit = self.delivery_policy.max_agent_event_runs
+        if not delivery.payload or len(self._workers) < limit:
             return
         agent_id = delivery.payload.get("agent_id")
         if not isinstance(agent_id, str) or "subscription_id" not in delivery.payload:
             return
         routes = self.store._agent_route_threads(agent_id)
-        if sum(thread in routes for thread, _ in self._workers) >= 4:
-            raise ServiceBusyError("Agent has four active event conversations")
+        if sum(thread in routes for thread, _ in self._workers) >= limit:
+            raise _DeliveryCapacityError("Agent at event conversation capacity")
 
     async def _steer_thread(
         self, thread_id: str, content: str, delivery: ThreadDelivery | None = None

@@ -885,7 +885,14 @@ class SQLiteServiceStore:
         last_error: str | None = None,
         run_id: str | None = None,
     ) -> None:
-        retry = now + policy.delay(item.attempts - item.retry_base)
+        # Keep attempts monotonic for lease fencing. A capacity deferral
+        # consumes no failure budget and must not amplify failure backoff.
+        deferred = last_error == "capacity"
+        retry = now + (
+            policy.initial_delay
+            if deferred
+            else policy.delay(item.attempts - item.retry_base)
+        )
         if item.expires_at is not None:
             retry = min(retry, item.expires_at)
             if status != "delivered" and now >= item.expires_at:
@@ -893,7 +900,7 @@ class SQLiteServiceStore:
         with self._lock, self._connection:
             self._connection.execute(
                 """UPDATE service_deliveries SET status=?, next_attempt=?,
-                last_error=?,run_id=?,updated_at=?
+                last_error=?,run_id=?,updated_at=?,retry_base=retry_base+?
                 WHERE delivery_id=? AND status='dispatching' AND attempts=?""",
                 (
                     status,
@@ -901,6 +908,7 @@ class SQLiteServiceStore:
                     last_error,
                     run_id,
                     now,
+                    int(deferred),
                     item.delivery_id,
                     item.attempts,
                 ),

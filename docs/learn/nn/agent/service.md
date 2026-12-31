@@ -488,7 +488,17 @@ same values in its manifest.
 max_attempts = 5
 initial_delay = 2
 max_delay = 30
+max_active_runs = 32
+max_agent_event_runs = 4
 ```
+
+The last two settings show the defaults. The dispatcher defers starting a
+new run when 32 root workers are active across the service, or when an
+agent already has four running conversations routed by agent subscriptions.
+Direct user prompts can exceed these thresholds. Messages for a running
+thread can still steer it. Deferred work stays in SQLite and retries after
+`initial_delay` without spending its failure budget. Expiration still applies.
+These settings limit admission, not the size of the persistent queue.
 
 Inspect dead letters after correcting a factory failure or resolving a
 recovery gate. The following example lists at most 20 and retries one by ID.
