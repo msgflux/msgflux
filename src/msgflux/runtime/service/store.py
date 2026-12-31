@@ -155,6 +155,15 @@ class SQLiteServiceStore:
                         REFERENCES service_threads(thread_id),
                     PRIMARY KEY (agent_id, route))"""
                 )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_delivery_thread_time
+                    ON service_deliveries(thread_id, available_at)"""
+                )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_delivery_thread_open
+                    ON service_deliveries(thread_id)
+                    WHERE status IN ('pending','dispatching')"""
+                )
                 columns = {
                     row["name"]
                     for row in self._connection.execute(
@@ -350,7 +359,34 @@ class SQLiteServiceStore:
         if existing != thread:
             raise ServiceConflictError("The thread binding conflicts with stored state")
 
-    def _route_agent(self, route: str, candidate: ServiceThread) -> str:
+    def _agent_busy(self, agent_id: str, now: float) -> bool:
+        """Bound input before creating routes. Counts survive service restarts."""
+        with self._lock:
+            return self._connection.execute(
+                """SELECT EXISTS(
+                SELECT 1 FROM service_agent_routes r
+                JOIN service_deliveries d ON d.thread_id=r.thread_id
+                WHERE r.agent_id=? AND d.status IN ('pending','dispatching')
+                LIMIT 1 OFFSET 31) OR EXISTS(
+                SELECT 1 FROM service_agent_routes r
+                JOIN service_deliveries d ON d.thread_id=r.thread_id
+                WHERE r.agent_id=? AND d.available_at>=?
+                AND substr(d.source,-6)='_event'
+                LIMIT 1 OFFSET 59)""",
+                (agent_id, agent_id, now - 60),
+            ).fetchone()[0]
+
+    def _agent_route_threads(self, agent_id):
+        with self._lock:
+            return {
+                row[0]
+                for row in self._connection.execute(
+                    "SELECT thread_id FROM service_agent_routes WHERE agent_id=?",
+                    (agent_id,),
+                )
+            }
+
+    def _route_agent(self, route: str, candidate: ServiceThread) -> str | None:
         """Allocate one lazy binding per routing identity in the same transaction."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
@@ -360,7 +396,15 @@ class SQLiteServiceStore:
                 (candidate.agent_id, route),
             ).fetchone()
             if row is not None:
+                if self.thread(row[0]).account_name != candidate.account_name:
+                    raise ServiceConflictError("Account changed for the agent route")
                 return row[0]
+            if self._connection.execute(
+                "SELECT 1 FROM service_agent_routes WHERE agent_id=? "
+                "LIMIT 1 OFFSET 255",
+                (candidate.agent_id,),
+            ).fetchone():
+                return None
             self._bind_thread_locked(candidate)
             self._connection.execute(
                 "INSERT INTO service_agent_routes VALUES (?,?,?)",
@@ -419,6 +463,27 @@ class SQLiteServiceStore:
             return self._connection.execute(
                 query + f" WHERE {owner}=?", (thread_id,)
             ).fetchall()
+
+    def _reconcile_subscriptions(self, desired):
+        """Preserve cursor and last_sent when a manifest rule is unchanged."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            present = {
+                row[0]
+                for row in self._connection.execute(
+                    "SELECT subscription_id FROM service_agent_subscriptions "
+                    "WHERE subscription_id LIKE 'manifest-%'"
+                )
+            }
+            self._connection.executemany(
+                "DELETE FROM service_agent_subscriptions WHERE subscription_id=?",
+                [(key,) for key in present - desired.keys()],
+            )
+            self._connection.executemany(
+                "INSERT INTO service_agent_subscriptions "
+                "(subscription_id, agent_id, config) VALUES (?, ?, ?)",
+                [(key, *desired[key]) for key in desired.keys() - present],
+            )
 
     def _add_subscription(self, thread_id, subscription_id, config, *, agent=False):
         table, owner = self._subscription_table(agent=agent)

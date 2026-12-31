@@ -134,6 +134,9 @@ def _build_manifest_service(
                 factory,
                 configuration=manifest_agent_configuration(manifest, agent_id),
             )
+        service._subscriptions.configure(
+            {name: config.subscriptions for name, config in manifest.agents.items()}
+        )
     except BaseException:
         store.close()
         raise

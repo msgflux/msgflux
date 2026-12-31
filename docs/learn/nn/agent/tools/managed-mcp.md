@@ -312,7 +312,7 @@ sub = await service.subscribe_agent(
     event="messages",
     arguments={"agent": "reviewer"},
     routing="conversation",
-    conversation_key="data.thread",
+    conversation_key="data.payload.thread",
 )
 print(sub.subscription_id)
 for listener in await service.list_agent_subscriptions("reviewer"):
