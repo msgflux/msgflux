@@ -29,6 +29,9 @@ from msgflux.protocols.mcp.transports import (
 )
 from msgflux.protocols.mcp.types import (
     MCPContent,
+    MCPEvent,
+    MCPEventPage,
+    MCPEventType,
     MCPPrompt,
     MCPResource,
     MCPTool,
@@ -48,6 +51,9 @@ __all__ = [
     "MCPConnectionError",
     "MCPContent",
     "MCPError",
+    "MCPEvent",
+    "MCPEventPage",
+    "MCPEventType",
     "MCPInputRequiredError",
     "MCPPrompt",
     "MCPResource",

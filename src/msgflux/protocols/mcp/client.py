@@ -6,7 +6,11 @@ A lightweight implementation that supports multiple transports (stdio, HTTP/SSE)
 import asyncio
 import time
 import uuid
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import aclosing, asynccontextmanager
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+
+import msgspec
 
 from msgflux.protocols.mcp.exceptions import (
     MCPConnectionError,
@@ -22,6 +26,9 @@ from msgflux.protocols.mcp.transports import (
 )
 from msgflux.protocols.mcp.types import (
     MCPContent,
+    MCPEvent,
+    MCPEventPage,
+    MCPEventType,
     MCPPrompt,
     MCPResource,
     MCPTool,
@@ -77,6 +84,8 @@ class MCPClient:
         self._initialized = False
         self.protocol_version: Optional[str] = None
         self._modern = False
+        self._events_supported = False
+        self._event_only = False
         self._log_level: Optional[LogLevel] = None
         self._tools_cache: Optional[List[MCPTool]] = None
         self._resources_cache: Optional[List[MCPResource]] = None
@@ -213,6 +222,8 @@ class MCPClient:
         self._initialized = False
         self.protocol_version = None
         self._modern = False
+        self._events_supported = False
+        self._event_only = False
         self._clear_caches()
 
     def _clear_caches(self):
@@ -373,6 +384,12 @@ class MCPClient:
                 raise MCPError(
                     f"No supported MCP protocol version: {result['supportedVersions']}"
                 )
+            capabilities = result.get("capabilities") or {}
+            extensions = capabilities.get("extensions") or {}
+            self._events_supported = isinstance(
+                extensions.get("io.modelcontextprotocol/events"), dict
+            )
+            self._event_only = self._events_supported and "tools" not in capabilities
             self._modern = True
             self.protocol_version = self.MODERN_VERSION
             self._initialized = True
@@ -496,11 +513,102 @@ class MCPClient:
 
         return contents
 
+    @property
+    def supports_events(self) -> bool:
+        """Whether the connected server advertises the Events extension."""
+        return self._events_supported
+
+    async def list_events(self) -> list[MCPEventType]:
+        """Discover event types, including modes unsupported by this client."""
+        await self._ensure_connected()
+        if not self.supports_events:
+            raise MCPError("Server does not advertise MCP Events")
+        items, _ = await self._list_pages("events/list", "events")
+        try:
+            events = msgspec.convert(items, type=list[MCPEventType])
+        except msgspec.ValidationError as exc:
+            raise MCPError(f"Invalid events/list response: {exc}") from exc
+        if isinstance(self.transport, HTTPTransport):
+            events = self.transport.register_event_schemas(events)
+        return events
+
+    async def event_pages(
+        self,
+        name: str,
+        *,
+        arguments: dict[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+        max_events: int = 100,
+        min_poll_ms: int = 1000,
+    ) -> AsyncGenerator[MCPEventPage, None]:
+        """Poll on demand. Save the cursor after consuming each complete page."""
+        for key, value in (("max_events", max_events), ("min_poll_ms", min_poll_ms)):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{key} must be a positive integer")
+        params = {"name": name, "arguments": arguments or {}, "maxEvents": max_events}
+        if max_age_ms is not None:
+            if type(max_age_ms) is not int or max_age_ms < 0:
+                raise ValueError("max_age_ms must be a nonnegative integer")
+            params["maxAgeMs"] = max_age_ms
+
+        if not any(
+            event.name == name and "poll" in event.delivery
+            for event in await self.list_events()
+        ):
+            raise MCPError(f"Event {name!r} does not support poll delivery")
+
+        while self.supports_events:
+            response = await self._request("events/poll", {**params, "cursor": cursor})
+            if "error" in response:
+                raise MCPError(f"Failed to poll events: {response['error']}")
+            try:
+                page = msgspec.convert(response.get("result"), type=MCPEventPage)
+            except msgspec.ValidationError as exc:
+                raise MCPError(f"Invalid events/poll response: {exc}") from exc
+            if (
+                page.nextPollMs < 0
+                or len(page.events) > max_events
+                or any(item.name != name or not item.eventId for item in page.events)
+            ):
+                raise MCPError("Invalid events/poll page")
+            drain = page.hasMore and page.cursor != cursor and bool(page.events)
+            cursor = page.cursor
+            delay = 0 if drain else max(min_poll_ms, page.nextPollMs) / 1000
+            yield page
+            await asyncio.sleep(delay)
+
+    @asynccontextmanager
+    async def subscribe_event(
+        self,
+        name: str,
+        *,
+        arguments: dict[str, Any] | None = None,
+        cursor: str | None = None,
+        max_age_ms: int | None = None,
+    ) -> AsyncIterator[AsyncIterator[MCPEvent]]:
+        """Iterate occurrences by polling, starting on first read."""
+
+        async def occurrences() -> AsyncGenerator[MCPEvent, None]:
+            pages = self.event_pages(
+                name, arguments=arguments, cursor=cursor, max_age_ms=max_age_ms
+            )
+            async with aclosing(pages):
+                async for page in pages:
+                    for event in page.events:
+                        yield event
+
+        async with aclosing(occurrences()) as stream:
+            yield stream
+
     # Tool Methods
     @Spans.ainstrument(attributes={"mcp.operation": "list_tools"})
     async def list_tools(self, *, use_cache: bool = True) -> List[MCPTool]:
         """List available tools."""
         await self._ensure_connected()
+
+        if self._event_only:
+            return []
 
         if use_cache and self._tools_cache is not None and self._cache_valid("tools"):
             return self._tools_cache

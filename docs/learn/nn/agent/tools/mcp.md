@@ -247,3 +247,66 @@ propagating cancellation; stdio subprocesses are reaped as part of that cleanup.
 For stdio servers, closing stdout fails pending requests with
 `MCPConnectionError`. Canceling a request removes its local tracking; it does not
 confirm that a remote tool stopped executing.
+
+## Subscribe to MCP events
+
+The [MCP Events extension](https://modelcontextprotocol.io/extensions/events/overview)
+is in beta. On a connected MCP `2026-07-28` client, `supports_events` tells you
+whether the server advertised the extension. MsgFlux can discover all event
+types and consume those offering `poll` delivery over stdio or Streamable HTTP.
+Push-only and webhook-only types raise `MCPError` on the first read.
+
+???+ example
+
+    This example inspects a server's event catalog and waits for one matching
+    order. Replace the URL, event name and arguments with values from your server.
+    The server defines the argument schema in `inputSchema` and the event data
+    schema in `payloadSchema`.
+
+    ```python
+    from msgflux.protocols.mcp import MCPClient
+
+
+    async def next_order():
+        async with MCPClient.from_http("https://example.org/mcp") as client:
+            if not client.supports_events:
+                return
+            for descriptor in await client.list_events():
+                print(descriptor.name, descriptor.delivery, descriptor.inputSchema)
+
+            async with client.subscribe_event(
+                "order.created", arguments={"region": "eu"}
+            ) as events:
+                event = await anext(events)
+                print(event.eventId, event.timestamp, event.data)
+    ```
+
+Polling starts on the first read. Leaving the context closes the iterator.
+The standalone client runs no background worker and stores no durable state.
+Without a cursor, polling starts from now.
+
+???+ example
+
+    Use `event_pages()` when you need recovery. This function passes a saved
+    cursor to the server, requests up to 50 events per page and limits replay
+    to five minutes. The application provides the asynchronous callbacks.
+    Record event IDs per subscription so a replay can be processed safely.
+
+    ```python
+    async def consume(client, cursor, process, save_cursor):
+        async for page in client.event_pages(
+            "order.created", cursor=cursor, max_events=50, max_age_ms=300_000
+        ):
+            if page.truncated:
+                print("Possible gap in order history")
+            for event in page.events:
+                await process(event.eventId, event.data)
+            await save_cursor(page.cursor)
+    ```
+
+Save the cursor only after handling the entire page, including empty pages.
+A missing or null cursor means the server provides no replay position.
+A truncated page can require reconciliation with upstream state. Polling
+respects the server's suggested interval with a default `min_poll_ms` of
+1,000 milliseconds and drains advancing backlogs immediately. On failure,
+restart the iterator with the last saved cursor.
