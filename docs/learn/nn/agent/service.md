@@ -457,6 +457,52 @@ publication and journal confirmation can still cause redelivery in another
 run. Make externally visible actions idempotent. Run one dispatcher per
 journal and call `await service.aclose()` before closing the store.
 
+### Retry limits and dead letters
+
+The dispatcher tries a delivery up to eight times, starting with a one-second
+delay and doubling it up to 60 seconds. Busy threads and recovery gates consume
+attempts without bypassing approvals. An exhausted input becomes a
+`dead_letter` and stays in the journal. Expired work stops without replay.
+
+```python
+from msgflux.runtime.service import AgentService, DeliveryPolicy
+
+service = AgentService(
+    store=store,
+    delivery_policy=DeliveryPolicy(max_attempts=5, initial_delay=2, max_delay=30),
+)
+```
+
+This example gives each delivery five attempts. A local service can set the
+same values in its manifest.
+
+```toml
+[delivery]
+max_attempts = 5
+initial_delay = 2
+max_delay = 30
+```
+
+Inspect dead letters after correcting a factory failure or resolving a
+recovery gate. The following example lists at most 20 and retries one by ID.
+
+```python
+failed = await service.list_deliveries(failed=True, limit=20)
+for item in failed:
+    print(item.delivery_id, item.thread_id, item.attempts, item.last_error)
+if failed:
+    result = await service.retry_delivery(failed[0].delivery_id)
+    print(result.status)
+```
+
+Only unexpired dead letters with no committed admission can be retried.
+Requeueing starts a new retry budget with the same delivery identity and a
+cumulative attempt counter. It cannot rerun a failed model call. Use
+`inspect_delivery(id)` to read the current status, error code, retry time and
+run ID when available. `agents_status()` returns counts for registered agents
+and `agent_activity(agent_id, limit=50)` lists recent deliveries. These
+metadata views omit prompts, payloads and exception messages.
+
 ## Run Identity And Host Bindings
 
 `receipt_for_run(thread_id, run_id)` locates the admission associated with a saved

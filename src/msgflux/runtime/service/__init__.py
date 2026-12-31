@@ -4,7 +4,12 @@ from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.runtime.service.api import AgentService, AgentSession
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
 from msgflux.runtime.service.coalescing import CoalescePolicy
-from msgflux.runtime.service.delivery import ThreadDelivery
+from msgflux.runtime.service.delivery import (
+    AgentDeliveryStatus,
+    DeliveryInfo,
+    DeliveryPolicy,
+    ThreadDelivery,
+)
 from msgflux.runtime.service.event_sources import EventSourceError, EventSourceRegistry
 from msgflux.runtime.service.extensions import (
     ServiceExtension,
@@ -77,6 +82,9 @@ __all__ = [
     "RunToolCall",
     "RunToolCalls",
     "ThreadDelivery",
+    "DeliveryPolicy",
+    "DeliveryInfo",
+    "AgentDeliveryStatus",
     "ThreadSteerResult",
     "ServiceThread",
     "SnapshotRecord",

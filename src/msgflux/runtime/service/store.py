@@ -6,7 +6,7 @@ import hashlib
 import sqlite3
 from pathlib import Path
 from threading import RLock
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 import msgspec
 
@@ -14,7 +14,13 @@ from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.runtime.context import new_run_id
 from msgflux.runtime.permissions import ResourcePermission
 from msgflux.runtime.service.coalescing import CoalescePolicy, prepare_batch
-from msgflux.runtime.service.delivery import ThreadDelivery
+from msgflux.runtime.service.delivery import (
+    DEFAULT_DELIVERY_POLICY,
+    DeliveryInfo,
+    DeliveryPolicy,
+    ThreadDelivery,
+    validate_delivery_limit,
+)
 from msgflux.runtime.service.records import (
     AdmissionReceipt,
     AdmissionRecord,
@@ -126,6 +132,7 @@ class SQLiteServiceStore:
                     attempts INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(thread_id, source, dedupe_key))"""
                 )
+                self._upgrade_deliveries()
                 self._connection.execute(
                     """CREATE TABLE IF NOT EXISTS service_event_members (
                     thread_id TEXT NOT NULL, subscription_id TEXT NOT NULL,
@@ -574,6 +581,38 @@ class SQLiteServiceStore:
                 (cursor, last_sent, subscription_id),
             ).rowcount
 
+    def _upgrade_deliveries(self):
+        fields = {
+            row["name"]
+            for row in self._connection.execute("PRAGMA table_info(service_deliveries)")
+        }
+        if "retry_base" not in fields:
+            self._connection.execute(
+                "ALTER TABLE service_deliveries ADD COLUMN retry_base "
+                "INTEGER NOT NULL DEFAULT 0"
+            )
+            self._connection.execute(
+                "ALTER TABLE service_deliveries ADD COLUMN last_error TEXT"
+            )
+            self._connection.execute(
+                "ALTER TABLE service_deliveries ADD COLUMN run_id TEXT"
+            )
+            self._connection.execute(
+                "ALTER TABLE service_deliveries ADD COLUMN updated_at REAL"
+            )
+            self._connection.execute(
+                "UPDATE service_deliveries SET updated_at=available_at"
+            )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS service_delivery_recent "
+            "ON service_deliveries(updated_at DESC,delivery_id)"
+        )
+        self._connection.execute(
+            "CREATE INDEX IF NOT EXISTS service_delivery_failed "
+            "ON service_deliveries(updated_at DESC,delivery_id) "
+            "WHERE status='dead_letter'"
+        )
+
     @staticmethod
     def _delivery(row):
         return ThreadDelivery(
@@ -585,6 +624,7 @@ class SQLiteServiceStore:
             status=row["status"],
             expires_at=row["expires_at"],
             attempts=row["attempts"],
+            retry_base=row["retry_base"],
             payload=msgspec.json.decode(row["payload"]) if row["payload"] else None,
         )
 
@@ -612,8 +652,8 @@ class SQLiteServiceStore:
         self._connection.execute(
             """INSERT INTO service_deliveries
                 (delivery_id, thread_id, source, dedupe_key, content, payload,
-                available_at, expires_at, next_attempt)
-                VALUES(?,?,?,?,?,?,?,?,?)
+                available_at, expires_at, next_attempt, updated_at)
+                VALUES(?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(thread_id, source, dedupe_key) DO NOTHING""",
             (
                 item.delivery_id,
@@ -625,6 +665,7 @@ class SQLiteServiceStore:
                 item.available_at,
                 item.expires_at,
                 item.available_at,
+                time(),
             ),
         )
 
@@ -644,12 +685,13 @@ class SQLiteServiceStore:
         else:
             db.execute(
                 """UPDATE service_deliveries SET payload=?, available_at=?,
-                next_attempt=?, expires_at=? WHERE delivery_id=?""",
+                next_attempt=?, expires_at=?, updated_at=? WHERE delivery_id=?""",
                 (
                     msgspec.json.encode(batch.payload),
                     batch.available_at,
                     batch.available_at,
                     batch.expires_at,
+                    time(),
                     batch.delivery_id,
                 ),
             )
@@ -666,6 +708,90 @@ class SQLiteServiceStore:
             ),
         )
         return batch
+
+    def list_deliveries(
+        self,
+        *,
+        failed: bool = False,
+        limit: int = 50,
+        agent_id: str | None = None,
+        delivery_id: str | None = None,
+    ) -> tuple[DeliveryInfo, ...]:
+        validate_delivery_limit(limit)
+        if type(failed) is not bool:
+            raise TypeError("failed must be a boolean")
+        query = """SELECT d.delivery_id,d.thread_id,t.agent_id,d.source,d.status,
+            d.attempts,d.available_at,d.expires_at,
+            CASE WHEN d.status='pending' THEN d.next_attempt END AS next_attempt,
+            d.last_error,d.run_id,d.updated_at
+            FROM service_deliveries d JOIN service_threads t USING(thread_id)
+            WHERE t.deleted_at IS NULL"""
+        params = []
+        if failed:
+            query += " AND d.status='dead_letter'"
+        if agent_id is not None:
+            query += " AND t.agent_id=?"
+            params.append(agent_id)
+        if delivery_id is not None:
+            query += " AND d.delivery_id=?"
+            params.append(delivery_id)
+        query += " ORDER BY d.updated_at DESC,d.delivery_id LIMIT ?"
+        with self._lock:
+            return tuple(
+                DeliveryInfo(**row)
+                for row in self._connection.execute(query, (*params, limit))
+            )
+
+    def inspect_delivery(self, delivery_id: str) -> DeliveryInfo:
+        validate_identifier(delivery_id, "delivery_id")
+        rows = self.list_deliveries(delivery_id=delivery_id, limit=1)
+        if not rows:
+            raise KeyError(delivery_id)
+        return rows[0]
+
+    def retry_delivery(self, delivery_id: str) -> DeliveryInfo:
+        """Keep the dedupe identity and total attempt counter across manual replays."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            item = self.inspect_delivery(delivery_id)
+            if item.status != "dead_letter":
+                raise ServiceConflictError("Only dead letters can be retried")
+            now = time()
+            if item.expires_at is not None and item.expires_at <= now:
+                raise ServiceConflictError("Expired deliveries cannot be retried")
+            if self._has_admission(item.thread_id, delivery_id):
+                raise ServiceConflictError("Delivery was already admitted")
+            self._connection.execute(
+                """UPDATE service_deliveries SET status='pending',next_attempt=?,
+                updated_at=?,retry_base=attempts,last_error=NULL WHERE delivery_id=?""",
+                (now, now, delivery_id),
+            )
+            return self.inspect_delivery(delivery_id)
+
+    def _delivery_counts(self):
+        with self._lock:
+            return {
+                row[0]: tuple(row[1:])
+                for row in self._connection.execute(
+                    """SELECT t.agent_id, SUM(d.status IN ('pending','dispatching')),
+                SUM(d.status='dead_letter'),MAX(d.updated_at)
+                FROM service_deliveries d JOIN service_threads t USING(thread_id)
+                WHERE t.deleted_at IS NULL GROUP BY t.agent_id"""
+                )
+            }
+
+    def _listener_counts(self, retrying):
+        counts = {}
+        with self._lock:
+            for agent_id, sid in self._connection.execute(
+                """SELECT agent_id,subscription_id FROM service_agent_subscriptions
+                UNION ALL SELECT t.agent_id,s.subscription_id
+                FROM service_subscriptions s JOIN service_threads t USING(thread_id)
+                WHERE t.deleted_at IS NULL"""
+            ):
+                total, errors = counts.get(agent_id, (0, 0))
+                counts[agent_id] = (total + 1, errors + (sid in retrying))
+        return counts
 
     def list_schedules(self, thread_id: str) -> tuple[ThreadDelivery, ...]:
         with self._lock:
@@ -686,20 +812,23 @@ class SQLiteServiceStore:
         with self._lock, self._connection:
             self.thread(thread_id)
             row = self._connection.execute(
-                """UPDATE service_deliveries SET status='cancelled'
+                """UPDATE service_deliveries SET status='cancelled', updated_at=?
                 WHERE thread_id=? AND delivery_id=? AND source='schedule'
                 AND status='pending' RETURNING *""",
-                (thread_id, delivery_id),
+                (time(), thread_id, delivery_id),
             ).fetchone()
             if row is None:
                 raise KeyError(delivery_id)
             return self._delivery(row)
 
-    def claim_delivery(self, now: float) -> tuple[ThreadDelivery | None, float]:
+    def claim_delivery(
+        self, now: float, *, policy: DeliveryPolicy = DEFAULT_DELIVERY_POLICY
+    ) -> tuple[ThreadDelivery | None, float]:
         """Fence concurrent dispatchers; reclaim abandoned attempts after a lease."""
         with self._lock, self._connection:
             row = self._connection.execute(
-                """SELECT delivery_id, next_attempt FROM service_deliveries
+                """SELECT delivery_id,thread_id,status,next_attempt
+                FROM service_deliveries
                 WHERE status IN ('pending','dispatching')
                 ORDER BY next_attempt LIMIT 1"""
             ).fetchone()
@@ -707,27 +836,71 @@ class SQLiteServiceStore:
                 return None, 60
             if row["next_attempt"] > now:
                 return None, min(60, row["next_attempt"] - now)
+            # Reconcile a crash after prompt commit, even if its lease
+            # expired on the final attempt. Avoid materializing the prompt.
+            if row["status"] == "dispatching":
+                receipt = self._get_receipt(row["thread_id"], row["delivery_id"])
+                if receipt:
+                    self._connection.execute(
+                        """UPDATE service_deliveries SET status='delivered',run_id=?,
+                        last_error=NULL,updated_at=? WHERE delivery_id=?
+                        AND status='dispatching' AND next_attempt<=?""",
+                        (receipt.run_id, now, row["delivery_id"], now),
+                    )
+                    return None, 0
             row = self._connection.execute(
                 """UPDATE service_deliveries SET
-                status=CASE WHEN expires_at<=? THEN 'expired' ELSE 'dispatching' END,
-                attempts=attempts+1, next_attempt=?
+                status=CASE WHEN expires_at<=? THEN 'expired'
+                  WHEN status='dispatching' AND attempts-retry_base>=?
+                  THEN 'dead_letter' ELSE 'dispatching' END,
+                last_error=CASE WHEN status='dispatching' THEN 'lease_expired'
+                                ELSE last_error END,
+                attempts=attempts+CASE WHEN expires_at<=? OR
+                  (status='dispatching' AND attempts-retry_base>=?) THEN 0 ELSE 1 END,
+                next_attempt=?, updated_at=?
                 WHERE delivery_id=? AND status IN ('pending','dispatching')
                 AND next_attempt<=? RETURNING *""",
-                (now, now + 60, row["delivery_id"], now),
+                (
+                    now,
+                    policy.max_attempts,
+                    now,
+                    policy.max_attempts,
+                    now + 60,
+                    now,
+                    row["delivery_id"],
+                    now,
+                ),
             ).fetchone()
-            if row is None or row["status"] == "expired":
+            if row is None or row["status"] != "dispatching":
                 return None, 0
             return self._delivery(row), 0
 
-    def finish_delivery(self, item: ThreadDelivery, status: str, now: float) -> None:
-        retry = now + min(60, 2 ** min(item.attempts - 1, 6))
+    def finish_delivery(
+        self,
+        item: ThreadDelivery,
+        status: str,
+        now: float,
+        *,
+        policy: DeliveryPolicy = DEFAULT_DELIVERY_POLICY,
+        last_error: str | None = None,
+        run_id: str | None = None,
+    ) -> None:
+        retry = now + policy.delay(item.attempts - item.retry_base)
+        if item.expires_at is not None:
+            retry = min(retry, item.expires_at)
+            if status != "delivered" and now >= item.expires_at:
+                status = "expired"
         with self._lock, self._connection:
             self._connection.execute(
-                """UPDATE service_deliveries SET status=?, next_attempt=?
+                """UPDATE service_deliveries SET status=?, next_attempt=?,
+                last_error=?,run_id=?,updated_at=?
                 WHERE delivery_id=? AND status='dispatching' AND attempts=?""",
                 (
                     status,
-                    min(retry, item.expires_at) if item.expires_at else retry,
+                    retry,
+                    last_error,
+                    run_id,
+                    now,
                     item.delivery_id,
                     item.attempts,
                 ),
