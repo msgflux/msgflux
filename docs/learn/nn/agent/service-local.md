@@ -1870,3 +1870,39 @@ Skipped events advance the source cursor. Use a dedicated source or
 reconciliation process when every event must be processed. For lower rates,
 set `min_interval` on each listener. These limits bound event traffic and
 concurrency. They cannot prevent every loop between distinct agents.
+
+## Package a source as a service extension
+
+A package can contribute an adapter with the existing service extension entry
+point. For example, let `Feed` be the package's callable adapter implementing
+the asynchronous page generator shown above.
+
+```python
+from msgflux.runtime.service import ServiceExtension
+
+class FeedExtension(ServiceExtension):
+    name = "orders"
+
+    def on_register(self, service):
+        service.register_event_source("orders", Feed(), owned=True)
+```
+
+The extension registers a source before subscriptions start. A trusted host
+can inspect `list(service.event_sources)` without opening any connections.
+With `owned=True`, the service calls the adapter's asynchronous `aclose()`
+once after closing its listeners. Otherwise the host owns the adapter.
+Multiple aliases of one owned object share its lifetime.
+
+```python
+from msgflux.runtime.service import EventSourceError
+
+if response.status_code == 403:
+    raise EventSourceError("Access denied", retryable=False)
+if response.status_code == 503:
+    raise EventSourceError("Busy", retry_after=30)
+```
+
+This adapter suspends the listener on access denial and waits at least
+30 seconds on a temporary outage. Other transient failures use exponential
+backoff with jitter. Fix the configuration and restart the service to retry
+a suspended listener, or unsubscribe it. The journal keeps its last cursor.

@@ -9,6 +9,7 @@ import math
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from datetime import datetime
+from random import SystemRandom
 from time import time
 from typing import Any, Literal
 from uuid import uuid4
@@ -17,6 +18,7 @@ import msgspec
 
 from msgflux.logger import logger
 from msgflux.runtime.context import new_thread_id
+from msgflux.runtime.service.event_sources import EventSourceError
 from msgflux.runtime.service.records import ServiceThread
 from msgflux.runtime.service.store import validate_identifier
 
@@ -107,6 +109,7 @@ async def mcp_pages(service, sub: Subscription, cursor: str | None):
 
 
 _MISSING = object()
+_JITTER = SystemRandom()
 
 
 def _event_field(data, path):
@@ -135,9 +138,11 @@ class SubscriptionManager:
 
     def __init__(self, service):
         self.service = service
-        self.sources: dict[str, EventSource] = {
-            "mcp": lambda sub, cursor: mcp_pages(service, sub, cursor)
-        }
+        self.sources = service.event_sources
+        self.sources.register(
+            "mcp", lambda sub, cursor: mcp_pages(service, sub, cursor)
+        )
+        self.suspended: set[str] = set()
         self.tasks: dict[str, asyncio.Task] = {}
         self.retrying: set[str] = set()
 
@@ -178,7 +183,7 @@ class SubscriptionManager:
 
     def _spawn(self, sub, cursor, last_sent):
         sid = sub.subscription_id
-        if sid in self.tasks:
+        if sid in self.tasks or sid in self.suspended:
             return
         if sub.expires_at is not None and sub.expires_at <= time():
             self._remove(sub)
@@ -263,7 +268,9 @@ class SubscriptionManager:
         result = []
         for row in self.service.store._subscriptions(owner, agent=agent):
             sub = msgspec.json.decode(row["config"], type=kind)
-            if sub.subscription_id in self.retrying:
+            if sub.subscription_id in self.suspended:
+                sub = msgspec.structs.replace(sub, status="suspended")
+            elif sub.subscription_id in self.retrying:
                 sub = msgspec.structs.replace(sub, status="retrying")
             elif agent and sub.subscription_id in self.ready:
                 sub = msgspec.structs.replace(sub, status="active")
@@ -278,6 +285,7 @@ class SubscriptionManager:
             await asyncio.gather(*tasks, return_exceptions=True)
         # Cancellation can precede the first instruction of a new task.
         for sid in ids:
+            self.suspended.discard(sid)
             self.tasks.pop(sid, None)
 
     async def _listen(self, sub, cursor, last_sent):
@@ -287,23 +295,42 @@ class SubscriptionManager:
             async with asyncio.timeout(timeout):
                 await self._retry(sub, cursor, last_sent)
         except TimeoutError:
+            self.suspended.discard(sid)
             self._remove(sub)
         finally:
             self.retrying.discard(sid)
             self.ready.discard(sid)
             self.tasks.pop(sid, None)
 
+    def _retry_after(self, sid, exc):
+        if isinstance(exc, EventSourceError) and not exc.retryable:
+            self.retrying.discard(sid)
+            self.ready.discard(sid)
+            self.suspended.add(sid)
+            logger.warning("Subscription %s suspended", sid)
+            return None
+        if sid not in self.retrying:
+            logger.warning("Subscription %s retrying after %s", sid, type(exc).__name__)
+        return (exc.retry_after or 0) if isinstance(exc, EventSourceError) else 0
+
+    def _pages(self, sub, cursor):
+        if sub.source not in self.sources:
+            raise EventSourceError("Source not registered", retryable=False)
+        return self.sources[sub.source](sub, cursor)
+
     async def _retry(self, sub, cursor, last_sent):
         sid = sub.subscription_id
         delay = 1
         while True:
+            retry_after = 0
             try:
-                pages = self.sources[sub.source](sub, cursor)
+                pages = self._pages(sub, cursor)
                 async with aclosing(pages):
                     async for page in pages:
                         self.retrying.discard(sid)
                         self.ready.add(sid)
-                        delay = 1
+                        if page.events:
+                            delay = 1
                         last_sent = await self._consume_page(sub, page, last_sent)
                         if sub.once and last_sent is not None:
                             self._remove(sub)
@@ -320,12 +347,14 @@ class SubscriptionManager:
                         await asyncio.sleep(0)
             except Exception as exc:
                 # Credentials, payloads and upstream exception messages stay private.
-                if sid not in self.retrying:
-                    logger.warning(
-                        "Subscription %s retrying after %s", sid, type(exc).__name__
-                    )
+                retry_after = self._retry_after(sid, exc)
+                if retry_after is None:
+                    if sub.expires_at is not None:
+                        await asyncio.Event().wait()
+                    return
             self.retrying.add(sid)
-            await asyncio.sleep(delay)
+            self.ready.discard(sid)
+            await asyncio.sleep(max(retry_after, _JITTER.uniform(delay / 2, delay)))
             delay = min(delay * 2, 60)
 
     async def _consume_page(self, sub, page, last_sent):
