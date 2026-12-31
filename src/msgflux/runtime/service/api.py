@@ -52,6 +52,7 @@ from msgflux.runtime.service.delivery import (
     ThreadDelivery,
     parse_schedule,
 )
+from msgflux.runtime.service.event_sources import EventSourceRegistry
 from msgflux.runtime.service.inspection import (
     admission_evidence,
     approval_evidence,
@@ -314,6 +315,7 @@ class AgentService:
         self._shutdown_task: asyncio.Task | None = None
         self._before_write = None
         self._deliveries = DeliveryDispatcher(self)
+        self.event_sources = EventSourceRegistry()
         self._subscriptions = SubscriptionManager(self)
 
     def _notify_before_write(self) -> None:
@@ -2042,15 +2044,12 @@ class AgentService:
         self._deliveries.start()
         return result
 
-    def register_event_source(self, name: str, source: EventSource) -> None:
-        """Register a trusted host adapter before restoring subscriptions."""
+    def register_event_source(
+        self, name: str, source: EventSource, *, owned: bool = False
+    ) -> None:
+        """Bind an adapter before startup. Set owned to close it with the service."""
         self._require_open()
-        validate_identifier(name, "name")
-        if not callable(source):
-            raise TypeError("source must be callable")
-        if name in self._subscriptions.sources:
-            raise ServiceConflictError("Event source already registered")
-        self._subscriptions.sources[name] = source
+        self.event_sources.register(name, source, owned=owned)
 
     def start_subscriptions(self) -> None:
         """Restore persisted listeners after registering event sources."""
@@ -2437,6 +2436,10 @@ class AgentService:
             await watcher.aclose()
         self._watchers.clear()
         errors.extend(await self._cache.close_all())
+        try:
+            await self.event_sources.aclose()
+        except Exception as error:
+            errors.append(error)
         try:
             await self.mcp_registry.aclose()
         except Exception as error:

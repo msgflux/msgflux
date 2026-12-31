@@ -4,6 +4,7 @@ from msgflux.runtime.mcp_refs import MCPServerRef
 from msgflux.runtime.service.api import AgentService, AgentSession
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
 from msgflux.runtime.service.delivery import ThreadDelivery
+from msgflux.runtime.service.event_sources import EventSourceError, EventSourceRegistry
 from msgflux.runtime.service.extensions import (
     ServiceExtension,
     ServiceExtensionCatalog,
@@ -37,12 +38,16 @@ from msgflux.runtime.service.store import SQLiteServiceStore
 from msgflux.runtime.service.subscriptions import (
     AgentSubscription,
     EventPage,
+    EventSource,
     SourceEvent,
     ThreadSubscription,
 )
 
 __all__ = [
     "AgentSubscription",
+    "EventSourceRegistry",
+    "EventSourceError",
+    "EventSource",
     "EventPage",
     "SourceEvent",
     "ThreadSubscription",
