@@ -2,10 +2,12 @@
 
 import asyncio
 import os
-from types import SimpleNamespace
+
 
 import pytest
 
+from msgflux import Model
+from msgflux.accounts import Accounts
 from msgflux.nn import Agent, MCPServerRef
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 
@@ -37,12 +39,17 @@ async def test_filesystem_cached_session_starts_process_on_first_call(tmp_path):
 
     store = SQLiteServiceStore(path)
     service = AgentService(store=store)
+    account = os.getenv("MSGFLUX_LIVE_ACCOUNT", "default")
+    model = Model.chat_completion(
+        "opencode-go/deepseek-v4.1-flash",
+        credential_resolver=Accounts().resolver("opencode-go", account_name=account),
+    )
     service.register(
         "reader",
         lambda _: AgentSession(
             Agent(
                 name="reader",
-                model=SimpleNamespace(model_type="chat_completion"),
+                model=model,
                 mcp_servers=[MCPServerRef("files", include_tools=["read_text_file"])],
             )
         ),
@@ -64,4 +71,5 @@ async def test_filesystem_cached_session_starts_process_on_first_call(tmp_path):
             await lease.aclose()
     finally:
         await service.aclose()
+        await model.aclose()
         store.close()
