@@ -116,3 +116,34 @@ After restarting the service, use this command to query the authenticated
 counts by state and the last event receipt time in this process. A source
 with no listeners stays idle. One connection can serve multiple listeners.
 The Python service and HTTP client expose `await client.event_source_status()`.
+
+## Use a dedicated account token
+
+For a feed that accepts bearer authentication, store its token in a named
+account. Use the complete endpoint URL, including its path and query.
+
+```python
+from getpass import getpass
+from msgflux.accounts import Accounts
+
+url = "https://ci.example.com/events"
+accounts = Accounts()
+accounts.set_event_token(url, getpass("Feed token: "), "ci")
+```
+
+This stores a private credential for the exact URL under the `ci` account.
+Use `Accounts(root)` if your service uses a custom `defaults.accounts_dir`.
+
+```bash
+msgflux events add builds --url https://ci.example.com/events --auth ci
+```
+
+This sets `auth = "ci"` on the SSE declaration. Connections use HTTPS
+except on loopback. The adapter reads the token at connection time and
+sends a bearer header. A 401 triggers one more lookup and one retry only
+if the token changed. A missing or rejected token suspends the listener.
+Do not also configure an Authorization header through `headers_env`.
+
+Rotate with `set_event_token` or remove with
+`accounts.remove_event_token(url, "ci")`. Changes apply on the next
+connection. Neither operation changes the credentials used by models.

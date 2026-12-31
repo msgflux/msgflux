@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
@@ -181,6 +182,48 @@ class Accounts:
                     primary_error.add_note(f"Credential cleanup failed: {error}")
             elif cleanup_errors:
                 raise cleanup_errors[0]
+
+    def _event_path(self, url: str, account_name: str, *, create=False) -> Path:
+        if not isinstance(url, str) or not url.strip():
+            raise AccountError("An event endpoint URL is required")
+        self._validate_name(account_name, "account")
+        directory = (
+            self.account_dir(account_name) if create else self.root / account_name
+        )
+        if self.root.is_symlink() or directory.is_symlink():
+            raise AccountError("Account path must be a real directory")
+        key = hashlib.sha256(url.encode()).hexdigest()
+        return directory / f".event-{key}"
+
+    def set_event_token(
+        self, url: str, token: str, account_name: str = "default"
+    ) -> None:
+        """Store a dedicated bearer token scoped to one exact event URL."""
+        if (
+            not isinstance(token, str)
+            or not token
+            or not token.isascii()
+            or not token.isprintable()
+            or " " in token
+        ):
+            raise AccountError("Invalid event token")
+        self._atomic_write(
+            self._event_path(url, account_name, create=True), token.encode()
+        )
+
+    def event_token(self, url: str, account_name: str = "default") -> str:
+        """Read an event credential without falling back to a model provider."""
+        path = self._event_path(url, account_name)
+        if path.is_symlink() or not path.is_file():
+            raise AccountNotFoundError("No token for this event endpoint")
+        try:
+            return path.read_text(encoding="ascii")
+        except (OSError, UnicodeError):
+            raise AccountError("Cannot read event credential") from None
+
+    def remove_event_token(self, url: str, account_name: str = "default") -> None:
+        """Forget one endpoint credential without modifying provider credentials."""
+        self._event_path(url, account_name).unlink(missing_ok=True)
 
     def set_api_key(
         self, provider: str, value: str, account_name: str = "default"
