@@ -13,6 +13,7 @@ import msgspec
 from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.runtime.context import new_run_id
 from msgflux.runtime.permissions import ResourcePermission
+from msgflux.runtime.service.coalescing import CoalescePolicy, prepare_batch
 from msgflux.runtime.service.delivery import ThreadDelivery
 from msgflux.runtime.service.records import (
     AdmissionReceipt,
@@ -124,6 +125,26 @@ class SQLiteServiceStore:
                     status TEXT NOT NULL DEFAULT 'pending',
                     attempts INTEGER NOT NULL DEFAULT 0,
                     UNIQUE(thread_id, source, dedupe_key))"""
+                )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_event_members (
+                    thread_id TEXT NOT NULL, subscription_id TEXT NOT NULL,
+                    dedupe_key TEXT NOT NULL, accepted_at REAL NOT NULL,
+                    delivery_id TEXT NOT NULL
+                        REFERENCES service_deliveries(delivery_id) ON DELETE CASCADE,
+                    PRIMARY KEY(thread_id,dedupe_key))"""
+                )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_member_window
+                    ON service_event_members(thread_id,subscription_id)"""
+                )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_member_delivery
+                    ON service_event_members(delivery_id)"""
+                )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_member_accepted
+                    ON service_event_members(thread_id,accepted_at)"""
                 )
                 self._connection.execute(
                     """CREATE INDEX IF NOT EXISTS service_delivery_due
@@ -371,9 +392,15 @@ class SQLiteServiceStore:
                 SELECT 1 FROM service_agent_routes r
                 JOIN service_deliveries d ON d.thread_id=r.thread_id
                 WHERE r.agent_id=? AND d.available_at>=?
-                AND substr(d.source,-6)='_event'
+                AND substr(d.source,-6)='_event' AND NOT EXISTS(
+                    SELECT 1 FROM service_event_members m
+                    WHERE m.delivery_id=d.delivery_id)
+                UNION ALL
+                SELECT 1 FROM service_agent_routes r
+                JOIN service_event_members m ON m.thread_id=r.thread_id
+                WHERE r.agent_id=? AND m.accepted_at>=?
                 LIMIT 1 OFFSET 59)""",
-                (agent_id, agent_id, now - 60),
+                (agent_id, agent_id, now - 60, agent_id, now - 60),
             ).fetchone()[0]
 
     def _agent_route_threads(self, agent_id):
@@ -527,31 +554,15 @@ class SQLiteServiceStore:
             payload=msgspec.json.decode(row["payload"]) if row["payload"] else None,
         )
 
-    def enqueue_delivery(self, item: ThreadDelivery, key: str) -> ThreadDelivery:
-        payload = (
-            msgspec.json.encode(item.payload) if item.payload is not None else None
-        )
+    def enqueue_delivery(
+        self, item: ThreadDelivery, key: str, *, coalesce: CoalescePolicy | None = None
+    ) -> ThreadDelivery:
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self.thread(item.thread_id)
-            self._connection.execute(
-                """INSERT INTO service_deliveries
-                (delivery_id, thread_id, source, dedupe_key, content, payload,
-                available_at, expires_at, next_attempt)
-                VALUES(?,?,?,?,?,?,?,?,?)
-                ON CONFLICT(thread_id, source, dedupe_key) DO NOTHING""",
-                (
-                    item.delivery_id,
-                    item.thread_id,
-                    item.source,
-                    key,
-                    item.content,
-                    payload,
-                    item.available_at,
-                    item.expires_at,
-                    item.available_at,
-                ),
-            )
+            if coalesce is not None:
+                return self._enqueue_batch(item, key, coalesce)
+            self._insert_delivery(item, key)
             return self._delivery(
                 self._connection.execute(
                     """SELECT * FROM service_deliveries
@@ -559,6 +570,68 @@ class SQLiteServiceStore:
                     (item.thread_id, item.source, key),
                 ).fetchone()
             )
+
+    def _insert_delivery(self, item, key):
+        payload = (
+            msgspec.json.encode(item.payload) if item.payload is not None else None
+        )
+        self._connection.execute(
+            """INSERT INTO service_deliveries
+                (delivery_id, thread_id, source, dedupe_key, content, payload,
+                available_at, expires_at, next_attempt)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(thread_id, source, dedupe_key) DO NOTHING""",
+            (
+                item.delivery_id,
+                item.thread_id,
+                item.source,
+                key,
+                item.content,
+                payload,
+                item.available_at,
+                item.expires_at,
+                item.available_at,
+            ),
+        )
+
+    def _enqueue_batch(self, item, key, policy):
+        db = self._connection
+        existing = db.execute(
+            """SELECT d.* FROM service_event_members m
+            JOIN service_deliveries d ON d.delivery_id=m.delivery_id
+            WHERE m.thread_id=? AND m.dedupe_key=?""",
+            (item.thread_id, key),
+        ).fetchone()
+        if existing:
+            return self._delivery(existing)
+        batch = prepare_batch(db, item, policy)
+        if batch.delivery_id == item.delivery_id:
+            self._insert_delivery(batch, key)
+        else:
+            db.execute(
+                """UPDATE service_deliveries SET payload=?, available_at=?,
+                next_attempt=?, expires_at=? WHERE delivery_id=?""",
+                (
+                    msgspec.json.encode(batch.payload),
+                    batch.available_at,
+                    batch.available_at,
+                    batch.expires_at,
+                    batch.delivery_id,
+                ),
+            )
+        db.execute(
+            """INSERT INTO service_event_members
+            (thread_id,subscription_id,dedupe_key,delivery_id,accepted_at)
+            VALUES(?,?,?,?,?)""",
+            (
+                item.thread_id,
+                item.payload["subscription_id"],
+                key,
+                batch.delivery_id,
+                item.available_at,
+            ),
+        )
+        return batch
 
     def list_schedules(self, thread_id: str) -> tuple[ThreadDelivery, ...]:
         with self._lock:
