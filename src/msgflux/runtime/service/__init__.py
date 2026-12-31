@@ -35,12 +35,14 @@ from msgflux.runtime.service.records import (
 from msgflux.runtime.service.session_cache import SessionLease
 from msgflux.runtime.service.store import SQLiteServiceStore
 from msgflux.runtime.service.subscriptions import (
+    AgentSubscription,
     EventPage,
     SourceEvent,
     ThreadSubscription,
 )
 
 __all__ = [
+    "AgentSubscription",
     "EventPage",
     "SourceEvent",
     "ThreadSubscription",

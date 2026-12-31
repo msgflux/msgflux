@@ -104,6 +104,7 @@ from msgflux.runtime.service.store import (
     validate_identifier,
 )
 from msgflux.runtime.service.subscriptions import (
+    AgentSubscription,
     EventSource,
     SubscriptionManager,
     ThreadSubscription,
@@ -1930,6 +1931,54 @@ class AgentService:
         """Restore persisted listeners after registering event sources."""
         self._require_open()
         self._subscriptions.start()
+
+    async def subscribe_agent(
+        self,
+        agent_id: str,
+        *,
+        server: str,
+        event: str,
+        source: str = "mcp",
+        arguments: dict | None = None,
+        filters: dict | None = None,
+        once: bool = False,
+        expires_at: float | None = None,
+        event_ttl: float | None = None,
+        min_interval: float = 0.0,
+        routing: str = "inbox",
+        conversation_key: str = "data.thread",
+    ) -> AgentSubscription:
+        """Persist a listener without loading the target agent."""
+        self._require_open()
+        return self._subscriptions.subscribe_agent(
+            agent_id,
+            server=server,
+            event=event,
+            source=source,
+            arguments=arguments,
+            filters=filters,
+            once=once,
+            expires_at=expires_at,
+            event_ttl=event_ttl,
+            min_interval=min_interval,
+            routing=routing,
+            conversation_key=conversation_key,
+        )
+
+    async def list_agent_subscriptions(
+        self, agent_id: str
+    ) -> tuple[AgentSubscription, ...]:
+        """Return active and retrying listeners for this agent."""
+        self._require_open()
+        return self._subscriptions.list(agent_id, agent=True)
+
+    async def unsubscribe_agent(self, agent_id: str, subscription_id: str) -> None:
+        """Stop future intake without retracting already accepted deliveries."""
+        self._require_open()
+        self._notify_before_write()
+        if not self.store._remove_subscription(agent_id, subscription_id, agent=True):
+            raise KeyError(subscription_id)
+        await self._subscriptions.stop((subscription_id,))
 
     async def subscribe_thread(
         self,
