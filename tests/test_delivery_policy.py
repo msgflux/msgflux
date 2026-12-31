@@ -25,6 +25,8 @@ from tests.test_thread_delivery import _until
     [
         {"max_attempts": 0},
         {"max_attempts": True},
+        {"max_active_runs": 0},
+        {"max_agent_event_runs": True},
         {"initial_delay": 0},
         {"max_delay": float("inf")},
         {"max_delay": 0.1},
@@ -154,11 +156,15 @@ factory = "tests.test_service_extension_composition:create_session"
 max_attempts = 3
 initial_delay = 0.5
 max_delay = 4
+max_active_runs = 8
+max_agent_event_runs = 2
 """)
     service = build_manifest_service(path, tmp_path / "runtime", tmp_path)
     try:
         policy = service.delivery_policy
         assert policy.max_attempts == 3
+        assert policy.max_active_runs == 8
+        assert policy.max_agent_event_runs == 2
         assert [policy.delay(i) for i in range(1, 6)] == [0.5, 1, 2, 4, 4]
     finally:
         await service.aclose()

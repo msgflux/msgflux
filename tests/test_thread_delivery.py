@@ -106,3 +106,54 @@ async def test_delivery_to_running_thread_keeps_provenance():
     finally:
         release.set()
         await service.aclose()
+
+
+async def test_capacity_preserves_budget_expiry_and_live_steering():
+    from msgflux.runtime.service import DeliveryPolicy
+
+    agent = _agent()
+    service = _service(
+        lambda thread: AgentSession(agent if thread.thread_id == "t" else _agent())
+    )
+    service.delivery_policy = DeliveryPolicy(
+        max_active_runs=1, max_attempts=1, initial_delay=0.02
+    )
+    ready, release = asyncio.Event(), asyncio.Event()
+
+    async def answer(**kwargs):
+        ready.set()
+        await release.wait()
+        return _response("done")
+
+    agent.generator.aforward = AsyncMock(side_effect=answer)
+    try:
+        for name in ("t", "other"):
+            await service.open_thread("main", thread_id=name)
+        await service.prompt("t", "start", request_id="first")
+        await asyncio.wait_for(ready.wait(), 3)
+
+        async def send(key, **kwargs):
+            return await service.enqueue_delivery(
+                "other", "wake", source="schedule", deduplication_key=key, **kwargs
+            )
+
+        queued = await send("queued")
+        expired = await send("expiry", expires_at=time() + 0.1)
+        steer = await _enqueue(service)
+
+        def status(item):
+            return service.store.list_deliveries(delivery_id=item.delivery_id)[0]
+
+        await _until(lambda: status(expired).status == "expired")
+        assert status(steer).status == "delivered"
+        assert status(queued).attempts > 1
+        assert status(queued).status in ("pending", "dispatching")
+        assert "other" not in service._sessions
+        release.set()
+        await service.wait("t", "first")
+        await _until(lambda: status(queued).status == "delivered")
+        assert (await service.wait("other", queued.delivery_id)).status == "completed"
+    finally:
+        release.set()
+        await service.aclose()
+        service.store.close()
