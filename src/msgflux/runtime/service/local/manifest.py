@@ -27,6 +27,7 @@ from msgflux.runtime.service.extensions import (
 )
 from msgflux.runtime.service.http.config import ServiceHTTPConfig
 from msgflux.runtime.service.store import validate_identifier
+from msgflux.runtime.service.subscriptions import AgentSubscribeRequest
 from msgflux.utils.imports import load_factory, validate_factory_path
 
 __all__ = [
@@ -111,6 +112,7 @@ class _AgentConfig(msgspec.Struct, forbid_unknown_fields=True):
     preset: str | None = None
     factory: str | None = None
     description: str | None = None
+    subscriptions: tuple[AgentSubscribeRequest, ...] = ()
     model: str | None = None
     reasoning_effort: str | None = None
     prompt_file: str | None = None

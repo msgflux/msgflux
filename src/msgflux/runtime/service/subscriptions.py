@@ -106,13 +106,28 @@ async def mcp_pages(service, sub: Subscription, cursor: str | None):
                 )
 
 
+_MISSING = object()
+
+
+def _event_field(data, path):
+    if not isinstance(data, dict):
+        return _MISSING
+    if not path.startswith("data."):
+        return data.get(path, _MISSING)
+    value = data
+    for part in path.split(".")[1:]:
+        if not isinstance(value, dict) or part not in value:
+            return _MISSING
+        value = value[part]
+    return value
+
+
 def _matches(filters: dict | None, data: Any) -> bool:
-    if not filters:
-        return True
-    return isinstance(data, dict) and all(
-        key in data and type(data[key]) is type(value) and data[key] == value
-        for key, value in filters.items()
-    )
+    for key, value in (filters or {}).items():
+        actual = _event_field(data, key)
+        if type(actual) is not type(value) or actual != value:
+            return False
+    return True
 
 
 class SubscriptionManager:
@@ -127,8 +142,32 @@ class SubscriptionManager:
         self.retrying: set[str] = set()
 
         self.ready: set[str] = set()
+        self._manifest = None
+
+    def configure(self, subscriptions):
+        """Reconcile only at startup, after host event sources are registered."""
+        self._manifest = subscriptions
+
+    def _reconcile_manifest(self):
+        desired = {}
+        for agent_id, requests in self._manifest.items():
+            for request in requests:
+                if request.once:
+                    raise ValueError("Use a runtime subscription for once=True")
+                if request.expires_at is not None and request.expires_at <= time():
+                    continue
+                digest = hashlib.sha256(
+                    msgspec.json.encode([agent_id, request], order="sorted")
+                ).hexdigest()
+                sid = "manifest-" + digest
+                sub = self._agent_record(agent_id, sid, msgspec.structs.asdict(request))
+                self._validate(sub)
+                desired[sid] = (agent_id, msgspec.json.encode(sub))
+        self.service.store._reconcile_subscriptions(desired)
 
     def start(self):
+        if self._manifest is not None:
+            self._reconcile_manifest()
         for row in self.service.store._subscriptions(agent=True):
             sub = msgspec.json.decode(row["config"], type=AgentSubscription)
             if sub.agent_id in self.service.agents():
@@ -174,19 +213,23 @@ class SubscriptionManager:
         return self._persist(sub, thread_id)
 
     def subscribe_agent(self, agent_id, **options):
+        sub = self._agent_record(agent_id, uuid4().hex, options)
+        return self._persist(sub, agent_id, agent=True)
+
+    def _agent_record(self, agent_id, sid, options):
         validate_identifier(agent_id, "agent_id")
         if agent_id not in self.service.agents():
             raise KeyError(agent_id)
         sub = msgspec.convert(
-            dict(options, agent_id=agent_id, subscription_id=uuid4().hex),
+            dict(options, agent_id=agent_id, subscription_id=sid),
             type=AgentSubscription,
         )
         path = sub.conversation_key.split(".")
         if not 2 <= len(path) <= 9 or path[0] != "data" or not all(path):
             raise ValueError("Expected conversation_key under data, e.g. data.thread")
-        return self._persist(sub, agent_id, agent=True)
+        return sub
 
-    def _persist(self, sub, owner, *, agent=False):
+    def _validate(self, sub):
         for field in ("source", "server", "event"):
             validate_identifier(getattr(sub, field), field)
         if sub.source not in self.sources:
@@ -201,6 +244,9 @@ class SubscriptionManager:
             raise ValueError("event_ttl must be positive and finite")
         if not math.isfinite(sub.min_interval) or sub.min_interval < 0:
             raise ValueError("min_interval must be non-negative and finite")
+
+    def _persist(self, sub, owner, *, agent=False):
+        self._validate(sub)
         config = msgspec.json.encode(sub)
         self.service._notify_before_write()
         self.service.store._add_subscription(
@@ -296,11 +342,20 @@ class SubscriptionManager:
     def _target(self, sub, data):
         if isinstance(sub, ThreadSubscription):
             return sub.thread_id
+        own_id = (sub.arguments or {}).get("agent", sub.agent_id)
+        if own_id in (
+            _event_field(data, "from"),
+            _event_field(data, "data.payload.from"),
+        ):
+            return None
+        if self.service.store._agent_busy(sub.agent_id, time()):
+            logger.warning(
+                "Event quota reached for subscription %s", sub.subscription_id
+            )
+            return None
         route = "inbox"
         if sub.routing == "conversation":
-            value = data
-            for part in sub.conversation_key.split(".")[1:]:
-                value = value.get(part) if isinstance(value, dict) else None
+            value = _event_field(data, sub.conversation_key)
             if (
                 type(value) not in (str, int)
                 or not str(value).strip()
@@ -323,7 +378,12 @@ class SubscriptionManager:
             self.service._thread_model(sub.agent_id, None, None),
             account_name=self.service.default_account,
         )
-        return self.service.store._route_agent(route, candidate)
+        target = self.service.store._route_agent(route, candidate)
+        if target is None:
+            logger.warning(
+                "Route quota reached for subscription %s", sub.subscription_id
+            )
+        return target
 
     async def _deliver(self, sub, event, last_sent):
         now = time()
@@ -350,6 +410,11 @@ class SubscriptionManager:
             deduplication_key=key,
             payload={
                 "subscription_id": sub.subscription_id,
+                **(
+                    {"agent_id": sub.agent_id}
+                    if isinstance(sub, AgentSubscription)
+                    else {}
+                ),
                 "server": sub.server,
                 "event": sub.event,
                 "event_id": event.event_id,

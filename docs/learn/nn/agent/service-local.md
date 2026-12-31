@@ -1813,7 +1813,7 @@ Check for `active` in the listing before sending a live-only event.
 ```bash
 msgflux agents subscribe reviewer --server board --event messages \
     --arguments '{"agent":"reviewer"}' --routing conversation \
-    --conversation-key data.thread
+    --conversation-key data.payload.thread
 msgflux agents subscriptions reviewer --json
 msgflux agents unsubscribe reviewer --subscription-id SUBSCRIPTION_ID
 ```
@@ -1822,3 +1822,51 @@ Replace `SUBSCRIPTION_ID` with the ID returned by the first command to stop
 that listener. Omit the routing flags for one inbox per agent. The same
 operations use `POST` and `GET /v1/agents/{agent_id}/subscriptions` and
 `DELETE /v1/agents/{agent_id}/subscriptions/{subscription_id}` over HTTP.
+
+### Declare recurring listeners in the service manifest
+
+Add this block to a service manifest that already defines the `reviewer`
+agent and has access to a service-scoped MCP registration named `board`.
+
+```toml
+[[agents.reviewer.subscriptions]]
+source = "mcp"
+server = "board"
+event = "messages"
+arguments = { agent = "reviewer" }
+routing = "conversation"
+conversation_key = "data.payload.thread"
+filters = { "data.payload.from" = "producer" }
+event_ttl = 300
+```
+
+Croncierge places each message inside `data.payload`. The filter accepts only
+messages from `producer`. Plain filter keys select top-level fields. Keys with
+the `data.` prefix traverse nested objects. Missing keys never match, even
+when filtering for null. Use the paths supplied by your event source.
+
+On startup the service restores this listener, routes messages by external
+thread ID and skips messages older than five minutes. Unchanged declarations
+keep their cursors across restarts. Changing a declaration creates a new
+listener. Remove the declaration and restart to stop it permanently.
+Subscriptions added through the API or CLI are maintained independently.
+Use those interfaces for one-shot subscriptions.
+
+### Collaboration limits
+
+Agent listeners ignore messages whose `data.from` or `data.payload.from` matches the configured
+`arguments.agent` identity, falling back to the registered agent ID. This
+reduces echoes on message boards. Treat the sender field as untrusted input
+and enforce authorization in the external service.
+
+| Per registered agent | Behavior at the limit |
+| --- | --- |
+| 4 running event conversations | The dispatcher defers new runs. Existing runs can still accept steering. |
+| 32 outstanding deliveries across routed threads | Further events are skipped until capacity returns. |
+| 60 accepted events in a rolling minute | Further events are skipped for the remainder of the window. |
+| 256 mapped threads | Existing routes continue. Delete an unused thread to make room for a new route. |
+
+Skipped events advance the source cursor. Use a dedicated source or
+reconciliation process when every event must be processed. For lower rates,
+set `min_interval` on each listener. These limits bound event traffic and
+concurrency. They cannot prevent every loop between distinct agents.

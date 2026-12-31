@@ -2165,6 +2165,16 @@ class AgentService:
         """
         return await self._steer_thread(thread_id, content)
 
+    def _check_agent_capacity(self, delivery: ThreadDelivery | None):
+        if not delivery or not delivery.payload or len(self._workers) < 4:
+            return
+        agent_id = delivery.payload.get("agent_id")
+        if not isinstance(agent_id, str) or "subscription_id" not in delivery.payload:
+            return
+        routes = self.store._agent_route_threads(agent_id)
+        if sum(thread in routes for thread, _ in self._workers) >= 4:
+            raise ServiceBusyError("Agent has four active event conversations")
+
     async def _steer_thread(
         self, thread_id: str, content: str, delivery: ThreadDelivery | None = None
     ) -> ThreadSteerResult:
@@ -2189,6 +2199,7 @@ class AgentService:
             worker = self._active_worker_for_thread(thread_id)
             if worker is not None:
                 return self._steer_running_locked(worker, content, delivery)
+            self._check_agent_capacity(delivery)
         # Only the idle path needs a live Agent. Loading it may await, so it runs
         # outside the lock and re-checks activity before admitting.
         async with self._use_session(thread_id) as session:
@@ -2201,6 +2212,7 @@ class AgentService:
                 worker = self._active_worker_for_thread(thread_id)
                 if worker is not None:
                     return self._steer_running_locked(worker, content, delivery)
+                self._check_agent_capacity(delivery)
                 receipt = await self._admit_prompt_locked(
                     session,
                     thread_id,
