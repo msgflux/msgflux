@@ -6,8 +6,18 @@ from typing import Any, Collection, Mapping
 
 import msgspec
 
-from msgflux._private.history_copy import copy_history
+from msgflux._private.history_copy import copy_history, copy_history_tree
 from msgflux.tools.runtime import _copy_mapping, _require_name
+
+
+def _copy_input_schema(value: Mapping[str, Any]) -> dict[str, Any]:
+    # Schemas normally contain nested properties. Try a detached tree before
+    # normalizing the root or checking whether the mapping is flat.
+    if type(value) is dict:
+        copied = copy_history_tree(value)
+        if copied is not None:
+            return copied
+    return _copy_mapping(value, "input_schema")
 
 
 def _copy_annotations(value: Mapping[str, Any]) -> dict[str, Any]:
@@ -155,7 +165,7 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         msgspec.structs.force_setattr(
             self,
             "input_schema",
-            _copy_mapping(self.input_schema, "input_schema"),
+            _copy_input_schema(self.input_schema),
         )
         msgspec.structs.force_setattr(
             self,
@@ -172,7 +182,7 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         function: dict[str, Any] = {"name": self.name}
         if self.description is not None:
             function["description"] = self.description
-        function["parameters"] = _copy_mapping(self.input_schema, "input_schema")
+        function["parameters"] = _copy_input_schema(self.input_schema)
         if self.strict is not None:
             function["strict"] = self.strict
         return {"type": "function", "function": function}
@@ -212,7 +222,7 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         msgspec.structs.force_setattr(
             entry,
             "input_schema",
-            _copy_mapping(definition.input_schema, "input_schema"),
+            _copy_input_schema(definition.input_schema),
         )
         msgspec.structs.force_setattr(
             entry, "annotations", _copy_annotations(definition.annotations)
