@@ -260,17 +260,11 @@ async def test_bot_board_conversations_survive_restart(tmp_path):
     )
     config.write_text(
         f"""[defaults]
-agent = "{sender}"
+agent = "{reviewers[0]}"
 account = "{os.getenv("MSGFLUX_LIVE_ACCOUNT", "default")}"
 model = "opencode-go/deepseek-v4.1-flash"
 agent_dir = "state"
 
-[agents.{sender}]
-preset = "bot"
-[agents.{sender}.mcp.board]
-include_tools = ["post"]
-[agents.{sender}.mcp.board.tools.post]
-bind = {{ from = "{sender}" }}
 """
         + "".join(
             f"""
@@ -294,6 +288,7 @@ event_ttl = 300
         )
     )
     routes = {}
+    root = None
     for turn in range(2):
         service = build_manifest_service(config, tmp_path / "runtime", tmp_path)
         marker = f"Build {suffix} phase {turn + 1} passed"
@@ -314,30 +309,22 @@ event_ttl = 300
                     ].status != "active":
                         await asyncio.sleep(0.1)
             assert not service._sessions
-            if not turn:
-                await service.open_thread(sender, thread_id="producer")
-                await service.prompt(
-                    "producer",
-                    f"Use board__post once on channel integration to {reviewers!r}. "
-                    f"Send exactly '{marker}' as message. Return only the resulting event_id.",
-                    request_id="send",
+            # Fix the number of external stimuli independently of model sampling.
+            async with service.mcp_registry.lease("board") as lease:
+                sent = await lease.client.call_tool(
+                    "reply" if turn else "post",
+                    {
+                        "from": sender,
+                        "message": marker,
+                        "to": reviewers,
+                        **(
+                            {"message_id": root} if turn else {"channel": "integration"}
+                        ),
+                    },
                 )
-                receipt = await asyncio.wait_for(service.wait("producer", "send"), 120)
-                result = await service.run_result("producer", receipt.run_id)
-                assert result.output, result
-                root = result.output.strip()
-            else:
-                async with service.mcp_registry.lease("board") as lease:
-                    sent = await lease.client.call_tool(
-                        "reply",
-                        {
-                            "from": sender,
-                            "message_id": root,
-                            "message": marker,
-                            "to": reviewers,
-                        },
-                    )
-                    assert not sent.isError, sent
+                assert not sent.isError, sent
+                if not turn:
+                    root = sent.structuredContent["event_id"]
             await _wait_for_reviewers(service, reviewers, routes, turn)
             async with service.mcp_registry.lease("board") as lease:
                 page = await lease.client.call_tool("read_thread", {"message_id": root})
