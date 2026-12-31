@@ -484,13 +484,21 @@ def test_stream_clone_reuses_only_a_private_tree_check(monkeypatch):
     assert messages._prefix.tree_size == 1
     visited = []
     check = history_copy._is_history_tree
+    native = history_copy._copy_tree
 
-    def record(value, seen):
-        if value is messages._owned_items:
+    def record_native(value):
+        if native is not None and value is messages._owned_items:
+            visited.append(len(value))
+        return native(value) if native is not None else None
+
+    def record_slow(value, seen):
+        if seen is None and value is messages._owned_items:
             visited.append(len(value))
         return check(value, seen)
 
-    monkeypatch.setattr(history_copy, "_is_history_tree", record)
+    if native is not None:
+        monkeypatch.setattr(history_copy, "_copy_tree", record_native)
+    monkeypatch.setattr(history_copy, "_is_history_tree", record_slow)
     copied = messages._copy_for_stream()
     assert not visited
     assert copied._to_state() == snapshot
@@ -613,3 +621,53 @@ def test_shared_stream_only_inspects_unverified_suffix(monkeypatch):
     assert checked == ["message"]
     assert proof.through == len(messages)
     assert cloned._shared_count == len(messages)
+
+
+def test_restore_ids_declined_guard_keeps_legacy_and_duplicate_handling(monkeypatch):
+    import msgflux.chat_messages as chat
+
+    calls = []
+
+    def decline(rows, field):
+        calls.append((rows, field))
+        return False
+
+    monkeypatch.setattr(chat, "_unique_strings", decline)
+    rows = [_message("old"), _message("current", item_id="explicit")]
+    messages = ChatMessages()
+    messages._restore_item_ids(rows)
+    assert calls == [(rows, "item_id")]
+    assert rows[0]["item_id"]
+    assert rows[1]["item_id"] == "explicit"
+    with pytest.raises(ValueError, match="Duplicate ChatMessages item_id"):
+        messages._restore_item_ids([*rows, rows[0].copy()])
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_extend_detaches_stream_items_and_preserves_root_cycles(monkeypatch, native):
+    from collections import UserDict
+
+    from msgflux._private import history_copy
+
+    if not native:
+        monkeypatch.setattr(history_copy, "_copy_flat", None)
+    flat = _message("answer")
+    nested = _message("nested")
+    shared = []
+    nested.update(left=shared, right=shared)
+    nested["source"] = nested
+    wrapped = UserDict(_message("wrapped"))
+    messages = ChatMessages()
+    messages.extend([flat, nested, wrapped])
+    assert all("item_id" not in item for item in (flat, nested, wrapped))
+    flat["content"] = "changed"
+    wrapped["content"] = "changed"
+    shared.append("changed")
+    assert messages[0]["content"] == "answer"
+    assert messages[2]["content"] == "wrapped"
+    item = messages[1]
+    assert item["left"] == []
+    assert item["left"] is item["right"]
+    assert item["source"] is not item
+    assert item["source"]["source"] is item["source"]
+    assert "item_id" not in item["source"]

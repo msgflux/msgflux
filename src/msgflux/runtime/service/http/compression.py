@@ -1,8 +1,10 @@
 """Negotiate compression and flush each SSE write within a single stream."""
 
+from msgflux._private.async_join import run_joined
 from msgflux._private.http_compression import block_compressor, zstd_module
 
 _MINIMUM_SIZE = 500
+_OFFLOAD_BODY_BYTES = 64 * 1024
 
 
 def _select_encoding(value: str) -> tuple[str | None, bool]:
@@ -98,9 +100,12 @@ def compression_middleware(app):
                         pending = message
                         return
             elif message["type"] == "http.response.body" and compress:
-                body = compress(
-                    message.get("body", b""), message.get("more_body", False)
-                )
+                raw = message.get("body", b"")
+                more = message.get("more_body", False)
+                if len(raw) >= _OFFLOAD_BODY_BYTES:
+                    body = await run_joined(compress, raw, more)
+                else:
+                    body = compress(raw, more)
                 if pending is not None:
                     pending["headers"].append(
                         (b"content-length", str(len(body)).encode())

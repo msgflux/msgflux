@@ -21,8 +21,18 @@ class ToolRegistry(Module):
         super().__init__()
         self.library_id = _require_name(library_id, "library_id")
         self._definitions: dict[str, ToolDefinition] = {}
+        self._templates: dict[str, ToolCatalogEntry] = {}
         for definition in definitions:
             self.add(definition)
+
+    def __getstate__(self):
+        state = super().__getstate__()
+        state.pop("_templates", None)
+        return state
+
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        self._templates = {}
 
     def add(self, definition: ToolDefinition) -> ToolRef:
         if not isinstance(definition, ToolDefinition):
@@ -49,6 +59,7 @@ class ToolRegistry(Module):
                 "add the tool through ToolLibrary instead"
             )
         self._definitions[definition.name] = definition
+        self._templates = {}
         return previous
 
     def remove(self, tool: ToolRef | str) -> ToolDefinition:
@@ -57,10 +68,12 @@ class ToolRegistry(Module):
             definition = self._definitions.pop(name)
         except KeyError as exc:
             raise ValueError(f"Tool `{name}` is not registered") from exc
+        self._templates = {}
         return definition
 
     def clear(self) -> None:
         self._definitions.clear()
+        self._templates = {}
 
     def get(self, tool: ToolRef | str) -> ToolDefinition:
         name = self._resolve_name(tool)
@@ -108,17 +121,20 @@ class ToolRegistry(Module):
         if non_deferred:
             formatted = ", ".join(f"`{name}`" for name in sorted(non_deferred))
             raise ValueError(f"Only deferred tools can be loaded: {formatted}")
+        library_id = self.library_id
+        templates = self._templates
         entries = tuple(
-            ToolCatalogEntry.from_definition(
+            ToolCatalogEntry._project(
                 definition,
-                library_id=self.library_id,
+                templates,
+                library_id=library_id,
                 loaded=definition.name in loaded,
             )
             for definition in self._definitions.values()
             if definition.name in included
         )
         return ToolCatalogView(
-            library_id=self.library_id,
+            library_id=library_id,
             thread_id=thread_id,
             entries=entries,
             choice=choice if choice is not None else ToolChoice(),

@@ -438,3 +438,33 @@ async def test_cancelled_aclose_wait_keeps_joining_before_store_close():
     release.set()
     await session.aclose()
     await stream.aclose()
+
+
+@pytest.mark.asyncio
+async def test_projected_session_keeps_raw_service_turns(tmp_path):
+    from msgflux.data.stores import SQLiteCheckpointStore
+    from msgflux.runtime.service.serialization import snapshot_record
+
+    store = SQLiteCheckpointStore(tmp_path / "coding.db")
+    session = CodingSession(_coding_agent(store, None), thread_id="projected")
+    try:
+        history = ChatMessages(thread_id=session.thread_id, namespace=session.namespace)
+        history.begin_turn()
+        history.add_user("question")
+        history.add_assistant("answer")
+        history.end_turn()
+        store.commit_state(
+            session.namespace,
+            session.thread_id,
+            "run",
+            {"messages": history._to_state()},
+        )
+        raw = await session.service.snapshot(session.thread_id, limit=1)
+        assert raw.messages.items[-1]["type"] == "turn"
+        expected = snapshot_record(raw)
+        assert await session.snapshot(limit=1) == expected
+        async with session.watch(limit=1) as watcher:
+            assert watcher.snapshot == expected
+    finally:
+        await session.aclose()
+        store.close()

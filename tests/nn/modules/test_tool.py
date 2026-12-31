@@ -900,6 +900,14 @@ class TestToolLibrary:
 
         assert list(library.library) == ["commerce"]
         assert set(bucket.tools) == {"find_product", "list_products", "get_order"}
+        assert library.get_tool_names() == ["commerce"]
+        bucket.expose_captured_names = True
+        assert library.get_tool_names() == [
+            "commerce",
+            "find_product",
+            "list_products",
+            "get_order",
+        ]
         assert library.get_tool_definition("commerce").kind == "bucket"
         assert library.get_tool_definition("find_product").kind == "catalog"
 
