@@ -72,6 +72,25 @@ catalogs are never shared across identities. Removing a server deletes its
 snapshots. Treat the service database as private since tool descriptions and
 schemas can contain sensitive information.
 
+## Close idle connections
+
+```bash
+msgflux mcp add docs --transport http --base-url https://example.com/mcp \
+    --schema-cache --idle-timeout 300
+msgflux mcp status docs
+```
+
+The server disconnects five minutes after the last lease ends. Calling a tool
+again within the interval cancels the timer. An active call or event stream
+holds its lease throughout execution. A resident agent can reuse its tool
+wrappers after the connection closes. Each workspace or thread has its own
+timer when using that scope.
+
+The Python registration option is `idle_timeout`, a positive number of seconds.
+It also works without `schema_cache`. In that case a new session must discover
+the tools if the connection has closed. If you omit `idle_timeout`, service
+connections remain warm and scoped connections close on their last release.
+
 ## Reference the server from an Agent
 
 Use `MCPServerRef` in the Agent's `mcp_servers` list. The reference name becomes
@@ -102,7 +121,7 @@ wrappers; it does not mutate the shared client or another Agent's tools.
 
 ## Construction and borrowing lifecycle
 
-With schema caching off, a managed reference is resolved during session construction.
+With both options off, a managed reference is resolved during session construction.
 
 1. `AgentService` exposes its MCP registry context around the per-thread
    session factory.

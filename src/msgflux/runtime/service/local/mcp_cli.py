@@ -40,9 +40,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     add.add_argument(
         "--schema-ttl",
-        type=_schema_ttl,
+        type=_positive_seconds,
         default=86400.0,
         help="schema cache lifetime in seconds (default: 86400)",
+    )
+    add.add_argument(
+        "--idle-timeout",
+        type=_positive_seconds,
+        help="disconnect after this many seconds without an active lease",
     )
     listing = commands.add_parser("list", help="list registered MCP servers")
     status = commands.add_parser("status", help="show MCP server status")
@@ -64,15 +69,13 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _schema_ttl(value: str) -> float:
+def _positive_seconds(value: str) -> float:
     try:
         ttl = float(value)
     except ValueError:
-        raise argparse.ArgumentTypeError("schema TTL must be a number") from None
+        raise argparse.ArgumentTypeError("expected a number") from None
     if not math.isfinite(ttl) or ttl <= 0:
-        raise argparse.ArgumentTypeError(
-            "schema TTL must be a finite positive number of seconds"
-        )
+        raise argparse.ArgumentTypeError("expected a finite positive number of seconds")
     return ttl
 
 
@@ -105,6 +108,8 @@ def _validate_add(parser: argparse.ArgumentParser, args) -> dict:  # noqa: C901
         if args.command is not None or args_value is not None:
             parser.error("http add does not accept --command or --arg/--args")
         config["base_url"] = args.base_url
+    if args.idle_timeout is not None:
+        config["idle_timeout"] = args.idle_timeout
     if args.schema_cache:
         config["schema_cache"] = True
     if args.schema_ttl != 86400.0:
@@ -204,7 +209,7 @@ def _print_result(args, result: dict) -> None:  # noqa: C901
             return
         for key in ("name", "scope", "startup", "transport", "status", "tool_count"):
             sys.stdout.write(f"{key}: {result[key]}\n")
-        for key in ("schema_cache", "schema_ttl"):
+        for key in ("schema_cache", "schema_ttl", "idle_timeout"):
             if key in result:
                 sys.stdout.write(f"{key}: {result[key]}\n")
         return

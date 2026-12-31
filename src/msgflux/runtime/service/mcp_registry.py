@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Callable
 
 import msgspec
 
+from msgflux.logger import logger
 from msgflux.protocols.mcp.factory import create_mcp_client
 from msgflux.protocols.mcp.types import MCPTool
 from msgflux.runtime.service.records import ServiceBusyError, ServiceConflictError
@@ -37,6 +38,12 @@ class MCPBinding:
 class _Entry:
     task: asyncio.Task[MCPBinding]
     users: int = 0
+    idle: asyncio.TimerHandle | None = None
+
+    def cancel_idle(self):
+        if self.idle is not None:
+            self.idle.cancel()
+            self.idle = None
 
 
 def _cache_key(config: dict, identity: str | None) -> bytes:
@@ -51,10 +58,10 @@ async def _open(config: dict, store, identity) -> MCPBinding:
     try:
         await client.connect()
         tools = tuple(await client.list_tools())
-        if not config["schema_cache"]:
+        if not config["schema_cache"] and config.get("idle_timeout") is None:
             return MCPBinding(client, tools)
         data = msgspec.json.encode(tools, order="sorted")
-        if store is not None:
+        if store is not None and config["schema_cache"]:
             store._save_mcp_catalog(
                 config["name"],
                 _cache_key(config, identity),
@@ -69,6 +76,7 @@ async def _open(config: dict, store, identity) -> MCPBinding:
 
 
 async def _close(entry: _Entry) -> None:
+    entry.cancel_idle()
     task = entry.task
     if not task.done():
         task.cancel()
@@ -91,12 +99,11 @@ def _validate(config: dict) -> None:
         raise ValueError("Eager startup requires service scope")
     if type(config.setdefault("schema_cache", False)) is not bool:
         raise ValueError("Invalid MCP schema_cache")
-    ttl = config.setdefault("schema_ttl", 86400)
-    if type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl <= 0:
-        raise ValueError("Invalid MCP schema_ttl")
-    timeout = config.get("timeout", 30)
-    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError("Invalid MCP timeout")
+    config.setdefault("schema_ttl", 86400)
+    for field in config.keys() & {"schema_ttl", "timeout", "idle_timeout"}:
+        value = config[field]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"Invalid MCP {field}")
     transport = config.setdefault("transport", "stdio")
     field = {"stdio": "command", "http": "base_url"}.get(transport)
     if not field or not isinstance(config.get(field), str) or not config[field].strip():
@@ -173,6 +180,7 @@ class MCPRegistry:
                     "tool_count": count,
                     "schema_cache": config["schema_cache"],
                     "schema_ttl": config["schema_ttl"],
+                    "idle_timeout": config.get("idle_timeout"),
                 }
             )
         return result
@@ -195,7 +203,7 @@ class MCPRegistry:
         """Borrow a catalog for the session and a live connection only on use."""
         config, identity = self._resolve(name, workspace_id, thread_id)
         scope = {"workspace_id": workspace_id, "thread_id": thread_id}
-        if not config["schema_cache"]:
+        if not config["schema_cache"] and config.get("idle_timeout") is None:
             async with self.lease(name, **scope) as live:
                 yield live
             return
@@ -230,7 +238,7 @@ class MCPRegistry:
             if task.done() and not task.cancelled() and task.exception() is None:
                 live = task.result()
                 return live.tools, live.fingerprint
-        if self._store is not None:
+        if self._store is not None and config["schema_cache"]:
             data = self._store._mcp_catalog(name, _cache_key(config, identity), time())
             if data is not None:
                 try:
@@ -261,6 +269,7 @@ class MCPRegistry:
                 )
             )
             self._entries[key] = entry
+        entry.cancel_idle()
         entry.users += 1
         try:
             try:
@@ -272,24 +281,38 @@ class MCPRegistry:
             yield binding
         finally:
             entry.users -= 1
-            if (
-                not entry.users
-                and self._entries.get(key) is entry
-                and (
-                    identity is not None
-                    or not entry.task.done()
-                    or entry.task.cancelled()
-                    or entry.task.exception() is not None
-                )
-            ):
-                del self._entries[key]
-                await self._retire(entry)
+            if not entry.users and self._entries.get(key) is entry:
+                await self._release_last(key, entry, config.get("idle_timeout"))
 
-    async def _retire(self, entry):
-        task = asyncio.create_task(_close(entry))
+    async def _release_last(self, key, entry, timeout):
+        task = entry.task
+        if task.done() and not task.cancelled() and task.exception() is None:
+            if timeout is not None:
+                entry.idle = asyncio.get_running_loop().call_later(
+                    timeout, self._expire, key, entry, context=contextvars.Context()
+                )
+                return
+            if key[1] is None:
+                return
+        del self._entries[key]
+        await asyncio.shield(self._retire(entry))
+
+    def _expire(self, key, entry):
+        if entry.users or self._entries.get(key) is not entry:
+            return
+        del self._entries[key]
+        self._retire(entry).add_done_callback(self._observe_expiry)
+
+    @staticmethod
+    def _observe_expiry(task):
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.warning("MCP idle close failed: %s", type(error).__name__)
+
+    def _retire(self, entry):
+        task = asyncio.create_task(_close(entry), context=contextvars.Context())
         self._closing.add(task)
         task.add_done_callback(self._closing.discard)
-        await asyncio.shield(task)
+        return task
 
     async def connect(self, name: str) -> None:
         async with self.lease(name):
@@ -302,22 +325,24 @@ class MCPRegistry:
         if any(key[0] == name and entry.users for key, entry in self._entries.items()):
             raise ServiceBusyError("MCP server in use")
         self._failed.discard(name)
-        return self._entries.pop((name, None), None)
+        keys = [key for key in self._entries if key[0] == name]
+        return [self._entries.pop(key) for key in keys]
+
+    async def _retire_all(self, entries):
+        if entries:
+            await asyncio.shield(asyncio.gather(*(self._retire(e) for e in entries)))
 
     async def disconnect(self, name: str) -> None:
-        entry = self._detach(name)
-        if entry:
-            await self._retire(entry)
+        await self._retire_all(self._detach(name))
 
     async def remove(self, name: str) -> None:
-        entry = self._detach(name)
+        entries = self._detach(name)
         try:
             if self._store is not None:
                 self._store._remove_mcp_server(name)
             del self._configs[name]
         finally:
-            if entry:
-                await self._retire(entry)
+            await self._retire_all(entries)
 
     async def aclose(self) -> None:
         self._closed = True

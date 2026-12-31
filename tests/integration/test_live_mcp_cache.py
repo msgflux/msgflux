@@ -1,5 +1,6 @@
 """Opt in with MSGFLUX_LIVE_MCP=1 and mcp-server-filesystem on PATH."""
 
+import asyncio
 import os
 from types import SimpleNamespace
 
@@ -26,6 +27,7 @@ async def test_filesystem_cached_session_starts_process_on_first_call(tmp_path):
                 "command": "mcp-server-filesystem",
                 "args": [str(root)],
                 "schema_cache": True,
+                "idle_timeout": 0.2,
             }
         )
         await service.mcp_registry.connect("files")
@@ -54,6 +56,10 @@ async def test_filesystem_cached_session_starts_process_on_first_call(tmp_path):
             assert service.mcp_registry.list()[0]["status"] == "disconnected"
             assert "cached-probe" in await tool.aforward(path=str(probe))
             assert service.mcp_registry.list()[0]["status"] == "connected"
+            async with asyncio.timeout(3):
+                while service.mcp_registry.list()[0]["status"] == "connected":
+                    await asyncio.sleep(0.01)
+            assert "cached-probe" in await tool.aforward(path=str(probe))
         finally:
             await lease.aclose()
     finally:
