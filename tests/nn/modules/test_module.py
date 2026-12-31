@@ -380,6 +380,40 @@ class TestModule:
         assert len(module._method_hooks["transform"]) == 1
         handle.remove()
 
+    def test_method_lookup_does_not_reenter_attribute_dispatch(self):
+        lookups = []
+
+        class ObservedModule(MethodHookModule):
+            def __getattribute__(self, name):
+                lookups.append(name)
+                return super().__getattribute__(name)
+
+        module = ObservedModule()
+        lookups.clear()
+        assert module.transform("value") == "value"
+        assert lookups == ["transform"]
+
+        handle = module.register_method_hook(
+            "transform", lambda mod, args, kwargs, output: output.upper()
+        )
+        assert module.transform("value") == "VALUE"
+        handle.remove()
+        assert module.transform("value") == "value"
+
+    def test_method_dispatch_before_init_and_registered_value_precedence(self):
+        module = MethodHookModule.__new__(MethodHookModule)
+        assert module.transform("early") == "early"
+        assert module._normalize(" EARLY ") == "early"
+        module.__init__()
+        module.register_method_hook(
+            "transform", lambda mod, args, kwargs, output: output.upper()
+        )
+        # Registered values shadow class methods, even when the value is None.
+        module._buffers["transform"] = None
+        assert module.transform is None
+        del module._buffers["transform"]
+        assert module.transform("ready") == "READY"
+
     def test_register_method_hook_preserves_bound_method_semantics(self):
         """Test hooked methods still behave like bound methods."""
         module = MethodHookModule()
@@ -1429,3 +1463,62 @@ class TestResponseMode:
         module = self._make_module("outputs.result")
         with pytest.raises(ValueError):
             module._define_response_mode("answer", None)
+
+
+def test_system_template_reuses_compilation_without_sharing_render_state():
+    import gc
+    import weakref
+    from concurrent.futures import ThreadPoolExecutor
+
+    from jinja2 import Template
+
+    module = SimpleModule()
+    source = "Hello {{ name }}\n\n\n{{ extra | default('') }}"
+    module.system_prompt = Parameter(source, "system_prompt")
+    with patch(
+        "msgflux.nn.modules.module.Template", wraps=Template
+    ) as compile_template:
+        assert (
+            module._format_template({"name": "A", "extra": "B"}, source)
+            == "Hello A\n\nB"
+        )
+        assert module._format_template({"name": "C"}, source) == "Hello C"
+        compile_template.assert_called_once_with(source)
+    value = SimpleModule()
+    reference = weakref.ref(value)
+    module._format_template({"name": value}, source)
+    del value
+    gc.collect()
+    assert reference() is None
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(
+            pool.map(lambda i: module._format_template({"name": i}, source), range(100))
+        )
+    assert results == [f"Hello {i}" for i in range(100)]
+    assert "_compiled_system_template" not in module.__getstate__()
+    assert "_compiled_system_template" not in copy.deepcopy(module).__dict__
+    assert module.state_dict()["system_prompt"] == source
+
+
+def test_system_template_cache_is_local_and_tracks_parameter_changes():
+    from msgflux.nn.modules.module import _MAX_SYSTEM_TEMPLATE_CHARS
+
+    module = SimpleModule()
+    source = "Hello {{ name }}"
+    module.system_prompt = Parameter(source, "system_prompt")
+    values = {"name": "Alice"}
+    assert module._format_template(values, source) == "Hello Alice"
+    cached = module._compiled_system_template
+    assert module._format_template(values, "Task {{ name }}") == "Task Alice"
+    assert module._compiled_system_template is cached
+    other = SimpleModule()
+    other.system_prompt = Parameter(source, "system_prompt")
+    assert other._format_template(values, source) == "Hello Alice"
+    assert other._compiled_system_template[1] is not cached[1]
+    module.system_prompt.copy_to_data("Bye {{ name }}")
+    assert module._format_template(values, module.system_prompt.data) == "Bye Alice"
+    oversized = "x" * (_MAX_SYSTEM_TEMPLATE_CHARS + 1)
+    module.system_prompt.copy_to_data(oversized)
+    assert module._format_template(values, module.system_prompt.data) == oversized
+    assert "_compiled_system_template" not in module.__dict__

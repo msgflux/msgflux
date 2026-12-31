@@ -46,6 +46,10 @@ def format_template(
             f"Unsupported content type for template formatting: {type(content)}"
         )
 
+    return _normalize_rendered(rendered)
+
+
+def _normalize_rendered(rendered: str) -> str:
     # Normalize excessive line breaks (3+ newlines → 2 newlines)
     rendered = re.sub(r"\n{3,}", "\n\n", rendered).strip()
     return rendered
