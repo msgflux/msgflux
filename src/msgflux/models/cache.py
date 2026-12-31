@@ -1,10 +1,45 @@
-"""Cache system for model responses using Python's builtin lru_cache."""
+"""Cache system for model responses with insertion-order eviction."""
 
 import hashlib
 import json
+import math
 from typing import Any, Dict, Optional
 
 import msgspec
+
+from msgflux._private.history_copy import history_text_digests
+
+try:
+    from msgspec_ext.json_guard import eligible as _native_eligible
+except ImportError:
+    _native_eligible = None
+
+try:
+    from msgspec_ext.json_guard import eligible_text_indices as _native_text_indices
+except ImportError:
+    _native_text_indices = None
+
+try:
+    from msgspec_ext.json_guard import ascii_buffer as _ascii_buffer
+except ImportError:
+    _ascii_buffer = None
+
+_MIN_DIGEST_CHARS = 32768
+_CACHE_ENCODER = msgspec.msgpack.Encoder(order="sorted")
+
+
+def _plain_cache_value(value: Any) -> bool:
+    """Avoid implicit conversions of richer types such as dates to strings."""
+    kind = type(value)
+    if kind is dict:
+        return all(
+            type(key) is str and _plain_cache_value(item) for key, item in value.items()
+        )
+    if kind is list or kind is tuple:
+        return all(_plain_cache_value(item) for item in value)
+    if kind is float:
+        return not math.isnan(value)  # Normalize signed NaNs through JSON.
+    return kind is str or kind is int or kind is bool or value is None
 
 
 def generate_cache_key(**kwargs) -> str:
@@ -43,20 +78,79 @@ def generate_cache_key(**kwargs) -> str:
             # For complex objects, use their string representation
             cacheable_kwargs[key] = str(value)
 
-    # Create a deterministic string representation
-    try:
-        cache_data = json.dumps(cacheable_kwargs, sort_keys=True)
-    except (TypeError, ValueError):
-        # Fallback to str representation
-        cache_data = str(sorted(cacheable_kwargs.items()))
+    return hashlib.sha256(_cache_key_bytes(cacheable_kwargs)).hexdigest()
 
-    # Generate hash
-    cache_key = hashlib.sha256(cache_data.encode()).hexdigest()
-    return cache_key
+
+def _digest_text(text: str) -> bytes:
+    # The exporter pins immutable ASCII storage while hashlib releases the GIL.
+    buffer = _ascii_buffer(text) if _ascii_buffer is not None else None
+    return hashlib.sha256(text.encode() if buffer is None else buffer).digest()
+
+
+def _encode_cache_params(params: dict) -> bytes:
+    """Use binary digests only after validating a tree without binary leaves."""
+    messages = params.get("messages")
+    if type(messages) not in (list, tuple):
+        return _CACHE_ENCODER.encode(params)
+    parts = {}
+    for index, item in enumerate(messages):
+        if type(item) is dict:
+            content = item.get("content")
+            if type(content) is str and len(content) >= _MIN_DIGEST_CHARS:
+                parts[index] = content
+    return _encode_text_parts(params, messages, parts)
+
+
+def _encode_text_parts(params, messages, parts):
+    if parts:
+        digests = history_text_digests(list(parts.values()), _digest_text)
+        copied = list(messages)
+        for index, content in parts.items():
+            copied[index] = dict(messages[index], content=digests[id(content)])
+        params = dict(params, messages=copied)
+    return _CACHE_ENCODER.encode(params)
+
+
+def _cache_key_bytes(params: dict) -> bytes:
+    """Keep JSON equivalence for enums, container subclasses and non-string keys."""
+    try:
+        # An empty exclusion range accepts all string lengths. The bounded
+        # native walk is stricter than Python (e.g. tuples and infinities).
+        if _native_text_indices is not None and type(params.get("messages")) is list:
+            indices = _native_text_indices(
+                params, "messages", "content", _MIN_DIGEST_CHARS
+            )
+            if indices is not None:
+                if not indices:
+                    return _CACHE_ENCODER.encode(params)
+                messages = params["messages"]
+                parts = {i: messages[i]["content"] for i in indices}
+                return _encode_text_parts(params, messages, parts)
+        elif _native_eligible is not None and _native_eligible(params, 1, 0):
+            return _encode_cache_params(params)
+        if _plain_cache_value(params):
+            return _encode_cache_params(params)
+    except (OverflowError, UnicodeEncodeError, RecursionError):
+        # Large integers, unpaired surrogates or deep containers need JSON.
+        pass
+
+    try:
+        encoded = json.dumps(params, sort_keys=True)
+    except (TypeError, ValueError):
+        return str(sorted(params.items())).encode()
+
+    try:
+        normalized = json.loads(encoded)
+        # Decoding can collapse duplicate keys or reorder numeric keys.
+        if json.dumps(normalized, sort_keys=True) == encoded:
+            return _encode_cache_params(normalized)
+    except (OverflowError, UnicodeEncodeError, RecursionError):
+        pass
+    return encoded.encode()
 
 
 class ResponseCache:
-    """Simple LRU cache for model responses using OrderedDict.
+    """Model response cache with insertion-order eviction.
 
     This cache is designed to be used as an instance attribute,
     allowing each model instance to have its own cache.
@@ -98,7 +192,7 @@ class ResponseCache:
             value: Value to store
         """
         # If cache is full, remove oldest entry (simple FIFO for now)
-        if len(self._cache) >= self.maxsize:
+        if len(self._cache) >= self.maxsize and cache_key not in self._cache:
             # Remove first inserted key (FIFO)
             first_key = next(iter(self._cache))
             del self._cache[first_key]

@@ -21,6 +21,7 @@ import hashlib
 import json
 import math
 import re
+from functools import partial
 from typing import (
     Annotated,
     Any,
@@ -56,7 +57,11 @@ WritePage = Callable[[str, bytes], None]
 _Identifier = Annotated[str, msgspec.Meta(min_length=1)]
 
 
-class _Occurrence(TypedDict):
+class _OccurrenceHints(TypedDict, total=False):
+    turn: bool
+
+
+class _Occurrence(_OccurrenceHints):
     item_id: _Identifier
     item_ref: _Identifier
 
@@ -70,6 +75,9 @@ class _Segment(TypedDict):
 
 
 _SEGMENT_DECODER = msgspec.json.Decoder(_Segment)
+# A cursor can resume in the last segment or its already checked parent.
+_MAX_CURSOR_SEGMENTS = 2
+_MAX_CURSOR_SEGMENT_BYTES = 24 * 1024
 
 
 def resolve_manifest_layout(
@@ -272,6 +280,8 @@ def append_manifest(
 def _walk_pages(
     descriptor: Mapping[str, Any],
     read_page: ReadPage,
+    *,
+    cache=None,
 ) -> Iterator[Tuple[str, Dict[str, Any]]]:
     """Validate and yield pages head-to-parent without retaining the chain."""
     head, count = _parse_descriptor(descriptor)
@@ -281,7 +291,8 @@ def _walk_pages(
     if head is None:  # _parse_descriptor guarantees a head when count > 0
         raise ValueError("Checkpoint manifest is missing a head page")
     ref = head
-    page = _read_page(ref, read_page)
+    load = _read_page if cache is None else partial(_read_page, cache=cache)
+    page = load(ref, read_page)
     if page["count"] != count:
         raise ValueError(
             "Checkpoint manifest head count does not match descriptor: "
@@ -307,7 +318,7 @@ def _walk_pages(
                 f"Checkpoint manifest page chain is cyclic at {parent_ref!r}"
             )
 
-        parent = _read_page(parent_ref, read_page)
+        parent = load(parent_ref, read_page)
         expected = parent["count"] + len(page["entries"])
         if page["count"] != expected:
             raise ValueError(
@@ -396,7 +407,7 @@ def _validate_ref(ref: Any) -> str:
     return ref
 
 
-def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
+def _read_page(ref: str, read_page: ReadPage, *, cache=None) -> Dict[str, Any]:
     """Read, address-check, decode and validate one page."""
     try:
         data = read_page(ref)
@@ -408,6 +419,31 @@ def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
             f"Checkpoint manifest page {ref!r} is not bytes: {type(data).__name__}"
         )
     raw = bytes(data)
+    # Only native cursor reads borrow decoded occurrences. Still fetch every
+    # segment so a changed or missing row cannot be masked by a cached ref.
+    if cache is not None:
+        hit = cache.get(ref)
+        if hit is not None and hit[0] == raw:
+            return hit[1]
+    return _decode_page(ref, raw, cache)
+
+
+def _matches_segment(raw: bytes, segment: _Segment) -> bool:
+    # The typed decoder checks required fields. Each extra or duplicate
+    # key adds at least one colon beyond those required by the schema.
+    # Colons inside strings can only increase the count, so ambiguous
+    # pages still require an exact round trip or the strict parser.
+    required = len(_Segment.__required_keys__) + len(
+        _Occurrence.__required_keys__
+    ) * len(segment["entries"])
+    fields = raw.count(b":")
+    if fields != required:
+        # Count only optional keys actually accepted by the typed decoder.
+        required += sum("turn" in entry for entry in segment["entries"])
+    return fields == required or msgspec.json.encode(segment) == raw
+
+
+def _decode_page(ref: str, raw: bytes, cache) -> Dict[str, Any]:
     actual = _ref_for(raw)
     if actual != ref:
         raise ValueError(
@@ -420,16 +456,13 @@ def _read_page(ref: str, read_page: ReadPage) -> Dict[str, Any]:
     except msgspec.DecodeError:
         pass
     else:
-        # The typed decoder requires every field. Each extra or duplicate
-        # key adds at least one colon beyond those required by the schema.
-        # Colons inside strings can only increase the count, so ambiguous
-        # pages still require an exact round trip or the strict parser.
-        required = len(_Segment.__required_keys__) + len(
-            _Occurrence.__required_keys__
-        ) * len(segment["entries"])
-        if raw.count(b":") == required or msgspec.json.encode(segment) == raw:
+        if _matches_segment(raw, segment):
             if segment["parent"] is not None:
                 _validate_ref(segment["parent"])
+            if cache is not None and len(raw) <= _MAX_CURSOR_SEGMENT_BYTES:
+                if len(cache) >= _MAX_CURSOR_SEGMENTS:
+                    del cache[next(iter(cache))]
+                cache[ref] = raw, segment
             return segment
         del segment  # Release the partial page before decoding extension fields.
 
@@ -525,7 +558,7 @@ def _validate_entry(entry: Any, ref: str, index: int) -> None:
 
 def _copy_entry(entry: Any, index: int) -> Dict[str, Any]:
     """Validate an input entry and return an isolated JSON-native copy."""
-    if not isinstance(entry, Mapping):
+    if type(entry) is not dict and not isinstance(entry, Mapping):
         raise ValueError(f"Checkpoint manifest entry {index} must be a mapping")
     item_ref = entry.get("item_ref")
     item_id = entry.get("item_id")
@@ -534,6 +567,10 @@ def _copy_entry(entry: Any, index: int) -> Dict[str, Any]:
     if not isinstance(item_id, str) or not item_id:
         raise ValueError(f"Checkpoint manifest entry {index} has an invalid item_id")
 
+    # Detach each occurrence before consuming the next input. Keep the
+    # path-aware walker for custom mappings and invalid JSON values.
+    if type(entry) is dict and is_plain_json(entry):
+        return msgspec.to_builtins(entry)
     copied = _copy_json_value(entry, f"entry[{index}]")
     if not isinstance(copied, dict):  # a mapping always copies to a dict
         raise ValueError(f"Checkpoint manifest entry {index} must be a mapping")

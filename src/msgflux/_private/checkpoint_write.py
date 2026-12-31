@@ -38,7 +38,7 @@ _QUALIFICATION_ERRORS = (TypeError, ValueError, RecursionError)
 
 
 class HistoryStamp(msgspec.Struct, frozen=True):
-    """Local to one native async write. Never stored on the run tracker."""
+    """Local to one native SQLite write. Never stored on the run tracker."""
 
     owner: HistoryPrefix
     edits: int

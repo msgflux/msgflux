@@ -19,7 +19,11 @@ from typing import (
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores.base import CheckpointConflictError
-from msgflux.data.stores.history import validate_history_window
+from msgflux.data.stores.history import (
+    _projection_options,
+    _supports_chatml,
+    validate_history_window,
+)
 from msgflux.data.stores.observation import observe_checkpoints
 from msgflux.exceptions import (
     AbortRequestedError,
@@ -848,7 +852,9 @@ class AgentLifecycleMixin:
                 return base.with_overrides(workspace=workspace)
         return scope
 
-    def _load_observation_messages(self, thread_id, limit, at_item_id=None):
+    def _load_observation_messages(
+        self, thread_id, limit, at_item_id=None, *, chatml=False
+    ):
         checkpoint_store = self._get_effective_checkpoint_store(thread_id)
         if checkpoint_store is None:
             if at_item_id is not None:
@@ -856,8 +862,13 @@ class AgentLifecycleMixin:
             return None
         namespace = self.get_module_name()
         if limit is not None:
-            return checkpoint_store.load_history_page(
-                namespace, thread_id, limit=limit, at_item_id=at_item_id
+            read = checkpoint_store.load_history_page
+            return read(
+                namespace,
+                thread_id,
+                limit=limit,
+                at_item_id=at_item_id,
+                **_projection_options(read, chatml),
             )
         owned = _can_transfer_store_history(checkpoint_store)
         state = checkpoint_store.load_latest_run(namespace, thread_id)
@@ -870,6 +881,7 @@ class AgentLifecycleMixin:
         messages._hydrate_state(messages_state, take_ownership=owned)
         return messages
 
+    @_supports_chatml
     def watch(
         self,
         thread_id: str,
@@ -877,6 +889,7 @@ class AgentLifecycleMixin:
         approvals=_UNSET,
         event_buffer_limit: int | None = None,
         limit: int | None = None,
+        _chatml=False,
     ) -> ThreadWatcher:
         """Observe a thread snapshot and its future process-local events."""
         validate_history_window(limit)
@@ -885,14 +898,17 @@ class AgentLifecycleMixin:
             thread_id,
             namespace=self.get_module_name(),
             event_buffer_limit=event_buffer_limit,
-            load_messages=lambda: self._load_observation_messages(thread_id, limit),
+            load_messages=lambda: self._load_observation_messages(
+                thread_id, limit, chatml=_chatml
+            ),
             load_approvals=lambda: self._load_approval_snapshot(
                 thread_id, approvals=policy
             ),
         )
 
+    @_supports_chatml
     async def observation_snapshot(
-        self, thread_id, *, approvals=_UNSET, limit=None, at_item_id=None
+        self, thread_id, *, approvals=_UNSET, limit=None, at_item_id=None, _chatml=False
     ):
         """Read the current presentation state without allocating a watcher."""
         validate_history_window(limit, at_item_id)
@@ -901,7 +917,7 @@ class AgentLifecycleMixin:
             thread_id,
             namespace=self.get_module_name(),
             load_messages=lambda: self._load_observation_messages(
-                thread_id, limit, at_item_id
+                thread_id, limit, at_item_id, chatml=_chatml
             ),
             load_approvals=lambda: self._load_approval_snapshot(
                 thread_id, approvals=policy
