@@ -122,6 +122,14 @@ namespace, native bindings, tool kind, display metadata, and stable `ToolRef`.
 The view therefore contains enough information for a Model adapter without
 accessing an executor or reading `tool_config` again.
 
+Each `catalog_view()` projects fresh, detached `ToolCatalogEntry` values from
+the registry's registered definitions and thread-local loaded names. Mutating a
+nested schema or annotation in one view therefore cannot change the definition
+or another thread's view. Provider schema helpers such as `portable_schemas()`
+and `to_function_schema()` also return fresh copies. Plain JSON mapping copies
+use the shared fast history-copy path and retain deepcopy semantics for opaque
+values, aliases and custom containers.
+
 The library explicitly selects which registered definitions belong to its
 model-facing surface. A normal executable bucket appears as one public tool;
 its captured children remain resolvable in the registry but do not leak into
