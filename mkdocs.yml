@@ -177,6 +177,7 @@ nav:
         - learn/nn/agent/service.md
         - learn/nn/agent/service-http.md
         - learn/nn/agent/service-local.md
+        - learn/nn/agent/event-sources.md
         - learn/nn/agent/service-extensions.md
         - learn/nn/agent/service-mcp-registry.md
         - learn/nn/agent/service-mcp.md
