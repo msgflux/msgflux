@@ -420,6 +420,43 @@ locations require a future persisted workspace configuration. A host changing
 its factory's backend must explicitly address existing thread and checkpoint
 bindings rather than silently moving a conversation to another environment.
 
+### Durable thread deliveries
+
+A host can enqueue work for a thread without keeping its agent in memory.
+After registering the factories, call `start()` on embedded services to resume
+pending inputs from a file-backed `SQLiteServiceStore`. The HTTP app starts
+dispatch during ASGI startup. Enqueuing also wakes the dispatcher.
+
+```python
+from time import time
+
+await service.start()
+delivery = await service.enqueue_delivery(
+    thread_id,
+    "Review the new issue",
+    source="issue_tracker",
+    deduplication_key="project-42/issue-17/opened",
+    payload={"issue": 17},
+    expires_at=time() + 3600,
+)
+print(delivery.delivery_id, delivery.status)
+```
+
+This records one input per thread, source and key. Replaying the same key
+returns the existing delivery. Keep instructions in `content` and pass
+untrusted event data separately in `payload`. The service stores both in the
+journal, so exclude secrets. Times are Unix seconds. The dispatcher retries
+blocked admissions with backoff and skips expired work. Deleting the thread
+removes its deliveries.
+
+Delivery means acceptance by the live inbox or admission of an idle prompt.
+It does not confirm that the agent consumed the message. An idle admission
+uses the delivery ID as its request ID. Live messages carry that ID as their
+notification ID and deduplication key within the run. A crash between inbox
+publication and journal confirmation can still cause redelivery in another
+run. Make externally visible actions idempotent. Run one dispatcher per
+journal and call `await service.aclose()` before closing the store.
+
 ## Run Identity And Host Bindings
 
 `receipt_for_run(thread_id, run_id)` locates the admission associated with a saved

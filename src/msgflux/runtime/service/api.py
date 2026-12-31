@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import inspect
+import math
 from collections.abc import Callable
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
 from functools import partial
 from pathlib import Path
+from time import time
 from typing import Any
 from uuid import uuid4
 
@@ -45,6 +47,7 @@ from msgflux.runtime.service.activity import (
 )
 from msgflux.runtime.service.approvals import project, review_record
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
+from msgflux.runtime.service.delivery import DeliveryDispatcher, ThreadDelivery
 from msgflux.runtime.service.inspection import (
     admission_evidence,
     approval_evidence,
@@ -300,11 +303,7 @@ class AgentService:
         self._closed = False
         self._shutdown_task: asyncio.Task | None = None
         self._before_write = None
-
-    async def start(self) -> None:
-        """Start configured background resources, also called by ASGI lifespan."""
-        self._require_open()
-        await self.mcp_registry.start()
+        self._deliveries = DeliveryDispatcher(self)
 
     def _notify_before_write(self) -> None:
         """Let a facade persist its journal before the service changes it."""
@@ -1923,6 +1922,7 @@ class AgentService:
         *,
         aborted_message: str,
         closed_message: str,
+        delivery: ThreadDelivery | None = None,
     ):
         """Publish user content through the worker's existing AgentInbox.
 
@@ -1935,13 +1935,73 @@ class AgentService:
             raise ServiceBusyError(aborted_message)
         inbox = worker.session.agent_inbox or worker.session.agent.agent_inbox
         try:
-            return inbox.fork(
+            target = inbox.fork(
                 namespace=worker.session.namespace,
                 thread_id=receipt.thread_id,
                 run_id=receipt.run_id,
-            ).user_message(content)
+            )
+            if delivery:
+                return target.publish(
+                    {
+                        "notification_id": delivery.delivery_id,
+                        "dedupe_key": delivery.delivery_id,
+                        "source": "incoming_message",
+                        "ref": delivery.delivery_id,
+                        "metadata": {
+                            "origin": delivery.source,
+                            "description": "Thread delivery",
+                            "content": content,
+                        },
+                    }
+                )
+            return target.user_message(content)
         except AgentInboxClosedError as error:
             raise ServiceBusyError(closed_message) from error
+
+    async def start(self) -> None:
+        """Resume persisted deliveries after registering the service factories."""
+        self._require_open()
+        await self.mcp_registry.start()
+        self._deliveries.start()
+
+    async def enqueue_delivery(
+        self,
+        thread_id: str,
+        content: str,
+        *,
+        source: str,
+        deduplication_key: str,
+        payload: dict | None = None,
+        available_at: float | None = None,
+        expires_at: float | None = None,
+    ) -> ThreadDelivery:
+        """Persist a one-shot input, deduplicated within its thread and source."""
+        self._require_open()
+        validate_identifier(thread_id, "thread_id")
+        validate_identifier(content, "content")
+        validate_identifier(source, "source")
+        validate_identifier(deduplication_key, "deduplication_key")
+        if payload is not None and not isinstance(payload, dict):
+            raise TypeError("payload must be a dictionary")
+        for stamp in (available_at, expires_at):
+            if stamp is not None and (
+                type(stamp) not in (float, int) or not math.isfinite(stamp)
+            ):
+                raise ValueError("Delivery timestamps must be finite Unix seconds")
+        self._notify_before_write()
+        item = ThreadDelivery(
+            uuid4().hex,
+            thread_id,
+            source,
+            content,
+            time() if available_at is None else available_at,
+            "pending",
+            expires_at,
+            payload,
+        )
+        result = self.store.enqueue_delivery(item, deduplication_key)
+        self._deliveries.start()
+        return result
 
     async def steer_thread(self, thread_id: str, content: str) -> ThreadSteerResult:
         """Queue into a live run or admit a new prompt on a genuinely idle thread.
@@ -1957,6 +2017,11 @@ class AgentService:
         repeated call publishes or admits again. Callers must not resend after
         an uncertain transport failure.
         """
+        return await self._steer_thread(thread_id, content)
+
+    async def _steer_thread(
+        self, thread_id: str, content: str, delivery: ThreadDelivery | None = None
+    ) -> ThreadSteerResult:
         if not isinstance(content, str):
             raise TypeError("content must be a string")
         if not content.strip():
@@ -1965,9 +2030,19 @@ class AgentService:
         async with self._lock:
             self._require_open()
             self._require_no_maintenance(thread_id)
+            if delivery:
+                delivery.require_fresh()
+                receipt = self.store._get_receipt(thread_id, delivery.delivery_id)
+                if receipt:
+                    return ThreadSteerResult(
+                        thread_id=thread_id,
+                        run_id=receipt.run_id,
+                        request_id=receipt.request_id,
+                        status="started",
+                    )
             worker = self._active_worker_for_thread(thread_id)
             if worker is not None:
-                return self._steer_running_locked(worker, content)
+                return self._steer_running_locked(worker, content, delivery)
         # Only the idle path needs a live Agent. Loading it may await, so it runs
         # outside the lock and re-checks activity before admitting.
         async with self._use_session(thread_id) as session:
@@ -1975,11 +2050,17 @@ class AgentService:
             async with self._lock:
                 self._require_open()
                 self._require_no_maintenance(thread_id)
+                if delivery:
+                    delivery.require_fresh()
                 worker = self._active_worker_for_thread(thread_id)
                 if worker is not None:
-                    return self._steer_running_locked(worker, content)
+                    return self._steer_running_locked(worker, content, delivery)
                 receipt = await self._admit_prompt_locked(
-                    session, thread_id, content, uuid4().hex, proof=proof
+                    session,
+                    thread_id,
+                    content,
+                    delivery.delivery_id if delivery else uuid4().hex,
+                    proof=proof,
                 )
                 return ThreadSteerResult(
                     thread_id=thread_id,
@@ -1988,11 +2069,14 @@ class AgentService:
                     request_id=receipt.request_id,
                 )
 
-    def _steer_running_locked(self, worker: _Worker, content: str) -> ThreadSteerResult:
+    def _steer_running_locked(
+        self, worker: _Worker, content: str, delivery: ThreadDelivery | None = None
+    ) -> ThreadSteerResult:
         """Queue content into a live run while the caller holds the lock."""
         notice = self._publish_user_message_locked(
             worker,
             content,
+            delivery=delivery,
             aborted_message=(
                 "The run is draining an interruption request; retry after it settles"
             ),
@@ -2173,6 +2257,7 @@ class AgentService:
         await asyncio.shield(task)
 
     async def _shutdown(self) -> None:
+        await self._deliveries.close()
         maintenance = tuple(self._maintenance_tasks.values())
         for task in maintenance:
             task.cancel()

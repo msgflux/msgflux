@@ -13,6 +13,7 @@ import msgspec
 from msgflux._private.sqlite import execute_guarded_write, prepare_sqlite_file
 from msgflux.runtime.context import new_run_id
 from msgflux.runtime.permissions import ResourcePermission
+from msgflux.runtime.service.delivery import ThreadDelivery
 from msgflux.runtime.service.records import (
     AdmissionReceipt,
     AdmissionRecord,
@@ -112,6 +113,22 @@ class SQLiteServiceStore:
                     """CREATE TABLE IF NOT EXISTS service_threads (
                     thread_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, cwd TEXT
                     )"""
+                )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_deliveries (
+                    delivery_id TEXT PRIMARY KEY,
+                    thread_id TEXT NOT NULL REFERENCES service_threads(thread_id),
+                    source TEXT NOT NULL, dedupe_key TEXT NOT NULL,
+                    content TEXT NOT NULL, payload BLOB, available_at REAL NOT NULL,
+                    expires_at REAL, next_attempt REAL NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    UNIQUE(thread_id, source, dedupe_key))"""
+                )
+                self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_delivery_due
+                    ON service_deliveries(next_attempt)
+                    WHERE status IN ('pending','dispatching')"""
                 )
                 columns = {
                     row["name"]
@@ -331,6 +348,95 @@ class SQLiteServiceStore:
             self._connection.execute(
                 "UPDATE service_threads SET deleted_at=? WHERE thread_id=?",
                 (utc_now_isoformat(), thread_id),
+            )
+
+            self._connection.execute(
+                "DELETE FROM service_deliveries WHERE thread_id=?", (thread_id,)
+            )
+
+    @staticmethod
+    def _delivery(row):
+        return ThreadDelivery(
+            delivery_id=row["delivery_id"],
+            thread_id=row["thread_id"],
+            source=row["source"],
+            content=row["content"],
+            available_at=row["available_at"],
+            status=row["status"],
+            expires_at=row["expires_at"],
+            attempts=row["attempts"],
+            payload=msgspec.json.decode(row["payload"]) if row["payload"] else None,
+        )
+
+    def enqueue_delivery(self, item: ThreadDelivery, key: str) -> ThreadDelivery:
+        payload = (
+            msgspec.json.encode(item.payload) if item.payload is not None else None
+        )
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self.thread(item.thread_id)
+            self._connection.execute(
+                """INSERT INTO service_deliveries
+                (delivery_id, thread_id, source, dedupe_key, content, payload,
+                available_at, expires_at, next_attempt)
+                VALUES(?,?,?,?,?,?,?,?,?)
+                ON CONFLICT(thread_id, source, dedupe_key) DO NOTHING""",
+                (
+                    item.delivery_id,
+                    item.thread_id,
+                    item.source,
+                    key,
+                    item.content,
+                    payload,
+                    item.available_at,
+                    item.expires_at,
+                    item.available_at,
+                ),
+            )
+            return self._delivery(
+                self._connection.execute(
+                    """SELECT * FROM service_deliveries
+                WHERE thread_id=? AND source=? AND dedupe_key=?""",
+                    (item.thread_id, item.source, key),
+                ).fetchone()
+            )
+
+    def claim_delivery(self, now: float) -> tuple[ThreadDelivery | None, float]:
+        """Fence concurrent dispatchers; reclaim abandoned attempts after a lease."""
+        with self._lock, self._connection:
+            row = self._connection.execute(
+                """SELECT delivery_id, next_attempt FROM service_deliveries
+                WHERE status IN ('pending','dispatching')
+                ORDER BY next_attempt LIMIT 1"""
+            ).fetchone()
+            if row is None:
+                return None, 60
+            if row["next_attempt"] > now:
+                return None, min(60, row["next_attempt"] - now)
+            row = self._connection.execute(
+                """UPDATE service_deliveries SET
+                status=CASE WHEN expires_at<=? THEN 'expired' ELSE 'dispatching' END,
+                attempts=attempts+1, next_attempt=?
+                WHERE delivery_id=? AND status IN ('pending','dispatching')
+                AND next_attempt<=? RETURNING *""",
+                (now, now + 60, row["delivery_id"], now),
+            ).fetchone()
+            if row is None or row["status"] == "expired":
+                return None, 0
+            return self._delivery(row), 0
+
+    def finish_delivery(self, item: ThreadDelivery, status: str, now: float) -> None:
+        retry = now + min(60, 2 ** min(item.attempts - 1, 6))
+        with self._lock, self._connection:
+            self._connection.execute(
+                """UPDATE service_deliveries SET status=?, next_attempt=?
+                WHERE delivery_id=? AND status='dispatching' AND attempts=?""",
+                (
+                    status,
+                    min(retry, item.expires_at) if item.expires_at else retry,
+                    item.delivery_id,
+                    item.attempts,
+                ),
             )
 
     def thread_effort(self, thread_id: str) -> str | None:
