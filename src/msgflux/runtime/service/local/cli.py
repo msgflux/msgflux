@@ -30,7 +30,10 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         description={
             "service": "Run, inspect, or restart a local authenticated AgentService.",
             "agents": "List agents or inspect their loaded registration defaults.",
-            "threads": "List, watch, steer, interrupt, delete, or read thread results.",
+            "threads": (
+                "List, watch, steer, interrupt, subscribe, delete, or read "
+                "thread results."
+            ),
             "runs": "List runs, inspect recovery, resume, or read final results.",
         }[resource],
     )
@@ -47,6 +50,9 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
             "delete",
             "schedules-list",
             "schedules-cancel",
+            "subscribe",
+            "subscriptions",
+            "unsubscribe",
         ),
         "agents": ("ls", "inspect"),
     }
@@ -133,6 +139,89 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         help=_help_for(
             resource,
             "schedule steering after a delay such as 10m or an ISO timestamp",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--server",
+        help=_help_for(
+            resource,
+            "registered event server name (subscribe only)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--event",
+        help=_help_for(resource, "remote event name (subscribe only)", "threads"),
+    )
+    parser.add_argument(
+        "--source",
+        help=_help_for(
+            resource,
+            "event source label (subscribe only; defaults to mcp)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--arguments",
+        help=_help_for(
+            resource,
+            "JSON object of subscription arguments (subscribe only)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--filters",
+        help=_help_for(
+            resource,
+            "JSON object of event filters (subscribe only)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help=_help_for(
+            resource,
+            "remove the subscription after one delivery (subscribe only)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--expires-at",
+        type=float,
+        metavar="UNIX_SECONDS",
+        help=_help_for(
+            resource,
+            "absolute expiry as UNIX seconds (subscribe only)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--event-ttl",
+        type=float,
+        metavar="SECONDS",
+        help=_help_for(
+            resource,
+            "lifetime of delivered events in seconds (subscribe only)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--min-interval",
+        type=float,
+        metavar="SECONDS",
+        help=_help_for(
+            resource,
+            "minimum delivery interval in seconds (subscribe only)",
+            "threads",
+        ),
+    )
+    parser.add_argument(
+        "--subscription-id",
+        help=_help_for(
+            resource,
+            "subscription ID (unsubscribe only)",
             "threads",
         ),
     )
@@ -281,6 +370,9 @@ def _validate_options(args: argparse.Namespace) -> None:
         "ls",
         "schedules-list",
         "schedules-cancel",
+        "subscribe",
+        "subscriptions",
+        "unsubscribe",
     }:
         raise SystemExit(
             "--json is only accepted with operation and observation commands"
@@ -294,6 +386,7 @@ def _validate_options(args: argparse.Namespace) -> None:
     _normalize_scheduled_steer(args)
     _validate_target(args)
     _validate_message(args)
+    _validate_subscription_options(args)
     if args.agent is not None and not (args.resource == "runs" and args.action == "ls"):
         raise SystemExit("--agent is only accepted with runs ls")
     if args.active and not (
@@ -357,6 +450,69 @@ def _validate_message(args: argparse.Namespace) -> None:
             raise SystemExit("threads steer requires a non-empty --message")
     elif args.message is not None:
         raise SystemExit("--message is only accepted with threads steer")
+
+
+def _parse_json_object_option(value: str | None, flag: str):
+    if value is None:
+        return None
+    try:
+        parsed = msgspec.json.decode(value)
+    except msgspec.DecodeError as error:
+        raise SystemExit(f"{flag} must be valid JSON: {error}") from error
+    if not isinstance(parsed, dict):
+        raise SystemExit(f"{flag} must be a JSON object")
+    return parsed
+
+
+def _validate_subscribe_request(args: argparse.Namespace) -> None:
+    if args.server is None or not args.server.strip():
+        raise SystemExit("threads subscribe requires a non-empty --server")
+    if args.event is None or not args.event.strip():
+        raise SystemExit("threads subscribe requires a non-empty --event")
+    if args.source is not None and not args.source.strip():
+        raise SystemExit("--source must be a non-empty string")
+    args.arguments = _parse_json_object_option(args.arguments, "--arguments")
+    args.filters = _parse_json_object_option(args.filters, "--filters")
+    for flag, value in (
+        ("--expires-at", args.expires_at),
+        ("--event-ttl", args.event_ttl),
+        ("--min-interval", args.min_interval),
+    ):
+        if value is not None and not math.isfinite(value):
+            raise SystemExit(f"{flag} must be a finite number")
+    if args.event_ttl is not None and args.event_ttl <= 0:
+        raise SystemExit("--event-ttl must be positive")
+    if args.min_interval is not None and args.min_interval < 0:
+        raise SystemExit("--min-interval must be non-negative")
+
+
+def _validate_subscription_options(args: argparse.Namespace) -> None:
+    subscribe = args.resource == "threads" and args.action == "subscribe"
+    unsubscribe = args.resource == "threads" and args.action == "unsubscribe"
+    subscribe_options = {
+        "--server": args.server,
+        "--event": args.event,
+        "--source": args.source,
+        "--arguments": args.arguments,
+        "--filters": args.filters,
+        "--once": True if args.once else None,
+        "--expires-at": args.expires_at,
+        "--event-ttl": args.event_ttl,
+        "--min-interval": args.min_interval,
+    }
+    if not subscribe:
+        for flag, value in subscribe_options.items():
+            if value is not None:
+                raise SystemExit(f"{flag} is only accepted with threads subscribe")
+    else:
+        _validate_subscribe_request(args)
+
+    if args.subscription_id is not None and not unsubscribe:
+        raise SystemExit("--subscription-id is only accepted with threads unsubscribe")
+    if unsubscribe and (
+        args.subscription_id is None or not args.subscription_id.strip()
+    ):
+        raise SystemExit("threads unsubscribe requires a non-empty --subscription-id")
 
 
 def _validate_result_wait(args: argparse.Namespace) -> None:
@@ -568,8 +724,73 @@ async def _thread_operation(client, args) -> None:
             )
         else:
             sys.stdout.write(f"Deleted thread {args.thread_id}.\n")
+    elif args.action == "subscribe":
+        await _subscribe_thread(client, args)
+    elif args.action == "subscriptions":
+        await _list_thread_subscriptions(client, args)
+    elif args.action == "unsubscribe":
+        await _unsubscribe_thread(client, args)
     else:
         await _interrupt_thread(client, args)
+
+
+async def _subscribe_thread(client, args) -> None:
+    subscription = await client.subscribe_thread(
+        args.thread_id,
+        server=args.server,
+        event=args.event,
+        source=args.source if args.source is not None else "mcp",
+        arguments=args.arguments,
+        filters=args.filters,
+        once=args.once,
+        expires_at=args.expires_at,
+        event_ttl=args.event_ttl,
+        min_interval=0.0 if args.min_interval is None else args.min_interval,
+    )
+    if args.json:
+        sys.stdout.write(msgspec_dumps(subscription) + "\n")
+        return
+    sys.stdout.write(
+        f"Subscribed thread {args.thread_id} to {subscription.server} event "
+        f"{subscription.event} (subscription_id={subscription.subscription_id}, "
+        f"status={subscription.status}).\n"
+    )
+
+
+async def _list_thread_subscriptions(client, args) -> None:
+    subscriptions = await client.list_thread_subscriptions(args.thread_id)
+    if args.json:
+        sys.stdout.write(msgspec_dumps({"subscriptions": subscriptions}) + "\n")
+        return
+    if not subscriptions:
+        sys.stdout.write("No thread subscriptions.\n")
+        return
+    for subscription in subscriptions:
+        sys.stdout.write(
+            f"{subscription.subscription_id} {subscription.status} "
+            f"{subscription.server} {subscription.event} "
+            f"source={subscription.source}\n"
+        )
+
+
+async def _unsubscribe_thread(client, args) -> None:
+    await client.unsubscribe_thread(args.thread_id, args.subscription_id)
+    if args.json:
+        sys.stdout.write(
+            msgspec_dumps(
+                {
+                    "thread_id": args.thread_id,
+                    "subscription_id": args.subscription_id,
+                    "status": "unsubscribed",
+                }
+            )
+            + "\n"
+        )
+        return
+    sys.stdout.write(
+        f"Unsubscribed thread {args.thread_id} from subscription "
+        f"{args.subscription_id}.\n"
+    )
 
 
 def _show_run_result(args, result) -> None:
@@ -767,6 +988,9 @@ def _main(argv: Sequence[str] | None = None, *, resource: str = "service") -> No
         "ls": _run_operation,
         "schedules-list": _run_operation,
         "schedules-cancel": _run_operation,
+        "subscribe": _run_operation,
+        "subscriptions": _run_operation,
+        "unsubscribe": _run_operation,
     }
     if args.action in actions:
         asyncio.run(actions[args.action](args))

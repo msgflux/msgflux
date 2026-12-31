@@ -81,3 +81,60 @@ async def test_filesystem_through_service(tmp_path):
         await service.aclose()
         await model.aclose()
         store.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("MSGFLUX_MCP_CLOCK"), reason="Requires TypeScript SDK clock"
+)
+async def test_one_shot_event_wakes_idle_thread():
+    account = os.getenv("MSGFLUX_LIVE_ACCOUNT", "default")
+    store = SQLiteServiceStore()
+    service = AgentService(store=store, default_account=account)
+    model = Model.chat_completion(
+        "opencode-go/deepseek-v4.1-flash",
+        credential_resolver=Accounts().resolver("opencode-go", account_name=account),
+        max_tokens=1024,
+    )
+    service.register(
+        "clock",
+        lambda _: AgentSession(
+            Agent(
+                name="clock",
+                model=model,
+                checkpoint_store=InMemoryCheckpointStore(),
+                system_prompt="Respond to external clock.tick events with just the numeric tick value in data.",
+            )
+        ),
+    )
+    try:
+        await service.mcp_registry.add(
+            {
+                "name": "timer",
+                "command": "node",
+                "args": [os.environ["MSGFLUX_MCP_CLOCK"]],
+            }
+        )
+        await service.open_thread("clock", thread_id="ticks")
+        await service.subscribe_thread(
+            "ticks", server="timer", event="clock.tick", once=True, event_ttl=60
+        )
+        async with asyncio.timeout(30):
+            while await service.list_thread_subscriptions("ticks"):
+                await asyncio.sleep(0.1)
+            while True:
+                row = store._connection.execute(
+                    "SELECT * FROM service_deliveries WHERE thread_id='ticks' AND status='delivered'"
+                ).fetchone()
+                if row is not None:
+                    delivery = store._delivery(row)
+                    break
+                await asyncio.sleep(0.1)
+        receipt = await asyncio.wait_for(
+            service.wait("ticks", delivery.delivery_id), 120
+        )
+        result = await service.run_result("ticks", receipt.run_id)
+        assert str(delivery.payload["data"]["tick"]) in (result.output or ""), result
+    finally:
+        await service.aclose()
+        await model.aclose()
+        store.close()

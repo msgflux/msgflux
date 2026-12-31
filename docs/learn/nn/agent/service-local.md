@@ -1719,3 +1719,59 @@ await client.cancel_schedule("thread_123", delivery.delivery_id)
 
 This example uses an authenticated AgentServiceClient to create and cancel a
 one-shot schedule. Embedded hosts can use the same methods on AgentService.
+
+## Subscribe a thread to events
+
+```bash
+msgflux threads subscribe thread_123 --server github --event issue.created \
+  --filters '{"repository":"example/project"}' --event-ttl 300 --min-interval 30
+msgflux threads subscriptions thread_123
+msgflux threads unsubscribe thread_123 --subscription-id SUBSCRIPTION_ID
+```
+
+Replace the server and event with names advertised by your MCP server. The
+first command selects events whose top-level payload fields match the filter.
+It discards events over five minutes old and drops subsequent matches within
+30 seconds of acceptance. The other commands list listeners and stop future
+intake. Stopping a listener does not retract messages already accepted.
+
+Use `--arguments` for a JSON object sent to the source, `--once` to stop after
+the first accepted match, and `--expires-at` for an absolute Unix deadline.
+Avoid secrets in arguments and filters. The journal stores them and the
+authenticated subscription list includes them.
+
+```python
+subscription = await client.subscribe_thread(
+    "thread_123", server="clock", event="clock.tick", once=True, event_ttl=60
+)
+```
+
+This authenticated client request asks the service to wake the thread on the
+next fresh tick. MCP requires a default-account thread and a server with
+poll delivery. A listener can be retrying while the source is unavailable.
+The journal records each accepted event before advancing the page cursor.
+Recovery depends on server replay support. External payloads are untrusted
+input and should never authorize tool execution.
+
+### Add an event source
+
+```python
+from msgflux.runtime.service import EventPage, SourceEvent
+
+async def read_feed(subscription, cursor):
+    async for item in feed.read(subscription.server, subscription.event, cursor):
+        event = SourceEvent(item.id, item.unix_time, item.data)
+        yield EventPage((event,), item.cursor)
+
+service.register_event_source("feed", read_feed)
+await service.start()
+await service.subscribe_thread(
+    "thread_123", source="feed", server="orders", event="order.created"
+)
+```
+
+Here the host supplies an asynchronous feed with stable IDs, timestamps in
+seconds and opaque resume cursors. Register adapters before service startup.
+Each adapter should validate requested sources and arguments, and release
+resources when its generator closes. The service applies the same filters,
+expiration and delivery rules as for MCP.
