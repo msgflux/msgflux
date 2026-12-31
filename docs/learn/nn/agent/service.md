@@ -457,6 +457,13 @@ publication and journal confirmation can still cause redelivery in another
 run. Make externally visible actions idempotent. Run one dispatcher per
 journal and call `await service.aclose()` before closing the store.
 
+After an abrupt exit, an unfinished dispatch retains its 60-second lease.
+When the lease expires, the dispatcher checks for a committed admission
+receipt before applying the attempt limit. A receipt settles the delivery
+even on the final attempt. Without one, unexpired work is retried if budget
+remains or moved to the dead letter queue. Check the run separately before
+repeating a tool with external effects.
+
 ### Retry limits and dead letters
 
 The dispatcher tries a delivery up to eight times, starting with a one-second
