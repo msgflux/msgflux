@@ -47,6 +47,7 @@ from msgflux.runtime.service.activity import (
 )
 from msgflux.runtime.service.approvals import project, review_record
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
+from msgflux.runtime.service.coalescing import CoalescePolicy
 from msgflux.runtime.service.delivery import (
     DeliveryDispatcher,
     ThreadDelivery,
@@ -2012,6 +2013,7 @@ class AgentService:
         *,
         source: str,
         deduplication_key: str,
+        _coalesce: CoalescePolicy | None = None,
         payload: dict | None = None,
         available_at: float | None = None,
         expires_at: float | None = None,
@@ -2040,7 +2042,9 @@ class AgentService:
             expires_at,
             payload,
         )
-        result = self.store.enqueue_delivery(item, deduplication_key)
+        result = self.store.enqueue_delivery(
+            item, deduplication_key, coalesce=_coalesce
+        )
         self._deliveries.start()
         return result
 
@@ -2069,6 +2073,7 @@ class AgentService:
         expires_at: float | None = None,
         event_ttl: float | None = None,
         min_interval: float = 0.0,
+        coalesce: CoalescePolicy | None = None,
         routing: str = "inbox",
         conversation_key: str = "data.thread",
     ) -> AgentSubscription:
@@ -2085,6 +2090,7 @@ class AgentService:
             expires_at=expires_at,
             event_ttl=event_ttl,
             min_interval=min_interval,
+            coalesce=coalesce,
             routing=routing,
             conversation_key=conversation_key,
         )
@@ -2117,6 +2123,7 @@ class AgentService:
         expires_at: float | None = None,
         event_ttl: float | None = None,
         min_interval: float = 0.0,
+        coalesce: CoalescePolicy | None = None,
     ) -> ThreadSubscription:
         """Persist a listener without loading the target agent."""
         self._require_open()
@@ -2131,6 +2138,7 @@ class AgentService:
             expires_at=expires_at,
             event_ttl=event_ttl,
             min_interval=min_interval,
+            coalesce=coalesce,
         )
 
     async def list_thread_subscriptions(

@@ -118,6 +118,7 @@ async def test_http_subscription_routes_and_client_roundtrip():
                     "expires_at": 1234.5,
                     "event_ttl": 60.0,
                     "min_interval": 2.5,
+                    "coalesce": None,
                 },
             )
         ]
@@ -136,6 +137,7 @@ async def test_http_subscription_routes_and_client_roundtrip():
             "expires_at": None,
             "event_ttl": None,
             "min_interval": 0.0,
+            "coalesce": None,
         }
 
         listed = await client.list_thread_subscriptions("thread-1")
@@ -463,3 +465,22 @@ def test_cli_main_routes_subscription_actions(monkeypatch, argv, action):
     monkeypatch.setattr(cli, "_run_operation", fake_run_operation)
     cli._main(argv, resource="threads")
     assert captured == [("threads", action, "thread-1")]
+
+
+def test_coalesce_cli_json():
+    args = _parse_threads(
+        [
+            "subscribe",
+            "thread-1",
+            "--server",
+            "ci",
+            "--event",
+            "result",
+            "--coalesce",
+            '{"window":"15s","strategy":"merge"}',
+        ]
+    )
+    assert cli._subscription_options(args)["coalesce"] == {
+        "window": "15s",
+        "strategy": "merge",
+    }

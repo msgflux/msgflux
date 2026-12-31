@@ -1935,3 +1935,51 @@ routing and deduplication before the live page. Use stable version IDs shared
 with the stream. Return an empty sequence if nothing changed. If reconciliation
 fails, the listener retains its last cursor. A snapshot can recover current
 state but cannot reconstruct every intermediate change.
+
+## Group bursts into a single delivery
+
+```toml
+[[agents.reviewer.subscriptions]]
+server = "ci"
+event = "build.updated"
+routing = "conversation"
+conversation_key = "data.build_id"
+
+[agents.reviewer.subscriptions.coalesce]
+window = "15s"
+strategy = "merge"
+max_events = 50
+```
+
+This declaration groups matching updates for one build into a single
+delivery. Filtering and routing run first, so different subscriptions or
+threads never share a batch. Use this CLI form for a thread that already
+exists.
+
+```bash
+msgflux threads subscribe thread_123 --server ci --event build.updated \
+  --coalesce '{"strategy":"merge","window":"15s","max_events":50}'
+```
+
+The same option works with `agents subscribe`. In Python, pass
+`coalesce=CoalescePolicy("merge", "15s", 50)` from `msgflux.runtime.service`
+to the service or HTTP client's subscription method.
+
+| Strategy | Delivery behavior |
+| --- | --- |
+| Omitted | One delivery per accepted event. |
+| `merge` | Collect event IDs, timestamps and data in `payload.events` until the first event's deadline. |
+| `latest` | Keep only the newest arrival, using the first arrival's deadline. |
+| `debounce` | Keep the newest arrival and reset the deadline after each arrival. |
+
+Windows take seconds or a duration with `ms`, `s`, `m` or `h`, up to one day.
+Every batch carries `event_count`. It becomes due at `max_events` (2 to 256,
+default 50). Merge starts a separate batch if appending would exceed 1 MiB.
+A merged batch uses its earliest expiry. When waiting would exceed an expiry,
+the service makes the delivery due immediately. Normal expiration still applies.
+Use recurring subscriptions for batching. `min_interval` drops early arrivals
+before grouping and the agent rate limit counts individual accepted events.
+
+SQLite commits the batch and its member IDs together. The same dispatcher
+handles windows and scheduled messages. Once claimed, a batch is immutable,
+including during a retry. Restarting the service preserves pending windows.

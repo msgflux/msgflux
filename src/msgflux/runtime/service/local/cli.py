@@ -179,6 +179,12 @@ def _parser(resource: str = "service") -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--coalesce",
+        help=_help_for(
+            resource, "JSON event window policy (subscribe only)", "threads", "agents"
+        ),
+    )
+    parser.add_argument(
         "--filters",
         help=_help_for(
             resource,
@@ -508,6 +514,7 @@ def _validate_subscribe_request(args: argparse.Namespace) -> None:
     if args.conversation_key is not None and not args.conversation_key.strip():
         raise SystemExit("--conversation-key must be a non-empty string")
     args.arguments = _parse_json_object_option(args.arguments, "--arguments")
+    args.coalesce = _parse_json_object_option(args.coalesce, "--coalesce")
     args.filters = _parse_json_object_option(args.filters, "--filters")
     for flag, value in (
         ("--expires-at", args.expires_at),
@@ -532,6 +539,7 @@ def _validate_subscription_options(args: argparse.Namespace) -> None:
         "--source": args.source,
         "--arguments": args.arguments,
         "--filters": args.filters,
+        "--coalesce": args.coalesce,
         "--once": True if args.once else None,
         "--expires-at": args.expires_at,
         "--event-ttl": args.event_ttl,
@@ -786,6 +794,7 @@ def _subscription_options(args) -> dict:
         "source": args.source if args.source is not None else "mcp",
         "arguments": args.arguments,
         "filters": args.filters,
+        **({"coalesce": args.coalesce} if args.coalesce is not None else {}),
         "once": args.once,
         "expires_at": args.expires_at,
         "event_ttl": args.event_ttl,

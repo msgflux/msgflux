@@ -32,6 +32,7 @@ from msgflux.runtime.service import (
 from msgflux.runtime.service.activity import (
     validate_tool_call_limit,
 )
+from msgflux.runtime.service.coalescing import CoalescePolicy
 from msgflux.runtime.service.delivery import ThreadDelivery
 from msgflux.runtime.service.http.records import (
     ActiveRunsResponse,
@@ -460,6 +461,7 @@ class AgentServiceClient:
         expires_at: float | None = None,
         event_ttl: float | None = None,
         min_interval: float = 0.0,
+        coalesce: CoalescePolicy | None = None,
     ) -> ThreadSubscription:
         """Create a durable thread event subscription."""
         request = SubscribeRequest(
@@ -472,6 +474,7 @@ class AgentServiceClient:
             expires_at=expires_at,
             event_ttl=event_ttl,
             min_interval=min_interval,
+            coalesce=coalesce,
         )
         return await self._json(
             "POST",
@@ -513,6 +516,7 @@ class AgentServiceClient:
         expires_at: float | None = None,
         event_ttl: float | None = None,
         min_interval: float = 0.0,
+        coalesce: CoalescePolicy | None = None,
         routing: Literal["inbox", "conversation"] = "inbox",
         conversation_key: str = "data.thread",
     ) -> AgentSubscription:
@@ -527,6 +531,7 @@ class AgentServiceClient:
             expires_at=expires_at,
             event_ttl=event_ttl,
             min_interval=min_interval,
+            coalesce=coalesce,
             routing=routing,
             conversation_key=conversation_key,
         )
