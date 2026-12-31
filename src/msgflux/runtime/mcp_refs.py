@@ -194,11 +194,13 @@ class BorrowedMCPClient:
         loop: asyncio.AbstractEventLoop,
         handle: _LeaseHandle,
         bindings: dict | None = None,
+        acquire=None,
     ) -> None:
         self._client = client
         self._loop = loop
         self._handle = handle
         self._bindings = bindings or {}
+        self._acquire = acquire
 
     @property
     def target_loop(self) -> asyncio.AbstractEventLoop:
@@ -209,6 +211,11 @@ class BorrowedMCPClient:
             raise RuntimeError("The MCP registry event loop is closed")
 
         async def call() -> Any:
+            if self._acquire is not None:
+                if self._handle._released:
+                    raise RuntimeError("MCP session lease released")
+                async with self._acquire() as client:
+                    return await getattr(client, method)(*args, **kwargs)
             return await getattr(self._client, method)(*args, **kwargs)
 
         return await _await_on_loop(self._loop, call)
@@ -252,7 +259,9 @@ def make_borrowed_client(
 ):
     """Build the proxy/handle pair for a registry lease binding."""
     handle = _LeaseHandle(lease, loop)
-    proxy = BorrowedMCPClient(binding.client, loop, handle, bindings)
+    proxy = BorrowedMCPClient(
+        binding.client, loop, handle, bindings, getattr(binding, "acquire", None)
+    )
     return proxy, handle
 
 

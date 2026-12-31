@@ -124,7 +124,7 @@ class ManagedMCPServersExtension(ToolLibraryExtension):
                     for name, config in tool_configs.items()
                     if "bind" in config
                 }
-                lease = registry.lease(
+                lease = getattr(registry, "tool_lease", registry.lease)(
                     ref.name,
                     workspace_id=workspace_id,
                     thread_id=thread_id,

@@ -41,6 +41,37 @@ connect during service startup or `"disabled"` to keep the configuration
 inactive. Sensitive connection fields such as headers are not returned by
 `service.mcp_registry.list()`.
 
+## Cache tool schemas across restarts
+
+For a server with a stable catalog, enable `schema_cache` to let the service
+build an agent from a saved catalog before opening a connection.
+
+```bash
+msgflux mcp add files --command mcp-server-filesystem --arg /srv/project \
+    --schema-cache --schema-ttl 3600
+msgflux mcp connect files
+msgflux mcp disconnect files
+```
+
+This example discovers the filesystem tools once and disconnects. For the
+next hour, loading a session with `MCPServerRef("files")` can use the saved
+tool descriptions and schemas. Its first actual call connects, discovers the
+live catalog, checks it against the snapshot and then invokes the tool.
+Concurrent calls share the same connection attempt. If the server was replaced
+or its catalog changed, the service refuses the stale call. Release the idle
+session and reload it to use the current tools.
+
+The cache is opt-in. `schema_ttl` defaults to 86400 seconds and limits reuse of
+a disconnected snapshot. A live connection keeps its own catalog. A missing
+or expired snapshot requires discovery when loading the session. The CLI
+`connect` and `tools` commands and event subscriptions always need live leases.
+
+A file-backed service store preserves these catalogs across restarts. The cache
+key includes the configured server and its scope identity. Workspace and thread
+catalogs are never shared across identities. Removing a server deletes its
+snapshots. Treat the service database as private since tool descriptions and
+schemas can contain sensitive information.
+
 ## Reference the server from an Agent
 
 Use `MCPServerRef` in the Agent's `mcp_servers` list. The reference name becomes
@@ -71,7 +102,7 @@ wrappers; it does not mutate the shared client or another Agent's tools.
 
 ## Construction and borrowing lifecycle
 
-A managed reference is resolved while the service constructs its session:
+With schema caching off, a managed reference is resolved during session construction.
 
 1. `AgentService` exposes its MCP registry context around the per-thread
    session factory.

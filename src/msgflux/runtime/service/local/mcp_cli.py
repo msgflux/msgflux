@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -34,6 +35,15 @@ def _parser() -> argparse.ArgumentParser:
         "--scope", choices=("service", "workspace", "thread"), default="service"
     )
     add.add_argument("--startup", choices=("lazy", "eager", "disabled"), default="lazy")
+    add.add_argument(
+        "--schema-cache", action="store_true", help="persist discovered MCP schemas"
+    )
+    add.add_argument(
+        "--schema-ttl",
+        type=_schema_ttl,
+        default=86400.0,
+        help="schema cache lifetime in seconds (default: 86400)",
+    )
     listing = commands.add_parser("list", help="list registered MCP servers")
     status = commands.add_parser("status", help="show MCP server status")
     status.add_argument("name", nargs="?")
@@ -54,7 +64,19 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _validate_add(parser: argparse.ArgumentParser, args) -> dict:
+def _schema_ttl(value: str) -> float:
+    try:
+        ttl = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("schema TTL must be a number") from None
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise argparse.ArgumentTypeError(
+            "schema TTL must be a finite positive number of seconds"
+        )
+    return ttl
+
+
+def _validate_add(parser: argparse.ArgumentParser, args) -> dict:  # noqa: C901
     name = args.name.strip()
     if not name:
         parser.error("add requires a non-empty NAME")
@@ -83,6 +105,10 @@ def _validate_add(parser: argparse.ArgumentParser, args) -> dict:
         if args.command is not None or args_value is not None:
             parser.error("http add does not accept --command or --arg/--args")
         config["base_url"] = args.base_url
+    if args.schema_cache:
+        config["schema_cache"] = True
+    if args.schema_ttl != 86400.0:
+        config["schema_ttl"] = args.schema_ttl
     return config
 
 
@@ -151,7 +177,7 @@ def _print_servers(servers: list[dict]) -> None:
         )
 
 
-def _print_result(args, result: dict) -> None:
+def _print_result(args, result: dict) -> None:  # noqa: C901
     if args.json:
         sys.stdout.write(msgspec_dumps(result) + "\n")
         return
@@ -178,6 +204,9 @@ def _print_result(args, result: dict) -> None:
             return
         for key in ("name", "scope", "startup", "transport", "status", "tool_count"):
             sys.stdout.write(f"{key}: {result[key]}\n")
+        for key in ("schema_cache", "schema_ttl"):
+            if key in result:
+                sys.stdout.write(f"{key}: {result[key]}\n")
         return
     _print_servers(result["servers"])
 

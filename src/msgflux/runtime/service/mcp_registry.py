@@ -4,25 +4,33 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import math
 import re
 from contextlib import asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from functools import partial
+from time import time
+from typing import TYPE_CHECKING, Callable
+
+import msgspec
 
 from msgflux.protocols.mcp.factory import create_mcp_client
+from msgflux.protocols.mcp.types import MCPTool
 from msgflux.runtime.service.records import ServiceBusyError, ServiceConflictError
 
 if TYPE_CHECKING:
-    from msgflux.protocols.mcp import MCPClient, MCPTool
+    from msgflux.protocols.mcp import MCPClient
     from msgflux.runtime.service.store import SQLiteServiceStore
 
 
 @dataclass(frozen=True, slots=True)
 class MCPBinding:
-    client: MCPClient
+    client: MCPClient | None
     tools: tuple[MCPTool, ...]
+    fingerprint: bytes = b""
+    acquire: Callable | None = None
 
 
 @dataclass(slots=True)
@@ -31,11 +39,30 @@ class _Entry:
     users: int = 0
 
 
-async def _open(config: dict) -> MCPBinding:
+def _cache_key(config: dict, identity: str | None) -> bytes:
+    # Neither credentials nor raw workspace paths belong in the catalog key.
+    return hashlib.sha256(
+        msgspec.json.encode([config, identity], order="sorted")
+    ).digest()
+
+
+async def _open(config: dict, store, identity) -> MCPBinding:
     client = create_mcp_client(config)
     try:
         await client.connect()
-        return MCPBinding(client, tuple(await client.list_tools()))
+        tools = tuple(await client.list_tools())
+        if not config["schema_cache"]:
+            return MCPBinding(client, tools)
+        data = msgspec.json.encode(tools, order="sorted")
+        if store is not None:
+            store._save_mcp_catalog(
+                config["name"],
+                _cache_key(config, identity),
+                data,
+                time(),
+                config["schema_ttl"],
+            )
+        return MCPBinding(client, tools, hashlib.sha256(data).digest())
     except BaseException:
         await client.disconnect()
         raise
@@ -62,6 +89,11 @@ def _validate(config: dict) -> None:
         raise ValueError("Invalid MCP scope")
     if scope != "service" and startup == "eager":
         raise ValueError("Eager startup requires service scope")
+    if type(config.setdefault("schema_cache", False)) is not bool:
+        raise ValueError("Invalid MCP schema_cache")
+    ttl = config.setdefault("schema_ttl", 86400)
+    if type(ttl) not in (int, float) or not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError("Invalid MCP schema_ttl")
     timeout = config.get("timeout", 30)
     if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("Invalid MCP timeout")
@@ -139,18 +171,13 @@ class MCPRegistry:
                     "transport": config["transport"],
                     "status": status,
                     "tool_count": count,
+                    "schema_cache": config["schema_cache"],
+                    "schema_ttl": config["schema_ttl"],
                 }
             )
         return result
 
-    @asynccontextmanager
-    async def lease(
-        self,
-        name: str,
-        *,
-        workspace_id: str | None = None,
-        thread_id: str | None = None,
-    ):
+    def _resolve(self, name, workspace_id, thread_id):
         self._require_open()
         config = self._configs[name]
         if config["startup"] == "disabled":
@@ -161,13 +188,77 @@ class MCPRegistry:
         ]
         if scope != "service" and not identity:
             raise ValueError(f"MCP server requires {scope} identity")
+        return config, identity
+
+    @asynccontextmanager
+    async def tool_lease(self, name, *, workspace_id=None, thread_id=None):
+        """Borrow a catalog for the session and a live connection only on use."""
+        config, identity = self._resolve(name, workspace_id, thread_id)
+        scope = {"workspace_id": workspace_id, "thread_id": thread_id}
+        if not config["schema_cache"]:
+            async with self.lease(name, **scope) as live:
+                yield live
+            return
+
+        # Avoid retaining the entire catalog or client in the suspended
+        # generator after the Agent installs only its selected wrappers.
+        yield await self._snapshot(name, identity, config, scope)
+
+    async def _snapshot(self, name, identity, config, scope):
+        cached = self._cached_tools(name, identity, config)
+        if cached is None:
+            async with self.lease(name, **scope) as live:
+                tools, fingerprint = live.tools, live.fingerprint
+        else:
+            tools, fingerprint = cached
+        acquire = partial(self._verified_lease, name, config, scope, fingerprint)
+        return MCPBinding(None, tools, fingerprint, acquire)
+
+    @asynccontextmanager
+    async def _verified_lease(self, name, config, scope, fingerprint):
+        if self._configs.get(name) is not config:
+            raise ServiceConflictError("MCP server replaced; reload the session")
+        async with self.lease(name, **scope) as current:
+            if current.fingerprint != fingerprint:
+                raise ServiceConflictError("MCP catalog changed; reload the session")
+            yield current.client
+
+    def _cached_tools(self, name, identity, config):
+        entry = self._entries.get((name, identity))
+        if entry is not None:
+            task = entry.task
+            if task.done() and not task.cancelled() and task.exception() is None:
+                live = task.result()
+                return live.tools, live.fingerprint
+        if self._store is not None:
+            data = self._store._mcp_catalog(name, _cache_key(config, identity), time())
+            if data is not None:
+                try:
+                    tools = msgspec.json.decode(data, type=tuple[MCPTool, ...])
+                    return tools, hashlib.sha256(data).digest()
+                except msgspec.DecodeError:
+                    # A corrupt or incompatible snapshot requires rediscovery.
+                    pass
+        return None
+
+    @asynccontextmanager
+    async def lease(
+        self,
+        name: str,
+        *,
+        workspace_id: str | None = None,
+        thread_id: str | None = None,
+    ):
+        config, identity = self._resolve(name, workspace_id, thread_id)
         key = (name, identity)
         entry = self._entries.get(key)
         if entry is None:
             # No await between lookup and publication. A cancelled waiter
             # cannot cancel discovery for another thread sharing the task.
             entry = _Entry(
-                asyncio.create_task(_open(config), context=contextvars.Context())
+                asyncio.create_task(
+                    _open(config, self._store, identity), context=contextvars.Context()
+                )
             )
             self._entries[key] = entry
         entry.users += 1
