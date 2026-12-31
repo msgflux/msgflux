@@ -15,6 +15,7 @@ from msgflux.runtime.event_hub import (
     RunningToolSnapshot,
     ThreadSnapshot,
 )
+from msgflux.runtime.service import serialization
 from msgflux.runtime.service.records import SnapshotRecord
 from msgflux.runtime.service.serialization import (
     encode_json,
@@ -162,3 +163,32 @@ def test_snapshot_encoding_rejects_unsupported_values():
         snapshot_record(snapshot)
     with pytest.raises(TypeError, match="Unsupported service wire type"):
         encode_snapshot(snapshot)
+
+
+@pytest.mark.parametrize("use_native", [True, False])
+def test_local_snapshot_shares_text_but_detaches_nested_containers(
+    monkeypatch, use_native
+):
+    if not use_native:
+        monkeypatch.setattr(serialization, "_native_eligible", None)
+    text = "saída de ferramenta " * 20_000
+    parts = [{"type": "text", "text": text}]
+    snapshot = ThreadSnapshot("thread", messages=[{"role": "user", "content": parts}])
+    record = snapshot_record(snapshot)
+    assert encode_json(record) == encode_snapshot(snapshot)
+    copied = record.messages[0]["content"]
+    if serialization._native_eligible is not None:
+        assert copied[0]["text"] is text
+    copied[0]["text"] = "changed"
+    copied.clear()
+    assert parts == [{"type": "text", "text": text}]
+
+
+def test_local_snapshot_normalizes_special_message_values():
+    values = {"score": float("nan"), "payload": b"abc", "nested": (1, 2)}
+    snapshot = ThreadSnapshot("thread", messages=[{"content": values}])
+    assert snapshot_record(snapshot).messages[0]["content"] == {
+        "score": None,
+        "payload": "YWJj",
+        "nested": [1, 2],
+    }
