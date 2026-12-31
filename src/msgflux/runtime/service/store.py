@@ -142,6 +142,19 @@ class SQLiteServiceStore:
                     """CREATE INDEX IF NOT EXISTS service_subscription_thread
                     ON service_subscriptions(thread_id)"""
                 )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_agent_subscriptions (
+                    subscription_id TEXT PRIMARY KEY, agent_id TEXT NOT NULL,
+                    config BLOB NOT NULL, cursor TEXT, last_sent REAL
+                    )"""
+                )
+                self._connection.execute(
+                    """CREATE TABLE IF NOT EXISTS service_agent_routes (
+                    agent_id TEXT NOT NULL, route TEXT NOT NULL,
+                    thread_id TEXT UNIQUE NOT NULL
+                        REFERENCES service_threads(thread_id),
+                    PRIMARY KEY (agent_id, route))"""
+                )
                 columns = {
                     row["name"]
                     for row in self._connection.execute(
@@ -316,25 +329,44 @@ class SQLiteServiceStore:
             if not Path(thread.cwd).is_absolute():
                 raise ValueError("`cwd` must be an absolute path")
         with self._lock, self._connection:
-            self._connection.execute(
-                """INSERT OR IGNORE INTO service_threads
-                (thread_id, agent_id, cwd, interactive, model, account_name)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    thread.thread_id,
-                    thread.agent_id,
-                    thread.cwd,
-                    int(thread.interactive),
-                    thread.model,
-                    thread.account_name,
-                ),
-            )
-            existing = self.thread(thread.thread_id)
-            if existing != thread:
-                raise ServiceConflictError(
-                    "The thread binding conflicts with stored state"
-                )
+            self._bind_thread_locked(thread)
         return thread
+
+    def _bind_thread_locked(self, thread):
+        self._connection.execute(
+            """INSERT OR IGNORE INTO service_threads
+            (thread_id, agent_id, cwd, interactive, model, account_name)
+            VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                thread.thread_id,
+                thread.agent_id,
+                thread.cwd,
+                int(thread.interactive),
+                thread.model,
+                thread.account_name,
+            ),
+        )
+        existing = self.thread(thread.thread_id)
+        if existing != thread:
+            raise ServiceConflictError("The thread binding conflicts with stored state")
+
+    def _route_agent(self, route: str, candidate: ServiceThread) -> str:
+        """Allocate one lazy binding per routing identity in the same transaction."""
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            row = self._connection.execute(
+                "SELECT thread_id FROM service_agent_routes "
+                "WHERE agent_id=? AND route=?",
+                (candidate.agent_id, route),
+            ).fetchone()
+            if row is not None:
+                return row[0]
+            self._bind_thread_locked(candidate)
+            self._connection.execute(
+                "INSERT INTO service_agent_routes VALUES (?,?,?)",
+                (candidate.agent_id, route, candidate.thread_id),
+            )
+            return candidate.thread_id
 
     def delete_thread(self, thread_id: str) -> None:
         """Retire a thread ID without removing its retained execution state."""
@@ -362,6 +394,9 @@ class SQLiteServiceStore:
                 (utc_now_isoformat(), thread_id),
             )
             self._connection.execute(
+                "DELETE FROM service_agent_routes WHERE thread_id=?", (thread_id,)
+            )
+            self._connection.execute(
                 "DELETE FROM service_subscriptions WHERE thread_id=?", (thread_id,)
             )
 
@@ -369,38 +404,47 @@ class SQLiteServiceStore:
                 "DELETE FROM service_deliveries WHERE thread_id=?", (thread_id,)
             )
 
-    def _subscriptions(self, thread_id=None):
-        query = "SELECT * FROM service_subscriptions"
+    @staticmethod
+    def _subscription_table(*, agent: bool):
+        if agent:
+            return "service_agent_subscriptions", "agent_id"
+        return "service_subscriptions", "thread_id"
+
+    def _subscriptions(self, thread_id=None, *, agent=False):
+        table, owner = self._subscription_table(agent=agent)
+        query = f"SELECT * FROM {table}"  # noqa: S608
         with self._lock:
             if thread_id is None:
                 return self._connection.execute(query).fetchall()
             return self._connection.execute(
-                query + " WHERE thread_id=?", (thread_id,)
+                query + f" WHERE {owner}=?", (thread_id,)
             ).fetchall()
 
-    def _add_subscription(self, thread_id, subscription_id, config):
+    def _add_subscription(self, thread_id, subscription_id, config, *, agent=False):
+        table, owner = self._subscription_table(agent=agent)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            self.thread(thread_id)
+            if not agent:
+                self.thread(thread_id)
             self._connection.execute(
-                """INSERT INTO service_subscriptions
-                (thread_id, subscription_id, config) VALUES (?, ?, ?)""",
+                f"INSERT INTO {table} ({owner}, subscription_id, config) "  # noqa: S608
+                "VALUES (?, ?, ?)",
                 (thread_id, subscription_id, config),
             )
 
-    def _remove_subscription(self, thread_id, subscription_id):
+    def _remove_subscription(self, thread_id, subscription_id, *, agent=False):
+        table, owner = self._subscription_table(agent=agent)
         with self._lock, self._connection:
             return self._connection.execute(
-                "DELETE FROM service_subscriptions "
-                "WHERE thread_id=? AND subscription_id=?",
+                f"DELETE FROM {table} WHERE {owner}=? AND subscription_id=?",  # noqa: S608
                 (thread_id, subscription_id),
             ).rowcount
 
-    def _advance_subscription(self, subscription_id, cursor, last_sent):
+    def _advance_subscription(self, subscription_id, cursor, last_sent, *, agent=False):
+        table, _ = self._subscription_table(agent=agent)
         with self._lock, self._connection:
             return self._connection.execute(
-                """UPDATE service_subscriptions SET cursor=?, last_sent=?
-                WHERE subscription_id=?""",
+                f"UPDATE {table} SET cursor=?, last_sent=? WHERE subscription_id=?",  # noqa: S608
                 (cursor, last_sent, subscription_id),
             ).rowcount
 

@@ -296,3 +296,41 @@ msgflux agents mcp remove reader board
 The first command narrows access to `read`. The second removes this agent's
 reference and leaves the server registered for other agents. Restart the
 service after editing to apply the changes.
+
+## Route events to an agent
+
+Use an agent subscription when a registered agent should receive events before
+any conversation exists. A service-scoped MCP server can listen independently
+of the agent session. The following subscription requests the reviewer's board
+messages. The first accepted message for each external thread creates a
+noninteractive service thread. Later messages for that conversation reuse it.
+
+```python
+sub = await service.subscribe_agent(
+    "reviewer",
+    server="board",
+    event="messages",
+    arguments={"agent": "reviewer"},
+    routing="conversation",
+    conversation_key="data.thread",
+)
+print(sub.subscription_id)
+for listener in await service.list_agent_subscriptions("reviewer"):
+    print(listener.status)
+```
+
+Wait for `active` before posting to a live-only source. The status remains
+`starting` until the first event page and changes to `retrying` on connection
+failure. The default `inbox` routing puts all accepted events for one agent
+into one thread. Conversation routing separates agent, source, server, field
+path and external ID. Choose a stable, unique ID for the server. Missing,
+blank, non-string/non-integer and oversized IDs are skipped. External IDs
+cannot select an existing user thread. The journal retains routes across
+restarts and removes a mapping when its service thread is deleted.
+
+```python
+await service.unsubscribe_agent("reviewer", sub.subscription_id)
+```
+
+This stops future intake for the selected listener. Already accepted
+deliveries and existing conversations remain available.
