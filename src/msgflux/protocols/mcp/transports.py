@@ -20,6 +20,14 @@ if TYPE_CHECKING:
     from msgflux.protocols.mcp.auth.base import BaseAuth
 
 
+def _subscription_id(message: dict):
+    return (
+        message.get("params", {})
+        .get("_meta", {})
+        .get("io.modelcontextprotocol/subscriptionId")
+    )
+
+
 async def _settle_task(task: asyncio.Task):
     """Wait for an owned task despite repeated cancellation of its caller."""
     while not task.done():
@@ -241,13 +249,13 @@ class HTTPTransport(BaseTransport):
         headers["MCP-Protocol-Version"] = version
         headers["Mcp-Method"] = method
         name = (params or {}).get("name") or (params or {}).get("uri")
-        if (
-            method in {"tools/call", "resources/read", "prompts/get", "events/poll"}
-            and name is not None
+        event_method = method in {"events/poll", "events/stream"}
+        if name is not None and (
+            event_method or method in {"tools/call", "resources/read", "prompts/get"}
         ):
             headers["Mcp-Name"] = self._header_value(str(name))
-        schemas = self._event_schemas if method == "events/poll" else self._tool_schemas
-        if method in {"tools/call", "events/poll"} and name in schemas:
+        schemas = self._event_schemas if event_method else self._tool_schemas
+        if (event_method or method == "tools/call") and name in schemas:
             arguments = (params or {}).get("arguments", {})
             for header, path in schemas[name].items():
                 value = arguments
@@ -406,6 +414,8 @@ class HTTPTransport(BaseTransport):
             status_code = e.response.status_code
             error_text = e.response.text
             raise MCPError(f"HTTP error {status_code}: {error_text}") from e
+        except httpx2.RequestError as e:
+            raise MCPConnectionError(f"Request to {method} failed") from e
         except json.JSONDecodeError as e:
             raise MCPError(f"Failed to decode JSON response: {e}") from e
 
@@ -416,8 +426,13 @@ class HTTPTransport(BaseTransport):
         on_notification: Callable[[Dict[str, Any]], None],
     ) -> Dict[str, Any]:
         """Read request-scoped notifications before the final response."""
+        is_push = request_data["method"] == "events/stream"
+        # Long-lived streams use the server's negotiated heartbeat deadline.
+        options = (
+            {"timeout": httpx2.Timeout(self.timeout, read=None)} if is_push else {}
+        )
         async with self._http_client.stream(
-            "POST", self.base_url, json=request_data, headers=headers
+            "POST", self.base_url, json=request_data, headers=headers, **options
         ) as response:
             if response.status_code >= 400:
                 await response.aread()
@@ -446,6 +461,8 @@ class HTTPTransport(BaseTransport):
                     ):
                         return message
                     if message.get("method"):
+                        if is_push and _subscription_id(message) != request_data["id"]:
+                            raise MCPError("Unexpected MCP event subscription id")
                         on_notification(message)
             raise MCPError("No matching JSON-RPC response in SSE stream")
 
@@ -499,6 +516,7 @@ class StdioTransport(BaseTransport):
         self.timeout = timeout
         self._process: Optional[asyncio.subprocess.Process] = None
         self._pending_requests: Dict[str, asyncio.Future] = {}
+        self._event_callbacks: Dict[str, Callable[[dict], None]] = {}
         self._notification_callbacks: Dict[Any, Callable[[Dict[str, Any]], None]] = {}
         self._read_task: Optional[asyncio.Task] = None
         self._lifecycle_lock = asyncio.Lock()
@@ -595,6 +613,7 @@ class StdioTransport(BaseTransport):
                     future.cancel()
             self._pending_requests.clear()
             self._notification_callbacks.clear()
+            self._event_callbacks.clear()
 
     @staticmethod
     async def _terminate_process(process: asyncio.subprocess.Process) -> None:
@@ -616,6 +635,7 @@ class StdioTransport(BaseTransport):
         pending = self._pending_requests
         self._pending_requests = {}
         self._notification_callbacks.clear()
+        self._event_callbacks.clear()
         for future in pending.values():
             if future.done():
                 continue
@@ -645,7 +665,11 @@ class StdioTransport(BaseTransport):
                         if not future.done():
                             future.set_result(response)
 
-                    if response.get("method") == "notifications/progress":
+                    if response.get("method", "").startswith("notifications/events/"):
+                        callback = self._event_callbacks.get(_subscription_id(response))
+                        if callback:
+                            callback(response)
+                    elif response.get("method") == "notifications/progress":
                         params = response.get("params", {})
                         callback = self._notification_callbacks.get(
                             params.get("progressToken")
@@ -697,7 +721,10 @@ class StdioTransport(BaseTransport):
         future: asyncio.Future = asyncio.Future()
         self._pending_requests[request_id] = future
         progress_token = (params or {}).get("_meta", {}).get("progressToken")
-        if on_notification is not None and progress_token is not None:
+        is_push = method == "events/stream" and on_notification is not None
+        if is_push:
+            self._event_callbacks[request_id] = on_notification
+        elif on_notification is not None and progress_token is not None:
             self._notification_callbacks[progress_token] = on_notification
 
         try:
@@ -706,6 +733,8 @@ class StdioTransport(BaseTransport):
             self._process.stdin.write(message.encode("utf-8"))
             await self._process.stdin.drain()
 
+            if is_push:
+                return await future
             # Wait for response with timeout
             response = await asyncio.wait_for(future, timeout=self.timeout)
             return response
@@ -717,11 +746,20 @@ class StdioTransport(BaseTransport):
         except Exception as e:
             raise MCPError(f"Failed to send request: {e}") from e
         finally:
-            self._pending_requests.pop(request_id, None)
-            if future.done() and not future.cancelled():
-                future.exception()
-            if progress_token is not None:
-                self._notification_callbacks.pop(progress_token, None)
+            await self._finish_request(request_id, future, is_push, progress_token)
+
+    async def _finish_request(self, request_id, future, is_push, progress_token):
+        self._pending_requests.pop(request_id, None)
+        if future.done() and not future.cancelled():
+            future.exception()
+        if is_push:
+            callback = self._event_callbacks.pop(request_id, None)
+            if callback and (not future.done() or future.cancelled()):
+                await self.send_notification(
+                    "notifications/cancelled", {"requestId": request_id}
+                )
+        elif progress_token is not None:
+            self._notification_callbacks.pop(progress_token, None)
 
     async def send_notification(
         self, method: str, params: Optional[Dict[str, Any]] = None

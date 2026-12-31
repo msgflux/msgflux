@@ -203,3 +203,50 @@ async def test_cancel_while_drain_blocked_consumes_early_reader_error(tmp_path):
             await asyncio.gather(request, return_exceptions=True)
         loop.set_exception_handler(previous_handler)
         await transport.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_stdio_cancel_only_one_subscription(tmp_path):
+    transport = _transport(
+        tmp_path,
+        """
+import json, sys
+def send(request):
+    print(json.dumps({
+        "method": "notifications/events/heartbeat",
+        "params": {"_meta": {"io.modelcontextprotocol/subscriptionId": request["id"]}},
+    }))
+first = json.loads(sys.stdin.readline())
+second = json.loads(sys.stdin.readline())
+send(second)
+cancelled = json.loads(sys.stdin.readline())
+assert cancelled["method"] == "notifications/cancelled"
+assert cancelled["params"]["requestId"] == first["id"]
+send(second)
+sys.stdin.readline()
+""",
+    )
+    await transport.connect()
+    received = asyncio.Queue()
+    first, second = [
+        asyncio.create_task(
+            transport.send_request(
+                "events/stream",
+                on_notification=lambda _, key=k: received.put_nowait(key),
+            )
+        )
+        for k in ("a", "b")
+    ]
+    try:
+        assert await asyncio.wait_for(received.get(), 2) == "b"
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert await asyncio.wait_for(received.get(), 2) == "b"
+        assert len(transport._event_callbacks) == 1
+    finally:
+        first.cancel()
+        second.cancel()
+        await asyncio.gather(first, second, return_exceptions=True)
+        await transport.disconnect()
+    assert not transport._event_callbacks

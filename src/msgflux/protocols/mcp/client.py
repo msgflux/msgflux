@@ -8,10 +8,11 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional
 
 import msgspec
 
+from msgflux.protocols.mcp.event_stream import push_pages
 from msgflux.protocols.mcp.exceptions import (
     MCPConnectionError,
     MCPError,
@@ -532,6 +533,20 @@ class MCPClient:
             events = self.transport.register_event_schemas(events)
         return events
 
+    @staticmethod
+    def _event_params(name, arguments, max_age_ms, delivery, max_events, min_poll_ms):
+        for key, value in (("max_events", max_events), ("min_poll_ms", min_poll_ms)):
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{key} must be a positive integer")
+        if delivery not in ("auto", "push", "poll"):
+            raise ValueError("delivery must be auto, push or poll")
+        params = {"name": name, "arguments": arguments or {}}
+        if max_age_ms is not None:
+            if type(max_age_ms) is not int or max_age_ms < 0:
+                raise ValueError("max_age_ms must be a nonnegative integer")
+            params["maxAgeMs"] = max_age_ms
+        return params
+
     async def event_pages(
         self,
         name: str,
@@ -539,25 +554,47 @@ class MCPClient:
         arguments: dict[str, Any] | None = None,
         cursor: str | None = None,
         max_age_ms: int | None = None,
+        delivery: Literal["auto", "push", "poll"] = "auto",
         max_events: int = 100,
         min_poll_ms: int = 1000,
     ) -> AsyncGenerator[MCPEventPage, None]:
-        """Poll on demand. Save the cursor after consuming each complete page."""
-        for key, value in (("max_events", max_events), ("min_poll_ms", min_poll_ms)):
-            if type(value) is not int or value < 1:
-                raise ValueError(f"{key} must be a positive integer")
-        params = {"name": name, "arguments": arguments or {}, "maxEvents": max_events}
-        if max_age_ms is not None:
-            if type(max_age_ms) is not int or max_age_ms < 0:
-                raise ValueError("max_age_ms must be a nonnegative integer")
-            params["maxAgeMs"] = max_age_ms
+        """Prefer push when offered. Checkpoint each complete page."""
+        params = self._event_params(
+            name, arguments, max_age_ms, delivery, max_events, min_poll_ms
+        )
+        modes = next(
+            (
+                event.delivery
+                for event in await self.list_events()
+                if event.name == name
+            ),
+            (),
+        )
+        if delivery != "poll" and "push" in modes:
+            active = False
+            try:
+                async with aclosing(
+                    push_pages(self, {**params, "cursor": cursor})
+                ) as stream:
+                    async for page in stream:
+                        active = True
+                        yield page
+            except MCPError:
+                # Only downgrade before activation. A terminated stream must
+                # never switch modes and silently skip uncheckpointed events.
+                if active or delivery == "push" or "poll" not in modes:
+                    raise
+        elif delivery == "push" or "poll" not in modes:
+            raise MCPError(f"Event {name!r} does not support {delivery} delivery")
 
-        if not any(
-            event.name == name and "poll" in event.delivery
-            for event in await self.list_events()
-        ):
-            raise MCPError(f"Event {name!r} does not support poll delivery")
+        params["maxEvents"] = max_events
+        async for page in self._poll_pages(params, cursor, min_poll_ms):
+            yield page
 
+    async def _poll_pages(
+        self, params: dict, cursor: str | None, min_poll_ms: int
+    ) -> AsyncGenerator[MCPEventPage, None]:
+        name, max_events = params["name"], params["maxEvents"]
         while self.supports_events:
             response = await self._request("events/poll", {**params, "cursor": cursor})
             if "error" in response:
@@ -586,12 +623,17 @@ class MCPClient:
         arguments: dict[str, Any] | None = None,
         cursor: str | None = None,
         max_age_ms: int | None = None,
+        delivery: Literal["auto", "push", "poll"] = "auto",
     ) -> AsyncIterator[AsyncIterator[MCPEvent]]:
-        """Iterate occurrences by polling, starting on first read."""
+        """Iterate event occurrences, starting on first read."""
 
         async def occurrences() -> AsyncGenerator[MCPEvent, None]:
             pages = self.event_pages(
-                name, arguments=arguments, cursor=cursor, max_age_ms=max_age_ms
+                name,
+                arguments=arguments,
+                cursor=cursor,
+                max_age_ms=max_age_ms,
+                delivery=delivery,
             )
             async with aclosing(pages):
                 async for page in pages:
