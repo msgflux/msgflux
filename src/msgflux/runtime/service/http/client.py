@@ -33,7 +33,12 @@ from msgflux.runtime.service.activity import (
     validate_tool_call_limit,
 )
 from msgflux.runtime.service.coalescing import CoalescePolicy
-from msgflux.runtime.service.delivery import ThreadDelivery
+from msgflux.runtime.service.delivery import (
+    AgentDeliveryStatus,
+    DeliveryInfo,
+    ThreadDelivery,
+    validate_delivery_limit,
+)
 from msgflux.runtime.service.http.records import (
     ActiveRunsResponse,
     AgentsResponse,
@@ -127,6 +132,14 @@ def _raise_sse_error(data: str) -> NoReturn:
     except msgspec.DecodeError as exc:
         raise AgentServiceProtocolError("Invalid SSE error record") from exc
     _raise_service_error(error)
+
+
+class _DeliveriesResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    deliveries: tuple[DeliveryInfo, ...]
+
+
+class _AgentsStatusResponse(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    agents: tuple[AgentDeliveryStatus, ...]
 
 
 class _ThreadSubscriptionsResponse(
@@ -695,6 +708,41 @@ class AgentServiceClient:
             self._thread_path(thread_id) + "/steer",
             ThreadSteerResult,
             {"content": content},
+        )
+
+    async def agents_status(self) -> tuple[AgentDeliveryStatus, ...]:
+        response = await self._json("GET", "/v1/agents/status", _AgentsStatusResponse)
+        return response.agents
+
+    async def agent_activity(
+        self, agent_id: str, *, limit: int = 50
+    ) -> tuple[DeliveryInfo, ...]:
+        validate_delivery_limit(limit)
+        response = await self._json(
+            "GET",
+            self._agent_path(agent_id) + f"/activity?limit={limit}",
+            _DeliveriesResponse,
+        )
+        return response.deliveries
+
+    async def list_deliveries(
+        self, *, failed: bool = False, limit: int = 50
+    ) -> tuple[DeliveryInfo, ...]:
+        validate_delivery_limit(limit)
+        if type(failed) is not bool:
+            raise TypeError("failed must be a boolean")
+        path = f"/v1/deliveries?limit={limit}" + ("&failed=true" if failed else "")
+        response = await self._json("GET", path, _DeliveriesResponse)
+        return response.deliveries
+
+    async def inspect_delivery(self, delivery_id: str) -> DeliveryInfo:
+        return await self._json(
+            "GET", "/v1/deliveries/" + _segment(delivery_id), DeliveryInfo
+        )
+
+    async def retry_delivery(self, delivery_id: str) -> DeliveryInfo:
+        return await self._json(
+            "POST", "/v1/deliveries/" + _segment(delivery_id) + "/retry", DeliveryInfo
         )
 
     async def schedule_thread(self, thread_id: str, content: str, schedule: str):
