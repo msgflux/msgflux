@@ -407,3 +407,40 @@ def test_tool_spec_preserves_legacy_annotation_pair_conversion():
         annotations=[("sku", str)],
     )
     assert spec.annotations == {"sku": str}
+
+
+def test_warm_catalog_refreshes_mutable_fields_and_validates_metadata():
+    definition = make_definition(annotations={"sku": str}, metadata={"strict": True})
+    registry = ToolRegistry("warehouse", [definition])
+    first = registry.catalog_view("a").entries[0]
+    definition.input_schema["required"].append("store")
+    definition.annotations["store"] = int
+    definition.metadata.update(strict=False, execution_namespace="inventory")
+    second = registry.catalog_view("b").entries[0]
+    assert second.namespace == "inventory"
+    assert second.strict is False
+    assert first.strict is True
+    assert first.input_schema["required"] == ["sku"]
+    assert first.annotations == {"sku": str}
+    second.annotations.clear()
+    second.input_schema.clear()
+    third = registry.catalog_view("a").entries[0]
+    assert third.input_schema["required"] == ["sku", "store"]
+    assert third.annotations == {"sku": str, "store": int}
+    definition.metadata["strict"] = 0
+    with pytest.raises(TypeError, match="strict"):
+        registry.catalog_view("b")
+
+
+def test_catalog_templates_exclude_request_payloads_and_reset_on_clear_and_copy():
+    registry = ToolRegistry("warehouse", [make_definition(annotations={"sku": str})])
+    registry.catalog_view("a")
+    template = registry._templates["lookup"]
+    assert template.input_schema == template.annotations == {}
+    assert "_templates" not in registry.__getstate__()
+    restored = deepcopy(registry)
+    assert restored._templates == {}
+    assert restored.catalog_view("b").entries[0].annotations == {"sku": str}
+    registry.clear()
+    registry.add(make_definition(description="Replacement"))
+    assert registry.catalog_view("b").entries[0].description == "Replacement"
