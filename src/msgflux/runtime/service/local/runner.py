@@ -125,6 +125,7 @@ def _build_manifest_service(
         service = AgentService(
             store=store,
             default_agent=manifest.defaults.agent,
+            delivery_policy=manifest.delivery,
             default_account=manifest.defaults.account,
             accounts=accounts,
         )

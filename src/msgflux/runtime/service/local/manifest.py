@@ -22,6 +22,7 @@ from msgflux.coding.config import (
 from msgflux.coding.presets import get_coding_preset
 from msgflux.nn.extensions.discovery import AgentExtensionCatalog, ExtensionConfig
 from msgflux.runtime.mcp_refs import MCPServerRef
+from msgflux.runtime.service.delivery import DeliveryPolicy
 from msgflux.runtime.service.extensions import (
     ServiceExtensionCatalog,
     ServiceExtensionConfig,
@@ -142,6 +143,7 @@ class _ServiceConfig(msgspec.Struct, forbid_unknown_fields=True):
     service_extensions: dict[str, ServiceExtensionConfig] = msgspec.field(
         default_factory=dict
     )
+    delivery: DeliveryPolicy = msgspec.field(default_factory=DeliveryPolicy)
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
     mcp: _MCPConfig | None = None
     event_sources: dict[str, SSEConfig] = msgspec.field(default_factory=dict)
@@ -158,6 +160,7 @@ class ServiceManifest(msgspec.Struct, frozen=True):
     coding_catalog: CodingAgentCatalog
     extension_catalog: AgentExtensionCatalog
     service_extension_catalog: ServiceExtensionCatalog
+    delivery: DeliveryPolicy = msgspec.field(default_factory=DeliveryPolicy)
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
     mcp_admin: bool = False
     event_sources: dict[str, SSEConfig] = msgspec.field(default_factory=dict)
@@ -366,6 +369,7 @@ def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceMani
         coding_catalog=coding_catalog,
         extension_catalog=extension_catalog,
         service_extension_catalog=service_extension_catalog,
+        delivery=config.delivery,
         http=config.http,
         mcp_admin=config.mcp.admin if config.mcp is not None else False,
     )

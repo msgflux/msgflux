@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import inspect
 import math
+from collections import Counter
 from collections.abc import Callable
 from contextlib import ExitStack, aclosing, asynccontextmanager
 from dataclasses import replace
@@ -49,7 +50,11 @@ from msgflux.runtime.service.approvals import project, review_record
 from msgflux.runtime.service.cache_policy import SessionCachePolicy
 from msgflux.runtime.service.coalescing import CoalescePolicy
 from msgflux.runtime.service.delivery import (
+    DEFAULT_DELIVERY_POLICY,
+    AgentDeliveryStatus,
     DeliveryDispatcher,
+    DeliveryInfo,
+    DeliveryPolicy,
     ThreadDelivery,
     parse_schedule,
 )
@@ -279,6 +284,7 @@ class AgentService:
         default_account: str = "default",
         accounts: Accounts | None = None,
         cache_policy: SessionCachePolicy | None = _DEFAULT_CACHE_POLICY,
+        delivery_policy: DeliveryPolicy = DEFAULT_DELIVERY_POLICY,
     ) -> None:
         if cache_policy is not None and not isinstance(
             cache_policy, SessionCachePolicy
@@ -315,6 +321,9 @@ class AgentService:
         self._closed = False
         self._shutdown_task: asyncio.Task | None = None
         self._before_write = None
+        if not isinstance(delivery_policy, DeliveryPolicy):
+            raise TypeError("delivery_policy must be a DeliveryPolicy")
+        self.delivery_policy = delivery_policy
         self._deliveries = DeliveryDispatcher(self)
         self.event_sources = EventSourceRegistry()
         self._subscriptions = SubscriptionManager(self)
@@ -1982,6 +1991,52 @@ class AgentService:
         await self.mcp_registry.start()
         self._deliveries.start()
         self.start_subscriptions()
+
+    async def list_deliveries(
+        self, *, failed: bool = False, limit: int = 50
+    ) -> tuple[DeliveryInfo, ...]:
+        """Inspect recent deliveries without materializing event bodies or sessions."""
+        self._require_open()
+        return self.store.list_deliveries(failed=failed, limit=limit)
+
+    async def inspect_delivery(self, delivery_id: str) -> DeliveryInfo:
+        self._require_open()
+        return self.store.inspect_delivery(delivery_id)
+
+    async def retry_delivery(self, delivery_id: str) -> DeliveryInfo:
+        """Requeue a dead letter once, preserving its original delivery ID."""
+        self._require_open()
+        self._notify_before_write()
+        item = self.store.retry_delivery(delivery_id)
+        self._deliveries.start()
+        return item
+
+    async def agent_activity(
+        self, agent_id: str, *, limit: int = 50
+    ) -> tuple[DeliveryInfo, ...]:
+        """List recent deliveries for this registration across its threads."""
+        self._require_open()
+        if agent_id not in self._factories:
+            raise KeyError(agent_id)
+        return self.store.list_deliveries(agent_id=agent_id, limit=limit)
+
+    async def agents_status(self) -> tuple[AgentDeliveryStatus, ...]:
+        """Read listener, delivery and worker counts without creating agents."""
+        running = Counter(
+            self.store.thread(receipt.thread_id).agent_id
+            for receipt in await self.active_runs()
+        )
+        subscriptions = self.store._listener_counts(self._subscriptions.retrying)
+        counts = self.store._delivery_counts()
+        return tuple(
+            AgentDeliveryStatus(
+                name,
+                running[name],
+                *subscriptions.get(name, (0, 0)),
+                *counts.get(name, (0, 0, None)),
+            )
+            for name in self._factories
+        )
 
     async def schedule_thread(
         self, thread_id: str, content: str, schedule: str
