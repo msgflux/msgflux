@@ -29,6 +29,7 @@ from msgflux.models.provider_env import ProviderEnvBase
 from msgflux.models.reasoning import AnthropicThinkingCodec
 from msgflux.models.registry import register_model
 from msgflux.models.sse import decode_sse_payload
+from msgflux.tools.runtime import _copy_mapping
 
 ANTHROPIC_API_VERSION = "2023-06-01"
 DEFAULT_MAX_TOKENS = 4096
@@ -312,7 +313,9 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
         reasoning = []
         for item in items:
             kind = item["type"]
-            if reasoning and kind not in ("reasoning", "turn"):
+            if kind in {"turn", "model_configuration"}:
+                continue
+            if reasoning and kind != "reasoning":
                 thinking = self._take_thinking(reasoning, messages, item)
             else:
                 thinking = None
@@ -331,8 +334,6 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
                     )
                 else:
                     messages.append({"role": "user", "content": text})
-                continue
-            if kind == "turn":
                 continue
             if kind == "reasoning":
                 reasoning.append(item)
@@ -530,8 +531,11 @@ class AnthropicChatCompletion(_BaseAnthropic, OpenAICompatibleChatCompletion):
         converted = {"name": function.get("name")}
         if function.get("description"):
             converted["description"] = function["description"]
-        converted["input_schema"] = deepcopy(
-            function.get("parameters") or {"type": "object"}
+        parameters = function.get("parameters") or {"type": "object"}
+        converted["input_schema"] = (
+            _copy_mapping(parameters, "parameters")
+            if type(parameters) is dict
+            else deepcopy(parameters)
         )
         if function.get("strict") is not None:
             converted["strict"] = function["strict"]

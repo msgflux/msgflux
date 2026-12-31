@@ -595,6 +595,57 @@ class TestAgentTools:
         assert hasattr(agent, "tool_library")
         assert isinstance(agent.tool_library, ToolLibrary)
 
+    def test_unfiltered_catalog_is_reused_only_within_one_request(
+        self, mock_chat_model
+    ):
+        def lookup(query: str) -> str:
+            """Look up a value."""
+            return query
+
+        agent = Agent(name="agent", model=mock_chat_model, tools=[lookup])
+        library = agent.tool_library
+        views = []
+        original = library.get_tool_catalog_view
+
+        def capture(*args, **kwargs):
+            view = original(*args, **kwargs)
+            views.append(view)
+            return view
+
+        with patch.object(library, "get_tool_catalog_view", capture):
+            first = agent._prepare_model_execution(messages=[], vars={}).tool_catalog
+            assert first is views[0]
+            first.entries[0].input_schema["properties"].clear()
+            second = agent._prepare_model_execution(messages=[], vars={}).tool_catalog
+            assert second is views[1]
+            assert "query" in second.entries[0].input_schema["properties"]
+
+    def test_filtered_choice_falls_back_without_mutating_registry(
+        self, mock_chat_model
+    ):
+        def lookup(query: str) -> str:
+            """Look up a value."""
+            return query
+
+        def add(a: int, b: int) -> int:
+            """Add two numbers."""
+            return a + b
+
+        agent = Agent(
+            name="agent",
+            model=mock_chat_model,
+            tools=[lookup, add],
+            config={"tool_choice": "lookup"},
+        )
+        filtered = agent._prepare_model_execution(
+            messages=[], vars={}, tool_filter={"allow": ["add"]}
+        ).tool_catalog
+        assert filtered.choice.mode == "auto"
+        assert [entry.name for entry in filtered.entries] == ["add"]
+        full = agent._prepare_model_execution(messages=[], vars={}).tool_catalog
+        assert full.choice.name == "lookup"
+        assert [entry.name for entry in full.entries] == ["lookup", "add"]
+
     def test_set_tools(self):
         """Test _set_tools method."""
         mock_model = Mock()

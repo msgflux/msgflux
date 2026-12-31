@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from itertools import islice
 from threading import RLock
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal, Mapping
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal
 
 from msgflux._private.chat_items import legacy_item_id, new_item_id
 from msgflux._private.history_copy import (
@@ -13,12 +14,14 @@ from msgflux._private.history_copy import (
     StreamFormat,
     _history_scalar,
     copy_history,
+    copy_history_mapping,
     copy_history_tree,
     same_history_copy,
 )
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
-from msgflux.models.reasoning import _can_stream_replay
+from msgflux.models._chatml_prefix import project_parts
+from msgflux.models.reasoning import _can_stream_replay, _ignores_chat_reasoning
 from msgflux.models.tool_transport import history_adapter, pending_tool_calls
 from msgflux.runtime.context import (
     _CURRENT_NAMESPACE,
@@ -30,8 +33,88 @@ from msgflux.runtime.context_scopes import pack_context_anchors, unpack_context_
 from msgflux.utils.msgspec import msgspec_dumps
 from msgflux.utils.time import utc_now_isoformat
 
+try:
+    from msgspec_ext.json_guard import unique_strings as _unique_strings
+except ImportError:
+    _unique_strings = None
+
+try:
+    from msgspec_ext.json_guard import project_map_prefix as _project_map_prefix
+except ImportError:
+    _project_map_prefix = None
+
+try:
+    from msgspec_ext.json_guard import project_chatml as _project_chatml
+except ImportError:
+    _project_chatml = None
+
+try:
+    from msgspec_ext.json_guard import chatml_json_parts as _chatml_json_parts
+except ImportError:
+    _chatml_json_parts = None
+
+
+def _native_project_chatml(records, cache, include_commentary, include_message_ids):
+    if _project_chatml is None:
+        return None
+    try:
+        if include_commentary or include_message_ids:
+            return _project_chatml(
+                records, cache, include_commentary, include_message_ids
+            )
+        return (
+            _project_chatml(records)
+            if cache is None
+            else _project_chatml(records, cache)
+        )
+    except TypeError:
+        # Older msgspec-ext releases only accept the original two arguments.
+        return None
+
+
+def _native_chatml_json_parts(
+    records, minimum, cache, include_commentary, include_message_ids
+):
+    if _chatml_json_parts is None:
+        return None
+    try:
+        if include_commentary or include_message_ids:
+            return _chatml_json_parts(
+                records, minimum, cache, include_commentary, include_message_ids
+            )
+        return (
+            _chatml_json_parts(records, minimum)
+            if cache is None
+            else _chatml_json_parts(records, minimum, cache)
+        )
+    except TypeError:
+        return None
+
+
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
+
+
+_MIN_NATIVE_CHATML_ITEMS = 64
+_MIN_NATIVE_RESPONSES_ITEMS = 8
+# Rules select fields in wire order, exclude keys requiring Python handling,
+# and require nonempty strings where Python would apply a default.
+_RESPONSES_FIELDS = {
+    "message": (("type", "role", "content"), (), ()),
+    "turn": ((), (), ()),
+    "reasoning": ((), ("provider_state",), ()),
+    "function_call": (
+        ("type", "call_id", "name", "arguments"),
+        ("id", "status"),
+        ("call_id", "arguments"),
+    ),
+    "function_call_output": (
+        ("type", "call_id", "output"),
+        ("id", "status"),
+        (),
+    ),
+}
+_RESPONSES_WITHOUT_UPDATES = {**_RESPONSES_FIELDS, "model_configuration": ((), (), ())}
 
 
 _LEGACY_REASONING_FIELDS = frozenset(
@@ -63,6 +146,14 @@ def _ids_in_window(items, window: IDWindow) -> bool:
 def _history_for_read(messages):
     """Borrow for synchronous, non-retaining reads by built-in code only."""
     return messages._owned_items if type(messages) is ChatMessages else messages
+
+
+def _pending_tool_calls(messages):
+    """Borrow pending rows only for synchronous, non-retaining internal reads."""
+    if type(messages) is ChatMessages:
+        with messages._runtime_lock:
+            return pending_tool_calls(messages._owned_items, _prefix=messages._prefix)
+    return pending_tool_calls(messages)
 
 
 class ChatMessages:
@@ -170,6 +261,10 @@ class ChatMessages:
         owner = self._prefix
         size = len(self._owned_items)
         self._owned_items.extend(normalized)
+        if owner.sized_upload and any(
+            self._is_compaction_operation(item) for item in normalized
+        ):
+            owner.drop_sizes()
         # copy_history detached the input or exposed the owner on fallback.
         # Native tool output normalization never shares a mutable value between
         # fields, so appending it preserves a verified private tree.
@@ -351,6 +446,7 @@ class ChatMessages:
                     shared_ids = self._validated_stream_ids(
                         self._owned_items, sharing=True, window=window, proof=proof
                     )
+                closed = self._prefix.tools_closed_through
                 if shared_ids is not None:
                     items = self._owned_items.copy()
                     self._shared_count = len(items)
@@ -365,6 +461,7 @@ class ChatMessages:
                 copied._owned_items = items
                 copied.metadata = copy_history(self.metadata)
                 copied._prefix.saved = saved
+                copied._prefix.tools_closed_through = closed
                 if shared_ids is not None:
                     copied._prefix.stream_ids = shared_ids
                     copied._shared_count = copied._prefix.tree_size = len(items)
@@ -468,7 +565,13 @@ class ChatMessages:
             if baseline is not None:
                 count = max(count, len(baseline["items"]))
             if index < count:
-                self._owned_items[:count] = copy_history(self._owned_items[:count])
+                # Only lend the exact verified prefix. A partial slice must
+                # never replace the proof for a longer private timeline.
+                owner = self._prefix
+                self._owned_items[:count] = copy_history(
+                    self._owned_items[:count],
+                    timeline=owner if owner.tree_size == count else None,
+                )
                 self._shared_count = 0
                 self._stream_baseline = None
         elif baseline is not None:
@@ -685,10 +788,31 @@ class ChatMessages:
 
     def latest_compaction(self) -> Mapping[str, Any] | None:
         """Return the newest append-only compaction operation, if present."""
-        for item in reversed(self._owned_items):
-            if self._is_compaction_operation(item):
-                return copy_history(item)
-        return None
+        operation = self._latest_compaction()
+        return copy_history(operation) if operation is not None else None
+
+    def _latest_compaction(self):
+        items = self._owned_items
+        prefix = self._prefix
+        check = self._is_compaction_operation
+        if (
+            type(self) is not ChatMessages
+            or not prefix.exclusive
+            or check is not ChatMessages._native_compaction
+        ):
+            return next((item for item in reversed(items) if check(item)), None)
+
+        # Appends can supersede an earlier operation. Always choose the
+        # provider view separately, even when the position hasn't changed.
+        stop = len(items)
+        start, latest = prefix.compaction
+        if start != stop:
+            for index in range(stop - 1, start - 1, -1):
+                if check(items[index]):
+                    latest = index
+                    break
+            prefix.compaction = (stop, latest)
+        return items[latest] if latest is not None else None
 
     def through_item(self, item_id: str) -> ChatMessages:
         """Copy the canonical timeline through one inclusive item boundary."""
@@ -780,14 +904,7 @@ class ChatMessages:
 
     def _context_view(self, provider, api_mode):
         """Locate the newest complete view and first subsequent occurrence."""
-        operation = next(
-            (
-                item
-                for item in reversed(self._owned_items)
-                if self._is_compaction_operation(item)
-            ),
-            None,
-        )
+        operation = self._latest_compaction()
         if operation is None:
             return None, 0
         selected = self._select_compaction_view(
@@ -818,13 +935,16 @@ class ChatMessages:
     _materializer = _materialized_items
 
     @staticmethod
-    def _simple_occurrence(item):
+    def _simple_occurrence(item, *, allow_commentary=False):
         """Only immutable values may flow from a borrowed item into a request."""
         if type(item) is not dict or type(item.get("type")) is not str:
             return False
         kind = item["type"]
         if kind == "turn":
             return True
+        if kind == "model_configuration":
+            # ChatML skips configuration. Responses only borrows this string.
+            return type(item.get("reasoning_effort")) is str
         if item.get("provider_state") is not None:
             return False
         if kind == "message":
@@ -833,45 +953,67 @@ class ChatMessages:
                 and item["role"] in {"user", "assistant", "system", "developer"}
                 and type(item.get("content")) is str
                 and item.get("phase") is None
-                and item.get("visibility") is None
+                and (
+                    item.get("visibility") is None
+                    or (
+                        allow_commentary
+                        and type(item["visibility"]) is str
+                        and item["visibility"] == "commentary"
+                    )
+                )
             )
         if kind not in {"function_call", "function_call_output"}:
             return False
-        return all(
-            value is None or type(value) is str
-            for key, value in item.items()
-            if key != "metadata"
-        )
+        for key, value in item.items():
+            if type(value) is not str and value is not None and key != "metadata":
+                return False
+        return True
 
-    def _simple_projection(self, *, allow_reasoning=False):
+    def _simple_projection(self, *, allow_reasoning=False, allow_commentary=False):
         # Any non-append mutation invalidates the owner's exclusive prefix.
         # Once a complex occurrence appears, keep using the general encoder.
         prefix = self._prefix
-        # A codec that detaches reasoning blocks may borrow a wider prefix.
-        # Keep its validation independent of ChatML and Responses.
-        start = prefix.reasoning_through if allow_reasoning else prefix.simple_through
+        # Native thinking replay cannot borrow ChatML tool commentary.
+        if allow_reasoning:
+            field = (
+                "reasoning_chatml_through" if allow_commentary else "reasoning_through"
+            )
+        else:
+            field = "chatml_through" if allow_commentary else "simple_through"
+        start = getattr(prefix, field)
         if start is None:
             return None
         items = self._owned_items
         stop = len(items)
-        for index in range(start, stop):
+        # Recent compactions rule out the simple path before we inspect
+        # the historical messages they replace. Output order is unchanged.
+        validate = self._simple_occurrence
+        plain_end = prefix.plain_end
+        for index in range(stop - 1, start - 1, -1):
             item = items[index]
-            if (
-                allow_reasoning
-                and item.get("type") == "reasoning"
-                and item.get("role") == "assistant"
-            ):
-                continue
-            if not self._simple_occurrence(item):
-                if allow_reasoning:
-                    prefix.reasoning_through = None
-                else:
-                    prefix.simple_through = None
+            if allow_reasoning:
+                kind = item.get("type")
+                if kind == "reasoning" and item.get("role") == "assistant":
+                    continue
+                if type(kind) is str and kind == "turn" and type(item) is dict:
+                    continue
+            valid = (
+                validate(item, allow_commentary=True)
+                if allow_commentary
+                else validate(item)
+            )
+            if not valid:
+                if allow_commentary:
+                    prefix.drop_sizes()
+                setattr(prefix, field, None)
                 return None
-        if allow_reasoning:
-            prefix.reasoning_through = stop
-        else:
-            prefix.simple_through = stop
+            if (plain_end is None or index < plain_end) and (
+                item["type"] in {"function_call", "function_call_output"}
+                or "visibility" in item
+            ):
+                plain_end = index
+        prefix.plain_end = plain_end
+        setattr(prefix, field, stop)
         return islice(items, stop)
 
     def _can_borrow_projection(self, reasoning_codec):
@@ -883,19 +1025,74 @@ class ChatMessages:
             is ChatMessages._materializer
         )
 
-    def _projection_items(self, provider, api_mode, reasoning_codec):
+    def _upload_chatml_parts(self, reasoning_codec, project, minimum):
+        """Only reuse the validated projection of a large private upload."""
+        if (
+            not self._prefix.sized_upload
+            or len(self._owned_items) < _MIN_NATIVE_CHATML_ITEMS
+            or not self._can_borrow_projection(reasoning_codec)
+            or not _ignores_chat_reasoning(reasoning_codec)
+            or self._simple_projection(allow_reasoning=True, allow_commentary=True)
+            is None
+        ):
+            return None
+
+        return project_parts(self._owned_items, self._prefix, project, minimum)
+
+    def _native_observer_chatml_parts(self, minimum):
+        """Project a plain history into JSON parts with observer fields."""
+        if (
+            type(self) is not ChatMessages
+            or _chatml_json_parts is None
+            or type(self._owned_items) is not list
+            or len(self._owned_items) < _MIN_NATIVE_CHATML_ITEMS
+            or getattr(self.to_chatml, "__func__", None) is not ChatMessages.to_chatml
+            or self._simple_projection(allow_reasoning=False, allow_commentary=True)
+            is None
+        ):
+            return None
+        cache = self._prefix.projection_sizes()
+        parts = _native_chatml_json_parts(self._owned_items, minimum, cache, True, True)
+        if parts is None:
+            self._prefix.drop_sizes()
+        return parts
+
+    def _projection_items(
+        self,
+        provider,
+        api_mode,
+        reasoning_codec,
+        *,
+        chatml=False,
+        allow_commentary=False,
+    ):
         """Select a conversion path before exposing any private item."""
         if not self._can_borrow_projection(reasoning_codec):
             # Preserve snapshot and copy-hook ordering for mutable borrowers,
             # opaque values and overrides.
             return False, self._materialized_items(provider=provider, api_mode=api_mode)
 
-        simple = self._simple_projection()
+        # Standalone ChatML and Responses have different replay contracts.
+        skip_reasoning = (
+            chatml and provider is not None and _ignores_chat_reasoning(reasoning_codec)
+        )
+        simple = self._simple_projection(
+            allow_reasoning=skip_reasoning,
+            allow_commentary=skip_reasoning or allow_commentary,
+        )
+        if simple is None and not chatml:
+            # Responses also accepts unphased commentary as plain text.
+            # Detach reasoning at replay instead of copying every tool item.
+            simple = self._simple_projection(
+                allow_reasoning=True, allow_commentary=True
+            )
         if simple is not None:
             return True, simple
-        return False, self._project_context(provider, api_mode)
+        return False, self._project_context(
+            provider, api_mode, skip_reasoning=skip_reasoning
+        )
 
-    def _project_context(self, provider, api_mode):
+    def _project_context(self, provider, api_mode, *, skip_reasoning=False):
         view, start = self._context_view(provider, api_mode)
         items = self._owned_items
         stop = len(items)
@@ -905,7 +1102,11 @@ class ChatMessages:
         for index in range(start, stop):
             item = items[index]
             kind = item.get("type")
-            if kind == "turn" or self._is_compaction_operation(item):
+            if kind == "turn" or (
+                view is not None and self._is_compaction_operation(item)
+            ):
+                continue
+            if skip_reasoning and kind == "reasoning":
                 continue
             if kind == "message" and self._can_project_text(item):
                 yield item
@@ -935,6 +1136,8 @@ class ChatMessages:
     def _is_compaction_operation(item: Mapping[str, Any]) -> bool:
         return item.get("type") == "compaction" and isinstance(item.get("views"), list)
 
+    _native_compaction = _is_compaction_operation
+
     def _select_compaction_view(
         self,
         operation: Mapping[str, Any],
@@ -962,8 +1165,27 @@ class ChatMessages:
         )
 
     def _item_index(self, item_id: str) -> int:
-        for index, item in enumerate(self._owned_items):
-            if item.get("item_id") == item_id:
+        # Compaction repeatedly resolves the same boundary across appends.
+        # Keep just its position and check the requested ID on every hit.
+        prefix = self._prefix
+        items = self._owned_items
+        private = (
+            type(self) is ChatMessages and prefix.exclusive and type(item_id) is str
+        )
+        cached = prefix.last_item_index
+        if private and cached is not None and items[cached].get("item_id") == item_id:
+            return cached
+        # Boundaries usually sit near the end of a restored snapshot. Only
+        # search backwards where uniqueness was proved during hydration.
+        verified = prefix.unique_ids_through if private else 0
+        for index in range(verified - 1, -1, -1):
+            if items[index].get("item_id") == item_id:
+                prefix.last_item_index = index
+                return index
+        for index in range(verified, len(items)):
+            if items[index].get("item_id") == item_id:
+                if private:
+                    prefix.last_item_index = index
                 return index
         raise ValueError(f"Unknown ChatMessages item_id `{item_id}`")
 
@@ -1180,11 +1402,18 @@ class ChatMessages:
         *,
         reason: str | None = None,
     ) -> int:
-        if self._shared_count:
-            # An adapter may retain a pending call passed to interrupted().
-            with self._runtime_lock:
+        with self._runtime_lock:
+            prefix = self._prefix if type(self) is ChatMessages else None
+            pending_calls = pending_tool_calls(self._owned_items, _prefix=prefix)
+            if not pending_calls:
+                return 0
+            if self._shared_count and any(
+                item.get("type") != "function_call" for item in pending_calls.values()
+            ):
+                # Native adapters may retain their input. Resolve again after
+                # detaching so they never receive rows from a shared snapshot.
                 self._detach_stream_baseline()
-        pending_calls = pending_tool_calls(self._owned_items)
+                pending_calls = pending_tool_calls(self._owned_items, _prefix=prefix)
         for call_id, item in pending_calls.items():
             adapter = history_adapter(item)
             if adapter is not None:
@@ -1298,50 +1527,116 @@ class ChatMessages:
         include_message_ids: bool = False,
         _observer_items: Iterable[Mapping[str, Any]] | None = None,
     ) -> List[dict[str, Any]]:
-        messages: List[dict[str, Any]] = []
         pending_reasoning: list[Mapping[str, Any]] = []
         pending_tool_commentary = False
         simple, items = (
-            self._projection_items(provider, api_mode, reasoning_codec)
+            self._projection_items(
+                provider,
+                api_mode,
+                reasoning_codec,
+                chatml=True,
+                allow_commentary=(
+                    include_commentary and provider is None and reasoning_codec is None
+                ),
+            )
             if _observer_items is None
             else (False, _observer_items)
         )
+        if (
+            simple
+            and _observer_items is None
+            and api_mode == "chat_completions"
+            and type(self._owned_items) is list
+            and len(self._owned_items) >= _MIN_NATIVE_CHATML_ITEMS
+        ):
+            cache = self._prefix.projection_sizes()
+            projected = _native_project_chatml(
+                self._owned_items,
+                cache,
+                include_commentary,
+                include_message_ids,
+            )
+            if projected is not None:
+                return projected
+            self._prefix.drop_sizes()
+        if simple and not include_message_ids:
+            # Consume the validated prefix from the same bounded iterator.
+            # The regular loop handles commentary and tool grouping from here.
+            end = self._prefix.plain_end
+            messages = [
+                {"role": item["role"], "content": item["content"]}
+                for item in (items if end is None else islice(items, end))
+                if item["type"] == "message"
+            ]
+            if end is None:
+                return messages
+        else:
+            messages = []
         for stored_item in items:
             item = stored_item
-            item_type = item.get("type")
-            if simple and item_type == "message" and not include_message_ids:
-                messages.append({"role": item["role"], "content": item["content"]})
-                continue
-            adapter = None if simple else history_adapter(item)
-            if adapter is not None:
-                item = adapter.project_history(item)
+            if simple:
                 item_type = item["type"]
-            if item_type == "turn":
-                continue
-            if item_type == "model_configuration":
-                continue
-            if item_type == "reasoning":
-                pending_reasoning.append(item)
-                continue
+                if item_type == "message":
+                    if not include_message_ids and (
+                        not include_commentary or "visibility" not in item
+                    ):
+                        # Validated messages have plain text and no provider state.
+                        # Keep tool grouping even when phase labels are omitted.
+                        pending_tool_commentary = item.get("visibility") == "commentary"
+                        messages.append(
+                            {"role": item["role"], "content": item["content"]}
+                        )
+                        continue
+                elif item_type in {"turn", "reasoning", "model_configuration"}:
+                    continue
+            else:
+                item_type = item.get("type")
+                if item_type in {"turn", "model_configuration"}:
+                    continue
+                adapter = history_adapter(item)
+                if adapter is not None:
+                    item = adapter.project_history(item)
+                    item_type = item["type"]
+                if item_type == "reasoning":
+                    pending_reasoning.append(item)
+                    continue
             if item_type == "function_call":
                 call_id = item.get("call_id") or item.get("id")
                 name = item.get("name")
                 arguments = item.get("arguments")
-                converted_tool_call = self._provider_state_mapping(
-                    item,
-                    provider,
-                    api_mode,
+                converted_tool_call = (
+                    {}
+                    if simple
+                    else self._provider_state_mapping(item, provider, api_mode) or {}
                 )
-                converted_tool_call.update(
-                    {
-                        "id": call_id,
-                        "type": "function",
-                        "function": {
-                            "name": name,
-                            "arguments": arguments if arguments else "{}",
-                        },
-                    }
+                converted_tool_call["id"] = call_id
+                converted_tool_call["type"] = "function"
+                converted_tool_call["function"] = {
+                    "name": name,
+                    "arguments": arguments if arguments else "{}",
+                }
+                preceding = None
+                if (
+                    api_mode == "chat_completions"
+                    and pending_tool_commentary
+                    and messages
+                    and messages[-1].get("role") == "assistant"
+                ):
+                    preceding = messages.pop()
+                pending_tool_commentary = False
+                previous_calls = (
+                    messages[-1].get("tool_calls")
+                    if messages and messages[-1].get("role") == "assistant"
+                    else None
                 )
+                if (
+                    type(previous_calls) is list
+                    and not pending_reasoning
+                    and preceding is None
+                ):
+                    # Only the first tool needs an assistant message and list.
+                    previous_calls.append(converted_tool_call)
+                    continue
                 converted_call = {
                     "role": "assistant",
                     "tool_calls": [converted_tool_call],
@@ -1355,30 +1650,17 @@ class ChatMessages:
                         reasoning_codec,
                     )
                     pending_reasoning = []
-                if (
-                    api_mode == "chat_completions"
-                    and pending_tool_commentary
-                    and messages
-                    and messages[-1].get("role") == "assistant"
-                ):
-                    preceding = messages.pop()
+                if preceding is not None:
                     converted_call["content"] = preceding["content"]
-                    converted_call.update(
-                        {
-                            key: value
-                            for key, value in preceding.items()
-                            if key not in {"role", "content"}
-                        }
-                    )
-                pending_tool_commentary = False
+                    for key, value in preceding.items():
+                        if key not in {"role", "content"}:
+                            converted_call[key] = value
                 if (
-                    messages
-                    and messages[-1].get("role") == "assistant"
-                    and isinstance(messages[-1].get("tool_calls"), list)
+                    isinstance(previous_calls, list)
                     and "reasoning_details" not in converted_call
                     and "reasoning_content" not in converted_call
                 ):
-                    messages[-1]["tool_calls"].extend(converted_call["tool_calls"])
+                    previous_calls.extend(converted_call["tool_calls"])
                 else:
                     messages.append(converted_call)
                 continue
@@ -1497,6 +1779,22 @@ class ChatMessages:
     ) -> List[dict[str, Any]]:
         result: List[dict[str, Any]] = []
         simple, items = self._projection_items(provider, api_mode, reasoning_codec)
+        if (
+            simple
+            and reasoning_codec is not None
+            and _project_map_prefix is not None
+            and type(self._owned_items) is list
+            and len(self._owned_items) >= _MIN_NATIVE_RESPONSES_ITEMS
+        ):
+            rules = (
+                _RESPONSES_FIELDS if reasoning_updates else _RESPONSES_WITHOUT_UPDATES
+            )
+            consumed, result = _project_map_prefix(self._owned_items, "type", rules)
+            if consumed == len(self._owned_items):
+                return result
+            # Resume on the original bounded iterator. The prefix may have
+            # consumed turns and reasoning without producing output rows.
+            items = islice(items, consumed, None)
         for stored_item in items:
             item = stored_item
             if simple and item["type"] == "message":
@@ -1544,8 +1842,16 @@ class ChatMessages:
                         result.append(update)
                 continue
             if item_type == "reasoning":
+                # Verified built-in Responses codecs only replay provider state.
+                # Standalone conversion still needs the text or summary.
+                if (
+                    simple
+                    and reasoning_codec is not None
+                    and item.get("provider_state") is None
+                ):
+                    continue
                 converted_reasoning = self._reasoning_item_to_responses(
-                    item,
+                    self._safe_copy(item) if simple else item,
                     provider=provider,
                     api_mode=api_mode,
                     reasoning_codec=reasoning_codec,
@@ -1555,17 +1861,19 @@ class ChatMessages:
                 continue
 
             if item_type in {"tool_search_call", "tool_search_output"}:
-                if self._provider_state_matches(item, provider, api_mode):
-                    result.append(
-                        self._provider_state_mapping(item, provider, api_mode)
-                    )
+                state = self._provider_state_mapping(item, provider, api_mode)
+                if state is not None:
+                    result.append(state)
                 continue
 
             if item_type == "function_call":
-                response_item = self._provider_state_mapping(
-                    item,
-                    provider,
-                    api_mode,
+                response_item = (
+                    self._provider_state_mapping(
+                        item,
+                        provider,
+                        api_mode,
+                    )
+                    or {}
                 )
                 response_item.update(
                     {
@@ -1604,22 +1912,16 @@ class ChatMessages:
                     native_state = self._provider_state_mapping(
                         item, provider, api_mode
                     )
-                    has_native_state = self._provider_state_matches(
-                        item, provider, api_mode
-                    )
-                    native_state.update(
-                        {
-                            "type": "message",
-                            "role": role,
-                            "content": (
-                                copy_history(item.get("content"))
-                                if has_native_state
-                                else self._normalize_message_content_for_responses(
-                                    item.get("content")
-                                )
-                            ),
-                        }
-                    )
+                    if native_state is None:
+                        native_state = {}
+                        content = self._normalize_message_content_for_responses(
+                            item.get("content")
+                        )
+                    else:
+                        content = copy_history(item.get("content"))
+                    native_state["type"] = "message"
+                    native_state["role"] = role
+                    native_state["content"] = content
                     if item.get("phase") is not None:
                         native_state["phase"] = item.get("phase")
                     result.append(native_state)
@@ -1763,17 +2065,19 @@ class ChatMessages:
             self.namespace = persisted_namespace
 
         if isinstance(items, list):
-            if (
-                not _verified_ids
-                or not take_ownership
-                or getattr(self._restore_item_ids, "__func__", None)
-                is not ChatMessages._native_restore_ids
-            ):
-                self._restore_item_ids(restored_items)
+            native_ids = (
+                getattr(self._restore_item_ids, "__func__", None)
+                is ChatMessages._native_restore_ids
+            )
+            unique = _verified_ids and take_ownership and native_ids
+            if not unique:
+                unique = self._restore_item_ids(restored_items) is True and native_ids
             # A transferred store snapshot has no live borrowers. A custom
             # copy operation, in contrast, may have preserved caller aliases.
+            exclusive = take_ownership and type(restored_items) is list
             self._prefix = HistoryPrefix(
-                exclusive=take_ownership and type(restored_items) is list
+                exclusive=exclusive,
+                unique_ids_through=len(restored_items) if exclusive and unique else 0,
             )
             self._shared_count = 0
             self._owned_items = restored_items
@@ -1781,12 +2085,17 @@ class ChatMessages:
 
     _hydrate_implementation = _hydrate_state
 
-    def _restore_item_ids(self, items: list[dict[str, Any]]) -> None:
-        """Assign deterministic legacy IDs and reject duplicated occurrences."""
+    def _restore_item_ids(self, items: list[dict[str, Any]]) -> bool:
+        """Repair legacy IDs and report whether all IDs are plain and unique."""
+        if _unique_strings is not None and _unique_strings(items, "item_id"):
+            return True
         seen_ids: set[str] = set()
+        plain = True
         for index, item in enumerate(items):
-            if not isinstance(item, dict):
-                continue
+            if type(item) is not dict:
+                plain = False
+                if not isinstance(item, dict):
+                    continue
             item_id = item.get("item_id")
             if not isinstance(item_id, str) or not item_id:
                 item_id = legacy_item_id(
@@ -1799,6 +2108,9 @@ class ChatMessages:
             if item_id in seen_ids:
                 raise ValueError(f"Duplicate ChatMessages item_id `{item_id}`.")
             seen_ids.add(item_id)
+            if type(item_id) is not str:
+                plain = False
+        return plain
 
     _native_restore_ids = _restore_item_ids
 
@@ -2059,7 +2371,7 @@ class ChatMessages:
         return self._merge_provider_state(converted, message, provider, api_mode)
 
     def _normalize_item(self, item: Mapping[str, Any]) -> List[dict[str, Any]]:
-        normalized = copy_history(dict(item), owner=self._prefix)
+        normalized = copy_history_mapping(item, owner=self._prefix)
         return self._normalize_detached_item(normalized)
 
     def _normalize_detached_item(  # noqa: C901
@@ -2330,10 +2642,11 @@ class ChatMessages:
         item: Mapping[str, Any],
         provider: str | None,
         api_mode: str | None = None,
-    ) -> dict[str, Any]:
+    ) -> dict[str, Any] | None:
         provider_state = item.get("provider_state")
         if (
             provider is None
+            or provider_state is None
             or not isinstance(provider_state, Mapping)
             or provider_state.get("provider") != provider
             or (
@@ -2341,26 +2654,11 @@ class ChatMessages:
                 and provider_state.get("api_mode") != api_mode
             )
         ):
-            return {}
+            return None
         data = provider_state.get("data")
         if not isinstance(data, Mapping):
-            return {}
+            return None
         return self._safe_copy(dict(data))
-
-    @staticmethod
-    def _provider_state_matches(
-        item: Mapping[str, Any],
-        provider: str | None,
-        api_mode: str | None,
-    ) -> bool:
-        provider_state = item.get("provider_state")
-        return bool(
-            provider is not None
-            and isinstance(provider_state, Mapping)
-            and provider_state.get("provider") == provider
-            and provider_state.get("api_mode") in {None, api_mode}
-            and isinstance(provider_state.get("data"), Mapping)
-        )
 
     def _merge_provider_state(
         self,
@@ -2369,7 +2667,9 @@ class ChatMessages:
         provider: str | None,
         api_mode: str | None = None,
     ) -> dict[str, Any]:
-        merged = self._provider_state_mapping(item, provider, api_mode)
+        if provider is None or (type(item) is dict and "provider_state" not in item):
+            return converted
+        merged = self._provider_state_mapping(item, provider, api_mode) or {}
         merged.update(converted)
         return merged
 

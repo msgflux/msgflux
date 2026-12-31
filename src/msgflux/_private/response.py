@@ -58,6 +58,32 @@ class _ChannelReader(_StreamReader, kw_only=True):
             await self.ready.wait()
 
 
+class _JournalChannel(msgspec.Struct, eq=False):
+    """Single-consumer cursor over one kind of reasoning delta."""
+
+    kind: str
+    offset: int = 0
+    end: int = 0
+    closed: bool = False
+    reader: _ChannelReader | None = None
+    stops: deque | None = None
+
+    def stop(self) -> None:
+        # Explicit None chunks delimit reads without adding public events.
+        if self.stops is None:
+            self.stops = deque()
+        self.stops.append(self.end)
+
+    def wake(self) -> None:
+        if self.reader is not None:
+            self.reader.wake()
+
+
+class _TerminalMetadata(msgspec.Struct, frozen=True):
+    response_type: str | None
+    metadata: Any
+
+
 class StreamFinalState(msgspec.Struct, frozen=True):
     status: Literal["completed", "failed", "interrupted"]
     response_type: str | None
@@ -195,20 +221,13 @@ class BaseStreamResponse(CoreResponse):
         # Content queue
         self._queue = None
         self._pending_chunks = deque()
-        self._queue_lock = threading.Lock()
+        # History snapshots and data reads can compact the same fragment list.
+        self._queue_lock = threading.RLock()
+        self.chat_accumulator = ChatStreamAccumulator(lock=self._queue_lock)
         self._content_closed = False
 
-        # Reasoning queue
-        self._reasoning_queue = None
-        self._reasoning_pending_chunks = deque()
-        self._reasoning_queue_lock = threading.Lock()
-        self._reasoning_closed = False
-
-        # Reasoning-summary queue
-        self._reasoning_summary_queue = None
-        self._reasoning_summary_pending_chunks = deque()
-        self._reasoning_summary_queue_lock = threading.Lock()
-        self._reasoning_summary_closed = False
+        self._reasoning_channel = _JournalChannel("reasoning.delta")
+        self._summary_channel = _JournalChannel("reasoning_summary.delta")
 
         # Provider-ordered event journal. The response owns this bounded-lifetime
         # replay so independent runtime and direct consumers preserve relative
@@ -225,6 +244,7 @@ class BaseStreamResponse(CoreResponse):
         self._finalizers = []
         self._pending_finalizer_awaitables = []
         self._consumer_finalizers = []
+        self._consumer_metadata_only = True
         self._finalized = False
         self._consumer_finalized = False
         self._final_status = None
@@ -237,24 +257,6 @@ class BaseStreamResponse(CoreResponse):
         self._is_continuation_member = False
         self._finalizer_lock = threading.Lock()
         self._consumer_ownership = _StreamConsumerState()
-        self.chat_accumulator = ChatStreamAccumulator()
-
-    def _finish_queue_with_none(
-        self,
-        *,
-        queue_attr: str,
-        pending_attr: str,
-        lock_attr: str,
-        closed_attr: str,
-    ) -> None:
-        with getattr(self, lock_attr):
-            if getattr(self, closed_attr):
-                return
-            setattr(self, closed_attr, True)
-            queue = getattr(self, queue_attr)
-            getattr(self, pending_attr).append(None)
-            if queue is not None:
-                queue.wake()
 
     def _fail_stream(self, error: Exception) -> None:
         self.set_error(error)
@@ -267,15 +269,16 @@ class BaseStreamResponse(CoreResponse):
         self._finish_events()
 
     def _finish_content(self) -> None:
-        self._finish_queue_with_none(
-            queue_attr="_queue",
-            pending_attr="_pending_chunks",
-            lock_attr="_queue_lock",
-            closed_attr="_content_closed",
-        )
+        with self._queue_lock:
+            if self._content_closed:
+                return
+            self._content_closed = True
+            self._pending_chunks.append(None)
+            if self._queue is not None:
+                self._queue.wake()
 
     def _finish_events(self) -> None:
-        with self._event_queue_lock:
+        with self._queue_lock, self._event_queue_lock:
             if self._events_closed:
                 return
             self._events_closed = True
@@ -293,23 +296,21 @@ class BaseStreamResponse(CoreResponse):
         for reader in self._event_subscribers:
             reader.wake()
 
+    def _finish_channel(self, channel: _JournalChannel) -> None:
+        # Writers hold the content lock from history update through journal
+        # publication. Readers only need the journal lock.
+        with self._queue_lock, self._event_queue_lock:
+            if not channel.closed:
+                channel.closed = True
+                channel.wake()
+
     def finish_reasoning(self) -> None:
         """Close the reasoning stream without finalizing the content stream."""
-        self._finish_queue_with_none(
-            queue_attr="_reasoning_queue",
-            pending_attr="_reasoning_pending_chunks",
-            lock_attr="_reasoning_queue_lock",
-            closed_attr="_reasoning_closed",
-        )
+        self._finish_channel(self._reasoning_channel)
 
     def finish_reasoning_summary(self) -> None:
         """Close the reasoning-summary stream independently from content."""
-        self._finish_queue_with_none(
-            queue_attr="_reasoning_summary_queue",
-            pending_attr="_reasoning_summary_pending_chunks",
-            lock_attr="_reasoning_summary_queue_lock",
-            closed_attr="_reasoning_summary_closed",
-        )
+        self._finish_channel(self._summary_channel)
         if not self.reasoning_summary_event.is_set():
             self.reasoning_summary_event.set()
 
@@ -317,37 +318,20 @@ class BaseStreamResponse(CoreResponse):
     def data(self) -> Any:
         """Materialize accumulated deltas only when a caller reads the output."""
         with self._queue_lock:
-            if len(self._data_parts) > 1:
-                separator = b"" if isinstance(self._data_parts[0], bytes) else ""
-                self._data_parts = [separator.join(self._data_parts)]
-            return self._data_parts[0]
+            parts = self._data_parts
+            if len(parts) == 1:
+                return parts[0]
+            separator = b"" if isinstance(parts[0], bytes) else ""
+            output = separator.join(parts)
+            parts.clear()
+            parts.append(output)
+            return output
 
     @data.setter
     def data(self, value: Any) -> None:
         with self._queue_lock:
+            self.chat_accumulator.detach_output()
             self._data_parts = [value]
-
-    def _accumulate_data(self, data: Any) -> None:
-        if data is None:
-            return
-
-        if not isinstance(data, (str, bytes)):
-            raise TypeError(
-                "ModelStreamResponse only supports `str` or `bytes` chunks, "
-                f"got `{type(data).__name__}`."
-            )
-
-        with self._queue_lock:
-            first = self._data_parts[0]
-            if first is None:
-                self._data_parts[0] = data
-            elif isinstance(first, str if isinstance(data, str) else bytes):
-                self._data_parts.append(data)
-            else:
-                raise TypeError(
-                    "ModelStreamResponse received mixed chunk types: "
-                    f"`{type(first).__name__}` then `{type(data).__name__}`."
-                )
 
     def _signal_response_type(self) -> None:
         if not self._response_type_event.is_set():
@@ -404,13 +388,18 @@ class BaseStreamResponse(CoreResponse):
                 with self._finalizer_lock:
                     self._pending_finalizer_awaitables.append(result)
 
-    def _add_consumer_finalizer(self, finalizer) -> None:
+    def _add_consumer_finalizer(
+        self, finalizer, *, metadata_only: bool = False
+    ) -> None:
         """Run a callback after an owner has drained all stream queues."""
         final_state = None
         with self._finalizer_lock:
             if self._consumer_finalized:
-                final_state = self._build_final_state()
+                final_state = self._build_final_state(metadata_only=metadata_only)
             else:
+                # A mixed batch shares one full snapshot in registration order.
+                if not metadata_only:
+                    self._consumer_metadata_only = False
                 self._consumer_finalizers.append(finalizer)
         if final_state is not None:
             finalizer(final_state)
@@ -424,7 +413,9 @@ class BaseStreamResponse(CoreResponse):
                 return
             finalizers = list(self._consumer_finalizers)
             self._consumer_finalizers.clear()
-            final_state = self._build_final_state()
+            final_state = self._build_final_state(
+                metadata_only=self._consumer_metadata_only
+            )
 
         for finalizer in finalizers:
             finalizer(final_state)
@@ -684,13 +675,18 @@ class BaseStreamResponse(CoreResponse):
         self,
         *,
         status: Literal["completed", "failed", "interrupted"] | None = None,
-    ) -> StreamFinalState:
+        metadata_only: bool = False,
+    ) -> StreamFinalState | _TerminalMetadata:
+        if metadata_only and self.response_type is not None:
+            return _TerminalMetadata(self.response_type, self.metadata)
         resolved_status = status
         if resolved_status is None:
             resolved_status = self._final_status
         if resolved_status is None:
             resolved_status = "failed" if self.error is not None else "completed"
         final_response_type, final_output = self._settled_content(resolved_status)
+        if metadata_only:
+            return _TerminalMetadata(final_response_type, self.metadata)
         return StreamFinalState(
             status=resolved_status,
             response_type=final_response_type,
@@ -790,31 +786,50 @@ class BaseStreamResponse(CoreResponse):
         with self._queue_lock:
             if self._content_closed:
                 raise RuntimeError("Cannot add content chunk to a closed stream.")
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
 
-        try:
-            self._accumulate_data(data)
-            if accumulate_history and isinstance(data, str):
-                self.chat_accumulator.add_text(data)
-        except Exception as e:
-            self._fail_stream(e)
-            raise
+            try:
+                self.chat_accumulator.append_output(
+                    self._data_parts, data, history=accumulate_history
+                )
+            except Exception as e:
+                self._fail_stream(e)
+                raise
 
-        with self._queue_lock:
-            if self._content_closed:
-                raise RuntimeError("Cannot add content chunk to a closed stream.")
+            # Keep the content lock through publication so producers cannot
+            # reorder the journal relative to the direct reader and history.
             self._pending_chunks.append(data)
+            if _record_event:
+                self._add_event(LMStreamEvent("output.delta", data))
             if self._queue is not None:
                 self._queue.wake()
-        if _record_event:
-            self._add_event(LMStreamEvent(type="output.delta", data=data))
 
     def _add_unclassified_text(self, delta: str) -> None:
         if self._pending_message_id is None:
             self._pending_message_id = new_item_id()
         self._add_event(LMStreamEvent("output.pending", delta))
         self.first_chunk_event.set()
+
+    def _publish_classified_text(self, chunks: list[str], content: str) -> None:
+        if not chunks:
+            return
+        with self._queue_lock:
+            if self._content_closed:
+                raise RuntimeError("Cannot add content chunk to a closed stream.")
+            if self._data_parts[0] is None:
+                # Reuse the history string but preserve original chunk boundaries
+                # for direct readers. Pending events already cover the journal.
+                self._data_parts[0] = content
+                self.first_chunk_event.set()
+                self._pending_chunks.extend(chunks)
+                if self._queue is not None:
+                    self._queue.wake()
+                return
+
+        # A previous output needs the usual accumulation and type checks.
+        for chunk in chunks:
+            self.add(chunk, accumulate_history=False, _record_event=False)
 
     def _classify_streamed_text(self, chunks: list[str], *, commentary: bool) -> None:
         content = "".join(chunks)
@@ -825,8 +840,7 @@ class BaseStreamResponse(CoreResponse):
         else:
             if self.response_type is None:
                 self.set_response_type("text_generation")
-            for chunk in chunks:
-                self.add(chunk, accumulate_history=False, _record_event=False)
+            self._publish_classified_text(chunks, content)
             self.chat_accumulator.add_item(
                 {
                     "type": "message",
@@ -854,39 +868,34 @@ class BaseStreamResponse(CoreResponse):
         item_id: str | None = None,
     ):
         """Add data to the reasoning stream queue in a thread-safe way."""
-        with self._reasoning_queue_lock:
-            if self._reasoning_closed:
+        with self._queue_lock:
+            if self._reasoning_channel.closed:
                 raise RuntimeError("Cannot add reasoning chunk to a closed stream.")
-        if data is not None:
-            if history_kind == "summary":
-                self.chat_accumulator.add_reasoning(summary=str(data), item_id=item_id)
-            else:
-                self.chat_accumulator.add_reasoning(str(data), item_id=item_id)
-        if data is not None and not self.has_reasoning:
-            self.has_reasoning = True
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
-        with self._reasoning_queue_lock:
-            if self._reasoning_closed:
-                raise RuntimeError("Cannot add reasoning chunk to a closed stream.")
-            self._reasoning_pending_chunks.append(data)
-            if self._reasoning_queue is not None:
-                self._reasoning_queue.wake()
-        if data is not None:
-            self._add_event(LMStreamEvent(type="reasoning.delta", data=data))
+            if data is not None:
+                if history_kind == "summary":
+                    self.chat_accumulator.add_reasoning(
+                        summary=str(data), item_id=item_id
+                    )
+                else:
+                    self.chat_accumulator.add_reasoning(str(data), item_id=item_id)
+            if data is not None and not self.has_reasoning:
+                self.has_reasoning = True
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
+            self._publish_channel(self._reasoning_channel, data, "reasoning")
 
     def add_commentary(self, data: str, *, _record_event: bool = True) -> None:
         """Publish a user-visible intermediate assistant message."""
         if not data:
             return
-        with self._event_queue_lock:
+        with self._queue_lock:
             if self._events_closed:
                 raise RuntimeError("Cannot add an event to a closed stream.")
-        self.commentary.append(data)
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
-        if _record_event:
-            self._add_event(LMStreamEvent(type="commentary.delta", data=data))
+            self.commentary.append(data)
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
+            if _record_event:
+                self._add_event(LMStreamEvent(type="commentary.delta", data=data))
 
     def _message_end_payload(
         self,
@@ -910,42 +919,85 @@ class BaseStreamResponse(CoreResponse):
 
     def add_reasoning_summary(self, data: Any, *, item_id: str | None = None):
         """Add a summary delta without presenting it as chain-of-thought."""
-        with self._reasoning_summary_queue_lock:
-            if self._reasoning_summary_closed:
+        with self._queue_lock:
+            if self._summary_channel.closed:
                 raise RuntimeError(
                     "Cannot add reasoning-summary chunk to a closed stream."
                 )
-        if data is not None:
-            self.chat_accumulator.add_reasoning(summary=str(data), item_id=item_id)
-            self.has_reasoning_summary = True
-            if not self.reasoning_summary_event.is_set():
-                self.reasoning_summary_event.set()
-        if not self.first_chunk_event.is_set():
-            self.first_chunk_event.set()
-        with self._reasoning_summary_queue_lock:
-            if self._reasoning_summary_closed:
-                raise RuntimeError(
-                    "Cannot add reasoning-summary chunk to a closed stream."
-                )
-            self._reasoning_summary_pending_chunks.append(data)
-            if self._reasoning_summary_queue is not None:
-                self._reasoning_summary_queue.wake()
-        if data is not None:
-            self._add_event(LMStreamEvent(type="reasoning_summary.delta", data=data))
+            if data is not None:
+                self.chat_accumulator.add_reasoning(summary=str(data), item_id=item_id)
+                self.has_reasoning_summary = True
+                if not self.reasoning_summary_event.is_set():
+                    self.reasoning_summary_event.set()
+            if not self.first_chunk_event.is_set():
+                self.first_chunk_event.set()
+            self._publish_channel(self._summary_channel, data, "reasoning-summary")
 
+    def _publish_channel(self, channel: _JournalChannel, data: Any, label: str) -> None:
+        with self._event_queue_lock:
+            if channel.closed or self._events_closed:
+                raise RuntimeError(f"Cannot add {label} chunk to a closed stream.")
+            if data is None:
+                channel.stop()
+            else:
+                if channel.offset == channel.end and not channel.stops:
+                    channel.offset = len(self._events)
+                self._events.append(LMStreamEvent(channel.kind, data))
+                channel.end = len(self._events)
+                self._wake_journal_readers()
+            channel.wake()
+
+    async def _next_channel_chunk(
+        self, channel: _JournalChannel, reader: _ChannelReader
+    ):
+        # Only consumers on the bound loop access pending. Producers append
+        # to the journal and wake the reader under the same lock.
+        while not reader.pending:
+            with self._event_queue_lock:
+                if channel.stops and channel.offset == channel.stops[0]:
+                    channel.stops.popleft()
+                    return None
+                if channel.offset == channel.end:
+                    if channel.closed:
+                        return None
+                    reader.prepare_wait()
+                else:
+                    end = channel.stops[0] if channel.stops else channel.end
+                    if channel.offset + 1 == end:
+                        # The end always follows a delta for this channel.
+                        channel.offset = end
+                        return self._events[end - 1].data
+                    limit = min(end, channel.offset + _JOURNAL_BATCH_SIZE)
+                    events = self._events[channel.offset : limit]
+                    channel.offset = limit
+                    for event in events:
+                        if event.type == channel.kind:
+                            reader.pending.append(event.data)
+                    if reader.pending:
+                        break
+            if reader.waiting:
+                await reader.ready.wait()
+            else:
+                await asyncio.sleep(0)
+        return reader.pending.popleft()
+
+    @staticmethod
     def _bind_channel(
-        self, attr: str, lock, pending: deque, method: str
+        owner, attr: str, lock, pending: deque | None, method: str
     ) -> _ChannelReader:
         loop = asyncio.get_running_loop()
-        reader = getattr(self, attr)
+        reader = getattr(owner, attr)
         if reader is None:
             with lock:
-                reader = getattr(self, attr)
+                reader = getattr(owner, attr)
                 if reader is None:
                     reader = _ChannelReader(
-                        loop, asyncio.Event(), pending=pending, lock=lock
+                        loop,
+                        asyncio.Event(),
+                        pending=deque() if pending is None else pending,
+                        lock=lock,
                     )
-                    setattr(self, attr, reader)
+                    setattr(owner, attr, reader)
         if reader.loop is not loop:
             raise RuntimeError(
                 f"BaseStreamResponse.{method}() must run on the same event loop."
@@ -955,7 +1007,7 @@ class BaseStreamResponse(CoreResponse):
     async def next_chunk(self) -> Optional[Union[bytes, str]]:
         """Return the next content chunk, or None when the stream is complete."""
         queue = self._bind_channel(
-            "_queue", self._queue_lock, self._pending_chunks, "consume"
+            self, "_queue", self._queue_lock, self._pending_chunks, "consume"
         )
         chunk = await queue.get()
         if chunk is None:
@@ -1005,14 +1057,12 @@ class BaseStreamResponse(CoreResponse):
 
     async def consume_reasoning(self) -> AsyncGenerator[str, None]:
         """Async generator that yields reasoning chunks until None is received."""
-        queue = self._bind_channel(
-            "_reasoning_queue",
-            self._reasoning_queue_lock,
-            self._reasoning_pending_chunks,
-            "consume_reasoning",
+        channel = self._reasoning_channel
+        reader = self._bind_channel(
+            channel, "reader", self._event_queue_lock, None, "consume_reasoning"
         )
         while True:
-            chunk = await queue.get()
+            chunk = await self._next_channel_chunk(channel, reader)
             if chunk is None:
                 if self._source_error is not None:
                     raise self._source_error
@@ -1036,14 +1086,12 @@ class BaseStreamResponse(CoreResponse):
 
     async def consume_reasoning_summary(self) -> AsyncGenerator[str, None]:
         """Yield reasoning-summary chunks without conflating them with CoT."""
-        queue = self._bind_channel(
-            "_reasoning_summary_queue",
-            self._reasoning_summary_queue_lock,
-            self._reasoning_summary_pending_chunks,
-            "consume_reasoning_summary",
+        channel = self._summary_channel
+        reader = self._bind_channel(
+            channel, "reader", self._event_queue_lock, None, "consume_reasoning_summary"
         )
         while True:
-            chunk = await queue.get()
+            chunk = await self._next_channel_chunk(channel, reader)
             if chunk is None:
                 if self._source_error is not None:
                     raise self._source_error

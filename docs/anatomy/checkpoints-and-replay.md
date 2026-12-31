@@ -277,6 +277,12 @@ original order so legacy IDs still use the same positions.
 These checks cost work proportional to the existing history. Incremental
 writes reduce rewritten data; they do not promise constant-time saves.
 
+A new SQLite run with a verified archive receipt can reuse the previous
+run's partial manifest page when writing its first checkpoint. The next
+append can use the resulting page from the same cache. The store evicts
+superseded heads and retains at most 256 partial pages. Reads still verify
+the stored bytes independently.
+
 An append only removes the previous partial manifest page, and only when no
 other run of the thread references it. A full sweep for orphaned segments, for
 example after forks or replaced runs, is explicit:
@@ -311,11 +317,26 @@ avoids building another temporary index for an `IN` list. Single references,
 keys containing embedded NULs and connections without `json_each` keep the
 parameterized `IN` query. The manifest determines occurrence order.
 
+SQLite records a private `_messages.payload_size_hint` alongside the inline
+entries or manifest. Writers count each encoded occurrence, including repeated
+references. Appends carry the previous estimate forward and charge the delta.
+Legacy prefixes and deferred rows can be uncounted, and JSON text contributes
+its character count. The estimate only decides whether to start a bounded
+handoff. The reader still enforces the actual budget and validates the archive
+when it declines a transfer. The hint is outside the manifest digest.
+
+For validation without a handoff, a compatible native `msgspec-ext` wheel can
+check compact MessagePack frames inside the same SQLite read transaction.
+A left join returns missing positions and all unrecognized rows to the usual
+error checks and decoder. The optional extension loads on the private
+connection when Python supports connection-local extension controls.
+Without it, validation consumes the regular indexed cursor.
+
 Both checkpoint stores verify each manifest segment's content hash before
-decoding it. For ordinary entries containing only `item_id` and `item_ref`,
+decoding it. For entries with `item_id`, `item_ref` and an optional `turn` flag,
 a typed msgspec JSON decoder checks the page shape, entry bounds and
 identifiers. Every required field contributes one colon to the JSON bytes.
-When the count matches the required fields exactly, there is no room for
+After accounting for each decoded `turn` flag, an exact count leaves no room for
 an extra or duplicate key. Colons in strings can increase the count, so
 the reader checks ambiguous pages by re-encoding them. If the bytes differ,
 the original parser checks for duplicate keys and preserves extensions.
@@ -329,12 +350,25 @@ cursor. Its payload stays on disk until the next page is requested. This
 trades more indexed queries on long turns for bounded read-ahead when tool
 results are large. Full reads still check all payloads.
 
+SQLite marks new turn events with `turn: true` in their occurrence entries.
+This lets paginated HTTP and coding session observers skip the payloads for
+turn start, pause, resume and completion events that ChatML would discard.
+The reader still considers every occurrence when locating the cursor and
+checking for an older page. A page containing only turn events can therefore
+produce an empty ChatML result. Entries without the flag use the ordinary
+read path, including older checkpoints. Direct history reads, replay and
+forks still restore the full trajectory. A projected page does not check the
+integrity of a skipped payload.
+
 When scrolling a segmented history, each SQLite store remembers up to
 32 cursor positions for 60 seconds after their last use. Positions expire
 on access. Each records the validated segment reference and cumulative
-count for a requested or returned cursor. It retains no messages or decoded
-pages. A hit restarts the normal manifest reader at that segment, where the
-reader checks the digest, parent link and cursor again.
+count for a requested or returned cursor. During pagination the store can
+also retain two validated manifest segments of at most 24 KiB each before
+decoding. It reads the rows again and reuses decoded entries only when the
+reference and bytes match. It rechecks parent links and the cursor on every
+read. Completing a traversal or closing the store releases these segments.
+The cache holds occurrence metadata only, never message payloads.
 
 Positions are scoped to the connection, namespace, thread, run state digest
 and SQLite change counters, including the schema version. Writes can thus
@@ -392,8 +426,10 @@ Subagents inherit their parent's store through the execution context.
 
 The SQLite writer keeps per-save CPU and I/O low:
 
-- New message payloads use MessagePack by default. The encoder accepts
-  exact `dict` and `list` containers with string keys and JSON scalars.
+- New message payloads use MessagePack by default. The built-in SQLite codecs
+  prepare each new payload once and reuse the temporary tree for both the
+  canonical content-addressed reference and the stored frame. The encoder
+  accepts exact `dict` and `list` containers with string keys and JSON scalars.
   Non-native values, non-finite floats and integers outside the MessagePack
   range use the existing JSON conversion. The writer can also select JSON
   for every new item with `item_codec="json"`.
