@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import tempfile
 import tomllib
 from pathlib import Path
@@ -26,6 +27,7 @@ from msgflux.runtime.service.extensions import (
     ServiceExtensionConfig,
 )
 from msgflux.runtime.service.http.config import ServiceHTTPConfig
+from msgflux.runtime.service.sse import SSEConfig
 from msgflux.runtime.service.store import validate_identifier
 from msgflux.runtime.service.subscriptions import AgentSubscribeRequest
 from msgflux.utils.imports import load_factory, validate_factory_path
@@ -36,6 +38,7 @@ __all__ = [
     "initialize_service_config",
     "load_factory",
     "load_extension_catalog",
+    "load_event_sources",
     "load_service_manifest",
     "validate_factory_path",
 ]
@@ -141,6 +144,10 @@ class _ServiceConfig(msgspec.Struct, forbid_unknown_fields=True):
     )
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
     mcp: _MCPConfig | None = None
+    event_sources: dict[str, SSEConfig] = msgspec.field(default_factory=dict)
+
+    def __post_init__(self):
+        _validate_source_names(self.event_sources)
 
 
 class ServiceManifest(msgspec.Struct, frozen=True):
@@ -153,6 +160,7 @@ class ServiceManifest(msgspec.Struct, frozen=True):
     service_extension_catalog: ServiceExtensionCatalog
     http: ServiceHTTPConfig = msgspec.field(default_factory=ServiceHTTPConfig)
     mcp_admin: bool = False
+    event_sources: dict[str, SSEConfig] = msgspec.field(default_factory=dict)
 
 
 def default_service_config_path() -> Path:
@@ -257,6 +265,38 @@ def _read_config_document(path: Path, *, cwd: Path | None = None):
     return manifest_path, raw, document
 
 
+def _validate_source_names(sources):
+    for name in sources:
+        if name == "mcp" or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name):
+            raise ValueError("Invalid or reserved event source name")
+
+
+def load_event_sources(path: Path) -> dict[str, SSEConfig]:
+    """Read source declarations without loading factories or resolving secrets."""
+    _, _, document = _read_config_document(path)
+    sources = msgspec.convert(
+        document.get("event_sources", {}), type=dict[str, SSEConfig]
+    )
+    _validate_source_names(sources)
+    return sources
+
+
+def _convert_service_config(document) -> _ServiceConfig:
+    """Expand aliases in the parsed copy, retaining the original request schema."""
+    agents = document.get("agents")
+    if isinstance(agents, dict):
+        for agent in agents.values():
+            subscriptions = (
+                agent.get("subscriptions") if isinstance(agent, dict) else None
+            )
+            if not isinstance(subscriptions, list):
+                continue
+            for entry in subscriptions:
+                if isinstance(entry, dict) and entry.get("source", "mcp") != "mcp":
+                    entry.setdefault("server", entry["source"])
+    return msgspec.convert(document, type=_ServiceConfig, strict=True)
+
+
 def load_extension_catalog(path: Path) -> AgentExtensionCatalog:
     """Read only discovery declarations, even before agents have a model configured."""
     manifest_path, _, document = _read_config_document(path)
@@ -282,7 +322,7 @@ def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceMani
     """Parse and resolve the config without importing user factories."""
     manifest_path, raw, document = _read_config_document(path, cwd=cwd)
     try:
-        config = msgspec.convert(document, type=_ServiceConfig, strict=True)
+        config = _convert_service_config(document)
     except msgspec.ValidationError as exc:
         raise ValueError(f"Invalid service config {manifest_path}: {exc}") from exc
 
@@ -322,6 +362,7 @@ def load_service_manifest(path: Path, *, cwd: Path | None = None) -> ServiceMani
         digest=hashlib.sha256(raw).hexdigest(),
         defaults=config.defaults,
         agents=config.agents,
+        event_sources=config.event_sources,
         coding_catalog=coding_catalog,
         extension_catalog=extension_catalog,
         service_extension_catalog=service_extension_catalog,

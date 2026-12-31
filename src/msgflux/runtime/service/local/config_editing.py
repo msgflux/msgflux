@@ -10,7 +10,7 @@ from pathlib import Path
 import msgspec
 
 from msgflux.runtime.service.local.files import _fsync_directory, process_lock
-from msgflux.runtime.service.local.manifest import _ServiceConfig
+from msgflux.runtime.service.local.manifest import _convert_service_config
 
 
 def toml_parser():
@@ -71,7 +71,7 @@ def edit_service_config(
 
 def _validate_document(document, target):
     try:
-        msgspec.convert(document.unwrap(), type=_ServiceConfig, strict=True)
+        _convert_service_config(document.unwrap())
     except msgspec.ValidationError as error:
         raise ValueError(f"Invalid service config {target}: {error}") from error
 
