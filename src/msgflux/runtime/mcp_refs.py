@@ -189,11 +189,16 @@ class BorrowedMCPClient:
     """Proxy calls to a shared MCP client on the registry event loop."""
 
     def __init__(
-        self, client: Any, loop: asyncio.AbstractEventLoop, handle: _LeaseHandle
+        self,
+        client: Any,
+        loop: asyncio.AbstractEventLoop,
+        handle: _LeaseHandle,
+        bindings: dict | None = None,
     ) -> None:
         self._client = client
         self._loop = loop
         self._handle = handle
+        self._bindings = bindings or {}
 
     @property
     def target_loop(self) -> asyncio.AbstractEventLoop:
@@ -219,6 +224,8 @@ class BorrowedMCPClient:
     async def call_tool(
         self, name: str, arguments: Any = None, *args: Any, **kwargs: Any
     ):
+        if fixed := self._bindings.get(name):
+            arguments = {**(arguments or {}), **fixed}
         return await self._invoke("call_tool", name, arguments, *args, **kwargs)
 
     async def list_tools(self, *args: Any, **kwargs: Any):
@@ -240,10 +247,12 @@ class BorrowedMCPClient:
         return await self._invoke("ping")
 
 
-def make_borrowed_client(binding: Any, lease: Any, loop: Any):
+def make_borrowed_client(
+    binding: Any, lease: Any, loop: Any, bindings: dict | None = None
+):
     """Build the proxy/handle pair for a registry lease binding."""
     handle = _LeaseHandle(lease, loop)
-    proxy = BorrowedMCPClient(binding.client, loop, handle)
+    proxy = BorrowedMCPClient(binding.client, loop, handle, bindings)
     return proxy, handle
 
 

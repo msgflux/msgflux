@@ -75,9 +75,18 @@ class _ToolsConfig(msgspec.Struct, forbid_unknown_fields=True):
     deferred: list[str] | None = None
 
 
+class _AgentMCPTool(msgspec.Struct, forbid_unknown_fields=True):
+    bind: dict[str, str | bool | int | float]
+
+    def __post_init__(self):
+        if not self.bind or any(not key.strip() for key in self.bind):
+            raise ValueError("MCP bind requires named arguments")
+
+
 class _AgentMCP(msgspec.Struct, forbid_unknown_fields=True):
     include_tools: tuple[str, ...] | None = None
     exclude_tools: tuple[str, ...] | None = None
+    tools: dict[str, _AgentMCPTool] = msgspec.field(default_factory=dict)
 
     def reference(self, server: str) -> MCPServerRef:
         if self.include_tools is not None and self.exclude_tools is not None:
@@ -89,7 +98,12 @@ class _AgentMCP(msgspec.Struct, forbid_unknown_fields=True):
             if tool != tool.strip():
                 raise ValueError("MCP tool names cannot have surrounding whitespace")
         return MCPServerRef(
-            server, include_tools=self.include_tools, exclude_tools=self.exclude_tools
+            server,
+            include_tools=self.include_tools,
+            exclude_tools=self.exclude_tools,
+            tool_config={
+                name: {"bind": tool.bind} for name, tool in self.tools.items()
+            },
         )
 
 
