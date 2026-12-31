@@ -113,25 +113,35 @@ serialization, and `apply()` semantics.
 
 ## 4. **Inline**
 
+`Inline` workflows use plain state dictionaries and delta returns rather than a
+shared `Message`. Steps return an [`Update`](../update.md) or a top-level delta
+mapping; built-in modules with `response_mode="<path>:"` return `Update`
+objects directly.
+
 ```python
-import msgflux.nn.functional as F
+import msgflux as mf
+import msgflux.nn as nn
 
 
-def preprocess(msg):
-    msg.preprocessed_content = msg.content.upper()
-    return msg
+def preprocess(state):
+    return {"content": state["content"].upper()}
 
-def analyze(msg):
-    msg.outputs.analysis = f"Analyzed: {msg.preprocessed_content}"
-    return msg
 
-modules = {"preprocess": preprocess, "analyze": analyze}
+def analyze(state):
+    return mf.Update().set("outputs.analysis", f"Analyzed: {state['content']}")
 
-msg = Message(content="hello world")
-F.inline("preprocess -> analyze", modules, msg)
 
-print(msg.outputs.analysis)  # "Analyzed: HELLO WORLD"
+flux = mf.Inline(
+    "preprocess -> analyze",
+    {"preprocess": preprocess, "analyze": analyze},
+)
+
+state = flux({"content": "hello world"})
+print(state["outputs"]["analysis"])  # "Analyzed: HELLO WORLD"
 ```
+
+See the [Inline documentation](../inline.md) for state deltas, checkpoints, and
+time travel.
 
 ---
 

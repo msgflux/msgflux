@@ -227,13 +227,13 @@ class Embedder(Module, metaclass=AutoParams):
         self, message: Union[str, List[str], Message], **kwargs
     ) -> Dict[str, Any]:
         """Prepare task inputs."""
-        if isinstance(message, dotdict):
+        if self._is_message_envelope(message):
             data = self._extract_message_values(self.task, message)
         else:
             data = message
 
         model_preference = kwargs.pop("model_preference", None)
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         return {"data": data, "model_preference": model_preference}

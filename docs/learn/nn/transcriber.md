@@ -182,26 +182,25 @@ Transcribers are often the first step in a voice processing pipeline.
     class Speech2Text(nn.Transcriber):
         model          = mf.Model.speech_to_text("openai/whisper-1")
         message_fields = {"task_multimodal": {"audio": "user_audio"}}
-        response_mode  = "content"
+        response_mode  = "content:"
 
     class Analyzer(nn.Agent):
         """Analyzes the transcribed text."""
-        model          = mf.Model.chat_completion("openai/gpt-4.1-mini")
+        model          = mf.Model.chat_completion("openai/gpt-6-luna")
         message_fields = {"task": "content"}
-        response_mode  = "analysis"
+        response_mode  = "analysis:"
 
     transcriber = Speech2Text()
     analyzer = Analyzer()
 
     pipeline = mf.Inline(
-        "{user_audio is not None? transcriber} -> analyzer",
+        "{user_audio is not None ? transcriber} -> analyzer",
         {"transcriber": transcriber, "analyzer": analyzer},
     )
 
-    msg = mf.dotdict(user_audio="/path/to/voice_note.mp3")
-    pipeline(msg)
-    print(f"Transcript: {msg.content}")
-    print(f"Analysis: {msg.analysis}")
+    state = pipeline({"user_audio": "/path/to/voice_note.mp3"})
+    print(f"Transcript: {state['content']}")
+    print(f"Analysis: {state['analysis']}")
     ```
 
 ---

@@ -169,7 +169,7 @@ class Speaker(Module, metaclass=AutoParams):
             )
 
     def _prepare_inputs(self, message: Union[str, Message], **kwargs) -> Dict[str, str]:
-        if isinstance(message, dotdict):
+        if self._is_message_envelope(message):
             data = self._extract_message_values(self.task, message)
             if data is None:
                 raise ValueError(f"No text found in paths: `{self.task}`")
@@ -179,7 +179,7 @@ class Speaker(Module, metaclass=AutoParams):
             raise ValueError(f"Unsupported message type: `{type(message)}`")
 
         model_preference = kwargs.pop("model_preference", None)
-        if model_preference is None and isinstance(message, dotdict):
+        if model_preference is None and self._is_message_envelope(message):
             model_preference = self.get_model_preference_from_message(message)
 
         return {"data": data, "model_preference": model_preference}

@@ -39,6 +39,24 @@ _CURRENT_HISTORY_ORIGIN: contextvars.ContextVar[_HistoryOrigin | None] = (
     contextvars.ContextVar("msgflux_history_origin", default=None)
 )
 
+_INLINE_STATE_ENVELOPE: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "msgflux_inline_state_envelope", default=False
+)
+
+
+@contextmanager
+def inline_state_context():
+    """Mark plain mappings as Inline state envelopes for built-in modules."""
+    token = _INLINE_STATE_ENVELOPE.set(True)
+    try:
+        yield
+    finally:
+        _INLINE_STATE_ENVELOPE.reset(token)
+
+
+def is_inline_state_context() -> bool:
+    return _INLINE_STATE_ENVELOPE.get()
+
 
 @contextmanager
 def _history_origin_context(origin: _HistoryOrigin | None):
