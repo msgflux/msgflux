@@ -166,8 +166,7 @@ def _parameters(agent, operation, *, asynchronous=False):
         model_messages=operation.messages.copy(),
         model_preference=operation.state.get("model_preference"),
         drain_notifications=False,
-        transform_tool_catalog=not asynchronous,
-        transform_system_prompt=not asynchronous,
+        defer_transforms=asynchronous,
     )
 
 
@@ -291,13 +290,7 @@ async def acompact(agent, scope):
         if skipped is not None:
             return skipped
         params = _parameters(agent, operation, asynchronous=True)
-        params = await agent._atransform_model_tool_catalog(
-            params, vars={}, scope=operation.scope
-        )
-        params.system_prompt = agent._build_system_prompt(
-            vars={}, tool_catalog=params.tool_catalog, apply_hooks=False
-        )
-        params = await agent._atransform_model_system_prompt(
+        params = await agent._afinalize_model_execution(
             params, vars={}, scope=operation.scope
         )
         preference = operation.state.get("model_preference")

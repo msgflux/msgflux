@@ -397,7 +397,11 @@ async def test_restore_identity_is_local_to_store(store, tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("change", ["deleted", "edited", "trigger"])
-async def test_stale_restore_encodes_only_missing_payloads(store, monkeypatch, change):
+@pytest.mark.parametrize("json_each", [True, False])
+async def test_stale_restore_encodes_only_missing_payloads(
+    store, monkeypatch, change, json_each
+):
+    store._has_json_each = json_each
     original = _items(2 * MANIFEST_PAGE_SIZE + 1)
     with closing(SQLiteCheckpointStore(store.path)) as writer:
         _commit(writer, original)
@@ -432,6 +436,38 @@ async def test_stale_restore_encodes_only_missing_payloads(store, monkeypatch, c
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [0, 2])
+async def test_deferred_restore_encodes_only_missing_payloads_once(
+    tmp_path, monkeypatch, missing
+):
+    from msgflux.data.stores.providers import sqlite
+
+    path = tmp_path / "deferred.db"
+    items = _items(2542)
+    with closing(SQLiteCheckpointStore(path)) as writer:
+        _commit(writer, items)
+    store = SQLiteCheckpointStore(path)
+    reader = SQLiteCheckpointStore(path)
+    try:
+        owner = HistoryPrefix()
+        restored = await reader._aload_checkpoint("ns", "thread", prefix=owner)
+        timeline = restored["messages"]["items"]
+        timeline.extend(_item(f"new-{index}") for index in range(missing))
+        prepared = Mock(wraps=sqlite.encode_msgpack_item_prepared)
+        monkeypatch.setattr(sqlite, "encode_msgpack_item_prepared", prepared)
+        encoded = Mock(wraps=store._encode_item)
+        monkeypatch.setattr(store, "_encode_item", encoded)
+        monkeypatch.setattr(sqlite, "encode_msgpack_item", encoded)
+        await _commit_restored(store, timeline, owner)
+        assert prepared.call_count == 0
+        assert encoded.call_count == missing
+        assert store.load_state("ns", "thread", "next")["messages"]["items"] == timeline
+    finally:
+        reader.close()
+        store.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("codec", ["json", "msgpack"])
 async def test_stale_restore_reuses_validated_hash_inputs(tmp_path, monkeypatch, codec):
     path = tmp_path / "hashes.db"
@@ -459,6 +495,9 @@ async def test_stale_restore_reuses_validated_hash_inputs(tmp_path, monkeypatch,
             )
             patch.setattr(
                 "msgflux.data.stores.providers.sqlite.item_payload_ref", redundant
+            )
+            patch.setattr(
+                "msgflux.data.stores.providers.sqlite.build_manifest", redundant
             )
             await _commit_restored(store, timeline, owner)
         assert store._last_history.hash_state.hexdigest() == expected
@@ -521,6 +560,11 @@ async def test_restored_manifest_only_writes_suffix(store, monkeypatch, length):
     writes = _count_writes(store, monkeypatch)
     commit = _commit(store, restored, "next")
     assert writes.call_count == 1
+    # A restored prefix contributes its size without encoding its rows again.
+    (size,) = store._conn.execute(
+        "SELECT sum(length(item)) FROM checkpoint_message_items"
+    ).fetchone()
+    assert store._last_history.payload_size == size
     assert store._restored_manifest is None
     assert (
         store._last_history.hash_state.hexdigest() == fingerprint_items(restored, 0)[1]
@@ -706,3 +750,54 @@ def test_stream_format_follows_only_the_reused_sqlite_prefix(store):
     items[0] = {"role": "assistant", "content": "legacy", "item_id": "0"}
     _commit(store, items, "changed")
     assert store._last_history.stream_format.through == 0
+
+
+@pytest.mark.parametrize("extra", [1, MANIFEST_PAGE_SIZE])
+def test_verified_run_hands_partial_page_to_next_append(store, monkeypatch, extra):
+    previous = _verified_history(store)
+    items = previous + [_item(f"y{i:03}") for i in range(extra)]
+    read = Mock(wraps=store._read_manifest_segment)
+    monkeypatch.setattr(store, "_read_manifest_segment", read)
+    second = _commit(store, items, "second")
+    store.append_state("ns", "thread", "second", [_item("z")], base=second.base)
+    read.assert_not_called()
+    assert len(store._head_cache) == 1
+    assert store.load_state("ns", "thread", "first")["messages"]["items"] == previous
+    assert store.load_state("ns", "thread", "second")["messages"]["items"] == [
+        *items,
+        _item("z"),
+    ]
+
+
+def test_cached_partial_page_cannot_hide_external_corruption(store, monkeypatch):
+    items = _verified_history(store)
+    head = store._last_history.manifest["head"]
+    assert head in store._head_cache
+    with closing(sqlite3.connect(store.path)) as writer, writer:
+        writer.execute(
+            "UPDATE checkpoint_manifest_segments SET data=? WHERE segment_ref=?",
+            (b"{}", head),
+        )
+    # A fresh run can rebuild from its supplied history. Reading the damaged
+    # original must still fail even while its decoded head remains cached.
+    writes = _count_writes(store, monkeypatch)
+    second = _commit(store, [*items, _item("x2")], "second")
+    assert writes.call_count == len(items) + 1
+    assert store.load_state("ns", "thread", "second") == second.state
+    with pytest.raises(ValueError, match="digest mismatch"):
+        store.load_state("ns", "thread", "first")
+
+
+def test_partial_page_rollback_keeps_previous_history(store, monkeypatch):
+    items = _verified_history(store)
+    previous = store._last_history
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            store, "_capture_archive", Mock(side_effect=RuntimeError("abort"))
+        )
+        with pytest.raises(RuntimeError, match="abort"):
+            _commit(store, [*items, _item("x2")], "failed")
+    assert store._last_history is previous
+    assert store.load_state("ns", "thread", "failed") is None
+    retry = _commit(store, [*items, _item("x3")], "retry")
+    assert store.load_state("ns", "thread", "retry") == retry.state

@@ -283,7 +283,8 @@ class TestModelStreamResponse:
         assert final_states[0].output == "hello"
         assert list(stream._pending_chunks) == ["hello", None]
 
-    def test_model_stream_response_finish_closes_without_public_add(self):
+    @pytest.mark.asyncio
+    async def test_model_stream_response_finish_closes_without_public_add(self):
         stream = ModelStreamResponse(mode="sync")
         stream.set_response_type("text_generation")
         stream.add("hello")
@@ -293,9 +294,10 @@ class TestModelStreamResponse:
 
         assert stream.data == "hello"
         assert list(stream._pending_chunks) == ["hello", None]
-        assert list(stream._reasoning_pending_chunks) == [None]
+        assert [v async for v in stream.consume_reasoning()] == []
 
-    def test_model_stream_response_can_finish_reasoning_before_content(self):
+    @pytest.mark.asyncio
+    async def test_model_stream_response_can_finish_reasoning_before_content(self):
         stream = ModelStreamResponse(mode="sync")
         stream.add_reasoning("thinking")
 
@@ -305,7 +307,7 @@ class TestModelStreamResponse:
 
         assert stream.reasoning is None
         assert stream.data == "answer"
-        assert list(stream._reasoning_pending_chunks) == ["thinking", None]
+        assert [v async for v in stream.consume_reasoning()] == ["thinking"]
         assert list(stream._pending_chunks) == ["answer", None]
 
     @pytest.mark.asyncio
@@ -762,3 +764,311 @@ async def test_producer_on_another_loop_wakes_channel_thread_safely():
     await asyncio.to_thread(asyncio.run, publish())
     assert await asyncio.wait_for(pending, 2) == "other loop"
     assert await stream.next_chunk() is None
+
+
+@pytest.mark.asyncio
+async def test_late_reasoning_readers_resume_across_journal_batches():
+    stream = ModelStreamResponse(mode="async")
+    stream.add_reasoning("first")
+    stream.add_reasoning(None)
+    stream.add_reasoning_summary("summary")
+    for _ in range(150):
+        stream.add("x")
+    for i in range(130):
+        stream.add_reasoning(str(i))
+        stream.add_reasoning_summary(str(-i))
+    stream.finish()
+    assert stream._reasoning_channel.reader is None
+    assert stream._summary_channel.reader is None
+    assert [v async for v in stream.consume_reasoning()] == ["first"]
+    partial = stream.consume_reasoning()
+    assert await anext(partial) == "0"
+    await partial.aclose()
+    assert [v async for v in stream.consume_reasoning()] == [
+        str(i) for i in range(1, 130)
+    ]
+    assert [v async for v in stream.consume_reasoning_summary()] == [
+        "summary",
+        *(str(-i) for i in range(130)),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reasoning_readers_wake_and_finish_independently_of_content():
+    stream = ModelStreamResponse(mode="async")
+
+    async def collect(source):
+        return [v async for v in source]
+
+    reasoning = asyncio.create_task(collect(stream.consume_reasoning()))
+    summary = asyncio.create_task(collect(stream.consume_reasoning_summary()))
+    await asyncio.sleep(0)
+
+    def publish():
+        for i in range(257):
+            stream.add_reasoning(str(i))
+            stream.add_reasoning_summary(str(-i))
+        stream.finish_reasoning()
+        stream.finish_reasoning_summary()
+
+    async with asyncio.timeout(3):
+        await asyncio.to_thread(publish)
+        assert await reasoning == [str(i) for i in range(257)]
+        assert await summary == [str(-i) for i in range(257)]
+    stream.add("answer")
+    stream.finish()
+    assert [v async for v in stream.consume()] == ["answer"]
+
+
+@pytest.mark.asyncio
+async def test_classified_text_shares_history_string_and_preserves_chunks():
+    stream = ModelStreamResponse(mode="async")
+    chunks = ["olá", " ", "世界", "🍀"] * 40
+    waiting = asyncio.create_task(stream.next_chunk())
+    await asyncio.sleep(0)
+    for chunk in chunks:
+        stream._add_unclassified_text(chunk)
+    assert not waiting.done()
+    stream._classify_streamed_text(chunks, commentary=False)
+    assert stream.data is stream.chat_accumulator.snapshot()[0]["content"]
+    assert stream.data == "".join(chunks)
+    assert await asyncio.wait_for(waiting, 1) == chunks[0]
+    stream.finish()
+    assert [v async for v in stream.consume()] == chunks[1:]
+    assert [e.data async for e in stream.consume_events()] == chunks
+
+
+@pytest.mark.asyncio
+async def test_classified_text_keeps_prior_output_and_rejects_closed_content():
+    stream = ModelStreamResponse(mode="async")
+    stream.add("prefix")
+    stream._classify_streamed_text(["a", "b"], commentary=False)
+    stream.finish()
+    assert stream.data == "prefixab"
+    assert [v async for v in stream.consume()] == ["prefix", "a", "b"]
+    with pytest.raises(RuntimeError, match="closed stream"):
+        stream._classify_streamed_text(["late"], commentary=False)
+
+
+@pytest.mark.parametrize("count", [2, 255, 256, 257, 600])
+def test_final_state_reuses_matching_stream_output(count):
+    stream = ModelStreamResponse()
+    states = []
+    stream.add_finalizer(states.append)
+    for i in range(count):
+        stream.add(f"é{i}水🍀")
+    stream.finish()
+    assert states[0].output == "".join(f"é{i}水🍀" for i in range(count))
+    assert states[0].items[0]["content"] is states[0].output
+
+
+def test_partial_output_sharing_preserves_snapshot_and_message_boundaries():
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    assert stream.data == "ab"
+    before = stream.chat_accumulator.snapshot()
+    stream.add("c")
+    stream.add_reasoning("separate")
+    stream.add("d")
+    stream.add("e")
+    assert stream.data == "abcde"
+    assert before[0]["content"] == "ab"
+    after = stream.chat_accumulator.snapshot()
+    assert [item.get("content") for item in after] == ["abc", None, "de"]
+
+
+@pytest.mark.parametrize("mismatch", [0, 256])
+def test_stream_output_never_replaces_distinct_history(mismatch):
+    stream = ModelStreamResponse()
+    for i in range(257):
+        stream.add("x", accumulate_history=False)
+        stream.chat_accumulator.add_text("y" if i == mismatch else "x")
+    assert stream.data == "x" * 257
+    assert stream.chat_accumulator.snapshot()[0]["content"] == (
+        "x" * mismatch + "y" + "x" * (256 - mismatch)
+    )
+
+
+def test_history_read_compacts_shared_output_before_response_read():
+    stream = ModelStreamResponse()
+    for i in range(600):
+        stream.add(str(i))
+    snapshot = stream.chat_accumulator.snapshot()
+    assert snapshot[0]["content"] is stream.data
+    stream.add("more")
+    assert stream.data == snapshot[0]["content"] + "more"
+    assert stream.chat_accumulator.snapshot()[0]["content"] is stream.data
+
+
+def test_history_only_append_detaches_shared_output():
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    stream.chat_accumulator.add_text("history")
+    stream.add("c")
+    assert stream.data == "abc"
+    assert stream.chat_accumulator.snapshot()[0]["content"] == "abhistoryc"
+
+
+def test_output_only_append_and_replacement_detach_shared_history():
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    stream.add("output", accumulate_history=False)
+    assert stream.data == "aboutput"
+    assert stream.chat_accumulator.snapshot()[0]["content"] == "ab"
+    stream = ModelStreamResponse()
+    stream.add("a")
+    stream.add("b")
+    stream.data = "replaced"
+    stream.add("c")
+    assert stream.data == "replacedc"
+    assert stream.chat_accumulator.snapshot()[0]["content"] == "abc"
+
+
+def test_native_tool_history_releases_removed_output_message():
+    stream = ModelStreamResponse()
+    stream.add("part")
+    history = stream.chat_accumulator
+    history.add_item({"type": "function_call", "name": "lookup"})
+    history.attach_native_assistant(provider="test", api_mode="chat", provider_state={})
+    assert history._output_item is None
+    stream.add("two")
+    assert stream.data == "parttwo"
+    items = history.snapshot()
+    assert items[0]["type"] == "function_call"
+    assert items[1]["content"] == "two"
+
+
+@pytest.mark.asyncio
+async def test_invalid_content_closes_both_readers_after_valid_prefix():
+    stream = ModelStreamResponse()
+    stream.add("prefix")
+    with pytest.raises(TypeError, match="mixed chunk types"):
+        stream.add(b"invalid")
+    with pytest.raises(RuntimeError, match="closed stream"):
+        stream.add("late")
+    assert await stream.next_chunk() == "prefix"
+    with pytest.raises(TypeError, match="mixed chunk types"):
+        await stream.next_chunk()
+    events = stream.consume_events()
+    assert (await anext(events)).data == "prefix"
+    with pytest.raises(TypeError, match="mixed chunk types"):
+        await anext(events)
+    assert stream.data == "prefix"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("publish", "consume", "key", "kind"),
+    [
+        ("add", "consume", "content", "output.delta"),
+        ("add_reasoning", "consume_reasoning", "text", "reasoning.delta"),
+        (
+            "add_reasoning_summary",
+            "consume_reasoning_summary",
+            "summary",
+            "reasoning_summary.delta",
+        ),
+    ],
+)
+async def test_parallel_writers_preserve_history_order(publish, consume, key, kind):
+    from threading import Barrier
+
+    stream = ModelStreamResponse()
+    start = Barrier(2, timeout=5)
+
+    def write(prefix):
+        add = getattr(stream, publish)
+        start.wait()
+        for i in range(512):
+            add(f"{prefix}{i} ")
+
+    await asyncio.gather(asyncio.to_thread(write, "a"), asyncio.to_thread(write, "b"))
+    stream.finish()
+    direct = [chunk async for chunk in getattr(stream, consume)()]
+    replay = [
+        event.data async for event in stream.consume_events() if event.type == kind
+    ]
+    assert len(direct) == len(set(direct)) == 1024
+    assert direct == replay
+    assert "".join(direct) == stream.chat_accumulator.snapshot()[0][key]
+    if key == "content":
+        assert "".join(direct) == stream.data
+
+
+def test_snapshot_detaches_tool_arguments_and_later_deltas():
+    history = ModelStreamResponse().chat_accumulator
+    history.add_tool_call_delta(0, call_id="call", name="lookup", arguments='{"x":')
+    history.add_tool_call_delta(0, arguments="1")
+    partial = history.snapshot()
+    history.add_tool_call_delta(0, arguments="}")
+    assert partial[0]["arguments"] == '{"x":1'
+    partial[0]["name"] = "changed"
+    current = history.snapshot()
+    assert current[0]["name"] == "lookup"
+    assert current[0]["arguments"] == '{"x":1}'
+
+
+def test_snapshot_preserves_provider_aliases_cycles_and_isolation():
+    history = ModelStreamResponse().chat_accumulator
+    shared = []
+    state = {"original": shared, "alias": shared}
+    shared.append(state)
+    history.add_reasoning("a", provider_state=state)
+    history.add_reasoning("b")
+    shared.append("caller change")
+    first = history.snapshot()[0]
+    assert first["text"] == "ab"
+    copied = first["provider_state"]["data"]
+    assert copied is not state
+    assert copied["original"] is copied["alias"]
+    assert copied["alias"][0] is copied
+    assert len(copied["original"]) == 1
+    copied["alias"].clear()
+    assert len(history.snapshot()[0]["provider_state"]["data"]["original"]) == 1
+
+
+def test_snapshot_preserves_custom_copy_hooks_once_per_graph():
+    class Opaque:
+        copies = 0
+
+        def __deepcopy__(self, memo):
+            type(self).copies += 1
+            return type(self)()
+
+    history = ModelStreamResponse().chat_accumulator
+    value = Opaque()
+    history.add_item({"type": "custom", "a": value, "b": value})
+    assert Opaque.copies == 1
+    item = history.snapshot()[0]
+    assert Opaque.copies == 2
+    assert item["a"] is item["b"]
+    assert item["a"] is not value
+
+
+def test_stream_snapshots_skip_deepcopy_for_flat_deltas_and_plain_state(monkeypatch):
+    from msgflux._private import history_copy
+    from msgflux._private.stream_text import StreamText
+
+    def unexpected(*_args):
+        pytest.fail("Ordinary stream snapshots should not need deepcopy")
+
+    monkeypatch.setattr(history_copy, "deepcopy", unexpected)
+    monkeypatch.setattr(StreamText, "__deepcopy__", unexpected)
+    stream = ModelStreamResponse()
+    for part in ("a", "b"):
+        stream.add_reasoning(part)
+    stream.add("answer")
+    items = stream.chat_accumulator.snapshot()
+    assert items[0]["text"] == "ab"
+    assert items[1]["content"] is stream.data
+
+    history = ModelStreamResponse().chat_accumulator
+    payload = {"data": [{"tags": ["a"], "blob": b"raw"}]}
+    history.add_item(payload)
+    payload["data"][0]["tags"].append("caller")
+    snapshot = history.snapshot()
+    snapshot[0]["data"][0]["tags"].append("reader")
+    assert history.snapshot()[0]["data"] == [{"tags": ["a"], "blob": b"raw"}]

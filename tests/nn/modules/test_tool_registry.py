@@ -95,6 +95,83 @@ def test_registry_replace_preserves_executor_ownership():
         )
 
 
+def test_catalog_views_detach_mutable_entries_until_the_definition_changes():
+    definition = make_definition()
+    registry = ToolRegistry("warehouse_tools", [definition])
+    first = registry.catalog_view("thread_a")
+    second = registry.catalog_view("thread_b")
+    assert first.entries[0] is not second.entries[0]
+    first.entries[0].input_schema["properties"]["sku"]["type"] = "integer"
+    first.entries[0].annotations["changed"] = True
+    assert second.entries[0].input_schema == definition.input_schema
+    assert definition.input_schema["properties"]["sku"]["type"] == "string"
+    assert registry.catalog_view("thread_a").entries[0].input_schema == (
+        definition.input_schema
+    )
+
+    updated = msgspec.structs.replace(
+        definition,
+        description="Updated lookup.",
+        input_schema={
+            "type": "object",
+            "properties": {"value": {"type": "number"}},
+        },
+    )
+    registry.replace(updated)
+    changed = registry.catalog_view("thread_a")
+    assert changed.entries[0].description == "Updated lookup."
+    assert changed.entries[0].input_schema == updated.input_schema
+
+    registry.remove("lookup")
+    registry.add(definition)
+    restored = registry.catalog_view("thread_a")
+    assert restored.entries[0].description == definition.description
+    assert restored.entries[0].input_schema == definition.input_schema
+
+
+def test_catalog_schema_projection_keeps_nested_isolation_and_opaque_values():
+    shared = ["a"]
+    marker = object()
+
+    class Marker:
+        pass
+
+    opaque = Marker()
+    definition = make_definition(
+        "opaque",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "value": {"type": "string"},
+                "alias_a": shared,
+                "alias_b": shared,
+            },
+            "x-tuple": (1, 2),
+            "x-marker": marker,
+            "x-opaque": opaque,
+        },
+    )
+    view = ToolRegistry("warehouse_tools", [definition]).catalog_view("thread_a")
+    schema = view.entries[0].input_schema
+    assert schema["x-tuple"] == (1, 2)
+    assert schema["x-marker"] is not marker and type(schema["x-marker"]) is object
+    assert type(schema["x-opaque"]) is Marker
+    assert schema["x-opaque"] is not opaque
+    assert schema["properties"]["alias_a"] is schema["properties"]["alias_b"]
+    assert schema["properties"]["alias_a"] is not shared
+    projected = view.portable_schemas()
+    projected[0]["function"]["parameters"]["properties"]["value"]["type"] = "integer"
+    projected[0]["function"]["parameters"]["properties"]["alias_a"].append("changed")
+    again = view.portable_schemas()[0]["function"]
+    assert again["name"] == "opaque"
+    assert again["description"] == "Look up an inventory item."
+    assert again["parameters"]["properties"]["value"]["type"] == "string"
+    assert again["parameters"]["properties"]["alias_a"] == ["a"]
+    assert again["parameters"]["properties"]["alias_b"] == ["a"]
+    assert again["parameters"]["x-tuple"] == (1, 2)
+    assert type(again["parameters"]["x-opaque"]) is Marker
+
+
 def test_registry_deepcopy_copies_definition_executor_reference():
     registry = ToolRegistry("warehouse_tools", [make_definition()])
 
@@ -288,3 +365,82 @@ def test_catalog_view_projects_portable_schemas_and_annotations():
         }
     ]
     assert view.annotations == {"lookup": {"sku": str}}
+
+
+def test_catalog_annotations_detach_each_projection_and_keep_type_identity():
+    definition = make_definition(annotations={"sku": str, "return": "Item"})
+    registry = ToolRegistry("warehouse_tools", [definition])
+    view = registry.catalog_view("thread_a")
+    projected = view.annotations["lookup"]
+    assert projected["sku"] is str
+    assert projected["return"] == "Item"
+    projected.clear()
+    assert view.entries[0].annotations == {"sku": str, "return": "Item"}
+    view.entries[0].annotations.clear()
+    assert definition.annotations == {"sku": str, "return": "Item"}
+
+
+def test_catalog_annotations_keep_nested_aliases_and_custom_copy_hooks():
+    class Annotation:
+        def __deepcopy__(self, memo):
+            return Annotation()
+
+    shared = [Annotation()]
+    definition = make_definition(annotations={"sku": shared, "return": shared})
+    view = ToolRegistry("warehouse_tools", [definition]).catalog_view("thread_a")
+    entry = view.entries[0].annotations
+    projected = view.annotations["lookup"]
+    for source, copied in [(definition.annotations, entry), (entry, projected)]:
+        assert copied["sku"] is copied["return"]
+        assert copied["sku"] is not source["sku"]
+        assert copied["sku"][0] is not source["sku"][0]
+
+
+def test_tool_spec_preserves_legacy_annotation_pair_conversion():
+    from msgflux.tools import ToolSpec
+
+    spec = ToolSpec.from_function_schema(
+        {
+            "type": "function",
+            "function": {"name": "lookup", "parameters": {"type": "object"}},
+        },
+        annotations=[("sku", str)],
+    )
+    assert spec.annotations == {"sku": str}
+
+
+def test_warm_catalog_refreshes_mutable_fields_and_validates_metadata():
+    definition = make_definition(annotations={"sku": str}, metadata={"strict": True})
+    registry = ToolRegistry("warehouse", [definition])
+    first = registry.catalog_view("a").entries[0]
+    definition.input_schema["required"].append("store")
+    definition.annotations["store"] = int
+    definition.metadata.update(strict=False, execution_namespace="inventory")
+    second = registry.catalog_view("b").entries[0]
+    assert second.namespace == "inventory"
+    assert second.strict is False
+    assert first.strict is True
+    assert first.input_schema["required"] == ["sku"]
+    assert first.annotations == {"sku": str}
+    second.annotations.clear()
+    second.input_schema.clear()
+    third = registry.catalog_view("a").entries[0]
+    assert third.input_schema["required"] == ["sku", "store"]
+    assert third.annotations == {"sku": str, "store": int}
+    definition.metadata["strict"] = 0
+    with pytest.raises(TypeError, match="strict"):
+        registry.catalog_view("b")
+
+
+def test_catalog_templates_exclude_request_payloads_and_reset_on_clear_and_copy():
+    registry = ToolRegistry("warehouse", [make_definition(annotations={"sku": str})])
+    registry.catalog_view("a")
+    template = registry._templates["lookup"]
+    assert template.input_schema == template.annotations == {}
+    assert "_templates" not in registry.__getstate__()
+    restored = deepcopy(registry)
+    assert restored._templates == {}
+    assert restored.catalog_view("b").entries[0].annotations == {"sku": str}
+    registry.clear()
+    registry.add(make_definition(description="Replacement"))
+    assert registry.catalog_view("b").entries[0].description == "Replacement"
