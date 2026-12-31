@@ -49,8 +49,29 @@ def test_response_cache_is_partitioned_by_execution_account(monkeypatch):
     model = GroqChatCompletion(model_id="openai/gpt-oss-20b", enable_cache=True)
     kwargs = {"messages": [{"role": "user", "content": "same prompt"}]}
     with execution_context(scope=ExecutionScope(account_name="work")):
-        model._store_cache("work response", **kwargs)
+        key, cached = model._lookup_cache(kwargs)
+        assert cached is None
+        model._store_cache(key, "work response")
     with execution_context(scope=ExecutionScope(account_name="personal")):
-        assert model._check_cache(**kwargs) is None
+        personal_key, cached = model._lookup_cache(kwargs)
+        assert personal_key != key
+        assert cached is None
     with execution_context(scope=ExecutionScope(account_name="work")):
-        assert model._check_cache(**kwargs) == "work response"
+        assert model._lookup_cache(kwargs) == (key, "work response")
+
+
+def test_disabled_response_cache_skips_key_generation(monkeypatch):
+    from msgflux.models import openai_compatible
+    from msgflux.models.providers.groq import GroqChatCompletion
+
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+
+    def unexpected_key(**_kwargs):
+        raise AssertionError("disabled cache generated a key")
+
+    monkeypatch.setattr(openai_compatible, "generate_cache_key", unexpected_key)
+    model = GroqChatCompletion(model_id="openai/gpt-oss-20b", enable_cache=False)
+    key, cached = model._lookup_cache({"messages": []})
+    assert key is None and cached is None
+    model._store_cache(key, "response")
+    assert model._response_cache is None

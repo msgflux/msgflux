@@ -454,12 +454,15 @@ def test_read_page_rejects_json_array():
         list(iter_manifest_entries(_descriptor(ref, 1), store.read))
 
 
-def test_read_page_rejects_duplicate_json_keys():
+@pytest.mark.parametrize(
+    "duplicate", [b'"meta":1,"meta":2', b'"turn":true,"turn":true']
+)
+def test_read_page_rejects_duplicate_json_keys(duplicate):
     store = PageStore()
     ref = _store_raw(
         store,
         b'{"parent":null,"count":1,"entries":[{"item_id":"itm_1",'
-        b'"item_ref":"item_1","meta":1,"meta":2}]}',
+        b'"item_ref":"item_1",' + duplicate + b"}]}",
     )
 
     with pytest.raises(ValueError, match="duplicate"):
@@ -776,3 +779,35 @@ def test_duplicate_key_cannot_replace_a_required_field(raw):
     ref = _store_raw(store, raw)
     with pytest.raises(ValueError, match="duplicate"):
         list(iter_manifest_pages(_descriptor(ref, 1), store.read))
+
+
+def test_manifest_detaches_each_entry_before_generator_resumes():
+    entry = _entry(1, metadata={"labels": ["first"]})
+
+    def records():
+        yield entry
+        entry["metadata"]["labels"][0] = "second"
+        yield entry
+
+    store = PageStore()
+    descriptor = build_manifest(records(), store.write)
+    assert list(iter_manifest_entries(descriptor, store.read)) == [
+        _entry(1, metadata={"labels": ["first"]}),
+        _entry(1, metadata={"labels": ["second"]}),
+    ]
+
+
+def test_manifest_custom_mapping_preserves_validation_path():
+    from collections import UserDict
+
+    store = PageStore()
+    entry = _entry(1, metadata=UserDict(labels=["ok"]))
+    descriptor = build_manifest([entry], store.write)
+    assert list(iter_manifest_entries(descriptor, store.read)) == [
+        _entry(1, metadata={"labels": ["ok"]})
+    ]
+    entry["metadata"]["labels"].append(float("nan"))
+    with pytest.raises(
+        ValueError, match=r"entry\[0\]\.metadata\.labels\[1\].*non-finite"
+    ):
+        build_manifest([entry], store.write)

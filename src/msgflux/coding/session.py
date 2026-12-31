@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from msgflux.coding.checkpoints import CodingCheckpointExtension
 from msgflux.coding.watcher import _SessionWatcher
+from msgflux.data.stores.history import _projection_options
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.nn.modules.agent import Agent
 from msgflux.runtime.compaction import CompactionResult
@@ -235,7 +236,10 @@ class CodingSession:
         """Return the service's durable and live projection for this thread."""
         return snapshot_record(
             await self.service.snapshot(
-                self._thread_id, limit=limit, at_item_id=at_item_id
+                self._thread_id,
+                limit=limit,
+                at_item_id=at_item_id,
+                **_projection_options(self.service.snapshot, limit is not None),
             )
         )
 
@@ -249,7 +253,11 @@ class CodingSession:
     async def _watch(self, limit):
         # Subscribe before projecting the snapshot, preserving the service's
         # atomic attach boundary. Conversion failures still close the observer.
-        async with self.service.watch(self.thread_id, limit=limit) as watcher:
+        async with self.service.watch(
+            self.thread_id,
+            limit=limit,
+            **_projection_options(self.service.watch, limit is not None),
+        ) as watcher:
             yield _SessionWatcher(watcher)
 
     async def runs(self) -> tuple[RunSummary, ...]:

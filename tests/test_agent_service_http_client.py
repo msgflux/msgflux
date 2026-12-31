@@ -558,3 +558,40 @@ async def test_watch_exit_closes_owned_response_stream():
             assert closed == []
         assert closed == ["body"]
         assert not http.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host", ["localhost", "LOCALHOST", "127.0.0.1", "127.0.0.2", "[::1]"]
+)
+async def test_owned_loopback_client_requests_identity(host):
+    client = AgentServiceClient(f"http://{host}:8000", token="token")
+    try:
+        assert client._client.headers["Accept-Encoding"] == "identity"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "host", ["localhost.example.org", "192.0.2.1", "[2001:db8::1]"]
+)
+async def test_remote_client_keeps_default_negotiation(host):
+    client = AgentServiceClient(f"https://{host}", token="token")
+    try:
+        async with httpx2.AsyncClient(trust_env=False) as default:
+            assert (
+                client._client.headers["Accept-Encoding"]
+                == default.headers["Accept-Encoding"]
+            )
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_borrowed_loopback_client_keeps_caller_encoding():
+    async with httpx2.AsyncClient(headers={"Accept-Encoding": "gzip"}) as http:
+        client = AgentServiceClient("http://127.0.0.1", token="token", client=http)
+        assert client._client.headers["Accept-Encoding"] == "gzip"
+        await client.aclose()
+        assert not http.is_closed
