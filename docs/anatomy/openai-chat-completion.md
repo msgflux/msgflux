@@ -319,6 +319,13 @@ results. Long strings remain shared, and nested or extended records retain
 the general encoder's ordering, depth and type checks. Only protocol
 literals are precomputed. The builder keeps no per-conversation cache.
 
+For a top-level `tools` list, the builder checks the optional native JSON
+eligibility guard and encodes that schema subtree as one standard-library JSON
+fragment. This preserves the builder's exact float spelling and escapes while
+avoiding Python recursion over hundreds of schema objects. Unsupported values,
+invalid Unicode, deep trees and environments without the guard fall back to
+the general encoder.
+
 The async transport lets other tasks run during sizing and upload. Each HTTP
 attempt snapshots the request before yielding during sizing. A steering message accepted
 during an upload goes to the run inbox. It can enter a subsequent model call

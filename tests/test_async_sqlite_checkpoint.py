@@ -276,3 +276,26 @@ def test_custom_snapshot_writers_use_comparison(store, monkeypatch, method):
     assert manual.agent._snapshot_stamp(store, manual.messages, "running") is not None
     monkeypatch.setattr(store, method, lambda *args: None)
     assert manual.agent._snapshot_stamp(store, manual.messages, "running") is None
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+@pytest.mark.parametrize("materialized", [False, True])
+def test_restore_steps_pause_after_each_complete_page(
+    store, offset, materialized, monkeypatch
+):
+    from msgflux.data.stores._manifest import MANIFEST_PAGE_SIZE
+
+    count = 2 * MANIFEST_PAGE_SIZE + offset
+    _seed(store, count=count)
+    state = store._conn.execute("SELECT state FROM checkpoints").fetchone()[0]
+    if materialized:
+        read = store._iter_message_items
+        monkeypatch.setattr(
+            store, "_iter_message_items", lambda *a, **kw: list(read(*a, **kw))
+        )
+    steps = store._restore_steps("service-test", "t", state)
+    for _ in range(count // MANIFEST_PAGE_SIZE):
+        assert next(steps) is None
+    items = next(steps)["messages"]["items"]
+    assert [item["item_id"] for item in items] == [str(i) for i in range(count)]
+    assert list(steps) == []

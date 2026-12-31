@@ -880,6 +880,28 @@ codec for the supported Python versions. A client using only the core package
 can install `httpx2[zstd]>=2.16.0` to enable that decoder; httpx2 advertises its
 available decoders automatically.
 
+When `AgentServiceClient` creates its own HTTP client, it requests uncompressed
+responses for `localhost` and loopback IP addresses such as `127.0.0.1` and
+`::1`. This avoids compression work on local snapshots and SSE streams.
+Other hostnames keep normal negotiation, without a DNS lookup to classify them.
+To control negotiation yourself, pass a configured HTTP client:
+
+```python
+import httpx2
+
+from msgflux.runtime.service.http.client import AgentServiceClient
+
+async def read_local_snapshot(token, thread_id):
+    async with httpx2.AsyncClient(
+        headers={"Accept-Encoding": "gzip"}, trust_env=False
+    ) as http:
+        client = AgentServiceClient("http://127.0.0.1:8000", token=token, client=http)
+        return await client.snapshot(thread_id)
+```
+
+This client asks for gzip even on loopback. The caller owns the connection
+pool and closes it when the context exits.
+
 Compression uses the normal `Content-Encoding` and `Vary: Accept-Encoding`
 headers. SSE output is compressed incrementally and flushed as chunks are sent,
 so clients can receive the snapshot and progress while the Agent is still
