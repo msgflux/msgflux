@@ -100,7 +100,7 @@ def _approval_phase_evidence(phase, count):
     return "uncertain", count, ("Pending approval phase is unsupported.",)
 
 
-def checkpoint_reasons(session, checkpoint, thread_id, run_id):
+def checkpoint_reasons(session, checkpoint, thread_id, run_id, *, scope=None):
     """Use Agent recovery guards to retain their concrete refusal reasons."""
     reasons = []
     if checkpoint.get("status") not in {"completed", "interrupted"}:
@@ -112,7 +112,8 @@ def checkpoint_reasons(session, checkpoint, thread_id, run_id):
     except TaskPauseRequestedError as exc:
         reasons.append(str(exc))
     try:
-        with session.context(session.scope(thread_id, run_id=run_id)):
+        active_scope = scope or session.scope(thread_id, run_id=run_id)
+        with session.context(active_scope):
             session.agent._validate_checkpoint_workspace(checkpoint)
     except TaskPauseRequestedError as exc:
         reasons.append(str(exc))

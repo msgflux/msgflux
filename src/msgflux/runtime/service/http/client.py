@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import aclosing, asynccontextmanager
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 from urllib.parse import quote, urlencode
@@ -173,6 +174,15 @@ class RemoteThreadWatcher:
                 await self._source_events.aclose()
 
 
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 class AgentServiceClient:
     """Async client for the versioned AgentService HTTP API.
 
@@ -216,6 +226,9 @@ class AgentServiceClient:
             # ambient HTTP_PROXY/ALL_PROXY configuration.
             trust_env=False,
         )
+        if self._owns_client and _is_loopback(httpx2.URL(self.base_url).host):
+            # Avoid compressing large snapshots and flushing each local SSE delta.
+            self._client.headers["Accept-Encoding"] = "identity"
 
     async def aclose(self) -> None:
         if self._owns_client:

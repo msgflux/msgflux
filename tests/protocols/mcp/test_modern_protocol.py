@@ -58,7 +58,9 @@ async def test_modern_probe_and_per_request_metadata():
         assert (
             params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
         )
-        assert "io.modelcontextprotocol/clientCapabilities" in params["_meta"]
+        assert params["_meta"]["io.modelcontextprotocol/clientCapabilities"] == {
+            "elicitation": {"form": {}}
+        }
 
 
 @pytest.mark.asyncio
