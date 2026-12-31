@@ -248,3 +248,22 @@ def test_explicit_delete_remains_available_alongside_bash(deferred):
     assert "bash" in options.tools_active
     selected = options.tools_deferred if deferred else options.tools_active
     assert "delete" in selected
+
+
+def test_bot_defaults_and_explicit_extension_override(tmp_path):
+    config = tmp_path / "config.toml"
+    config.write_text("""[defaults]
+agent = "reviewer"
+model = "provider/model-id"
+[agents.reviewer]
+preset = "bot"
+[agents.plain]
+preset = "bot"
+extensions = []
+""")
+    agents = load_service_manifest(config).coding_catalog.agents
+    bot = agents["reviewer"]
+    assert bot == coding_agent_options("reviewer", "provider/model-id", preset="bot")
+    assert bot.extensions == ("autonomy",)
+    assert bot.permissions == bot.tools_active == bot.tools_deferred == ()
+    assert agents["plain"].extensions == ()

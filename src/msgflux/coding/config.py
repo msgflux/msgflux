@@ -138,7 +138,7 @@ def coding_agent_options(
     deferred: tuple[str, ...] | None = None,
     prompt_file: Path | None = None,
     subagents: tuple[str, ...] = (),
-    extensions: tuple[str, ...] = (),
+    extensions: tuple[str, ...] | None = None,
 ) -> CodingAgentOptions:
     """Resolve explicit settings over builtin defaults for Python or TOML callers."""
     defaults = get_coding_preset(preset) if preset is not None else None
@@ -170,7 +170,11 @@ def coding_agent_options(
         instructions=defaults.instructions if defaults else None,
         prompt_file=prompt_file,
         subagents=subagents,
-        extensions=extensions,
+        extensions=extensions
+        if extensions is not None
+        else defaults.extensions
+        if defaults
+        else (),
     )
     return resolve_coding_agent_options(options)
 
