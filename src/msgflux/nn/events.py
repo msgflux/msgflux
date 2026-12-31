@@ -9,6 +9,11 @@ from msgflux.runtime.context import ExecutionScope
 from msgflux.runtime.events import EventType, emit_event
 
 
+class _SilentTurnEnd:
+    def __init__(self, stop_reason: str):
+        self.stop_reason = stop_reason
+
+
 def _model_response_event_data(
     *,
     response_type: str | None,

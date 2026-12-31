@@ -481,3 +481,139 @@ async def test_accepted_steering_survives_terminal_checkpoint_failure_and_reopen
 async def _collect_events(stream, output):
     async for event in stream:
         output.append(event)
+
+
+@pytest.mark.parametrize("entry", ["sync", "async", "events"])
+@pytest.mark.asyncio
+async def test_end_turn_completes_without_an_assistant_message(tmp_path, entry):
+    from msgflux.tools.builtin import end_turn
+
+    checkpoints = SQLiteCheckpointStore(tmp_path / "checkpoints.sqlite")
+    inbox = SQLiteAgentInboxStore(tmp_path / "inbox.sqlite")
+    agent = _agent(checkpoint_store=checkpoints, inbox_store=inbox, tools=[end_turn])
+    response = _tool_response("end_turn", "finish-turn")
+    agent.generator.forward = Mock(return_value=response)
+    agent.generator.aforward = AsyncMock(return_value=response)
+    try:
+        if entry == "events":
+            events = [
+                event async for event in agent.stream_events("check", scope=_scope())
+            ]
+            assert not any(
+                event.type in {EventType.MESSAGE_START, EventType.MESSAGE_END}
+                for event in events
+            )
+            assert events[-1].type == EventType.RUN_END
+            assert events[-1].data == {
+                "outcome": "completed",
+                "stop_reason": "end_turn",
+            }
+        elif entry == "async":
+            assert await agent.acall("check", scope=_scope()) is None
+        else:
+            assert agent("check", scope=_scope()) is None
+        state = checkpoints.load_state("steering_agent", "thread", "run")
+        assert state["status"] == "completed"
+        assert state["messages"]["items"][-1]["metadata"]["stop_reason"] == "end_turn"
+        assert not any(
+            item.get("type") == "message" and item.get("role") == "assistant"
+            for item in state["messages"]["items"]
+        )
+        generator = (
+            agent.generator.forward if entry == "sync" else agent.generator.aforward
+        )
+        assert generator.call_count == 1
+    finally:
+        checkpoints.close()
+        inbox.close()
+
+
+@pytest.mark.asyncio
+async def test_end_turn_gives_already_accepted_steering_a_model_request(tmp_path):
+    from msgflux.tools.builtin import end_turn
+
+    checkpoints = SQLiteCheckpointStore(tmp_path / "checkpoints.sqlite")
+    inbox = SQLiteAgentInboxStore(tmp_path / "inbox.sqlite")
+    agent = _agent(checkpoint_store=checkpoints, inbox_store=inbox, tools=[end_turn])
+    requests = []
+
+    async def generate(**kwargs):
+        requests.append(kwargs["messages"].to_chatml())
+        if len(requests) == 1:
+            get_execution_context()["agent_inbox"].user_message("Update the check")
+            return _tool_response("end_turn", "first-finish")
+        return _tool_response("end_turn", "second-finish")
+
+    agent.generator.aforward = AsyncMock(side_effect=generate)
+    try:
+        assert await agent.acall("check", scope=_scope()) is None
+        assert len(requests) == 2
+        assert "Update the check" in str(requests[1])
+    finally:
+        checkpoints.close()
+        inbox.close()
+
+
+@pytest.mark.asyncio
+async def test_end_turn_after_streamed_steering_does_not_open_an_empty_message(
+    tmp_path,
+):
+    from msgflux.tools.builtin import end_turn
+
+    checkpoints = SQLiteCheckpointStore(tmp_path / "checkpoints.sqlite")
+    inbox = SQLiteAgentInboxStore(tmp_path / "inbox.sqlite")
+    agent = _agent(
+        checkpoint_store=checkpoints,
+        inbox_store=inbox,
+        tools=[end_turn],
+        config={"stream": True},
+    )
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def generate(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            return _tool_response("end_turn", "finish-turn")
+
+        response = ModelStreamResponse(mode="async")
+        response.set_response_type("text_generation")
+
+        async def produce():
+            response.add("First response")
+            started.set()
+            await release.wait()
+            response.finish()
+
+        asyncio.create_task(produce())
+        return response
+
+    agent.generator.aforward = AsyncMock(side_effect=generate)
+    events = []
+    task = asyncio.create_task(
+        _collect_events(agent.stream_events("check", scope=_scope()), events)
+    )
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        agent.agent_inbox.fork(
+            namespace="steering_agent", thread_id="thread", run_id="run"
+        ).user_message("Another check")
+        release.set()
+        await asyncio.wait_for(task, 3)
+        assert calls == 2
+        assert sum(event.type == EventType.MESSAGE_START for event in events) == 1
+        assert [
+            event.data["content"]
+            for event in events
+            if event.type == EventType.MESSAGE_END
+        ] == ["First response"]
+        assert events[-1].type == EventType.RUN_END
+        assert events[-1].data["stop_reason"] == "end_turn"
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        checkpoints.close()
+        inbox.close()

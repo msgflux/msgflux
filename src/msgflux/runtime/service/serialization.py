@@ -330,8 +330,22 @@ def _projected_checkpoint_answer(checkpoint: dict) -> str | None:
     return None
 
 
+def _silent_turn(checkpoint: dict) -> bool:
+    state = checkpoint.get("messages")
+    items = state.get("items") if isinstance(state, dict) else None
+    if not isinstance(items, list) or not items:
+        return False
+    last = items[-1]
+    if not isinstance(last, Mapping) or last.get("type") != "turn":
+        return False
+    metadata = last.get("metadata")
+    return isinstance(metadata, Mapping) and metadata.get("silent") is True
+
+
 def checkpoint_answer(checkpoint: dict) -> str | None:
     """Extract final assistant text, if present, from a completed checkpoint."""
+    if _silent_turn(checkpoint):
+        return None
     response_text = checkpoint.get("response_text")
     if isinstance(response_text, str):
         return response_text

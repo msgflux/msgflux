@@ -2,6 +2,34 @@
 
 msgFlux provides built-in tools that work out of the box:
 
+## End a turn silently
+
+Add `end_turn` to the Agent's tool list to let it complete a turn without a
+final assistant message.
+
+```python
+from msgflux.nn import Agent
+from msgflux.tools.builtin import end_turn
+
+monitor = Agent(
+    name="inventory-monitor",
+    model=model,
+    tools=[check_inventory, end_turn],
+    system_prompt=(
+        "Check inventory. Report changes to the user. "
+        "If there are no changes, call end_turn."
+    ),
+)
+```
+
+This example gives the Agent an application-supplied `check_inventory` tool and
+a way to finish quietly when it has nothing to report. The Agent records the tool
+call and completes the checkpoint. Event consumers receive `run.end` with
+`outcome="completed"` and `stop_reason="end_turn"`. An accepted steering message
+gets a model request before the run can finish. Any previously published progress
+remains visible. The thread can receive new steering immediately, including
+[scheduled messages](../service-local.md#schedule-a-message).
+
 ## Send a progress message
 
 For models without a trusted Responses `commentary` phase, add
