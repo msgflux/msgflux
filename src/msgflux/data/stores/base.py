@@ -503,12 +503,13 @@ class CheckpointStore(ABC):
         *,
         at_item_id: str | None,
         position: Literal["before", "at"],
+        _owned: bool = False,
     ) -> dict[str, Any]:
-        """Copy a state and optionally truncate it at a safe timeline boundary."""
+        """Fork a private decoded tree or isolate a borrowed state first."""
         if position not in {"before", "at"}:
             raise ValueError("`position` must be either 'before' or 'at'.")
 
-        forked = deepcopy(dict(state))
+        forked = dict(state) if _owned else deepcopy(dict(state))
         if at_item_id is None:
             return forked
         if not isinstance(at_item_id, str) or not at_item_id:
@@ -532,7 +533,7 @@ class CheckpointStore(ABC):
             raise ValueError(f"Checkpoint item_id `{at_item_id}` is not unique.")
 
         end_index = matches[0] + (1 if position == "at" else 0)
-        selected_items = deepcopy(items[:end_index])
+        selected_items = items[:end_index] if _owned else deepcopy(items[:end_index])
         cls._validate_fork_boundary(selected_items)
         scopes = (
             messages.get("metadata", {}).get("runtime", {}).get("context_scopes", {})
@@ -548,7 +549,7 @@ class CheckpointStore(ABC):
                     "boundary that includes it or fork an earlier checkpoint."
                 )
 
-        forked_messages = deepcopy(dict(messages))
+        forked_messages = dict(messages) if _owned else deepcopy(dict(messages))
         forked_messages["items"] = selected_items
         forked["messages"] = forked_messages
         return forked

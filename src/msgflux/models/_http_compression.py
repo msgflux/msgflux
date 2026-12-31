@@ -63,7 +63,10 @@ class CompressedUpload(msgspec.Struct, repr_omit_defaults=True):
     def _blocks(self):
         compress = block_compressor(self.encoding)
         for block in self.source:
-            yield len(block), compress(block, True)
+            result = len(block), compress(block, True)
+            del block  # Avoid retaining a raw block across the caller's await.
+            yield result
+            del result
         yield 0, compress(b"", False)
 
     def measure(self) -> Iterator[None]:

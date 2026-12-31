@@ -888,14 +888,17 @@ class TestOpenAIChatCompletion:
         assert response.metadata.timing.latency_ms >= 0
         assert "ttft_ms" not in response.metadata.timing
 
-    def test_cache_hit_reports_lookup_latency_without_mutating_cached_metadata(
-        self, mock_openai_client
+    @pytest.mark.parametrize("asynchronous", [False, True])
+    @pytest.mark.asyncio
+    async def test_cache_hit_reports_lookup_latency_without_mutating_cached_metadata(
+        self, mock_openai_client, asynchronous
     ):
 
+        from msgflux.models.cache import generate_cache_key
         from msgflux.models.providers.openai import OpenAIChatCompletion
 
-        mock_client, _ = mock_openai_client
-        mock_client.return_value.responses.create.return_value = SimpleNamespace(
+        sync_client, async_client = mock_openai_client
+        raw = SimpleNamespace(
             id="resp_cached",
             status="completed",
             incomplete_details=None,
@@ -913,14 +916,27 @@ class TestOpenAIChatCompletion:
             enable_cache=True,
         )
 
-        provider_response = model("Repeat")
-        cached_response = model("Repeat")
+        sync_client.return_value.responses.create.return_value = raw
+        async_client.return_value.responses.create = AsyncMock(return_value=raw)
+        with patch(
+            "msgflux.models.openai_compatible.generate_cache_key",
+            wraps=generate_cache_key,
+        ) as key:
+            provider_response = (
+                await model.acall("Repeat") if asynchronous else model("Repeat")
+            )
+            assert key.call_count == 1
+            cached_response = (
+                await model.acall("Repeat") if asynchronous else model("Repeat")
+            )
+            assert key.call_count == 2
 
         assert provider_response is not cached_response
         assert provider_response.metadata.timing.source == "provider"
         assert cached_response.metadata.timing.source == "cache"
         assert cached_response.metadata.timing.latency_ms >= 0
-        assert mock_client.return_value.responses.create.call_count == 1
+        client = async_client if asynchronous else sync_client
+        assert client.return_value.responses.create.call_count == 1
         stored_response = next(iter(model._response_cache._cache.values()))
         assert stored_response.metadata.timing.source == "provider"
 
@@ -3463,3 +3479,63 @@ def test_responses_batches_reasoning_for_independent_consumers(
     assert calls.reasoning == ("é" * 513 if for_tools else None)
     if show and for_tools:
         assert calls.reasoning is result.reasoning
+
+
+@pytest.mark.parametrize("show", [False, True])
+@pytest.mark.parametrize("for_tools", [False, True])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_chat_stream_shares_reasoning_for_independent_consumers(
+    monkeypatch, show, for_tools, asynchronous
+):
+    from msgflux.models.providers.openai import OpenAIChatCompletion
+    from msgflux.models.response import ModelStreamResponse
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    model = OpenAIChatCompletion(
+        model_id="gpt-4",
+        api_mode="chat_completions",
+        return_reasoning=show,
+        reasoning_in_tool_call=for_tools,
+    )
+    result = ModelStreamResponse(mode="async" if asynchronous else "sync")
+    call = SimpleNamespace(
+        index=0, id="call_1", function=SimpleNamespace(name="lookup", arguments="{}")
+    )
+
+    def chunks():
+        for index in range(513):
+            delta = SimpleNamespace(
+                reasoning_content="é水", tool_calls=[call] if index == 512 else None
+            )
+            yield SimpleNamespace(
+                choices=[SimpleNamespace(delta=delta, finish_reason=None)]
+            )
+
+    if asynchronous:
+
+        async def stream():
+            for chunk in chunks():
+                yield chunk
+
+        monkeypatch.setattr(
+            model, "_aexecute_with_metadata", AsyncMock(return_value=stream())
+        )
+        await model._astream_chat_completions_generate(stream_response=result)
+    else:
+        monkeypatch.setattr(
+            model, "_execute_with_metadata", Mock(return_value=chunks())
+        )
+        model._stream_chat_completions_generate(stream_response=result)
+
+    assert result.error is None
+    expected = "é水" * 513
+    assert result.reasoning == (expected if show else None)
+    assert result.data.reasoning == (expected if for_tools else None)
+    if show and for_tools:
+        assert result.data.reasoning is result.reasoning
+    first = [event async for event in result.consume_events()]
+    replay = [event async for event in result.consume_events()]
+    deltas = [event.data for event in first if event.type == "reasoning.delta"]
+    assert deltas == (["é水"] * 513 if show else [])
+    assert all(a is b for a, b in zip(first, replay, strict=True))
