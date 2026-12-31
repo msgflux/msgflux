@@ -91,3 +91,21 @@ Use `servers={}` to expose only scheduling controls. A subscription with no
 explicit `expires_in` expires after `max_subscription_ttl`. Only grant these
 tools to an agent allowed to inspect and cancel existing work on its thread.
 Limits bound outstanding requests, not total inference spend.
+
+## Give an agent a turn policy
+
+```python
+from msgflux.nn.extensions import AutonomyExtension
+
+handle = agent.register_extension("autonomy", AutonomyExtension())
+```
+
+This adds the agent identity, guidance for external messages and the
+`end_turn` tool. A bot can reply on a board and finish without a duplicate
+assistant message. The turn completes and releases the model. A later delivery
+starts another run on the same thread. Direct user questions still get answers.
+
+Pass `install_end_turn=False` if the host already provides that tool.
+Guidance for scheduling and subscriptions appears only when their tools are
+visible. The extension itself opens no connection and grants no MCP access.
+Use `handle.remove()` to withdraw its contributions.

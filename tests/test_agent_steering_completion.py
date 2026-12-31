@@ -617,3 +617,22 @@ async def test_end_turn_after_streamed_steering_does_not_open_an_empty_message(
             await asyncio.gather(task, return_exceptions=True)
         checkpoints.close()
         inbox.close()
+
+
+def test_autonomy_extension_is_removable_and_respects_visible_tools():
+    from msgflux.nn.extensions import AgentExtensionCatalog, AutonomyExtension
+    from msgflux.nn.hooks import ModelContext
+    from msgflux.runtime.context import ExecutionScope
+
+    agent = Agent(name="reviewer", model=Mock(model_type="chat_completion"))
+    extension = AgentExtensionCatalog().create("autonomy")
+    assert isinstance(extension, AutonomyExtension)
+    handle = agent.register_extension("autonomy", extension)
+    assert "end_turn" in agent.tool_library.library
+    ctx = ModelContext(scope=ExecutionScope(), system_prompt="Review changes")
+    prompt = extension._guide(ctx).system_prompt
+    assert prompt.startswith("Review changes")
+    assert "reviewer" in prompt
+    assert "schedule_thread" not in prompt and "end_turn" not in prompt
+    handle.remove()
+    assert "end_turn" not in agent.tool_library.library
