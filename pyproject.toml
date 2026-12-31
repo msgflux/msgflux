@@ -87,6 +87,7 @@ Documentation = "https://github.com/msgflux/msgflux"
 Repository = "https://github.com/msgflux/msgflux"
 
 [project.optional-dependencies]
+gzip = ["isal>=1.9.1"]
 zstd = [
     "backports-zstd>=1.0.0 ; python_version < '3.14'",
 ]

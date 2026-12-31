@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
-from copy import deepcopy
 from typing import Any, Collection, Mapping
 
 import msgspec
 
+from msgflux._private.history_copy import copy_history
 from msgflux.tools.runtime import _copy_mapping, _require_name
+
+
+def _copy_annotations(value: Mapping[str, Any]) -> dict[str, Any]:
+    # Inspect the detached root so concurrent mutation cannot change what we
+    # return after validation. deepcopy also shares ordinary classes and str.
+    if type(value) is not dict:
+        return _copy_mapping(value, "annotations")
+    copied = value.copy()
+    for key, item in copied.items():
+        if type(key) is not str or (type(item) is not type and type(item) is not str):
+            return copy_history(copied)
+    return copied
 
 
 class NativeToolBinding(msgspec.Struct, frozen=True, kw_only=True):
@@ -148,7 +160,7 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         msgspec.structs.force_setattr(
             self,
             "annotations",
-            _copy_mapping(self.annotations, "annotations"),
+            _copy_annotations(self.annotations),
         )
 
     @property
@@ -160,10 +172,54 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
         function: dict[str, Any] = {"name": self.name}
         if self.description is not None:
             function["description"] = self.description
-        function["parameters"] = deepcopy(dict(self.input_schema))
+        function["parameters"] = _copy_mapping(self.input_schema, "input_schema")
         if self.strict is not None:
             function["strict"] = self.strict
         return {"type": "function", "function": function}
+
+    @classmethod
+    def _project(
+        cls,
+        definition: Any,
+        templates: dict[str, ToolCatalogEntry],
+        *,
+        library_id: str,
+        loaded: bool,
+    ) -> ToolCatalogEntry:
+        # Definitions are frozen, but metadata and schema contents can change.
+        template = templates.get(definition.name)
+        metadata = definition.metadata
+        if (
+            template is None
+            or template.ref.library_id is not library_id
+            or template.strict is not metadata.get("strict")
+            or template.namespace is not metadata.get("execution_namespace")
+            or template.catalog_role is not metadata.get("catalog_role")
+            or (loaded and not template.deferred)
+        ):
+            entry = cls.from_definition(
+                definition, library_id=library_id, loaded=loaded
+            )
+            template = entry.__copy__()
+            # Never retain a request's mutable payloads or loading state.
+            msgspec.structs.force_setattr(template, "input_schema", {})
+            msgspec.structs.force_setattr(template, "annotations", {})
+            msgspec.structs.force_setattr(template, "loaded", False)
+            templates[definition.name] = template
+            return entry
+
+        entry = template.__copy__()
+        msgspec.structs.force_setattr(
+            entry,
+            "input_schema",
+            _copy_mapping(definition.input_schema, "input_schema"),
+        )
+        msgspec.structs.force_setattr(
+            entry, "annotations", _copy_annotations(definition.annotations)
+        )
+        if loaded:
+            msgspec.structs.force_setattr(entry, "loaded", True)
+        return entry
 
     @classmethod
     def from_definition(
@@ -247,6 +303,8 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
 
     def tool_entries(self) -> tuple[ToolCatalogEntry, ...]:
         search = self.search_entry
+        if search is None:
+            return self.entries
         return tuple(entry for entry in self.entries if entry is not search)
 
     @property
@@ -259,21 +317,24 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
 
     def visible_entries(self) -> tuple[ToolCatalogEntry, ...]:
         selected = self.choice.name if self.choice.mode == "tool" else None
+        regular = self.tool_entries()
         visible = tuple(
             entry
-            for entry in self.tool_entries()
+            for entry in regular
             if not entry.deferred or entry.loaded or entry.name == selected
         )
-        search = self.search_entry
-        if self.has_deferred and search is not None:
-            return (*visible, search)
+        # Only hidden deferred tools make the search entry visible.
+        if len(visible) != len(regular):
+            search = self.search_entry
+            if search is not None:
+                return (*visible, search)
         return visible
 
     @property
     def annotations(self) -> dict[str, dict[str, Any]]:
         """Return annotations for entries visible to portable tool protocols."""
         return {
-            entry.name: deepcopy(dict(entry.annotations))
+            entry.name: _copy_annotations(entry.annotations)
             for entry in self.visible_entries()
             if entry.annotations
         }

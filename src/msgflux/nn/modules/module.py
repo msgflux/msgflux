@@ -24,6 +24,7 @@ from typing import (
 )
 
 import msgspec
+from jinja2 import Template
 
 try:
     from code2mermaid import code_to_mermaid
@@ -78,7 +79,7 @@ from msgflux.utils.convert import convert_camel_snake_to_title
 from msgflux.utils.errors import exception_message
 from msgflux.utils.mermaid import plot_mermaid
 from msgflux.utils.msgspec import StructFactory
-from msgflux.utils.templates import format_template
+from msgflux.utils.templates import _normalize_rendered, format_template
 from msgflux.utils.validation import is_builtin_type, is_subclass_of
 
 __all__ = [
@@ -110,6 +111,8 @@ def _deserialize_msgflux_value(data: Dict[str, Any]) -> Any:
         data["provider"], data[f"{msgflux_type}_type"], data["state"]
     )
 
+
+_MAX_SYSTEM_TEMPLATE_CHARS = 8192
 
 T = TypeVar("T", bound="Module")
 
@@ -574,7 +577,24 @@ class Module:
     def _format_template(
         self, content: Union[str, Dict[str, Any]], raw_template: str
     ) -> str:
-        return format_template(content, raw_template)
+        if type(content) is not dict or type(raw_template) is not str:
+            return format_template(content, raw_template)
+        state = super().__getattribute__("__dict__")
+        parameters = state.get("_parameters")
+        prompt = parameters and parameters.get("system_prompt")
+        if type(prompt) is not Parameter or prompt.data is not raw_template:
+            return format_template(content, raw_template)
+        if len(raw_template) > _MAX_SYSTEM_TEMPLATE_CHARS:
+            state.pop("_compiled_system_template", None)
+            return format_template(content, raw_template)
+
+        cached = state.get("_compiled_system_template")
+        if cached is None or cached[0] is not raw_template:
+            # Publish the pair together. Concurrent renders use a local
+            # reference and a fresh Jinja context for each call.
+            cached = (raw_template, Template(raw_template))
+            state["_compiled_system_template"] = cached
+        return _normalize_rendered(cached[1].render(content))
 
     def set_name(self, name: str):
         if isinstance(name, str):
@@ -2260,6 +2280,7 @@ class Module:
 
     def __getstate__(self):
         state = self.__dict__.copy()
+        state.pop("_compiled_system_template", None)
         return state
 
     def __setstate__(self, state: Dict[str, Any]):
@@ -2318,55 +2339,36 @@ class Module:
 
         return wrapper
 
-    def _maybe_wrap_hooked_method(self, name: str, attr: Any) -> Any:
-        if not callable(attr):
+    def __getattribute__(self, name: str) -> Union[Any, "Module"]:
+        if name.startswith("_"):
+            attr = super().__getattribute__(name)
+            if not callable(attr):
+                return attr
+            state = super().__getattribute__("__dict__")
+        else:
+            # Registered values take priority over class attributes. Registries
+            # may be absent while constructing or restoring a module.
+            state = super().__getattribute__("__dict__")
+            for key in ("_parameters", "_buffers", "_modules"):
+                registry = state.get(key)
+                if registry is not None and name in registry:
+                    return registry[name]
+            attr = super().__getattribute__(name)
+            if not callable(attr):
+                return attr
+
+        # Resolve a wrapper only for an active hook on this particular method.
+        pre_hooks = state.get("_method_pre_hooks")
+        post_hooks = state.get("_method_hooks")
+        if not (
+            (pre_hooks and pre_hooks.get(name)) or (post_hooks and post_hooks.get(name))
+        ):
             return attr
         if isinstance(attr, Module):
             return attr
-
-        pre_hooks = self.__dict__.get("_method_pre_hooks", {})
-        post_hooks = self.__dict__.get("_method_hooks", {})
-        if not (pre_hooks.get(name) or post_hooks.get(name)):
-            return attr
-
         if inspect.ismethod(attr):
             return self._wrap_bound_hooked_method(name, attr)
-
         return self._wrap_callable_hooked_method(name, attr)
-
-    def __getattribute__(self, name: str) -> Union[Any, "Module"]:
-        maybe_wrap = super().__getattribute__("_maybe_wrap_hooked_method")
-
-        # Don't intercept special attributes or private attributes
-        if name.startswith("_"):
-            attr = super().__getattribute__(name)
-            return maybe_wrap(name, attr)
-
-        # Check if this is a registered parameter, buffer, or module
-        # These should take priority over class attributes
-        try:
-            _dict = super().__getattribute__("__dict__")
-
-            if "_parameters" in _dict:
-                _parameters = _dict["_parameters"]
-                if name in _parameters:
-                    return _parameters[name]
-
-            if "_buffers" in _dict:
-                _buffers = _dict["_buffers"]
-                if name in _buffers:
-                    return _buffers[name]
-
-            if "_modules" in _dict:
-                _modules = _dict["_modules"]
-                if name in _modules:
-                    return _modules[name]
-        except AttributeError:
-            pass
-
-        # Fall back to normal attribute access
-        attr = super().__getattribute__(name)
-        return maybe_wrap(name, attr)
 
     def __getattr__(self, name: str) -> Union[Any, "Module"]:
         # This is now only called when attribute truly doesn't exist
