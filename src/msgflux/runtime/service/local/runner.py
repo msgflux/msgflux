@@ -130,7 +130,7 @@ def _build_manifest_service(
             accounts=accounts,
         )
         for name, source in manifest.event_sources.items():
-            service.register_event_source(name, source.create())
+            service.register_event_source(name, source.create(accounts))
         for agent_id, factory in factories.items():
             service.register(
                 agent_id,

@@ -11,11 +11,13 @@ from pathlib import Path
 import msgspec
 
 from msgflux._private.event_loop import new_event_loop
+from msgflux.accounts import Accounts
 from msgflux.runtime.service.event_sources import EventSourceError
 from msgflux.runtime.service.local.config_editing import edit_service_config
 from msgflux.runtime.service.local.manifest import (
     default_service_config_path,
     load_event_sources,
+    load_service_manifest,
 )
 from msgflux.utils.msgspec import msgspec_dumps
 
@@ -43,6 +45,7 @@ def _parser():
         command.add_argument("--json", action="store_true")
     add.add_argument("--type", choices=("sse",), default="sse")
     add.add_argument("--url", required=True, help="trusted HTTP(S) SSE endpoint")
+    add.add_argument("--auth", help="named account with a dedicated endpoint token")
     add.add_argument("--header-env", action="append", default=[], metavar="HEADER=ENV")
     add.add_argument("--read-timeout", type=float, help="maximum idle seconds")
     add.add_argument("--max-event-size", type=int, help="maximum event bytes")
@@ -54,6 +57,8 @@ def _parser():
 
 def _add(args):
     config = {"type": args.type, "url": args.url}
+    if args.auth is not None:
+        config["auth"] = args.auth
     if args.read_timeout is not None:
         config["read_timeout"] = args.read_timeout
     if args.max_event_size is not None:
@@ -129,8 +134,11 @@ def _execute(args):
     source = sources[args.name]
     if args.action == "inspect":
         return _summary(args.name, source)
+    accounts = None
+    if source.auth:
+        accounts = Accounts(load_service_manifest(args.config).defaults.accounts_dir)
     with asyncio.Runner(loop_factory=new_event_loop) as runner:
-        return runner.run(_listen(args, source.create()))
+        return runner.run(_listen(args, source.create(accounts)))
 
 
 def main(argv=None):

@@ -7,7 +7,7 @@ import math
 import os
 import re
 from collections.abc import AsyncGenerator
-from contextlib import aclosing
+from contextlib import aclosing, asynccontextmanager
 from time import time
 from typing import Literal
 from uuid import uuid4
@@ -15,6 +15,7 @@ from uuid import uuid4
 import httpx2
 import msgspec
 
+from msgflux.accounts import AccountError, Accounts
 from msgflux.models.http_transport import _retry_after_seconds
 from msgflux.runtime.service.event_sources import EventSourceError
 from msgflux.runtime.service.subscriptions import EventPage, SourceEvent, Subscription
@@ -25,6 +26,7 @@ class SSEConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
     url: str
     type: Literal["sse"] = "sse"
+    auth: str | None = None
     headers_env: dict[str, str] = msgspec.field(default_factory=dict)
     read_timeout: float = 60.0
     max_event_size: int = 1_048_576
@@ -47,6 +49,16 @@ class SSEConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
             raise ValueError("read_timeout must be positive and finite")
         if self.max_event_size <= 0:
             raise ValueError("max_event_size must be positive")
+        if self.auth is not None:
+            Accounts._validate_name(self.auth, "account")
+            if url.scheme != "https" and url.host not in {
+                "localhost",
+                "127.0.0.1",
+                "::1",
+            }:
+                raise ValueError("Account authentication requires HTTPS or loopback")
+            if any(key.lower() == "authorization" for key in self.headers_env):
+                raise ValueError("Use either auth or an Authorization header")
         reserved = {
             "accept",
             "host",
@@ -64,10 +76,12 @@ class SSEConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
                 raise ValueError("Invalid or reserved SSE header or environment name")
             reserved.add(key.lower())
 
-    def create(self) -> SSEEventSource:
+    def create(self, accounts: Accounts | None = None) -> SSEEventSource:
         """Build a separate connection pool for this source alias."""
         return SSEEventSource(
             self.url,
+            accounts=accounts,
+            auth=self.auth,
             headers_env=self.headers_env,
             read_timeout=self.read_timeout,
             max_event_size=self.max_event_size,
@@ -103,16 +117,42 @@ def _check_response(response):
         raise EventSourceError("Expected text/event-stream", retryable=False)
 
 
-async def _read(config: SSEConfig, cursor: str | None):
+async def _account_header(config, accounts):
+    try:
+        token = await asyncio.to_thread(accounts.event_token, config.url, config.auth)
+    except AccountError:
+        raise EventSourceError("Unavailable SSE credential", retryable=False) from None
+    if not token or not token.isprintable() or " " in token:
+        raise EventSourceError("Invalid SSE credential", retryable=False)
+    return f"Bearer {token}"
+
+
+@asynccontextmanager
+async def _connect(client, config, cursor, accounts):
+    headers = config.headers(cursor)
+    for attempt in range(2):
+        if config.auth is not None:
+            updated = await _account_header(config, accounts or Accounts())
+            if updated == headers.get("Authorization"):
+                raise EventSourceError("SSE access denied", retryable=False)
+            headers["Authorization"] = updated
+        async with client.sse(
+            config.url, headers=headers, max_event_size=config.max_event_size
+        ) as stream:
+            if not attempt and config.auth and stream.response.status_code == 401:
+                # Re-read once in case the host rotated this endpoint's token.
+                continue
+            yield stream
+            return
+
+
+async def _read(config: SSEConfig, cursor: str | None, accounts: Accounts | None):
     delay = None
     timeout = httpx2.Timeout(10, read=config.read_timeout)
-    headers = config.headers(cursor)
     try:
         async with (
             httpx2.AsyncClient(timeout=timeout) as client,
-            client.sse(
-                config.url, headers=headers, max_event_size=config.max_event_size
-            ) as stream,
+            _connect(client, config, cursor, accounts) as stream,
         ):
             _check_response(stream.response)
             yield None, EventPage((), cursor)
@@ -139,11 +179,11 @@ async def _read(config: SSEConfig, cursor: str | None):
 class _Stream:
     """One upstream connection for listeners at a compatible replay position."""
 
-    def __init__(self, config, cursor):
+    def __init__(self, config, cursor, accounts):
         self.cursor = cursor
         self.ready = False
         self.readers: set[asyncio.Queue] = set()
-        self.task = asyncio.create_task(self._run(config))
+        self.task = asyncio.create_task(self._run(config, accounts))
 
     def _send(self, message):
         for reader in tuple(self.readers):
@@ -154,9 +194,9 @@ class _Stream:
             else:
                 reader.put_nowait(message)
 
-    async def _run(self, config):
+    async def _run(self, config, accounts):
         try:
-            async with aclosing(_read(config, self.cursor)) as pages:
+            async with aclosing(_read(config, self.cursor, accounts)) as pages:
                 async for name, page in pages:
                     self.ready = True
                     self.cursor = page.cursor
@@ -177,13 +217,17 @@ class SSEEventSource:
         self,
         url: str,
         *,
+        auth: str | None = None,
+        accounts: Accounts | None = None,
         headers_env: dict[str, str] | None = None,
         read_timeout: float = 60,
         max_event_size: int = 1_048_576,
     ):
+        self._accounts = accounts
         self.config = msgspec.convert(
             {
                 "url": url,
+                "auth": auth,
                 "headers_env": headers_env or {},
                 "read_timeout": read_timeout,
                 "max_event_size": max_event_size,
@@ -204,7 +248,7 @@ class SSEEventSource:
             None,
         )
         if stream is None:
-            stream = _Stream(self.config, cursor)
+            stream = _Stream(self.config, cursor, self._accounts)
             self._streams.add(stream)
         reader = asyncio.Queue(maxsize=17)  # Reserve one slot for a replay error.
         stream.readers.add(reader)
