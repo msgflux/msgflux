@@ -193,12 +193,16 @@ their previous cursors. A listener cancelled before the flush skips its write.
 This grouping applies to both agent and thread subscriptions. It does not
 combine event bodies or change how many times a bot is asked to run.
 
-When multiple listeners are active, thread subscriptions with coalescing
-can commit up to 16 event writes together. Each subscription keeps its own
-window and waits for the commit before processing its next event. A rejected
-member rolls back to its own SQLite savepoint. If the transaction fails,
-listeners retry from their previous cursors. Agent subscriptions write
-immediately to preserve quota checks.
+When multiple listeners are active, coalescing subscriptions can commit up
+to 16 event writes together across threads and existing agent routes. Each
+subscription keeps its own window and waits for the commit before processing
+its next event. A rejected member rolls back to its own SQLite savepoint. If
+the transaction fails, listeners retry from their previous cursors. A new
+agent route receives its first event immediately. Within one service,
+listeners targeting the same agent wait for each other's writes before
+checking the agent's quotas. A waiting listener checks expiration when its
+turn arrives. Different agents can share a commit without sharing windows or
+cursors.
 
 While processing a page, a listener gives other ready tasks a turn between
 events after roughly 8 ms of work. A single database write can take longer.
