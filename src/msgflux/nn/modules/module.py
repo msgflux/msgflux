@@ -2302,20 +2302,25 @@ class Module:
         return wrapper
 
     def __getattribute__(self, name: str) -> Union[Any, "Module"]:
-        if name.startswith("_"):
-            attr = super().__getattribute__(name)
+        lookup = super().__getattribute__
+        if name and name[0] == "_":
+            attr = lookup(name)
             if not callable(attr):
                 return attr
-            state = super().__getattribute__("__dict__")
+            state = lookup("__dict__")
         else:
-            # Registered values take priority over class attributes. Registries
-            # may be absent while constructing or restoring a module.
-            state = super().__getattribute__("__dict__")
-            for key in ("_parameters", "_buffers", "_modules"):
-                registry = state.get(key)
-                if registry is not None and name in registry:
-                    return registry[name]
-            attr = super().__getattribute__(name)
+            # Keep registry precedence even during initialization or restoration.
+            state = lookup("__dict__")
+            parameters = state.get("_parameters")
+            if parameters is not None and name in parameters:
+                return parameters[name]
+            buffers = state.get("_buffers")
+            if buffers is not None and name in buffers:
+                return buffers[name]
+            modules = state.get("_modules")
+            if modules is not None and name in modules:
+                return modules[name]
+            attr = lookup(name)
             if not callable(attr):
                 return attr
 
