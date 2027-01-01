@@ -156,6 +156,7 @@ class DeliveryDispatcher:
         self._telemetry = delivery_telemetry()
         self._task = None
         self._wake = asyncio.Event()
+        self._at_capacity = False
 
     def enqueue(self, item, key, coalesce):
         with self._telemetry.enqueue() as span:
@@ -171,6 +172,10 @@ class DeliveryDispatcher:
                 )
         self.start()
         return result
+
+    def workers_changed(self) -> None:
+        if self._at_capacity:
+            self._wake.set()
 
     def start(self) -> None:
         self._wake.set()
@@ -201,7 +206,10 @@ class DeliveryDispatcher:
         store = self.service.store
         policy = self.service.delivery_policy
         now = time()
-        item, delay = store.claim_delivery(now, policy=policy)
+        workers = self.service._workers
+        self._at_capacity = len(workers) >= policy.max_active_runs
+        active = tuple(thread for thread, _ in workers) if self._at_capacity else ()
+        item, delay = store.claim_delivery(now, policy=policy, active_threads=active)
         if item is None:
             return delay
         with self._telemetry.dispatch(

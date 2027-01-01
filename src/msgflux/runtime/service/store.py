@@ -159,6 +159,13 @@ class SQLiteServiceStore:
                     WHERE status IN ('pending','dispatching')"""
                 )
                 self._connection.execute(
+                    """CREATE INDEX IF NOT EXISTS service_delivery_deadline
+                    ON service_deliveries(CASE WHEN status='dispatching'
+                        THEN next_attempt ELSE max(next_attempt,expires_at) END)
+                    WHERE status='dispatching'
+                    OR (status='pending' AND expires_at IS NOT NULL)"""
+                )
+                self._connection.execute(
                     """CREATE TABLE IF NOT EXISTS service_subscriptions (
                     subscription_id TEXT PRIMARY KEY,
                     thread_id TEXT NOT NULL REFERENCES service_threads(thread_id)
@@ -821,21 +828,47 @@ class SQLiteServiceStore:
                 raise KeyError(delivery_id)
             return self._delivery(row)
 
-    def claim_delivery(
-        self, now: float, *, policy: DeliveryPolicy = DEFAULT_DELIVERY_POLICY
-    ) -> tuple[ThreadDelivery | None, float]:
-        """Fence concurrent dispatchers; reclaim abandoned attempts after a lease."""
-        with self._lock, self._connection:
-            row = self._connection.execute(
-                """SELECT delivery_id,thread_id,status,next_attempt
+    def _next_delivery(self, active_threads):
+        if not active_threads or len(active_threads) > 999:
+            # Fall back to ordinary fenced admission for unusually large
+            # worker pools beyond SQLite's portable bind parameter budget.
+            return self._connection.execute(
+                """SELECT delivery_id,thread_id,status,next_attempt AS due
                 FROM service_deliveries
                 WHERE status IN ('pending','dispatching')
                 ORDER BY next_attempt LIMIT 1"""
             ).fetchone()
+
+        # Only a live inbox can accept new work at capacity. Keep abandoned
+        # leases and TTL deadlines visible without decoding blocked payloads.
+        slots = ",".join("?" for _ in active_threads)
+        # Only placeholders enter the SQL. All thread IDs are bound values.
+        query = f"""SELECT delivery_id,thread_id,status,next_attempt AS due
+                FROM service_deliveries INDEXED BY service_delivery_thread_open
+                WHERE status IN ('pending','dispatching') AND thread_id IN ({slots})
+                UNION ALL
+                SELECT delivery_id,thread_id,status,CASE WHEN status='dispatching'
+                    THEN next_attempt ELSE max(next_attempt,expires_at) END AS due
+                FROM service_deliveries INDEXED BY service_delivery_deadline
+                WHERE status='dispatching'
+                    OR (status='pending' AND expires_at IS NOT NULL)
+                ORDER BY due LIMIT 1"""  # noqa: S608
+        return self._connection.execute(query, active_threads).fetchone()
+
+    def claim_delivery(
+        self,
+        now: float,
+        *,
+        policy: DeliveryPolicy = DEFAULT_DELIVERY_POLICY,
+        active_threads: tuple[str, ...] = (),
+    ) -> tuple[ThreadDelivery | None, float]:
+        """Fence concurrent dispatchers; reclaim abandoned attempts after a lease."""
+        with self._lock, self._connection:
+            row = self._next_delivery(active_threads)
             if row is None:
                 return None, 60
-            if row["next_attempt"] > now:
-                return None, min(60, row["next_attempt"] - now)
+            if row["due"] > now:
+                return None, min(60, row["due"] - now)
             # Reconcile a crash after prompt commit, even if its lease
             # expired on the final attempt. Avoid materializing the prompt.
             if row["status"] == "dispatching":

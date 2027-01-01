@@ -496,8 +496,11 @@ The last two settings show the defaults. The dispatcher defers starting a
 new run when 32 root workers are active across the service, or when an
 agent already has four running conversations routed by agent subscriptions.
 Direct user prompts can exceed these thresholds. Messages for a running
-thread can still steer it. Deferred work stays in SQLite and retries after
-`initial_delay` without spending its failure budget. Expiration still applies.
+thread can still steer it. At global capacity, idle
+deliveries stay in SQLite until a slot opens. Live steering, lease recovery
+and expiration remain eligible. A per-agent deferral, a race during agent
+loading or a pool above 999 workers uses the retry path with `initial_delay`
+without spending the failure budget.
 These settings limit admission, not the size of the persistent queue.
 
 Inspect dead letters after correcting a factory failure or resolving a
