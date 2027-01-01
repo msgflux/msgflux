@@ -1,6 +1,6 @@
 from typing import Any, Dict, Mapping, Optional, Union
 
-from msgflux.auto import AutoParams
+from msgflux.core.auto_params import AutoParams
 from msgflux.core.dotdict import dotdict
 from msgflux.core.message import Message
 from msgflux.models.base import BaseModel

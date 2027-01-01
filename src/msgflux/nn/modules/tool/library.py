@@ -12,8 +12,8 @@ from typing import (
 import msgspec
 
 import msgflux.nn.functional as F
-from msgflux.auto import AutoParams
 from msgflux.chat_messages import ChatMessages
+from msgflux.core.auto_params import AutoParams
 from msgflux.core.dotdict import dotdict
 from msgflux.nn.extensions.tool_library import (
     BackgroundTasksExtension,

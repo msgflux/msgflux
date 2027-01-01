@@ -1,8 +1,8 @@
-"""Tests for msgflux.auto.params module."""
+"""Tests for msgflux.core.auto_params module."""
 
 import pytest
 
-from msgflux.auto import AutoParams
+from msgflux.core.auto_params import AutoParams
 
 
 def test_autoparams_basic_usage():
@@ -56,3 +56,28 @@ def test_autoparams_stores_auto_params():
     assert hasattr(MyClass, "_auto_params")
     assert MyClass._auto_params["param1"] == "value1"
     assert MyClass._auto_params["param2"] == 42
+
+
+def test_autoparams_kwargs_override_falsy_defaults_without_mutation():
+    """Test that falsy kwargs override defaults without mutating _auto_params."""
+
+    class MyClass(metaclass=AutoParams):
+        param1 = "default"
+        param2 = 1
+        param3 = True
+        param4 = []
+
+        def __init__(self, param1, param2, param3, param4):
+            self.param1 = param1
+            self.param2 = param2
+            self.param3 = param3
+            self.param4 = param4
+
+    defaults_before = dict(MyClass._auto_params)
+    instance = MyClass(param1="", param2=0, param3=False, param4=None)
+
+    assert instance.param1 == ""
+    assert instance.param2 == 0
+    assert instance.param3 is False
+    assert instance.param4 is None
+    assert MyClass._auto_params == defaults_before
