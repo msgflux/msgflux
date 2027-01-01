@@ -182,3 +182,15 @@ its next page. A failed commit rolls back the group and listeners retry from
 their previous cursors. A listener cancelled before the flush skips its write.
 This grouping applies to both agent and thread subscriptions. It does not
 combine event bodies or change how many times a bot is asked to run.
+
+## Measure merge windows
+
+```bash
+uv run --extra service python -m tests.benchmarks.event_merge --events 256 --payload-bytes 2048 --runs 3
+```
+
+This local benchmark feeds one subscription with synthetic events and checks
+the order and count of all claimed members. It compares 16, 64 and 256 event
+windows in memory and on a temporary SQLite WAL file. The report separates
+ingestion time (`median_ms`) from claiming the batches (`claim_ms`).
+The measurements exclude network, model and cursor checkpoint latency.
