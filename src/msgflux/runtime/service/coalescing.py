@@ -42,39 +42,53 @@ def prepare_batch(connection, item: ThreadDelivery, policy: CoalescePolicy):
     now = item.available_at
     sid = item.payload["subscription_id"]
     row = connection.execute(
-        """SELECT delivery_id, available_at, expires_at, payload FROM service_deliveries
+        """SELECT delivery_id, available_at, expires_at, payload, merge_bytes
+        FROM service_deliveries
         WHERE delivery_id=(SELECT delivery_id FROM service_event_members
         WHERE thread_id=? AND subscription_id=? ORDER BY rowid DESC LIMIT 1)
         AND status='pending' AND attempts=0 AND available_at>?""",
         (item.thread_id, sid, now),
     ).fetchone()
     payload = dict(item.payload)
-    if policy.strategy == "merge":
-        member = {k: payload.pop(k) for k in ("event_id", "timestamp", "data")}
-        payload["events"] = [member]
+    body = None
+    merge_bytes = None
     due = now + policy.seconds
     expiry = item.expires_at
     count = 1
+    if policy.strategy == "merge":
+        member = {k: payload.pop(k) for k in ("event_id", "timestamp", "data")}
+        body = msgspec.json.encode(member)
+        payload["events"] = []
+        merge_bytes = len(body)
+        if row:
+            # Preserve the original conservative cutoff. The journal stores
+            # only the header and the byte length of the missing array contents.
+            previous_size = len(row["payload"]) + (row["merge_bytes"] or 0)
+            if (
+                previous_size + len(msgspec.json.encode(payload)) + len(body)
+                > 1_048_576
+            ):
+                row = None
     if row:
         previous = msgspec.json.decode(row["payload"])
-        if policy.strategy == "merge":
-            if len(row["payload"]) + len(msgspec.json.encode(payload)) > 1_048_576:
-                row = None
-            else:
-                payload["events"] = previous["events"] + payload["events"]
-                if expiry is not None:
-                    expiry = min(expiry, row["expires_at"])
-        if row:
-            count += previous["event_count"]
-            if policy.strategy != "debounce":
-                due = row["available_at"]
+        count += previous["event_count"]
+        if body is not None:
+            # An in-flight pre-upgrade window keeps its inline prefix.
+            payload["events"] = previous["events"]
+            merge_bytes += (row["merge_bytes"] or 0) + 1
+            prior_expiry = row["expires_at"]
+            if prior_expiry is not None:
+                expiry = prior_expiry if expiry is None else min(expiry, prior_expiry)
+        if policy.strategy != "debounce":
+            due = row["available_at"]
     if count >= policy.max_events or (expiry is not None and due >= expiry):
         due = now
     payload["event_count"] = count
-    return replace(
+    batch = replace(
         item,
         delivery_id=row["delivery_id"] if row else item.delivery_id,
         available_at=due,
         expires_at=expiry,
         payload=payload,
     )
+    return batch, body, merge_bytes
