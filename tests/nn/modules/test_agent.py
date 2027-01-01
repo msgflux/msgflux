@@ -1515,3 +1515,49 @@ class TestAgentModelStringShorthand:
 
         with pytest.raises(TypeError, match="`model` must be a `chat_completion`"):
             Agent(name="agent", model=bad_model)
+
+
+def test_task_context_checks_appended_and_exposed_items(mock_chat_model):
+    agent = Agent(name="agent", model=mock_chat_model)
+    history = ChatMessages()
+    history.add_user("first")
+    assert agent._project_task_context(history) is history
+    assert history._prefix.task_context_through == 1
+    history.add_assistant("second")
+    assert agent._project_task_context(history) is history
+    assert history._prefix.task_context_through == 2
+    history.append(
+        {"role": "user", "content": "third", "metadata": {"task_context": "new"}}
+    )
+    projected = agent._project_task_context(history)
+    assert projected[-1]["content"] == "<context>new</context>\n\nthird"
+    assert history._prefix.task_context_through == 2
+    assert history[-1]["content"] == "third"
+    assert history._prefix.task_context_through == 0
+    history[0]["metadata"] = {"task_context": "old"}
+    assert (
+        agent._project_task_context(history)[0]["content"]
+        == "<context>old</context>\n\nfirst"
+    )
+
+
+def test_task_context_rechecks_after_replacement_and_list_mutation(mock_chat_model):
+    agent = Agent(name="agent", model=mock_chat_model)
+    history = ChatMessages()
+    history.add_user("old")
+    assert agent._project_task_context(history) is history
+    replacement = ChatMessages()
+    replacement.append(
+        {"role": "user", "content": "a", "metadata": {"task_context": "b"}}
+    )
+    history._replace_from(replacement)
+    assert (
+        agent._project_task_context(history)[0]["content"]
+        == "<context>b</context>\n\na"
+    )
+    items = [{"role": "user", "content": "a"}]
+    assert agent._project_task_context(items) is items
+    items[0]["metadata"] = {"task_context": "c"}
+    assert (
+        agent._project_task_context(items)[0]["content"] == "<context>c</context>\n\na"
+    )
