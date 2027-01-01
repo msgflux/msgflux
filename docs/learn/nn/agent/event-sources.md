@@ -175,3 +175,10 @@ All listeners share a connection and reject the same event. The benchmark
 checks that each cursor advances without loading an agent. It reports
 transaction commits, elapsed time and the longest gap between heartbeats
 scheduled every 5 ms. Compare repeated runs on the same filesystem.
+
+The service writes up to 64 subscription cursors in one SQLite transaction
+per event-loop turn. Each listener waits for that transaction before reading
+its next page. A failed commit rolls back the group and listeners retry from
+their previous cursors. A listener cancelled before the flush skips its write.
+This grouping applies to both agent and thread subscriptions. It does not
+combine event bodies or change how many times a bot is asked to run.
