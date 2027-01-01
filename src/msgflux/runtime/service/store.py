@@ -152,6 +152,7 @@ class SQLiteServiceStore:
                     self._connection.execute(
                         "ALTER TABLE service_event_members ADD COLUMN body BLOB"
                     )
+                if "ordinal" not in member_fields:
                     self._connection.execute(
                         "ALTER TABLE service_event_members ADD COLUMN ordinal INTEGER"
                     )

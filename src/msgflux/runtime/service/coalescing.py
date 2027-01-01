@@ -71,6 +71,10 @@ def prepare_batch(connection, item: ThreadDelivery, policy: CoalescePolicy):
                 row = None
     if row:
         previous = msgspec.json.decode(row["payload"])
+        # Direct journal callers may reuse a subscription across policies.
+        # Never overwrite a pending array with a single event or vice versa.
+        row = row if ("events" in previous) == (body is not None) else None
+    if row:
         count += previous["event_count"]
         if body is not None:
             # An in-flight pre-upgrade window keeps its inline prefix.

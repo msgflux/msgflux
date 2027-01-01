@@ -344,3 +344,20 @@ def test_open_inline_window_survives_schema_upgrade(tmp_path):
         assert store.claim_delivery(103)[0].payload == third.payload
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("single", ["latest", "debounce"])
+def test_policy_switch_preserves_pending_windows(single):
+    store = SQLiteServiceStore()
+    store.bind_thread(ServiceThread("t", "agent", None))
+    try:
+        merge = CoalescePolicy("merge", 10)
+        first = _add(store, merge, "a", 10)
+        second = _add(store, CoalescePolicy(single, 10), "b", 11)
+        third = _add(store, merge, "c", 12)
+        assert len({first.delivery_id, second.delivery_id, third.delivery_id}) == 3
+        assert _add(store, merge, "a", 13).payload == first.payload
+        assert second.payload["event_id"] == "b"
+        assert third.payload["event_count"] == 1
+    finally:
+        store.close()
