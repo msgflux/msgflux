@@ -480,3 +480,30 @@ coalesce = {{ strategy = "merge", window = "2m", max_events = 2 }}
         finally:
             await service.aclose()
             service.store.close()
+
+
+@pytest.mark.skipif(
+    not os.getenv("MSGFLUX_MCP_CLOCK"), reason="Requires TypeScript SDK clock"
+)
+async def test_concurrent_clock_discovery(monkeypatch):
+    from msgflux.protocols.mcp import MCPClient
+
+    async with MCPClient.from_stdio(
+        "node", [os.environ["MSGFLUX_MCP_CLOCK"]]
+    ) as client:
+        send = client.transport.send_request
+        calls = 0
+
+        async def count_requests(method, *args, **kwargs):
+            nonlocal calls
+            if method == "events/list":
+                calls += 1
+            return await send(method, *args, **kwargs)
+
+        monkeypatch.setattr(client.transport, "send_request", count_requests)
+        catalogs = await asyncio.gather(*(client.list_events() for _ in range(64)))
+        assert calls == 1
+        assert all(events[0].name == "clock.tick" for events in catalogs)
+        assert len({id(events[0].payloadSchema) for events in catalogs}) == 64
+        await client.list_events()
+        assert calls == 2

@@ -285,6 +285,12 @@ raise `MCPError` on the first read.
                 print(event.eventId, event.timestamp, event.data)
     ```
 
+Overlapping `list_events()` calls on one connected client share discovery,
+including pagination. Each caller receives independent descriptors. Once
+discovery finishes, the next call queries the server again. Cancelling one
+caller leaves other callers running. Subscriptions keep separate streams
+and cursors.
+
 The subscription starts on the first read. Leaving the context closes the iterator.
 The standalone client runs no background worker and stores no durable state.
 Without a cursor, polling starts from now.
