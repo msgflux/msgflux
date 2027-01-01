@@ -154,14 +154,7 @@ class AutoParams(type):
         Returns:
             Instance of the class
         """
-        # Start with auto params
-        all_kwargs = dict(cls._auto_params) if hasattr(cls, "_auto_params") else {}
-
-        # Override with user-provided kwargs
-        all_kwargs.update(kwargs)
-
-        # Instantiate normally
-        return super().__call__(*args, **all_kwargs)
+        return super().__call__(*args, **(cls._auto_params | kwargs))
 
 
 __all__ = ["AutoParams"]
