@@ -671,3 +671,20 @@ def test_extend_detaches_stream_items_and_preserves_root_cycles(monkeypatch, nat
     assert item["source"] is not item
     assert item["source"]["source"] is item["source"]
     assert "item_id" not in item["source"]
+
+
+def test_stream_copy_retains_measured_context_prefix():
+    from msgflux.models.types import ChatCompletionModel, _json_tree_size
+
+    if _json_tree_size is None:
+        pytest.skip("native JSON sizing unavailable")
+    source = _private_checkpoint([_message("original", item_id="a")])
+    model = ChatCompletionModel()
+    expected = model.count_context_tokens(source)
+    copied = source._copy_for_stream()
+    assert copied._prefix.context_size == source._prefix.context_size
+    assert model.count_context_tokens(copied) == expected
+    copied[0]["content"] = "changed" * 200
+    assert copied._prefix.context_size == (0, 2)
+    assert model.count_context_tokens(copied) != expected
+    assert model.count_context_tokens(source) == expected
