@@ -183,6 +183,12 @@ their previous cursors. A listener cancelled before the flush skips its write.
 This grouping applies to both agent and thread subscriptions. It does not
 combine event bodies or change how many times a bot is asked to run.
 
+While processing a page, a listener gives other ready tasks a turn between
+events after roughly 8 ms of work. A single database write can take longer.
+The cursor still advances only after the page is handled. If the listener
+stops midway, a source that supports replay can resend the page. The journal
+uses event IDs to deduplicate deliveries already accepted for the thread.
+
 ## Measure merge windows
 
 ```bash

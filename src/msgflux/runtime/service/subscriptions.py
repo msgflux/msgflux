@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from datetime import datetime
 from random import SystemRandom
-from time import time
+from time import monotonic, time
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -113,6 +113,7 @@ async def mcp_pages(service, sub: Subscription, cursor: str | None):
 
 _MISSING = object()
 _JITTER = SystemRandom()
+_PAGE_SLICE_SECONDS = 0.008
 
 
 def _event_field(data, path):
@@ -436,7 +437,12 @@ class SubscriptionManager:
     async def _consume_page(self, sub, page, last_sent):
         if page.truncated:
             logger.warning("Subscription %s has a replay gap", sub.subscription_id)
+        # A delivery can complete entirely inline, including a SQLite commit.
+        deadline = monotonic() + _PAGE_SLICE_SECONDS
         for event in page.events:
+            if monotonic() >= deadline:
+                await asyncio.sleep(0)
+                deadline = monotonic() + _PAGE_SLICE_SECONDS
             sent = await self._deliver(sub, event, last_sent)
             if sent is not None:
                 last_sent = sent
