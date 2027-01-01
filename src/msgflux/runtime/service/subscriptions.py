@@ -6,6 +6,7 @@ import asyncio
 import contextvars
 import hashlib
 import math
+from collections import deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import aclosing
 from datetime import datetime
@@ -152,6 +153,7 @@ class SubscriptionManager:
         self._manifest = None
         self._listeners: dict[str, str] = {}
         self._last_event: dict[str, float] = {}
+        self._pending_cursors = deque()
 
     def status(self):
         counts = {name: [0, 0, 0, 0] for name in self.sources}
@@ -358,6 +360,38 @@ class SubscriptionManager:
                 yield page
                 cursor = page.cursor
 
+    async def _advance(self, sid, cursor, last_sent, *, agent=False):
+        # Each listener waits for its own commit before consuming another page.
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        if not self._pending_cursors:
+            loop.call_soon(self._flush_cursors)
+        self._pending_cursors.append((done, (sid, cursor, last_sent, agent)))
+        return await done
+
+    def _flush_cursors(self):
+        # One transaction per event-loop turn keeps other work runnable.
+        pending = self._pending_cursors
+        batch = []
+        while pending and len(batch) < 64:
+            done, update = pending.popleft()
+            if not done.cancelled():
+                batch.append((done, update))
+        if pending:
+            asyncio.get_running_loop().call_soon(self._flush_cursors)
+        if not batch:
+            return
+        try:
+            results = self.service.store._advance_subscriptions(
+                update for _, update in batch
+            )
+        except Exception as exc:
+            for done, _ in batch:
+                done.set_exception(exc)
+        else:
+            for (done, _), result in zip(batch, results, strict=True):
+                done.set_result(result)
+
     async def _retry(self, sub, cursor, last_sent):
         sid = sub.subscription_id
         delay = 1
@@ -377,7 +411,7 @@ class SubscriptionManager:
                             self._remove(sub)
                             return
                         if cursor != page.cursor or page.events:
-                            if not self.service.store._advance_subscription(
+                            if not await self._advance(
                                 sid,
                                 page.cursor,
                                 last_sent,
@@ -385,7 +419,8 @@ class SubscriptionManager:
                             ):
                                 return
                             cursor = page.cursor
-                        await asyncio.sleep(0)
+                        else:
+                            await asyncio.sleep(0)
             except Exception as exc:
                 # Credentials, payloads and upstream exception messages stay private.
                 retry_after = self._retry_after(sid, exc)

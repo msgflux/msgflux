@@ -580,13 +580,18 @@ class SQLiteServiceStore:
                 (thread_id, subscription_id),
             ).rowcount
 
-    def _advance_subscription(self, subscription_id, cursor, last_sent, *, agent=False):
-        table, _ = self._subscription_table(agent=agent)
+    def _advance_subscriptions(self, updates):
+        """Commit one bounded group and report which subscriptions still exist."""
+        results = []
         with self._lock, self._connection:
-            return self._connection.execute(
-                f"UPDATE {table} SET cursor=?, last_sent=? WHERE subscription_id=?",  # noqa: S608
-                (cursor, last_sent, subscription_id),
-            ).rowcount
+            for subscription_id, cursor, last_sent, agent in updates:
+                table, _ = self._subscription_table(agent=agent)
+                row = self._connection.execute(
+                    f"UPDATE {table} SET cursor=?, last_sent=? WHERE subscription_id=?",  # noqa: S608
+                    (cursor, last_sent, subscription_id),
+                )
+                results.append(bool(row.rowcount))
+        return results
 
     def _upgrade_deliveries(self):
         fields = {
