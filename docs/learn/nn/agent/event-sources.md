@@ -161,3 +161,17 @@ The local SSE endpoint replays an event after the service restarts. The test
 checks that the service resumes with `Last-Event-ID`, combines two distinct
 events into one delivery and wakes the bot once. The bot must read a random
 marker through the filesystem MCP server to complete the test.
+
+## Measure filtered SSE fan-out
+
+From a development checkout, run a loopback feed against a temporary SQLite
+journal in WAL mode.
+
+```bash
+uv run --extra service python -m tests.benchmarks.sse_fanout --listeners 1000
+```
+
+All listeners share a connection and reject the same event. The benchmark
+checks that each cursor advances without loading an agent. It reports
+transaction commits, elapsed time and the longest gap between heartbeats
+scheduled every 5 ms. Compare repeated runs on the same filesystem.
