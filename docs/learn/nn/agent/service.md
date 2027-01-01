@@ -727,3 +727,21 @@ future deliveries. Counts are cumulative and include the benchmark task. The
 factories reject unexpected activation. No model or external listener runs.
 Compare stages in the same process because RSS includes interpreter and SQLite
 allocations and may remain elevated after shutdown.
+
+### Measure competing agents
+
+Run the same workload in separate processes to compare default instrumentation
+with local tracing and in-memory metric aggregation.
+
+```bash
+uv run --extra service python -m tests.benchmarks.service_contention
+uv run --extra service python -m tests.benchmarks.service_contention --otel
+```
+
+Each command submits eight rounds of eight agents on distinct threads with
+four admission slots, a 50 ms retry interval and an 80 ms simulated model.
+The JSON report includes time to first model call, total elapsed time, RSS,
+peak concurrent model calls, attempts and completions per agent. The second
+run also checks attempt counts against the exported metrics. It excludes
+network exporters. Repeat both commands and compare medians on an idle host.
+Use `--agents`, `--rounds`, `--cap` and `--retry` (seconds) to vary contention.
