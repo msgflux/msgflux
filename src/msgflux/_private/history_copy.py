@@ -121,6 +121,8 @@ class HistoryPrefix(msgspec.Struct):
     effort: tuple[int, str | None] = (0, None)
     # Checked length and latest operation index, never a provider view or item.
     compaction: tuple[int, int | None] = (0, None)
+    # No task context needs rendering before this position.
+    task_context_through: int = 0
     # Item count and encoded array bytes, including brackets.
     context_size: tuple[int, int] = (0, 2)
     last_item_index: int | None = None
@@ -184,6 +186,8 @@ class HistoryPrefix(msgspec.Struct):
     def _invalidate_context(self, index: int) -> None:
         if index < self.effort[0]:
             self.effort = (0, None)
+        if index < self.task_context_through:
+            self.task_context_through = 0
         if index < self.context_size[0]:
             self.context_size = (0, 2)
         if index < self.compaction[0]:
@@ -212,6 +216,7 @@ class HistoryPrefix(msgspec.Struct):
         self.effort = (0, None)
         self.compaction = (0, None)
         self.context_size = (0, 2)
+        self.task_context_through = 0
 
 
 def _history_scalar(value: Any) -> bool:

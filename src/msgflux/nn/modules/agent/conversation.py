@@ -3,13 +3,13 @@
 import asyncio
 import contextvars
 import warnings
+from collections.abc import Mapping
 from contextlib import nullcontext
 from copy import deepcopy
 from typing import (
     TYPE_CHECKING,
     Any,
     List,
-    Mapping,
     Optional,
     Tuple,
     Union,
@@ -504,6 +504,35 @@ def _publish_stream(
                 messages._prefix.saved = saved
             return
     messages._replace_from(settled)
+
+
+def _has_task_context(messages):
+    """Skip only the private prefix already checked for task context."""
+    if type(messages) is ChatMessages:
+        with messages._runtime_lock:
+            prefix = messages._prefix
+            if prefix.exclusive:
+                items = messages._owned_items
+                stop = len(items)
+                for index in range(prefix.task_context_through, stop):
+                    item = items[index]
+                    metadata = item.get("metadata")
+                    if type(item) is not dict or (
+                        metadata is not None and type(metadata) is not dict
+                    ):
+                        # Custom mappings may change between reads.
+                        break
+                    if metadata and metadata.get("task_context"):
+                        prefix.task_context_through = index
+                        return True
+                else:
+                    prefix.task_context_through = stop
+                    return False
+    return any(
+        isinstance(item.get("metadata"), Mapping)
+        and item["metadata"].get("task_context")
+        for item in _history_for_read(messages)
+    )
 
 
 class AgentConversationMixin:
@@ -1013,13 +1042,7 @@ class AgentConversationMixin:
         messages: Union[ChatMessages, List[Mapping[str, Any]]],
     ) -> Union[ChatMessages, List[Mapping[str, Any]]]:
         """Render stored task context only in the model-facing projection."""
-        items = _history_for_read(messages)
-        has_context = any(
-            isinstance(item.get("metadata"), Mapping)
-            and item["metadata"].get("task_context")
-            for item in items
-        )
-        if not has_context:
+        if not _has_task_context(messages):
             return messages
 
         projected = (
