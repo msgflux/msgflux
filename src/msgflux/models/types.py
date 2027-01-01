@@ -36,6 +36,46 @@ def _tool_schema_size(catalog: ToolCatalogView | None) -> int | None:
     )
 
 
+def _context_estimate(size: int, tool_size: int | None) -> ContextTokenEstimate:
+    if tool_size is not None:
+        # Replace the four bytes of the JSON null placeholder.
+        size += tool_size - len(b"null")
+    # A conservative provider-independent estimate. Exact counters should
+    # override this method rather than teaching Agent about tokenizers.
+    return ContextTokenEstimate(
+        input_tokens=max(1, (size + 2) // 3),
+        source="heuristic",
+    )
+
+
+def _owned_context_size(messages, system_prompt, materialize):
+    """Read the private history only while the native counter is on the stack."""
+    from msgflux.chat_messages import ChatMessages  # noqa: PLC0415
+
+    if (
+        _json_tree_size is None
+        or type(messages) is not ChatMessages
+        or not messages._prefix.exclusive
+        or getattr(materialize, "__func__", None)
+        is not ChatMessages._native_materialize_context
+        or getattr(messages._materialized_items, "__func__", None)
+        is not ChatMessages._materializer
+        or getattr(messages._context_view, "__func__", None)
+        is not ChatMessages._native_context_view
+        or messages._safe_copy is not ChatMessages._safe_copy_implementation
+        or messages._is_compaction_operation is not ChatMessages._native_compaction
+        or messages._latest_compaction() is not None
+    ):
+        return None
+    return _json_tree_size(
+        {
+            "system_prompt": system_prompt,
+            "messages": messages._owned_items,
+            "tools": None,
+        }
+    )
+
+
 def validate_reasoning_effort(reasoning_effort: str | None) -> None:
     """Validate the provider-independent request-level effort value."""
     if reasoning_effort is not None and (
@@ -138,6 +178,11 @@ class ChatCompletionModel:
         """Estimate request input tokens when no exact provider counter exists."""
         payload: Any = messages
         materialize = getattr(messages, "materialize_context", None)
+        tool_size = _tool_schema_size(tool_catalog)
+        if tool_catalog is None or tool_size is not None:
+            size = _owned_context_size(messages, system_prompt, materialize)
+            if size is not None:
+                return _context_estimate(size, tool_size)
         if callable(materialize):
             payload = materialize(
                 provider=getattr(self, "provider", None),
@@ -162,7 +207,6 @@ class ChatCompletionModel:
             messages_payload = to_items() if callable(to_items) else payload
         # Message types can force the encoder fallback even when the native
         # counter accepts every tool. Size tools independently in that case.
-        tool_size = _tool_schema_size(tool_catalog)
         payload_dict = {
             "system_prompt": system_prompt,
             "messages": messages_payload,
@@ -177,15 +221,7 @@ class ChatCompletionModel:
             except (TypeError, ValueError):
                 size = len(repr((system_prompt, messages_payload)).encode())
                 tool_size = None
-        if tool_size is not None:
-            # Replace the four bytes of the JSON null placeholder.
-            size += tool_size - len(b"null")
-        # A conservative provider-independent estimate. Exact counters should
-        # override this method rather than teaching Agent about tokenizers.
-        return ContextTokenEstimate(
-            input_tokens=max(1, (size + 2) // 3),
-            source="heuristic",
-        )
+        return _context_estimate(size, tool_size)
 
     async def acount_context_tokens(
         self,

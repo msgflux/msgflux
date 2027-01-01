@@ -902,6 +902,8 @@ class ChatMessages:
         materialized.metadata = copy_history(self.metadata)
         return materialized
 
+    _native_materialize_context = materialize_context
+
     def _context_view(self, provider, api_mode):
         """Locate the newest complete view and first subsequent occurrence."""
         operation = self._latest_compaction()
@@ -914,6 +916,8 @@ class ChatMessages:
         if not isinstance(boundary_id, str):
             raise ValueError("Compaction operation has no valid boundary")
         return selected["items"], self._item_index(boundary_id) + 1
+
+    _native_context_view = _context_view
 
     def _materialized_items(
         self,
