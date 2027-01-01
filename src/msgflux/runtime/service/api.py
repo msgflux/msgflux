@@ -1422,6 +1422,7 @@ class AgentService:
             activity=RunActivityTracker(self._activity_settings),
         )
         self._workers[key] = worker
+        self._deliveries.workers_changed()
         # Clients may be observing another thread or a nested Agent. Never adopt
         # their ContextVars, event sink, task handle, or execution lineage.
         context = contextvars.Context()
@@ -1598,6 +1599,7 @@ class AgentService:
                         finish_execution_span(span, status, error_type)
                 finally:
                     self._workers.pop(key, None)
+                    self._deliveries.workers_changed()
                 # A policy can change while the model/approval preparation is still
                 # running. Reevaluate only after that worker has finished its Agent
                 # context and durably paused; never overlap the two executions.

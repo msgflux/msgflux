@@ -116,7 +116,7 @@ async def test_capacity_preserves_budget_expiry_and_live_steering():
         lambda thread: AgentSession(agent if thread.thread_id == "t" else _agent())
     )
     service.delivery_policy = DeliveryPolicy(
-        max_active_runs=1, max_attempts=1, initial_delay=0.02
+        max_active_runs=1, max_attempts=1, initial_delay=30
     )
     ready, release = asyncio.Event(), asyncio.Event()
 
@@ -146,12 +146,13 @@ async def test_capacity_preserves_budget_expiry_and_live_steering():
 
         await _until(lambda: status(expired).status == "expired")
         assert status(steer).status == "delivered"
-        assert status(queued).attempts > 1
-        assert status(queued).status in ("pending", "dispatching")
+        assert status(queued).attempts == 0
+        assert status(queued).status == "pending"
         assert "other" not in service._sessions
         release.set()
         await service.wait("t", "first")
         await _until(lambda: status(queued).status == "delivered")
+        assert status(queued).attempts == 1
         assert (await service.wait("other", queued.delivery_id)).status == "completed"
     finally:
         release.set()

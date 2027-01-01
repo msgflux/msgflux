@@ -255,7 +255,8 @@ async def test_croncierge_post_wakes_agent_and_replies_in_same_thread():
 @pytest.mark.skipif(
     not os.getenv("MSGFLUX_CRONCIERGE_URL"), reason="Requires a private test board"
 )
-async def test_bot_board_conversations_survive_restart(tmp_path):
+@pytest.mark.parametrize("cap", [32, 1])
+async def test_bot_board_conversations_survive_restart(tmp_path, traces, cap):
     from msgflux.runtime.service.local.runner import build_manifest_service
 
     suffix = uuid4().hex[:8]
@@ -274,6 +275,9 @@ agent = "{reviewers[0]}"
 account = "{os.getenv("MSGFLUX_LIVE_ACCOUNT", "default")}"
 model = "opencode-go/deepseek-v4.1-flash"
 agent_dir = "state"
+
+[delivery]
+max_active_runs = {cap}
 
 """
         + "".join(
@@ -336,6 +340,22 @@ event_ttl = 300
                 if not turn:
                     root = sent.structuredContent["event_id"]
             await _wait_for_reviewers(service, reviewers, routes, turn)
+            _, exporter = traces
+            spans = exporter.get_finished_spans()
+            executions = [s for s in spans if s.name == "msgflux.service.execute"]
+            assert len(executions) == 2
+            assert {s.attributes["msgflux.agent_id"] for s in executions} == set(
+                reviewers
+            )
+            if cap == 1:
+                first, second = executions
+                assert first.end_time <= second.start_time
+                dispatches = [s for s in spans if s.name == "msgflux.service.dispatch"]
+                assert len(dispatches) == 2
+                assert all(
+                    s.attributes["msgflux.delivery.attempt"] == 1 for s in dispatches
+                )
+            exporter.clear()
             async with service.mcp_registry.lease("board") as lease:
                 page = await lease.client.call_tool("read_thread", {"message_id": root})
                 assert not page.isError, page

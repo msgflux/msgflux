@@ -106,7 +106,8 @@ async def test_dead_letter_persists_and_retries_without_reusing_attempt(tmp_path
         service.store.close()
 
 
-def test_lost_ack_after_prompt_commit_is_reconciled_before_dead_letter():
+@pytest.mark.parametrize("active_threads", [(), ("another",)])
+def test_lost_ack_after_prompt_commit_is_reconciled_before_dead_letter(active_threads):
     store = SQLiteServiceStore()
     try:
         store.bind_thread(ServiceThread("t", "a"))
@@ -116,7 +117,10 @@ def test_lost_ack_after_prompt_commit_is_reconciled_before_dead_letter():
         policy = DeliveryPolicy(max_attempts=1)
         item, _ = store.claim_delivery(1, policy=policy)
         receipt = store.admit("t", item.delivery_id, "input", "space").receipt
-        assert store.claim_delivery(62, policy=policy)[0] is None
+        assert (
+            store.claim_delivery(62, policy=policy, active_threads=active_threads)[0]
+            is None
+        )
         info = store.inspect_delivery("key")
         assert info.status == "delivered" and info.run_id == receipt.run_id
         with pytest.raises(ServiceConflictError):
