@@ -48,7 +48,7 @@ def _context_estimate(size: int, tool_size: int | None) -> ContextTokenEstimate:
     )
 
 
-def _owned_context_size(messages, system_prompt, materialize):
+def _owned_context_size(model, messages, system_prompt, materialize):
     """Read the private history only while the native counter is on the stack."""
     from msgflux.chat_messages import ChatMessages  # noqa: PLC0415
 
@@ -77,22 +77,54 @@ def _owned_context_size(messages, system_prompt, materialize):
         # for compaction so a new operation cannot enter an unchecked suffix.
         items = messages._owned_items
         stop = len(items)
-        if (
-            not prefix.exclusive
-            or messages._latest_compaction() is not None
-            or len(items) != stop
-            or messages._prefix is not prefix
-        ):
+        operation = messages._latest_compaction()
+        if not prefix.exclusive or len(items) != stop or messages._prefix is not prefix:
             return None
-        start, size = prefix.context_size
-        if start != stop:
-            suffix = _json_tree_size(items[start:stop] if start else items)
-            if suffix is None or len(items) != stop:
-                return None
-            # Concatenating two nonempty arrays replaces ][ with a comma.
-            size = size + suffix - 1 if start else suffix
-            prefix.context_size = stop, size
-        return envelope - len(b"[]") + size
+        size = _timeline_size(model, messages, prefix, items, stop, operation)
+        return None if size is None else envelope - len(b"[]") + size
+
+
+def _join_array_sizes(left: int, right: int) -> int:
+    # Replace adjacent ][ with a comma only when both arrays have entries.
+    if left == len(b"[]") or right == len(b"[]"):
+        return max(left, right)
+    return left + right - 1
+
+
+def _timeline_size(model, messages, prefix, items, stop, operation):
+    start, size = prefix.context_size
+    view_size = len(b"[]")
+    tail = None
+    if operation is not None:
+        # A provider switch can select another view at the same boundary.
+        # Cache only the items after that boundary, never the selected view.
+        view, boundary = messages._context_view(
+            getattr(model, "provider", None), getattr(model, "api_mode", None)
+        )
+        if type(view) is not list:
+            return None
+        view_size = _json_tree_size(view)
+        latest = prefix.compaction[1]
+        if view_size is None or latest is None:
+            return None
+        if start <= latest:
+            # A newer compaction replaces the previous prefix. Earlier
+            # operations can still occur between the boundary and this one.
+            tail = [
+                items[i]
+                for i in range(boundary, stop)
+                if not messages._is_compaction_operation(items[i])
+            ]
+            size = len(b"[]")
+    if start != stop:
+        if tail is None:
+            tail = items[start:stop] if start else items
+        suffix = _json_tree_size(tail)
+        if suffix is None or len(items) != stop:
+            return None
+        size = _join_array_sizes(size, suffix)
+        prefix.context_size = stop, size
+    return _join_array_sizes(view_size, size)
 
 
 def validate_reasoning_effort(reasoning_effort: str | None) -> None:
@@ -199,7 +231,7 @@ class ChatCompletionModel:
         materialize = getattr(messages, "materialize_context", None)
         tool_size = _tool_schema_size(tool_catalog)
         if tool_catalog is None or tool_size is not None:
-            size = _owned_context_size(messages, system_prompt, materialize)
+            size = _owned_context_size(self, messages, system_prompt, materialize)
             if size is not None:
                 return _context_estimate(size, tool_size)
         if callable(materialize):

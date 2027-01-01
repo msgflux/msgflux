@@ -253,5 +253,100 @@ def test_compaction_appended_during_size_check_uses_new_view(monkeypatch):
     monkeypatch.setattr(messages, "_latest_compaction", append_after_check)
     estimate = model.count_context_tokens(messages)
     assert original() is not None
-    assert estimate == model.count_context_tokens(messages)
     assert messages._prefix.context_size == (0, 2)
+    assert estimate == model.count_context_tokens(messages)
+    assert messages._prefix.context_size == (len(messages), 2)
+
+
+def test_compacted_size_uses_current_view_and_only_appended_items(monkeypatch):
+    import msgflux.models.types as model_types
+
+    counter = model_types._json_tree_size
+    if counter is None:
+        pytest.skip("native JSON sizing unavailable")
+    model = PortableCompactionModel()
+    messages = ChatMessages()
+    messages.begin_turn()
+    messages.add_user("history")
+    messages.end_turn()
+    boundary = messages.latest_completed_turn_boundary()["item_id"]
+    portable = {
+        "format": "messages",
+        "items": [{"role": "system", "content": "résumé"}],
+    }
+    provider = {
+        "format": "provider",
+        "provider": model.provider,
+        "api_mode": model.api_mode,
+        "items": [{"type": "compaction", "encrypted_content": "wire" * 50}],
+    }
+    lengths = []
+
+    def observe(payload):
+        if type(payload) is list:
+            lengths.append(len(payload))
+        return counter(payload)
+
+    def compare():
+        lengths.clear()
+        with monkeypatch.context() as patch:
+            patch.setattr(model_types, "_json_tree_size", None)
+            expected = model.count_context_tokens(messages)
+        assert model.count_context_tokens(messages) == expected
+        return expected.input_tokens
+
+    monkeypatch.setattr(model_types, "_json_tree_size", observe)
+    compare()
+    messages.add_compaction(
+        compacted_through_item_id=boundary, views=[portable, provider]
+    )
+    first = compare()
+    assert lengths == [1, 0]
+    model.provider = "other"
+    assert compare() < first
+    assert lengths == [1]
+    messages.add_user("質問")
+    compare()
+    assert lengths == [1, 1]
+    messages.add_assistant("answer")
+    model.provider = provider["provider"]
+    assert compare() > first
+    assert lengths == [1, 1]
+    # Both operation markers follow the same boundary and must be omitted.
+    messages.add_compaction(compacted_through_item_id=boundary, views=[portable])
+    compare()
+    assert lengths == [1, 2]
+
+
+def test_compacted_estimate_uses_newest_boundary_after_provider_switch():
+    model = PortableCompactionModel()
+    messages = ChatMessages()
+    for text in ("first", "second"):
+        messages.begin_turn()
+        messages.add_user(text * 200)
+        messages.end_turn()
+        messages.add_compaction(
+            compacted_through_item_id=messages.latest_completed_turn_boundary()[
+                "item_id"
+            ],
+            views=[
+                {
+                    "format": "provider",
+                    "provider": text,
+                    "api_mode": model.api_mode,
+                    "items": [{"role": "system", "content": text}],
+                }
+            ],
+        )
+        model.provider = text
+        model.count_context_tokens(messages)
+    model.provider = "first"
+    with pytest.raises(ValueError, match="newest compaction"):
+        model.count_context_tokens(messages)
+    model.provider = "second"
+    messages.add_user("tail")
+    before = model.count_context_tokens(messages)
+    messages[-1]["content"] = "larger" * 100
+    messages.add_assistant("done")
+    after = model.count_context_tokens(messages)
+    assert after.input_tokens > before.input_tokens + 150
