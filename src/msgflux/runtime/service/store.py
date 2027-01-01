@@ -479,19 +479,33 @@ class SQLiteServiceStore:
                 )
             }
 
+    def _agent_route(self, agent_id, route, account_name):
+        """Resolve an existing binding without taking the SQLite writer lock."""
+        with self._lock:
+            row = self._connection.execute(
+                """SELECT r.thread_id, t.account_name, t.deleted_at
+                FROM service_agent_routes r
+                JOIN service_threads t ON t.thread_id=r.thread_id
+                WHERE r.agent_id=? AND r.route=?""",
+                (agent_id, route),
+            ).fetchone()
+            if row is None:
+                return None
+            self._require_live_thread(row, row["thread_id"])
+            if row["account_name"] != account_name:
+                raise ServiceConflictError("Account changed for the agent route")
+            return row["thread_id"]
+
     def _route_agent(self, route: str, candidate: ServiceThread) -> str | None:
         """Allocate one lazy binding per routing identity in the same transaction."""
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
-            row = self._connection.execute(
-                "SELECT thread_id FROM service_agent_routes "
-                "WHERE agent_id=? AND route=?",
-                (candidate.agent_id, route),
-            ).fetchone()
-            if row is not None:
-                if self.thread(row[0]).account_name != candidate.account_name:
-                    raise ServiceConflictError("Account changed for the agent route")
-                return row[0]
+            # Another connection could have created this route since lookup.
+            existing = self._agent_route(
+                candidate.agent_id, route, candidate.account_name
+            )
+            if existing is not None:
+                return existing
             if self._connection.execute(
                 "SELECT 1 FROM service_agent_routes WHERE agent_id=? "
                 "LIMIT 1 OFFSET 255",

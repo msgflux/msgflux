@@ -6,6 +6,8 @@ from time import time
 import pytest
 
 from msgflux.runtime.service import (
+    AgentService,
+    CoalescePolicy,
     EventPage,
     SQLiteServiceStore,
     ServiceBusyError,
@@ -161,5 +163,181 @@ async def test_nested_board_filters_and_conversation_key():
         assert len(store.threads()) == 1
         assert service.enqueue_delivery.await_args.kwargs["payload"]["event_id"] == "2"
     finally:
+        await service.aclose()
+        store.close()
+
+
+async def test_concurrent_subscriptions_respect_each_agents_pending_limit(tmp_path):
+    store = SQLiteServiceStore(tmp_path / "agents.db")
+    service = AgentService(store=store)
+    gate = asyncio.Event()
+    finished = set()
+
+    def dormant(_):
+        pytest.fail("Coalescing windows should still be pending")
+
+    async def source(sub, cursor):
+        await gate.wait()
+        yield _page("done", {"value": sub.subscription_id})
+        finished.add(sub.subscription_id)
+        await asyncio.Event().wait()
+
+    service.register_event_source("test", source)
+    try:
+        for agent, count in (("alice", 33), ("bob", 2)):
+            service.register(agent, dormant)
+            for _ in range(count):
+                await service.subscribe_agent(
+                    agent,
+                    source="test",
+                    server="s",
+                    event="post",
+                    coalesce=CoalescePolicy("merge", 60),
+                )
+        gate.set()
+        await _wait(lambda: len(finished) == 35)
+        for agent, expected in (("alice", 32), ("bob", 2)):
+            rows = store._subscriptions(agent, agent=True)
+            assert all(row["cursor"] == "done" for row in rows)
+            assert sum(row["last_sent"] is not None for row in rows) == expected
+            assert len(store.list_deliveries(agent_id=agent)) == expected
+        assert not service._sessions
+    finally:
+        await service.aclose()
+        store.close()
+
+
+async def test_queued_once_listener_observes_previous_commit():
+    store = SQLiteServiceStore()
+    gates = [asyncio.Event(), asyncio.Event()]
+
+    async def source(sub, cursor):
+        yield _page(cursor)
+        await gates[int(sub.once)].wait()
+        yield _page("done", {"value": 1})
+        await asyncio.Event().wait()
+
+    service = _service(store, source)
+    try:
+        store._route_agent(
+            "inbox", ServiceThread("t", "alice", account_name=service.default_account)
+        )
+        for i in range(31):
+            store.enqueue_delivery(
+                ThreadDelivery(str(i), "t", "test", "x", time() + 600, "pending"),
+                str(i),
+            )
+        await service.subscribe_agent(
+            "alice",
+            source="test",
+            server="s",
+            event="post",
+            coalesce=CoalescePolicy("merge", 60),
+        )
+        once = await service.subscribe_agent(
+            "alice", source="test", server="s", event="post", once=True
+        )
+        await _wait(lambda: len(service._subscriptions.ready) == 2)
+        for gate in gates:
+            gate.set()
+        await _wait(
+            lambda: all(
+                row["cursor"] == "done" for row in store._subscriptions(agent=True)
+            )
+        )
+        rows = {row["subscription_id"]: row for row in store._subscriptions(agent=True)}
+        assert rows[once.subscription_id]["last_sent"] is None
+        service.enqueue_delivery.assert_not_awaited()
+        assert len(store.list_deliveries()) == 32
+    finally:
+        await service.aclose()
+        store.close()
+
+
+async def test_cancelled_admission_releases_agent_for_next_listener(monkeypatch):
+    store = SQLiteServiceStore()
+    waiting = asyncio.Event()
+    blocked = asyncio.Event()
+    finished = asyncio.Event()
+
+    async def source(sub, cursor):
+        if sub.event == "second":
+            await waiting.wait()
+        yield _page("done", {"value": sub.event})
+        finished.set()
+        await asyncio.Event().wait()
+
+    service = _service(store, source)
+    queue = service._subscriptions._events
+    submit = queue.submit
+
+    async def hold_first(update):
+        if not waiting.is_set():
+            waiting.set()
+            await blocked.wait()
+        return await submit(update)
+
+    monkeypatch.setattr(queue, "submit", hold_first)
+    try:
+        store._route_agent(
+            "inbox", ServiceThread("t", "alice", account_name=service.default_account)
+        )
+        subs = [
+            await service.subscribe_agent(
+                "alice",
+                source="test",
+                server="s",
+                event=name,
+                coalesce=CoalescePolicy("merge", 60),
+            )
+            for name in ("first", "second")
+        ]
+        await asyncio.wait_for(waiting.wait(), 2)
+        await service.unsubscribe_agent("alice", subs[0].subscription_id)
+        await asyncio.wait_for(finished.wait(), 2)
+        (row,) = store._subscriptions(agent=True)
+        assert row["subscription_id"] == subs[1].subscription_id
+        assert row["cursor"] == "done"
+        assert len(store.list_deliveries()) == 1
+    finally:
+        await service.aclose()
+        store.close()
+
+
+async def test_existing_agent_routes_share_one_event_commit(tmp_path):
+    from tests.test_subscription_cursor_batch import _trace_commits
+
+    store = SQLiteServiceStore(tmp_path / "routes.db")
+    gate = asyncio.Event()
+    finished = set()
+
+    async def source(sub, cursor):
+        await gate.wait()
+        yield _page("done", {"value": 1})
+        finished.add(sub.agent_id)
+        await asyncio.Event().wait()
+
+    service = _service(store, source)
+    try:
+        for agent in ("alice", "bob"):
+            store._route_agent(
+                "inbox",
+                ServiceThread(agent, agent, account_name=service.default_account),
+            )
+            await service.subscribe_agent(
+                agent,
+                source="test",
+                server="s",
+                event="post",
+                coalesce=CoalescePolicy("merge", 60),
+            )
+        commits = _trace_commits(store._connection)
+        gate.set()
+        await _wait(lambda: len(finished) == 2)
+        assert len(commits) == 2  # One event transaction and one cursor transaction.
+        assert len(store.list_deliveries()) == 2
+        service.enqueue_delivery.assert_not_awaited()
+    finally:
+        store._connection.set_trace_callback(None)
         await service.aclose()
         store.close()
