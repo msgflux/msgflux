@@ -6,24 +6,11 @@ from unittest.mock import AsyncMock
 
 import pytest
 from opentelemetry import baggage, context, trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
-from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 from tests.test_agent_service import _agent, _response
 from tests.test_agent_service_approvals import _fixture
-
-
-@pytest.fixture
-def traces(monkeypatch):
-    exporter = InMemorySpanExporter()
-    provider = TracerProvider()
-    provider.add_span_processor(SimpleSpanProcessor(exporter))
-    monkeypatch.setattr(trace, "get_tracer_provider", lambda: provider)
-    yield provider.get_tracer("test"), exporter
-    provider.shutdown()
 
 
 def _attempts(exporter):
@@ -259,5 +246,120 @@ async def test_unclaimed_admission_creates_no_execution_span(traces, monkeypatch
         await asyncio.gather(*service._producer_tasks)
         assert not _attempts(exporter)
         assert not service._workers
+    finally:
+        await _close(service)
+
+
+@pytest.mark.asyncio
+async def test_delivery_pressure_metrics_and_trace_links(traces, monkeypatch):
+    from opentelemetry import metrics
+    from opentelemetry.sdk.metrics import MeterProvider
+    from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+    from msgflux.runtime.service import DeliveryPolicy
+    from msgflux.runtime.service.delivery import _DeliveryCapacityError
+    from tests.test_thread_delivery import _make, _until
+
+    _, exporter = traces
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(metrics, "get_meter_provider", lambda: provider)
+    service, _ = _make()
+    service.delivery_policy = DeliveryPolicy(initial_delay=0.01)
+    steer = service._steer_thread
+    calls = 0
+
+    async def compete(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise _DeliveryCapacityError("secret pressure")
+        return await steer(*args)
+
+    service._steer_thread = compete
+    try:
+        await service.open_thread("main", thread_id="t")
+
+        async def send():
+            return await service.enqueue_delivery(
+                "t",
+                "secret content",
+                source="secret-alias_event",
+                deduplication_key="secret key",
+                payload={"token": "secret data"},
+            )
+
+        item = await send()
+        assert await send() == item
+        await _until(lambda: bool(_attempts(exporter)))
+        spans = exporter.get_finished_spans()
+        enqueued = [s for s in spans if s.name == "msgflux.service.enqueue"]
+        assert [s.attributes["msgflux.delivery.reused"] for s in enqueued] == [
+            False,
+            True,
+        ]
+        dispatch = [s for s in spans if s.name == "msgflux.service.dispatch"]
+        assert [s.attributes["msgflux.delivery.outcome"] for s in dispatch] == [
+            "capacity",
+            "started",
+        ]
+        assert all(
+            s.attributes["msgflux.delivery_id"] == item.delivery_id
+            for s in enqueued + dispatch
+        )
+        (attempt,) = _attempts(exporter)
+        assert attempt.links[0].context == dispatch[-1].context
+        assert (
+            attempt.attributes["msgflux.run_id"]
+            == dispatch[-1].attributes["msgflux.run_id"]
+        )
+        assert "secret" not in str(
+            [(s.attributes, s.events) for s in enqueued + dispatch]
+        )
+        data = reader.get_metrics_data()
+        points = {
+            m.name: m.data.data_points
+            for resource in data.resource_metrics
+            for scope in resource.scope_metrics
+            for m in scope.metrics
+        }
+        counts = points["msgflux.service.delivery.attempts"]
+        assert [(dict(p.attributes), p.value) for p in counts] == [
+            ({"source": "event", "outcome": k}, 1) for k in ("capacity", "started")
+        ]
+        (wait,) = points["msgflux.service.delivery.wait"]
+        assert wait.count == 1 and wait.sum >= 0.01
+        assert sum(p.count for p in points["msgflux.service.delivery.duration"]) == 2
+    finally:
+        await _close(service)
+        provider.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_dispatch_failure_does_not_trace_exception_text(traces):
+    from msgflux.runtime.service import DeliveryPolicy
+    from tests.test_thread_delivery import _make, _enqueue, _until
+
+    _, exporter = traces
+    service, _ = _make()
+    service.delivery_policy = DeliveryPolicy(max_attempts=1)
+    service._steer_thread = AsyncMock(side_effect=RuntimeError("sensitive failure"))
+    try:
+        await service.open_thread("main", thread_id="t")
+        item = await _enqueue(service)
+        await _until(
+            lambda: (
+                service.store.inspect_delivery(item.delivery_id).status == "dead_letter"
+            )
+        )
+        (dispatch,) = [
+            s
+            for s in exporter.get_finished_spans()
+            if s.name == "msgflux.service.dispatch"
+        ]
+        assert dispatch.status.status_code == StatusCode.ERROR
+        assert dispatch.attributes["msgflux.delivery.outcome"] == "dead_letter"
+        assert dispatch.attributes["msgflux.delivery.reason"] == "dispatch_error"
+        assert not dispatch.events
+        assert "sensitive" not in dispatch.to_json()
     finally:
         await _close(service)

@@ -2098,11 +2098,7 @@ class AgentService:
             expires_at,
             payload,
         )
-        result = self.store.enqueue_delivery(
-            item, deduplication_key, coalesce=_coalesce
-        )
-        self._deliveries.start()
-        return result
+        return self._deliveries.enqueue(item, deduplication_key, _coalesce)
 
     async def event_source_status(self) -> tuple[EventSourceStatus, ...]:
         """Inspect registered listeners without activating an agent or a stream."""

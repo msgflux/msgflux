@@ -87,7 +87,9 @@ async def test_dead_letter_persists_and_retries_without_reusing_attempt(tmp_path
     try:
         await service.start()
         assert await service.list_deliveries(failed=True) == (info,)
-        service._steer_thread = AsyncMock(return_value=SimpleNamespace(run_id="result"))
+        service._steer_thread = AsyncMock(
+            return_value=SimpleNamespace(status="started", run_id="result")
+        )
         retried = await service.retry_delivery(key)
         assert retried.status == "pending" and retried.attempts == 2
         with pytest.raises(ServiceConflictError):

@@ -98,7 +98,7 @@ async def test_filesystem_through_service(tmp_path):
 @pytest.mark.skipif(
     not os.getenv("MSGFLUX_MCP_CLOCK"), reason="Requires TypeScript SDK clock"
 )
-async def test_one_shot_event_wakes_idle_thread():
+async def test_one_shot_event_wakes_idle_thread(traces):
     account = os.getenv("MSGFLUX_LIVE_ACCOUNT", "default")
     store = SQLiteServiceStore()
     service = AgentService(store=store, default_account=account)
@@ -131,6 +131,16 @@ async def test_one_shot_event_wakes_idle_thread():
             "ticks", server="timer", event="clock.tick", once=True, event_ttl=60
         )
         delivery, receipt = await _wait_for_event_run(service, "ticks")
+        _, exporter = traces
+        spans = exporter.get_finished_spans()
+        (enqueue,) = [s for s in spans if s.name == "msgflux.service.enqueue"]
+        (dispatch,) = [s for s in spans if s.name == "msgflux.service.dispatch"]
+        (execute,) = [s for s in spans if s.name == "msgflux.service.execute"]
+        assert enqueue.attributes["msgflux.delivery_id"] == delivery.delivery_id
+        assert dispatch.attributes["msgflux.delivery_id"] == delivery.delivery_id
+        assert dispatch.attributes["msgflux.delivery.source"] == "mcp"
+        assert execute.links[0].context == dispatch.context
+        assert execute.attributes["msgflux.run_id"] == receipt.run_id
         assert not await service.list_thread_subscriptions("ticks")
         result = await service.run_result("ticks", receipt.run_id)
         assert str(delivery.payload["data"]["tick"]) in (result.output or ""), result
