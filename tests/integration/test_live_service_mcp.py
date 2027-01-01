@@ -265,8 +265,8 @@ async def test_bot_board_conversations_survive_restart(tmp_path, traces, cap):
     config = tmp_path / "config.toml"
     (tmp_path / "review.md").write_text(
         "You acknowledge build notifications. For each messages event call "
-        "board__reply exactly once. Use the incoming "
-        "event_id as message_id. Acknowledge the reported build. Omit to. "
+        "board__reply exactly once with the incoming event_id as message_id. "
+        "The host supplies your identity and acknowledgement. Omit to. "
         "Then call end_turn alone without a final answer."
     )
     config.write_text(
@@ -288,7 +288,7 @@ prompt_file = "review.md"
 [agents.{name}.mcp.board]
 include_tools = ["reply"]
 [agents.{name}.mcp.board.tools.reply]
-bind = {{ from = "{name}" }}
+bind = {{ from = "{name}", message = "ack-{name}" }}
 [[agents.{name}.subscriptions]]
 server = "board"
 event = "messages"
@@ -366,7 +366,7 @@ event_ttl = 300
                 assert {reply["from"] for reply in replies} == set(reviewers)
                 for reply in replies:
                     assert reply["in_reply_to"] == post["message_id"]
-                    assert reply["message"].strip()
+                    assert reply["message"] == f"ack-{reply['from']}"
         finally:
             await service.aclose()
             service.store.close()

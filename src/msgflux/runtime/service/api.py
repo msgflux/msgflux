@@ -2077,6 +2077,37 @@ class AgentService:
         expires_at: float | None = None,
     ) -> ThreadDelivery:
         """Persist a one-shot input, deduplicated within its thread and source."""
+        item = self._prepare_delivery(
+            thread_id,
+            content,
+            source=source,
+            deduplication_key=deduplication_key,
+            payload=payload,
+            available_at=available_at,
+            expires_at=expires_at,
+        )
+        return self._deliveries.enqueue(item, deduplication_key, _coalesce)
+
+    async def _append_event(
+        self, thread_id, content, *, _coalesce, deduplication_key, **options
+    ):
+        """Listeners need only an acknowledgement, never the growing payload."""
+        item = self._prepare_delivery(
+            thread_id, content, deduplication_key=deduplication_key, **options
+        )
+        self._deliveries.enqueue(item, deduplication_key, _coalesce, receipt_only=True)
+
+    def _prepare_delivery(
+        self,
+        thread_id,
+        content,
+        *,
+        source,
+        deduplication_key,
+        payload=None,
+        available_at=None,
+        expires_at=None,
+    ):
         self._require_open()
         validate_identifier(thread_id, "thread_id")
         validate_identifier(content, "content")
@@ -2090,7 +2121,7 @@ class AgentService:
             ):
                 raise ValueError("Delivery timestamps must be finite Unix seconds")
         self._notify_before_write()
-        item = ThreadDelivery(
+        return ThreadDelivery(
             uuid4().hex,
             thread_id,
             source,
@@ -2100,7 +2131,6 @@ class AgentService:
             expires_at,
             payload,
         )
-        return self._deliveries.enqueue(item, deduplication_key, _coalesce)
 
     async def event_source_status(self) -> tuple[EventSourceStatus, ...]:
         """Inspect registered listeners without activating an agent or a stream."""

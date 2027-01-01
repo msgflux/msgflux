@@ -158,16 +158,21 @@ class DeliveryDispatcher:
         self._wake = asyncio.Event()
         self._at_capacity = False
 
-    def enqueue(self, item, key, coalesce):
+    def enqueue(self, item, key, coalesce, *, receipt_only=False):
         with self._telemetry.enqueue() as span:
-            result = self.service.store.enqueue_delivery(item, key, coalesce=coalesce)
+            store = self.service.store
+            if receipt_only:
+                delivery_id = store._enqueue_batch(item, key, coalesce)
+                result = None
+            else:
+                result = store.enqueue_delivery(item, key, coalesce=coalesce)
+                delivery_id = result.delivery_id
             if span.is_recording():
                 span.set_attributes(
                     {
-                        "msgflux.delivery_id": result.delivery_id,
-                        "msgflux.thread_id": result.thread_id,
-                        "msgflux.delivery.reused": result.delivery_id
-                        != item.delivery_id,
+                        "msgflux.delivery_id": delivery_id,
+                        "msgflux.thread_id": item.thread_id,
+                        "msgflux.delivery.reused": delivery_id != item.delivery_id,
                     }
                 )
         self.start()

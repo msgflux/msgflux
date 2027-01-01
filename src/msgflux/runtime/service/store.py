@@ -137,17 +137,35 @@ class SQLiteServiceStore:
                     """CREATE TABLE IF NOT EXISTS service_event_members (
                     thread_id TEXT NOT NULL, subscription_id TEXT NOT NULL,
                     dedupe_key TEXT NOT NULL, accepted_at REAL NOT NULL,
+                    body BLOB, ordinal INTEGER,
                     delivery_id TEXT NOT NULL
                         REFERENCES service_deliveries(delivery_id) ON DELETE CASCADE,
                     PRIMARY KEY(thread_id,dedupe_key))"""
                 )
+                member_fields = {
+                    row["name"]
+                    for row in self._connection.execute(
+                        "PRAGMA table_info(service_event_members)"
+                    )
+                }
+                if "body" not in member_fields:
+                    self._connection.execute(
+                        "ALTER TABLE service_event_members ADD COLUMN body BLOB"
+                    )
+                if "ordinal" not in member_fields:
+                    self._connection.execute(
+                        "ALTER TABLE service_event_members ADD COLUMN ordinal INTEGER"
+                    )
+                    self._connection.execute(
+                        "DROP INDEX IF EXISTS service_member_delivery"
+                    )
                 self._connection.execute(
                     """CREATE INDEX IF NOT EXISTS service_member_window
                     ON service_event_members(thread_id,subscription_id)"""
                 )
                 self._connection.execute(
                     """CREATE INDEX IF NOT EXISTS service_member_delivery
-                    ON service_event_members(delivery_id)"""
+                    ON service_event_members(delivery_id,ordinal)"""
                 )
                 self._connection.execute(
                     """CREATE INDEX IF NOT EXISTS service_member_accepted
@@ -598,6 +616,10 @@ class SQLiteServiceStore:
             row["name"]
             for row in self._connection.execute("PRAGMA table_info(service_deliveries)")
         }
+        if "merge_bytes" not in fields:
+            self._connection.execute(
+                "ALTER TABLE service_deliveries ADD COLUMN merge_bytes INTEGER"
+            )
         if "retry_base" not in fields:
             self._connection.execute(
                 "ALTER TABLE service_deliveries ADD COLUMN retry_base "
@@ -625,8 +647,17 @@ class SQLiteServiceStore:
             "WHERE status='dead_letter'"
         )
 
-    @staticmethod
-    def _delivery(row):
+    def _delivery(self, row):
+        payload = msgspec.json.decode(row["payload"]) if row["payload"] else None
+        if row["merge_bytes"] is not None:
+            members = self._connection.execute(
+                """SELECT body FROM service_event_members
+                WHERE delivery_id=? AND body IS NOT NULL ORDER BY ordinal""",
+                (row["delivery_id"],),
+            )
+            payload["events"].extend(msgspec.json.decode(m[0]) for m in members)
+            if len(payload["events"]) != payload["event_count"]:
+                raise ValueError("Incomplete event window")
         return ThreadDelivery(
             delivery_id=row["delivery_id"],
             thread_id=row["thread_id"],
@@ -637,17 +668,17 @@ class SQLiteServiceStore:
             expires_at=row["expires_at"],
             attempts=row["attempts"],
             retry_base=row["retry_base"],
-            payload=msgspec.json.decode(row["payload"]) if row["payload"] else None,
+            payload=payload,
         )
 
     def enqueue_delivery(
         self, item: ThreadDelivery, key: str, *, coalesce: CoalescePolicy | None = None
     ) -> ThreadDelivery:
+        if coalesce is not None:
+            return self._enqueue_batch(item, key, coalesce, materialize=True)
         with self._lock, self._connection:
             self._connection.execute("BEGIN IMMEDIATE")
             self.thread(item.thread_id)
-            if coalesce is not None:
-                return self._enqueue_batch(item, key, coalesce)
             self._insert_delivery(item, key)
             return self._delivery(
                 self._connection.execute(
@@ -657,15 +688,15 @@ class SQLiteServiceStore:
                 ).fetchone()
             )
 
-    def _insert_delivery(self, item, key):
+    def _insert_delivery(self, item, key, merge_bytes=None):
         payload = (
             msgspec.json.encode(item.payload) if item.payload is not None else None
         )
         self._connection.execute(
             """INSERT INTO service_deliveries
                 (delivery_id, thread_id, source, dedupe_key, content, payload,
-                available_at, expires_at, next_attempt, updated_at)
-                VALUES(?,?,?,?,?,?,?,?,?,?)
+                available_at, expires_at, next_attempt, updated_at, merge_bytes)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 ON CONFLICT(thread_id, source, dedupe_key) DO NOTHING""",
             (
                 item.delivery_id,
@@ -678,48 +709,66 @@ class SQLiteServiceStore:
                 item.expires_at,
                 item.available_at,
                 time(),
+                merge_bytes,
             ),
         )
 
-    def _enqueue_batch(self, item, key, policy):
+    def _enqueue_batch(self, item, key, policy, *, materialize=False):
+        with self._lock, self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            self.thread(item.thread_id)
+            delivery_id = self._append_member(item, key, policy)
+            if not materialize:
+                return delivery_id
+            return self._delivery(
+                self._connection.execute(
+                    "SELECT * FROM service_deliveries WHERE delivery_id=?",
+                    (delivery_id,),
+                ).fetchone()
+            )
+
+    def _append_member(self, item, key, policy):
         db = self._connection
         existing = db.execute(
-            """SELECT d.* FROM service_event_members m
-            JOIN service_deliveries d ON d.delivery_id=m.delivery_id
-            WHERE m.thread_id=? AND m.dedupe_key=?""",
+            """SELECT delivery_id FROM service_event_members
+            WHERE thread_id=? AND dedupe_key=?""",
             (item.thread_id, key),
         ).fetchone()
         if existing:
-            return self._delivery(existing)
-        batch = prepare_batch(db, item, policy)
+            return existing["delivery_id"]
+        batch, body, merge_bytes = prepare_batch(db, item, policy)
         if batch.delivery_id == item.delivery_id:
-            self._insert_delivery(batch, key)
+            self._insert_delivery(batch, key, merge_bytes)
         else:
             db.execute(
                 """UPDATE service_deliveries SET payload=?, available_at=?,
-                next_attempt=?, expires_at=?, updated_at=? WHERE delivery_id=?""",
+                next_attempt=?, expires_at=?, updated_at=?, merge_bytes=?
+                WHERE delivery_id=?""",
                 (
                     msgspec.json.encode(batch.payload),
                     batch.available_at,
                     batch.available_at,
                     batch.expires_at,
                     time(),
+                    merge_bytes,
                     batch.delivery_id,
                 ),
             )
         db.execute(
             """INSERT INTO service_event_members
-            (thread_id,subscription_id,dedupe_key,delivery_id,accepted_at)
-            VALUES(?,?,?,?,?)""",
+            (thread_id,subscription_id,dedupe_key,delivery_id,accepted_at,body,ordinal)
+            VALUES(?,?,?,?,?,?,?)""",
             (
                 item.thread_id,
                 item.payload["subscription_id"],
                 key,
                 batch.delivery_id,
                 item.available_at,
+                body,
+                batch.payload["event_count"] if body is not None else None,
             ),
         )
-        return batch
+        return batch.delivery_id
 
     def list_deliveries(
         self,
