@@ -40,7 +40,7 @@ async def test_deliveries_and_agent_status_over_http():
             assert await client.agent_activity("a", limit=1) == failed
             assert not await client.agent_activity("b")
             service._steer_thread = AsyncMock(
-                return_value=SimpleNamespace(run_id="run")
+                return_value=SimpleNamespace(status="started", run_id="run")
             )
             assert (await client.retry_delivery(item.delivery_id)).status == "pending"
             await _until(

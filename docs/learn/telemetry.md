@@ -66,6 +66,40 @@ does not export metrics. See
 [HTTP Telemetry](nn/agent/service-http.md#http-telemetry) for configuration,
 metric-export examples, SSE semantics and provider ownership.
 
+### Trace automatic deliveries
+
+Follow a scheduled message or event through these spans with the existing
+OpenTelemetry provider. For example, enqueue an input on an open thread.
+
+```python
+item = await service.enqueue_delivery(
+    thread_id, "Review the build", source="build_event", deduplication_key="build-42"
+)
+print(item.delivery_id)
+```
+
+Look up that ID in `msgflux.delivery_id` on the producer span
+`msgflux.service.enqueue` and the consumer spans `msgflux.service.dispatch`.
+A reused ID indicates deduplication or coalescing. The journal preserves the
+ID across restarts. A new execution links back to its dispatch span. A live
+steer joins an existing run, so follow `msgflux.run_id` instead. Admission
+does not guarantee that a model consumed the input.
+
+A host meter provider receives these instruments with bounded `source`
+(schedule, mcp, event or other) and `outcome` labels. No event body,
+deduplication key, exception text or custom source name is copied into
+these spans or metrics. Model and tool capture settings remain independent.
+
+| Instrument | Measurement |
+| --- | --- |
+| `msgflux.service.delivery.attempts` | One per dispatch, including capacity deferrals, retries and dead letters |
+| `msgflux.service.delivery.wait` | Seconds from eligibility to the successful claim for started or queued messages, including earlier retries |
+| `msgflux.service.delivery.duration` | Seconds spent on dispatch after claiming, including journal settlement, excluding detached execution |
+
+Wait uses the journal wall clock and clamps negative deltas to zero.
+Duration uses a monotonic clock. Expiration and receipt reconciliation
+handled entirely inside the store do not create dispatch attempts.
+
 ---
 
 ## 2. **Environment Variables**

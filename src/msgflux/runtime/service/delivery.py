@@ -18,6 +18,7 @@ from msgflux.runtime.service.records import (
     ServiceBusyError,
     ServiceRecoveryRequiredError,
 )
+from msgflux.telemetry.service import delivery_telemetry
 
 if TYPE_CHECKING:
     from msgflux.runtime.service.api import AgentService
@@ -152,8 +153,24 @@ class ThreadDelivery:
 class DeliveryDispatcher:
     def __init__(self, service: AgentService):
         self.service = service
+        self._telemetry = delivery_telemetry()
         self._task = None
         self._wake = asyncio.Event()
+
+    def enqueue(self, item, key, coalesce):
+        with self._telemetry.enqueue() as span:
+            result = self.service.store.enqueue_delivery(item, key, coalesce=coalesce)
+            if span.is_recording():
+                span.set_attributes(
+                    {
+                        "msgflux.delivery_id": result.delivery_id,
+                        "msgflux.thread_id": result.thread_id,
+                        "msgflux.delivery.reused": result.delivery_id
+                        != item.delivery_id,
+                    }
+                )
+        self.start()
+        return result
 
     def start(self) -> None:
         self._wake.set()
@@ -183,33 +200,50 @@ class DeliveryDispatcher:
     async def _dispatch_next(self) -> float:
         store = self.service.store
         policy = self.service.delivery_policy
-        item, delay = store.claim_delivery(time(), policy=policy)
+        now = time()
+        item, delay = store.claim_delivery(now, policy=policy)
         if item is None:
             return delay
-        status = "pending"
-        failure = None
-        run_id = None
-        try:
-            result = await self.service._steer_thread(
-                item.thread_id, item.prompt(), item
-            )
-            run_id = result.run_id
-            status = "delivered"
-        except _DeliveryCapacityError:
-            failure = "capacity"
-        except Exception as error:
-            # A committed prompt is authoritative even when the caller failed
-            # before receiving its receipt. Never turn that into another prompt.
-            receipt = store._get_receipt(item.thread_id, item.delivery_id)
-            if receipt:
-                status, run_id = "delivered", receipt.run_id
-            else:
-                failure = _failure_code(error)
-                if item.attempts - item.retry_base >= policy.max_attempts:
-                    status = "dead_letter"
-                logger.debug("Delivery %s: %s (%s)", item.delivery_id, status, failure)
-        finally:
-            store.finish_delivery(
-                item, status, time(), policy=policy, last_error=failure, run_id=run_id
-            )
+        with self._telemetry.dispatch(
+            item, now, len(self.service._workers)
+        ) as observation:
+            status = "pending"
+            failure = None
+            run_id = None
+            try:
+                result = await self.service._steer_thread(
+                    item.thread_id, item.prompt(), item
+                )
+                run_id = result.run_id
+                observation.outcome = result.status
+                status = "delivered"
+            except _DeliveryCapacityError:
+                failure = "capacity"
+                observation.outcome = "capacity"
+            except Exception as error:
+                # A committed prompt is authoritative even when the caller failed
+                # before receiving its receipt. Never turn that into another prompt.
+                receipt = store._get_receipt(item.thread_id, item.delivery_id)
+                if receipt:
+                    status, run_id = "delivered", receipt.run_id
+                    observation.outcome = "reconciled"
+                else:
+                    failure = _failure_code(error)
+                    if item.attempts - item.retry_base >= policy.max_attempts:
+                        status = "dead_letter"
+                    observation.outcome = "retry" if status == "pending" else status
+                    logger.debug(
+                        "Delivery %s: %s (%s)", item.delivery_id, status, failure
+                    )
+            finally:
+                store.finish_delivery(
+                    item,
+                    status,
+                    time(),
+                    policy=policy,
+                    last_error=failure,
+                    run_id=run_id,
+                )
+            observation.run_id = run_id
+            observation.failure = failure
         return 0
