@@ -1620,3 +1620,31 @@ def test_system_template_cache_is_local_and_tracks_parameter_changes():
     module.system_prompt.copy_to_data(oversized)
     assert module._format_template(values, module.system_prompt.data) == oversized
     assert "_compiled_system_template" not in module.__dict__
+
+
+def test_attribute_lookup_keeps_registry_priority_and_cooperative_mro():
+    class Fallback:
+        def __getattribute__(self, name):
+            if name == "fallback":
+                return "from mixin"
+            return super().__getattribute__(name)
+
+    class Combined(Module, Fallback):
+        label = "from class"
+
+    module = Combined.__new__(Combined)
+    assert module.label == "from class"
+    assert module.fallback == "from mixin"
+    with pytest.raises(AttributeError):
+        getattr(module, "")
+    module.__init__()
+    module._modules["label"] = SimpleModule()
+    module._buffers["label"] = "buffer"
+    module._parameters["label"] = None
+    assert module.label is None
+    del module._parameters["label"]
+    assert module.label == "buffer"
+    del module._buffers["label"]
+    assert module.label is module._modules["label"]
+    del module._modules["label"]
+    assert module.label == "from class"
