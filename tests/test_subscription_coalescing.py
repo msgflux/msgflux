@@ -16,7 +16,7 @@ from msgflux.runtime.service import (
 from tests.test_thread_subscriptions import _wait
 
 
-def _add(store, policy, key, now, sid="listener", expiry=None):
+def _add(store, policy, key, now, sid="listener", expiry=None, data=None):
     delivery = ThreadDelivery(
         key,
         "t",
@@ -29,7 +29,7 @@ def _add(store, policy, key, now, sid="listener", expiry=None):
             "event_id": key,
             "timestamp": now,
             "subscription_id": sid,
-            "data": {"id": key},
+            "data": {"id": key} if data is None else data,
         },
     )
     return store.enqueue_delivery(delivery, key, coalesce=policy)

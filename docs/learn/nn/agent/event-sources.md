@@ -182,3 +182,26 @@ its next page. A failed commit rolls back the group and listeners retry from
 their previous cursors. A listener cancelled before the flush skips its write.
 This grouping applies to both agent and thread subscriptions. It does not
 combine event bodies or change how many times a bot is asked to run.
+
+## Measure merge windows
+
+```bash
+uv run --extra service python -m tests.benchmarks.event_merge --events 256 --payload-bytes 2048 --runs 3
+```
+
+This local benchmark feeds one subscription with synthetic events and checks
+the order and count of all claimed members. It compares 16, 64 and 256 event
+windows in memory and on a temporary SQLite WAL file. The report separates
+ingestion time (`median_ms`) from claiming the batches (`claim_ms`).
+The measurements exclude network, model and cursor checkpoint latency.
+
+For `merge`, the listener stores each member once with its position in
+the window. SQLite commits the member, deduplication key and updated window
+metadata together. The service reconstructs the ordered `events` list when
+it claims the delivery. Direct journal callers requesting a complete
+`ThreadDelivery` also receive the full payload, including on replay.
+
+Opening an older journal upgrades its schema automatically. An open window
+can retain its original inline events and append new members in order.
+Back up the journal before upgrading. Older versions cannot reconstruct
+windows written with the new layout.
