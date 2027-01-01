@@ -44,8 +44,8 @@ if TYPE_CHECKING:
 
 
 @dataclass(slots=True)
-class _EventDiscovery:
-    task: asyncio.Task[list[MCPEventType]]
+class _EventRequest:
+    task: asyncio.Task[Any]
     waiters: int = 0
 
 
@@ -103,7 +103,7 @@ class MCPClient:
         self._connection_attempts = 0
         self._last_error: Optional[Exception] = None
         self._lifecycle_lock = asyncio.Lock()
-        self._event_discovery: _EventDiscovery | None = None
+        self._event_requests: dict[bytes | None, _EventRequest] = {}
         self._session_generation = 0
 
     @classmethod
@@ -236,9 +236,9 @@ class MCPClient:
         self._events_supported = False
         self._event_only = False
         self._session_generation += 1
-        if self._event_discovery is not None:
-            self._event_discovery.task.cancel()
-            self._event_discovery = None
+        for request in self._event_requests.values():
+            request.task.cancel()
+        self._event_requests.clear()
         self._clear_caches()
 
     def _clear_caches(self):
@@ -538,20 +538,31 @@ class MCPClient:
         await self._ensure_connected()
         if not self.supports_events:
             raise MCPError("Server does not advertise MCP Events")
+        return await self._shared_event_request()
+
+    async def _shared_event_request(self, poll: dict | None = None):
+        """Share only overlapping reads on this session, never completed pages."""
         generation = self._session_generation
-        discovery = self._event_discovery
-        if discovery is None or discovery.task.done():
-            discovery = _EventDiscovery(
-                asyncio.create_task(self._discover_events(generation))
-            )
-            self._event_discovery = discovery
-        discovery.waiters += 1
+        # An auth provider can resolve a different identity in each caller.
+        if (
+            isinstance(self.transport, HTTPTransport)
+            and self.transport.auth is not None
+        ):
+            if poll is None:
+                return await self._discover_events(generation)
+            return await self._request("events/poll", poll)
+
+        if poll is not None and self._modern:
+            poll = self._modern_params(poll)
+        key = None if poll is None else msgspec.json.encode(poll)
+        request = self._get_event_request(key, generation)
+        request.waiters += 1
         try:
-            events = await asyncio.shield(discovery.task)
+            result = await asyncio.shield(request.task)
             if generation != self._session_generation:
-                raise MCPConnectionError("Session changed during event discovery")
-            # Only the final reader can take ownership of the mutable schemas.
-            return events if discovery.waiters == 1 else deepcopy(events)
+                raise MCPConnectionError("Session changed during event request")
+            # Only the final reader can take ownership of the mutable response.
+            return result if request.waiters == 1 else deepcopy(result)
         except asyncio.CancelledError:
             # A session reset must not cancel the subscription supervisor.
             if (
@@ -559,15 +570,34 @@ class MCPClient:
                 and not asyncio.current_task().cancelling()
             ):
                 raise MCPConnectionError(
-                    "Session closed during event discovery"
+                    "Session closed during event request"
                 ) from None
             raise
         finally:
-            discovery.waiters -= 1
-            if not discovery.waiters and self._event_discovery is discovery:
-                self._event_discovery = None
-                if not discovery.task.done():
-                    discovery.task.cancel()
+            request.waiters -= 1
+            if not request.waiters:
+                if self._event_requests.get(key) is request:
+                    del self._event_requests[key]
+                if not request.task.done():
+                    # Finish transport cleanup before the final lease is released.
+                    request.task.cancel()
+                    await asyncio.gather(request.task, return_exceptions=True)
+
+    def _get_event_request(self, key: bytes | None, generation: int) -> _EventRequest:
+        request = self._event_requests.get(key)
+        if request is None or request.task.done():
+            # Take a snapshot before scheduling so mutations cannot change the
+            # arguments after selecting the key.
+            operation = (
+                self._discover_events(generation)
+                if key is None
+                else self.transport.send_request(
+                    "events/poll", msgspec.json.decode(key)
+                )
+            )
+            request = _EventRequest(asyncio.create_task(operation))
+            self._event_requests[key] = request
+        return request
 
     async def _discover_events(self, generation: int) -> list[MCPEventType]:
         items, _ = await self._list_pages("events/list", "events")
@@ -644,7 +674,12 @@ class MCPClient:
     ) -> AsyncGenerator[MCPEventPage, None]:
         name, max_events = params["name"], params["maxEvents"]
         while self.supports_events:
-            response = await self._request("events/poll", {**params, "cursor": cursor})
+            poll = {**params, "cursor": cursor}
+            # An initial read establishes each subscriber's own starting point.
+            if cursor is None:
+                response = await self._request("events/poll", poll)
+            else:
+                response = await self._shared_event_request(poll)
             if "error" in response:
                 raise MCPError(f"Failed to poll events: {response['error']}")
             try:

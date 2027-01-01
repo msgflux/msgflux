@@ -485,7 +485,7 @@ coalesce = {{ strategy = "merge", window = "2m", max_events = 2 }}
 @pytest.mark.skipif(
     not os.getenv("MSGFLUX_MCP_CLOCK"), reason="Requires TypeScript SDK clock"
 )
-async def test_concurrent_clock_discovery(monkeypatch):
+async def test_concurrent_clock_discovery_and_polling(monkeypatch):
     from msgflux.protocols.mcp import MCPClient
 
     async with MCPClient.from_stdio(
@@ -493,9 +493,12 @@ async def test_concurrent_clock_discovery(monkeypatch):
     ) as client:
         send = client.transport.send_request
         calls = 0
+        polls = 0
 
         async def count_requests(method, *args, **kwargs):
-            nonlocal calls
+            nonlocal calls, polls
+            if method == "events/poll":
+                polls += 1
             if method == "events/list":
                 calls += 1
             return await send(method, *args, **kwargs)
@@ -507,3 +510,17 @@ async def test_concurrent_clock_discovery(monkeypatch):
         assert len({id(events[0].payloadSchema) for events in catalogs}) == 64
         await client.list_events()
         assert calls == 2
+
+        async def read(cursor):
+            pages = client.event_pages("clock.tick", cursor=cursor, delivery="poll")
+            try:
+                return await anext(pages)
+            finally:
+                await pages.aclose()
+
+        start = await read(None)
+        assert start.cursor is not None
+        pages = await asyncio.gather(*(read(start.cursor) for _ in range(64)))
+        assert polls == 2
+        assert len({id(page.events) for page in pages}) == 64
+        assert all(page == pages[0] for page in pages)

@@ -291,6 +291,15 @@ discovery finishes, the next call queries the server again. Cancelling one
 caller leaves other callers running. Subscriptions keep separate streams
 and cursors.
 
+Two overlapping polls can share one request when they use the same client,
+an explicit cursor and identical serialized parameters, including arguments,
+page size and maximum event age. Each reader receives its own mutable page
+and follows its own polling interval. Initial reads without a cursor, push
+streams and later replays run independently. HTTP clients with an auth
+provider skip sharing for both discovery and polling because credentials
+can depend on the caller. Use a separate client for each identity when
+implementing a custom transport.
+
 The subscription starts on the first read. Leaving the context closes the iterator.
 The standalone client runs no background worker and stores no durable state.
 Without a cursor, polling starts from now.
