@@ -285,8 +285,8 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
         entries = tuple(self.entries)
         if not all(isinstance(entry, ToolCatalogEntry) for entry in entries):
             raise TypeError("`entries` must contain ToolCatalogEntry values")
-        names = [entry.name for entry in entries]
-        if len(names) != len(set(names)):
+        names = {entry.name for entry in entries}
+        if len(names) != len(entries):
             raise ValueError("Tool catalog entries must have unique names")
         foreign = [
             entry.name for entry in entries if entry.ref.library_id != self.library_id
@@ -297,7 +297,7 @@ class ToolCatalogView(msgspec.Struct, frozen=True, kw_only=True):
                 f"Tool catalog entries belong to another library: {formatted}"
             )
         choice = ToolChoice.coerce(self.choice)
-        if choice.mode == "tool" and choice.name not in set(names):
+        if choice.mode == "tool" and choice.name not in names:
             raise ValueError(f"Selected tool `{choice.name}` is not in the catalog")
         msgspec.structs.force_setattr(self, "entries", entries)
         msgspec.structs.force_setattr(self, "choice", choice)
