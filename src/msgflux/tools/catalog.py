@@ -179,10 +179,13 @@ class ToolCatalogEntry(msgspec.Struct, frozen=True, kw_only=True):
 
     def to_function_schema(self) -> dict[str, Any]:
         """Return the provider-neutral nested function-tool representation."""
+        return self._function_schema(_copy_input_schema(self.input_schema))
+
+    def _function_schema(self, parameters: Mapping[str, Any]) -> dict[str, Any]:
         function: dict[str, Any] = {"name": self.name}
         if self.description is not None:
             function["description"] = self.description
-        function["parameters"] = _copy_input_schema(self.input_schema)
+        function["parameters"] = parameters
         if self.strict is not None:
             function["strict"] = self.strict
         return {"type": "function", "function": function}

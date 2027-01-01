@@ -20,6 +20,22 @@ if TYPE_CHECKING:
     from msgflux.tools.catalog import ToolCatalogView
 
 
+def _tool_schema_size(catalog: ToolCatalogView | None) -> int | None:
+    """Size standard tool parameters without exposing them to an encoder."""
+    if catalog is None or _json_tree_size is None:
+        return None
+    from msgflux.tools.catalog import ToolCatalogEntry, ToolCatalogView  # noqa: PLC0415
+
+    if type(catalog) is not ToolCatalogView:
+        return None
+    entries = catalog.visible_entries()
+    if not all(type(entry) is ToolCatalogEntry for entry in entries):
+        return None
+    return _json_tree_size(
+        [entry._function_schema(entry.input_schema) for entry in entries]
+    )
+
+
 def validate_reasoning_effort(reasoning_effort: str | None) -> None:
     """Validate the provider-independent request-level effort value."""
     if reasoning_effort is not None and (
@@ -144,26 +160,30 @@ class ChatCompletionModel:
             if payload is not messages:
                 to_items = getattr(payload, "to_items", None)
             messages_payload = to_items() if callable(to_items) else payload
+        # Message types can force the encoder fallback even when the native
+        # counter accepts every tool. Size tools independently in that case.
+        tool_size = _tool_schema_size(tool_catalog)
         payload_dict = {
             "system_prompt": system_prompt,
             "messages": messages_payload,
-            "tools": (tool_catalog.portable_schemas() if tool_catalog else None),
+            "tools": tool_catalog.portable_schemas()
+            if tool_size is None and tool_catalog
+            else None,
         }
-        if _json_tree_size is not None:
-            size = _json_tree_size(payload_dict)
-            if size is not None:
-                return ContextTokenEstimate(
-                    input_tokens=max(1, (size + 2) // 3),
-                    source="heuristic",
-                )
-        try:
-            encoded = msgspec.json.encode(payload_dict)
-        except (TypeError, ValueError):
-            encoded = repr((system_prompt, messages_payload)).encode()
+        size = _json_tree_size(payload_dict) if _json_tree_size is not None else None
+        if size is None:
+            try:
+                size = len(msgspec.json.encode(payload_dict))
+            except (TypeError, ValueError):
+                size = len(repr((system_prompt, messages_payload)).encode())
+                tool_size = None
+        if tool_size is not None:
+            # Replace the four bytes of the JSON null placeholder.
+            size += tool_size - len(b"null")
         # A conservative provider-independent estimate. Exact counters should
         # override this method rather than teaching Agent about tokenizers.
         return ContextTokenEstimate(
-            input_tokens=max(1, (len(encoded) + 2) // 3),
+            input_tokens=max(1, (size + 2) // 3),
             source="heuristic",
         )
 
