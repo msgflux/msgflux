@@ -462,3 +462,54 @@ def test_catalog_schema_copy_preserves_cycles_and_detaches_provider_parameters()
         assert projected["recursive"] is projected
         projected["sku"]["type"] = "integer"
         assert properties["sku"]["type"] == nested["sku"]["type"] == "string"
+
+
+@pytest.mark.parametrize("content", ["hello", ("structured",), object()])
+@pytest.mark.parametrize("suffix", ["", "a", "ab"])
+def test_tool_sizing_matches_detached_json_and_repr_fallback(
+    monkeypatch, content, suffix
+):
+    import msgflux.models.types as model_types
+
+    catalog = ToolRegistry(
+        "warehouse",
+        [
+            make_definition(
+                description='Café "東京"\n' + suffix, metadata={"strict": False}
+            ),
+            make_definition("hidden", loading=LoadingSpec(deferred=True)),
+        ],
+    ).catalog_view("thread")
+    model = model_types.ChatCompletionModel()
+    messages = [{"role": "user", "content": content}]
+    expected = catalog.portable_schemas()
+    with monkeypatch.context() as patch:
+        patch.setattr(model_types, "_json_tree_size", None)
+        fallback = model.count_context_tokens(messages, tool_catalog=catalog)
+    assert model.count_context_tokens(messages, tool_catalog=catalog) == fallback
+    assert catalog.portable_schemas() == expected
+
+
+def test_native_tool_sizing_handles_message_fallback_without_schema_copies(monkeypatch):
+    import msgflux.models.types as model_types
+
+    if model_types._json_tree_size is None:
+        pytest.skip("native JSON sizing is unavailable")
+    catalog = ToolRegistry("warehouse", [make_definition()]).catalog_view("thread")
+    messages = [{"role": "user", "content": ("structured",)}]
+    encoded = msgspec.json.encode(
+        {
+            "system_prompt": None,
+            "messages": messages,
+            "tools": catalog.portable_schemas(),
+        }
+    )
+
+    def unexpected_copy(self):
+        pytest.fail("native sizing should not detach plain schemas")
+
+    monkeypatch.setattr(type(catalog), "portable_schemas", unexpected_copy)
+    estimate = model_types.ChatCompletionModel().count_context_tokens(
+        messages, tool_catalog=catalog
+    )
+    assert estimate.input_tokens == (len(encoded) + 2) // 3
