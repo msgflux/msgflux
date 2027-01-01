@@ -8,6 +8,8 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import aclosing, asynccontextmanager
+from copy import deepcopy
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Literal, Optional
 
 import msgspec
@@ -39,6 +41,12 @@ from msgflux.telemetry import Spans
 
 if TYPE_CHECKING:
     from msgflux.protocols.mcp.auth.base import BaseAuth
+
+
+@dataclass(slots=True)
+class _EventDiscovery:
+    task: asyncio.Task[list[MCPEventType]]
+    waiters: int = 0
 
 
 class MCPClient:
@@ -95,6 +103,8 @@ class MCPClient:
         self._connection_attempts = 0
         self._last_error: Optional[Exception] = None
         self._lifecycle_lock = asyncio.Lock()
+        self._event_discovery: _EventDiscovery | None = None
+        self._session_generation = 0
 
     @classmethod
     def from_stdio(
@@ -225,6 +235,10 @@ class MCPClient:
         self._modern = False
         self._events_supported = False
         self._event_only = False
+        self._session_generation += 1
+        if self._event_discovery is not None:
+            self._event_discovery.task.cancel()
+            self._event_discovery = None
         self._clear_caches()
 
     def _clear_caches(self):
@@ -524,7 +538,41 @@ class MCPClient:
         await self._ensure_connected()
         if not self.supports_events:
             raise MCPError("Server does not advertise MCP Events")
+        generation = self._session_generation
+        discovery = self._event_discovery
+        if discovery is None or discovery.task.done():
+            discovery = _EventDiscovery(
+                asyncio.create_task(self._discover_events(generation))
+            )
+            self._event_discovery = discovery
+        discovery.waiters += 1
+        try:
+            events = await asyncio.shield(discovery.task)
+            if generation != self._session_generation:
+                raise MCPConnectionError("Session changed during event discovery")
+            # Only the final reader can take ownership of the mutable schemas.
+            return events if discovery.waiters == 1 else deepcopy(events)
+        except asyncio.CancelledError:
+            # A session reset must not cancel the subscription supervisor.
+            if (
+                generation != self._session_generation
+                and not asyncio.current_task().cancelling()
+            ):
+                raise MCPConnectionError(
+                    "Session closed during event discovery"
+                ) from None
+            raise
+        finally:
+            discovery.waiters -= 1
+            if not discovery.waiters and self._event_discovery is discovery:
+                self._event_discovery = None
+                if not discovery.task.done():
+                    discovery.task.cancel()
+
+    async def _discover_events(self, generation: int) -> list[MCPEventType]:
         items, _ = await self._list_pages("events/list", "events")
+        if generation != self._session_generation:
+            raise MCPConnectionError("Session changed during event discovery")
         try:
             events = msgspec.convert(items, type=list[MCPEventType])
         except msgspec.ValidationError as exc:
