@@ -207,3 +207,43 @@ def test_deferred_tool_gets_default_when_activated_after_opt_in():
     assert library.get_tool_definition("remote_lookup").usage_guidance == (
         "Use for remote information."
     )
+
+
+def test_filtered_guidance_reads_only_selected_definitions(monkeypatch):
+    @tool_config(usage_guidance="Find a record.")
+    def lookup(query: str) -> str:
+        """Look up one record."""
+        return query
+
+    def hidden(query: str) -> str:
+        """Search private records."""
+        return query
+
+    library = ToolLibrary(name="filtered", tools=[hidden, lookup])
+    reads = []
+    original = ToolLibrary.get_tool_definition
+
+    def recorded(self, name):
+        reads.append(name)
+        return original(self, name)
+
+    monkeypatch.setattr(ToolLibrary, "get_tool_definition", recorded)
+    assert library.get_tool_usage_guidance(set()) == []
+    assert library.get_tool_usage_guidance({"lookup", "missing"}) == [
+        {"name": "lookup", "display_name": "lookup", "guidance": "Find a record."}
+    ]
+    assert reads == ["lookup"]
+
+
+def test_guidance_respects_custom_display_mapping():
+    class CustomLibrary(ToolLibrary):
+        def get_tool_display_names(self):
+            return {"lookup": "Find records"}
+
+    @tool_config(usage_guidance="Find a record.")
+    def lookup(query: str) -> str:
+        """Look up one record."""
+        return query
+
+    library = CustomLibrary(name="custom", tools=[lookup])
+    assert library.get_tool_usage_guidance()[0]["display_name"] == "Find records"

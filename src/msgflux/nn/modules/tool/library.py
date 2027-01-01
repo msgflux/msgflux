@@ -692,18 +692,30 @@ class ToolLibrary(ToolLibraryExecutionMixin, Module, metaclass=AutoParams):
         self, tool_names: Optional[set[str]] = None
     ) -> List[Dict[str, str]]:
         """Return usage guidance metadata for tools that define it."""
+        if tool_names is not None and not tool_names:
+            return []
         guidance = []
-        display_names = self.get_tool_display_names()
+        # Keep custom display mappings while avoiding a second registry pass
+        # for the default implementation.
+        display_names = None
+        display = self.get_tool_display_names
+        if getattr(display, "__func__", None) is not ToolLibrary.get_tool_display_names:
+            display_names = display()
 
         for tool_name in self.library:
             if tool_names is not None and tool_name not in tool_names:
                 continue
-            usage_guidance = self.get_tool_definition(tool_name).usage_guidance
+            definition = self.get_tool_definition(tool_name)
+            usage_guidance = definition.usage_guidance
             if usage_guidance:
                 guidance.append(
                     {
                         "name": tool_name,
-                        "display_name": display_names.get(tool_name, tool_name),
+                        "display_name": (
+                            display_names.get(tool_name, tool_name)
+                            if display_names is not None
+                            else definition.display_name or tool_name
+                        ),
                         "guidance": usage_guidance,
                     }
                 )
