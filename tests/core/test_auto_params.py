@@ -1,8 +1,8 @@
-"""Tests for msgflux.auto.params module."""
+"""Tests for msgflux.core.auto_params module."""
 
 import pytest
 
-from msgflux.auto import AutoParams
+from msgflux.core.auto_params import AutoParams
 
 
 def test_autoparams_basic_usage():

@@ -1,6 +1,6 @@
 from typing import Any, Union
 
-from msgflux.auto import AutoParams
+from msgflux.core.auto_params import AutoParams
 from msgflux.models.response import ModelResponse, ModelStreamResponse
 from msgflux.nn.modules.module import Module
 

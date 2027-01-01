@@ -2,7 +2,7 @@ from functools import partial
 from typing import Any, Dict, List, Mapping, Optional, Union
 
 import msgflux.nn.functional as F
-from msgflux.auto import AutoParams
+from msgflux.core.auto_params import AutoParams
 from msgflux.core.dotdict import dotdict
 from msgflux.core.message import Message
 from msgflux.exceptions import TaskError

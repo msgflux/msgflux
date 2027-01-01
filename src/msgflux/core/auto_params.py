@@ -15,7 +15,7 @@ class AutoParams(type):
     are automatically merged with any parameters passed during instantiation.
 
     Basic Example:
-        >>> from msgflux.auto import AutoParams
+        >>> from msgflux.core.auto_params import AutoParams
         >>>
         >>> class Model(metaclass=AutoParams):
         ...     def __init__(self, learning_rate, batch_size, epochs):

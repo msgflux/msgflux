@@ -14,7 +14,7 @@ from typing import (
 import msgspec
 
 from msgflux._private.memory import release_freed_memory
-from msgflux.auto import AutoParams
+from msgflux.core.auto_params import AutoParams
 from msgflux.core.examples import Example
 from msgflux.core.message import Message
 from msgflux.dsl.signature import (

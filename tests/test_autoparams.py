@@ -2,7 +2,7 @@
 
 from unittest.mock import Mock
 
-from msgflux.auto import AutoParams
+from msgflux.core.auto_params import AutoParams
 from msgflux.nn.modules import Agent, Generator, Predictor
 
 
