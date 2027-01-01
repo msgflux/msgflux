@@ -727,6 +727,23 @@ class SQLiteServiceStore:
                 ).fetchone()
             )
 
+    def _append_members(self, updates):
+        """Commit concurrent listeners together while isolating bad inputs."""
+        results = []
+        with self._lock, self._connection as db:
+            db.execute("BEGIN IMMEDIATE")
+            for item, key, policy in updates:
+                db.execute("SAVEPOINT member")
+                try:
+                    self.thread(item.thread_id)
+                    result = self._append_member(item, key, policy)
+                except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as exc:
+                    db.execute("ROLLBACK TO member")
+                    result = exc
+                db.execute("RELEASE member")
+                results.append(result)
+        return results
+
     def _append_member(self, item, key, policy):
         db = self._connection
         existing = db.execute(

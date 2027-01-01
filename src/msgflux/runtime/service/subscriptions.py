@@ -137,6 +137,47 @@ def _matches(filters: dict | None, data: Any) -> bool:
     return True
 
 
+class _WriteBatch:
+    """Each listener waits for its own commit before reading further."""
+
+    def __init__(self, commit, limit):
+        self.commit = commit
+        self.limit = limit
+        self.pending = deque()
+
+    async def submit(self, update):
+        loop = asyncio.get_running_loop()
+        done = loop.create_future()
+        if not self.pending:
+            loop.call_soon(self._flush)
+        self.pending.append((done, update))
+        return await done
+
+    def _flush(self):
+        # One transaction per event-loop turn keeps other work runnable.
+        pending = self.pending
+        batch = []
+        while pending and len(batch) < self.limit:
+            done, update = pending.popleft()
+            if not done.cancelled():
+                batch.append((done, update))
+        if pending:
+            asyncio.get_running_loop().call_soon(self._flush)
+        if not batch:
+            return
+        try:
+            results = self.commit(update for _, update in batch)
+        except Exception as exc:
+            for done, _ in batch:
+                done.set_exception(exc)
+        else:
+            for (done, _), result in zip(batch, results, strict=True):
+                if isinstance(result, Exception):
+                    done.set_exception(result)
+                else:
+                    done.set_result(result)
+
+
 class SubscriptionManager:
     """One supervised listener per subscription. No agent or event backlog is held."""
 
@@ -154,7 +195,8 @@ class SubscriptionManager:
         self._manifest = None
         self._listeners: dict[str, str] = {}
         self._last_event: dict[str, float] = {}
-        self._pending_cursors = deque()
+        self._cursors = _WriteBatch(service.store._advance_subscriptions, 64)
+        self._events = _WriteBatch(self._commit_events, 16)
 
     def status(self):
         counts = {name: [0, 0, 0, 0] for name in self.sources}
@@ -362,36 +404,21 @@ class SubscriptionManager:
                 cursor = page.cursor
 
     async def _advance(self, sid, cursor, last_sent, *, agent=False):
-        # Each listener waits for its own commit before consuming another page.
-        loop = asyncio.get_running_loop()
-        done = loop.create_future()
-        if not self._pending_cursors:
-            loop.call_soon(self._flush_cursors)
-        self._pending_cursors.append((done, (sid, cursor, last_sent, agent)))
-        return await done
+        return await self._cursors.submit((sid, cursor, last_sent, agent))
 
-    def _flush_cursors(self):
-        # One transaction per event-loop turn keeps other work runnable.
-        pending = self._pending_cursors
-        batch = []
-        while pending and len(batch) < 64:
-            done, update = pending.popleft()
-            if not done.cancelled():
-                batch.append((done, update))
-        if pending:
-            asyncio.get_running_loop().call_soon(self._flush_cursors)
-        if not batch:
-            return
-        try:
-            results = self.service.store._advance_subscriptions(
-                update for _, update in batch
-            )
-        except Exception as exc:
-            for done, _ in batch:
-                done.set_exception(exc)
-        else:
-            for (done, _), result in zip(batch, results, strict=True):
-                done.set_result(result)
+    def _commit_events(self, updates):
+        results = self.service.store._append_members(updates)
+        # Cancellation after commit must not strand durable deliveries.
+        self.service._deliveries.start()
+        return results
+
+    async def append_event(self, item, key, policy):
+        # Agent quotas must be checked and written without yielding.
+        if "agent_id" in item.payload or len(self.tasks) <= 1:
+            receipt = self.service.store._enqueue_batch(item, key, policy)
+            self.service._deliveries.start()
+            return receipt
+        return await self._events.submit((item, key, policy))
 
     async def _retry(self, sub, cursor, last_sent):
         sid = sub.subscription_id

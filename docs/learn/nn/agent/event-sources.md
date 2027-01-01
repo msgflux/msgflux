@@ -176,12 +176,29 @@ checks that each cursor advances without loading an agent. It reports
 transaction commits, elapsed time and the longest gap between heartbeats
 scheduled every 5 ms. Compare repeated runs on the same filesystem.
 
+To measure accepted events as well as cursor updates, run the same feed
+with coalescing enabled.
+
+```bash
+uv run --extra service python -m tests.benchmarks.sse_fanout --listeners 256 --coalesce
+```
+
+Each listener stores the event in a separate five-minute window. The benchmark
+verifies the number of persisted subscriptions before closing the service.
+
 The service writes up to 64 subscription cursors in one SQLite transaction
 per event-loop turn. Each listener waits for that transaction before reading
 its next page. A failed commit rolls back the group and listeners retry from
 their previous cursors. A listener cancelled before the flush skips its write.
 This grouping applies to both agent and thread subscriptions. It does not
 combine event bodies or change how many times a bot is asked to run.
+
+When multiple listeners are active, thread subscriptions with coalescing
+can commit up to 16 event writes together. Each subscription keeps its own
+window and waits for the commit before processing its next event. A rejected
+member rolls back to its own SQLite savepoint. If the transaction fails,
+listeners retry from their previous cursors. Agent subscriptions write
+immediately to preserve quota checks.
 
 While processing a page, a listener gives other ready tasks a turn between
 events after roughly 8 ms of work. A single database write can take longer.
