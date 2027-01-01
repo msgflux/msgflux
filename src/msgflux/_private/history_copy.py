@@ -121,6 +121,8 @@ class HistoryPrefix(msgspec.Struct):
     effort: tuple[int, str | None] = (0, None)
     # Checked length and latest operation index, never a provider view or item.
     compaction: tuple[int, int | None] = (0, None)
+    # Item count and encoded array bytes, including brackets.
+    context_size: tuple[int, int] = (0, 2)
     last_item_index: int | None = None
     # No tool calls remain open after this private prefix.
     tools_closed_through: int = 0
@@ -167,10 +169,7 @@ class HistoryPrefix(msgspec.Struct):
             self.unique_ids_through = 0
         if self.last_item_index is not None and index <= self.last_item_index:
             self.last_item_index = None
-        if index < self.effort[0]:
-            self.effort = (0, None)
-        if index < self.compaction[0]:
-            self.compaction = (0, None)
+        self._invalidate_context(index)
         self.stream_verified = None
         self.restore_token = None
         self.restored_counts = None
@@ -181,6 +180,14 @@ class HistoryPrefix(msgspec.Struct):
             self.stream_count = 0
         if self.saved is not None and index < self.saved[0]:
             self.saved = None
+
+    def _invalidate_context(self, index: int) -> None:
+        if index < self.effort[0]:
+            self.effort = (0, None)
+        if index < self.context_size[0]:
+            self.context_size = (0, 2)
+        if index < self.compaction[0]:
+            self.compaction = (0, None)
 
     def expose(self) -> None:
         # A reference can be retained across arbitrarily many checkpoints.
@@ -204,6 +211,7 @@ class HistoryPrefix(msgspec.Struct):
         self.reasoning_chatml_through = None
         self.effort = (0, None)
         self.compaction = (0, None)
+        self.context_size = (0, 2)
 
 
 def _history_scalar(value: Any) -> bool:

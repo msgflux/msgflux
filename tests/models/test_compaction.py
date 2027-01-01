@@ -128,7 +128,10 @@ def test_native_counter_only_borrows_private_uncompacted_history(monkeypatch):
     borrowed = []
 
     def observe(payload):
-        borrowed.append(payload["messages"] is messages._owned_items)
+        if isinstance(payload, list):
+            borrowed.append(payload is messages._owned_items)
+        elif payload["messages"]:
+            borrowed.append(payload["messages"] is messages._owned_items)
         return counter(payload)
 
     monkeypatch.setattr(model_types, "_json_tree_size", observe)
@@ -150,3 +153,105 @@ def test_native_counter_respects_custom_context_materialization(monkeypatch):
         ChatMessages, "materialize_context", lambda self, **kwargs: replacement
     )
     assert model.count_context_tokens(messages) == expected
+
+
+def test_incremental_context_size_counts_only_new_items_and_resets_on_edit(monkeypatch):
+    import msgflux.models.types as model_types
+    from msgflux._private.response_metadata import attach_response_metadata
+
+    counter = model_types._json_tree_size
+    if counter is None:
+        pytest.skip("native JSON sizing unavailable")
+    messages = ChatMessages()
+    model = PortableCompactionModel()
+    scanned = []
+
+    def observe(value):
+        if type(value) is list:
+            scanned.append(len(value))
+        return counter(value)
+
+    monkeypatch.setattr(model_types, "_json_tree_size", observe)
+
+    def check(prompt):
+        estimate = model.count_context_tokens(messages, system_prompt=prompt)
+        with monkeypatch.context() as patch:
+            patch.setattr(model_types, "_json_tree_size", None)
+            assert estimate == model.count_context_tokens(
+                messages, system_prompt=prompt
+            )
+        assert messages._prefix.context_size == (
+            len(messages),
+            counter(messages._owned_items),
+        )
+
+    check(None)
+    messages.add_user('Olá "東京"\n')
+    check("first")
+    check("second prompt")
+    messages.add_assistant("answer")
+    messages.add_user("follow up")
+    check("third")
+    assert scanned == [1, 2]
+    attach_response_metadata(messages, {"usage": {"input_tokens": 1000}}, after_index=0)
+    check("third")
+    assert scanned == [1, 2, 3]
+    messages[0]["content"] = "changed" * 500
+    assert messages._prefix.context_size == (0, 2)
+    actual = model.count_context_tokens(messages)
+    monkeypatch.setattr(model_types, "_json_tree_size", None)
+    assert actual == model.count_context_tokens(messages)
+
+
+def test_native_suffix_decline_does_not_publish_partial_size(monkeypatch):
+    import msgflux.models.types as model_types
+
+    counter = model_types._json_tree_size
+    if counter is None:
+        pytest.skip("native JSON sizing unavailable")
+    model = PortableCompactionModel()
+    messages = ChatMessages()
+    messages.add_user("one")
+    model.count_context_tokens(messages)
+    cached = messages._prefix.context_size
+    messages.add_assistant("two")
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            model_types,
+            "_json_tree_size",
+            lambda v: None if type(v) is list else counter(v),
+        )
+        estimate = model.count_context_tokens(messages)
+    assert messages._prefix.context_size == cached
+    assert model.count_context_tokens(messages) == estimate
+    assert messages._prefix.context_size[0] == len(messages)
+
+
+def test_compaction_appended_during_size_check_uses_new_view(monkeypatch):
+    import msgflux.models.types as model_types
+
+    if model_types._json_tree_size is None:
+        pytest.skip("native JSON sizing unavailable")
+    messages = ChatMessages()
+    messages.begin_turn()
+    messages.add_user("old" * 500)
+    messages.end_turn()
+    boundary = messages.latest_completed_turn_boundary()["item_id"]
+    model = PortableCompactionModel()
+    original = messages._latest_compaction
+
+    def append_after_check():
+        monkeypatch.setattr(messages, "_latest_compaction", original)
+        messages.add_compaction(
+            compacted_through_item_id=boundary,
+            views=[
+                {"format": "messages", "items": [{"role": "user", "content": "short"}]}
+            ],
+        )
+        return None
+
+    monkeypatch.setattr(messages, "_latest_compaction", append_after_check)
+    estimate = model.count_context_tokens(messages)
+    assert original() is not None
+    assert estimate == model.count_context_tokens(messages)
+    assert messages._prefix.context_size == (0, 2)

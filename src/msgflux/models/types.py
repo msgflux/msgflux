@@ -64,16 +64,35 @@ def _owned_context_size(messages, system_prompt, materialize):
         is not ChatMessages._native_context_view
         or messages._safe_copy is not ChatMessages._safe_copy_implementation
         or messages._is_compaction_operation is not ChatMessages._native_compaction
-        or messages._latest_compaction() is not None
     ):
         return None
-    return _json_tree_size(
-        {
-            "system_prompt": system_prompt,
-            "messages": messages._owned_items,
-            "tools": None,
-        }
+    envelope = _json_tree_size(
+        {"system_prompt": system_prompt, "messages": [], "tools": None}
     )
+    if envelope is None:
+        return None
+    with messages._runtime_lock:
+        prefix = messages._prefix
+        # Appends do not take the edit lock. Fix the boundary before checking
+        # for compaction so a new operation cannot enter an unchecked suffix.
+        items = messages._owned_items
+        stop = len(items)
+        if (
+            not prefix.exclusive
+            or messages._latest_compaction() is not None
+            or len(items) != stop
+            or messages._prefix is not prefix
+        ):
+            return None
+        start, size = prefix.context_size
+        if start != stop:
+            suffix = _json_tree_size(items[start:stop] if start else items)
+            if suffix is None or len(items) != stop:
+                return None
+            # Concatenating two nonempty arrays replaces ][ with a comma.
+            size = size + suffix - 1 if start else suffix
+            prefix.context_size = stop, size
+        return envelope - len(b"[]") + size
 
 
 def validate_reasoning_effort(reasoning_effort: str | None) -> None:
