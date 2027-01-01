@@ -1276,6 +1276,104 @@ class TestModule:
         assert parent.sub2.training is False
 
 
+class TestModuleSetattr:
+    """Regression tests for Module.__setattr__ dispatch."""
+
+    def test_regular_attribute_uses_cooperative_super(self):
+        class RecordingMixin:
+            def __setattr__(self, name, value):
+                writes = object.__getattribute__(self, "__dict__").setdefault(
+                    "_mro_writes", []
+                )
+                writes.append((name, value))
+                super().__setattr__(name, value)
+
+        class CooperativeModule(Module, RecordingMixin):
+            pass
+
+        module = CooperativeModule()
+        module._mro_writes.clear()
+        module.custom = "value"
+
+        assert module.custom == "value"
+        assert module._mro_writes == [("custom", "value")]
+
+    def test_instance_dict_is_looked_up_once_per_write(self):
+        class CountingModule(Module):
+            def __getattribute__(self, name):
+                if name == "__dict__":
+                    state = super().__getattribute__(name)
+                    state["_dict_lookups"] = state.get("_dict_lookups", 0) + 1
+                    return state
+                return super().__getattribute__(name)
+
+        module = CountingModule()
+        state = object.__getattribute__(module, "__dict__")
+        state["_dict_lookups"] = 0
+
+        module.custom = "value"
+
+        assert state["_dict_lookups"] == 1
+
+    def test_parameter_assignment_clears_other_registries_and_runs_hook(self):
+        from msgflux.nn.modules.module import (
+            register_module_parameter_registration_hook,
+        )
+
+        module = SimpleModule()
+        module.__dict__["item"] = "stale"
+        module._buffers["item"] = "stale-buffer"
+        module._modules["item"] = SimpleModule()
+        module._non_persistent_buffers_set.add("item")
+        seen = []
+
+        def hook(mod, name, param):
+            seen.append((mod, name, param))
+
+        handle = register_module_parameter_registration_hook(hook)
+        try:
+            param = Parameter("data", "spec")
+            module.item = param
+        finally:
+            handle.remove()
+
+        assert module._parameters["item"] is param
+        assert "item" not in module.__dict__
+        assert "item" not in module._buffers
+        assert "item" not in module._modules
+        assert "item" not in module._non_persistent_buffers_set
+        assert seen == [(module, "item", param)]
+
+    def test_module_assignment_clears_other_registries_and_runs_hook(self):
+        from msgflux.nn.modules.module import register_module_module_registration_hook
+
+        parent = SimpleModule()
+        parent.__dict__["child"] = "stale"
+        parent._buffers["child"] = "stale-buffer"
+        parent._modules["child"] = SimpleModule(value=3)
+        parent._non_persistent_buffers_set.add("child")
+        child = SimpleModule(value=7)
+        replacement = SimpleModule(value=9)
+        seen = []
+
+        def hook(mod, name, module):
+            seen.append((mod, name, module))
+            return replacement
+
+        handle = register_module_module_registration_hook(hook)
+        try:
+            parent.child = child
+        finally:
+            handle.remove()
+
+        assert parent._modules["child"] is replacement
+        assert "child" not in parent.__dict__
+        assert "child" not in parent._parameters
+        assert "child" not in parent._buffers
+        assert "child" not in parent._non_persistent_buffers_set
+        assert seen == [(parent, "child", child)]
+
+
 class TestRemovableHandle:
     """Test RemovableHandle functionality."""
 

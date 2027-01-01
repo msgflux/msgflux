@@ -404,6 +404,15 @@ async def _aforward_unimplemented(self, *inputs: Any) -> None:
     )
 
 
+def _remove_from_registries(name, *dicts_or_sets):
+    for d in dicts_or_sets:
+        if name in d:
+            if isinstance(d, dict):
+                del d[name]
+            else:
+                d.discard(name)
+
+
 class Module:
     training: bool
     _version: int = 1
@@ -2345,22 +2354,16 @@ class Module:
         )
 
     def __setattr__(self, name: str, value: Union[Any, "Module"]) -> None:  # noqa: C901
-        def remove_from(*dicts_or_sets):
-            for d in dicts_or_sets:
-                if name in d:
-                    if isinstance(d, dict):
-                        del d[name]
-                    else:
-                        d.discard(name)
-
-        params = self.__dict__.get("_parameters")
+        state = self.__dict__
+        params = state.get("_parameters")
         if isinstance(value, Parameter):
             if params is None:
                 raise AttributeError(
                     "cannot assign parameters before Module.__init__() call"
                 )
-            remove_from(
-                self.__dict__,
+            _remove_from_registries(
+                name,
+                state,
                 self._buffers,
                 self._modules,
                 self._non_persistent_buffers_set,
@@ -2374,14 +2377,15 @@ class Module:
                 )
             self.register_parameter(name, value)
         else:
-            modules = self.__dict__.get("_modules")
+            modules = state.get("_modules")
             if isinstance(value, Module):
                 if modules is None:
                     raise AttributeError(
                         "cannot assign module before Module.__init__() call"
                     )
-                remove_from(
-                    self.__dict__,
+                _remove_from_registries(
+                    name,
+                    state,
                     self._parameters,
                     self._buffers,
                     self._non_persistent_buffers_set,
