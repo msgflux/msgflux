@@ -158,11 +158,13 @@ class DeliveryDispatcher:
         self._wake = asyncio.Event()
         self._at_capacity = False
 
-    def enqueue(self, item, key, coalesce, *, receipt_only=False):
+    async def enqueue(self, item, key, coalesce, *, receipt_only=False):
         with self._telemetry.enqueue() as span:
             store = self.service.store
             if receipt_only:
-                delivery_id = store._enqueue_batch(item, key, coalesce)
+                delivery_id = await self.service._subscriptions.append_event(
+                    item, key, coalesce
+                )
                 result = None
             else:
                 result = store.enqueue_delivery(item, key, coalesce=coalesce)
@@ -175,7 +177,8 @@ class DeliveryDispatcher:
                         "msgflux.delivery.reused": delivery_id != item.delivery_id,
                     }
                 )
-        self.start()
+        if not receipt_only:
+            self.start()
         return result
 
     def workers_changed(self) -> None:

@@ -2086,7 +2086,7 @@ class AgentService:
             available_at=available_at,
             expires_at=expires_at,
         )
-        return self._deliveries.enqueue(item, deduplication_key, _coalesce)
+        return await self._deliveries.enqueue(item, deduplication_key, _coalesce)
 
     async def _append_event(
         self, thread_id, content, *, _coalesce, deduplication_key, **options
@@ -2095,7 +2095,9 @@ class AgentService:
         item = self._prepare_delivery(
             thread_id, content, deduplication_key=deduplication_key, **options
         )
-        self._deliveries.enqueue(item, deduplication_key, _coalesce, receipt_only=True)
+        await self._deliveries.enqueue(
+            item, deduplication_key, _coalesce, receipt_only=True
+        )
 
     def _prepare_delivery(
         self,
