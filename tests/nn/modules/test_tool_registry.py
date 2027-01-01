@@ -444,3 +444,21 @@ def test_catalog_templates_exclude_request_payloads_and_reset_on_clear_and_copy(
     registry.clear()
     registry.add(make_definition(description="Replacement"))
     assert registry.catalog_view("b").entries[0].description == "Replacement"
+
+
+def test_catalog_schema_copy_preserves_cycles_and_detaches_provider_parameters():
+    definition = make_definition()
+    nested = definition.input_schema["properties"]
+    nested["recursive"] = nested
+    registry = ToolRegistry("warehouse", [definition])
+    for thread_id in ("cold", "warm"):
+        view = registry.catalog_view(thread_id)
+        properties = view.entries[0].input_schema["properties"]
+        assert properties is not nested
+        assert properties["recursive"] is properties
+        params = view.portable_schemas()[0]["function"]["parameters"]
+        projected = params["properties"]
+        assert projected is not properties
+        assert projected["recursive"] is projected
+        projected["sku"]["type"] = "integer"
+        assert properties["sku"]["type"] == nested["sku"]["type"] == "string"
