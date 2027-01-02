@@ -7,6 +7,7 @@ from itertools import islice
 from threading import RLock
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, List, Literal
 
+from msgflux._private import native as _native
 from msgflux._private.chat_items import legacy_item_id, new_item_id
 from msgflux._private.history_copy import (
     HistoryPrefix,
@@ -33,43 +34,15 @@ from msgflux.runtime.context_scopes import pack_context_anchors, unpack_context_
 from msgflux.utils.msgspec import msgspec_dumps
 from msgflux.utils.time import utc_now_isoformat
 
-try:
-    from msgspec_ext.json_guard import unique_strings as _unique_strings
-except ImportError:
-    _unique_strings = None
-
-try:
-    from msgspec_ext.json_guard import project_map_prefix as _project_map_prefix
-except ImportError:
-    _project_map_prefix = None
-
-try:
-    from msgspec_ext.json_guard import project_chatml as _project_chatml
-except ImportError:
-    _project_chatml = None
-
-try:
-    from msgspec_ext.json_guard import chatml_json_parts as _chatml_json_parts
-except ImportError:
-    _chatml_json_parts = None
-
 
 def _native_project_chatml(records, cache, include_commentary, include_message_ids):
     if _project_chatml is None:
         return None
-    try:
-        if include_commentary or include_message_ids:
-            return _project_chatml(
-                records, cache, include_commentary, include_message_ids
-            )
-        return (
-            _project_chatml(records)
-            if cache is None
-            else _project_chatml(records, cache)
-        )
-    except TypeError:
-        # Older msgspec-ext releases only accept the original two arguments.
-        return None
+    if include_commentary or include_message_ids:
+        return _project_chatml(records, cache, include_commentary, include_message_ids)
+    return (
+        _project_chatml(records) if cache is None else _project_chatml(records, cache)
+    )
 
 
 def _native_chatml_json_parts(
@@ -77,23 +50,25 @@ def _native_chatml_json_parts(
 ):
     if _chatml_json_parts is None:
         return None
-    try:
-        if include_commentary or include_message_ids:
-            return _chatml_json_parts(
-                records, minimum, cache, include_commentary, include_message_ids
-            )
-        return (
-            _chatml_json_parts(records, minimum)
-            if cache is None
-            else _chatml_json_parts(records, minimum, cache)
+    if include_commentary or include_message_ids:
+        return _chatml_json_parts(
+            records, minimum, cache, include_commentary, include_message_ids
         )
-    except TypeError:
-        return None
+    return (
+        _chatml_json_parts(records, minimum)
+        if cache is None
+        else _chatml_json_parts(records, minimum, cache)
+    )
 
 
 if TYPE_CHECKING:
     from msgflux.models.reasoning import ReasoningCodec
 
+
+_chatml_json_parts = _native.chatml_json_parts
+_project_chatml = _native.project_chatml
+_project_map_prefix = _native.project_map_prefix
+_unique_strings = _native.unique_strings
 
 _MIN_NATIVE_CHATML_ITEMS = 64
 _MIN_NATIVE_RESPONSES_ITEMS = 8

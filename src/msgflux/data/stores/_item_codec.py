@@ -6,12 +6,12 @@ from typing import Annotated, Any, Generic, TypeVar
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux.data.stores import _json
 
-try:
-    from msgspec_ext.json_guard import msgpack_map as _msgpack_map
-except ImportError:
-    _msgpack_map = None
+_capture_indexed_maps = _native.capture_indexed_maps
+_msgpack_map = _native.msgpack_map
+_validate_indexed_maps = _native.validate_indexed_maps
 
 _ITEM_TAG = 1
 _Value = TypeVar("_Value")
@@ -66,9 +66,7 @@ def encode_msgpack_item(payload: dict[str, Any]) -> str | bytes:
     return encode_msgpack_item_prepared(payload, prepared)
 
 
-try:
-    from msgspec_ext.json_guard import capture_indexed_maps as _capture_indexed_maps
-except ImportError:
+if _capture_indexed_maps is None:
     capture_indexed_items = None
 else:
 
@@ -78,9 +76,7 @@ else:
         )
 
 
-try:
-    from msgspec_ext.json_guard import validate_indexed_maps as _validate_indexed_maps
-except ImportError:
+if _validate_indexed_maps is None:
     validate_indexed_items = None
 else:
 

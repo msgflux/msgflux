@@ -2,14 +2,12 @@
 
 from collections.abc import Mapping
 
+from msgflux._private import native as _native
 from msgflux.models.tool_adapters.base import ToolTransportAdapter
 from msgflux.models.tool_adapters.openai_patch import OpenAIApplyPatchAdapter
 from msgflux.models.tool_adapters.openai_shell import OpenAIShellAdapter
 
-try:
-    from msgspec_ext.json_guard import pending_records as _pending_records
-except ImportError:
-    _pending_records = None
+_pending_records = _native.pending_records
 
 _ADAPTERS: tuple[ToolTransportAdapter, ...] = (
     OpenAIShellAdapter(),

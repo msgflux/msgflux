@@ -7,22 +7,12 @@ from typing import Any, Dict, Optional
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux._private.history_copy import history_text_digests
 
-try:
-    from msgspec_ext.json_guard import eligible as _native_eligible
-except ImportError:
-    _native_eligible = None
-
-try:
-    from msgspec_ext.json_guard import eligible_text_indices as _native_text_indices
-except ImportError:
-    _native_text_indices = None
-
-try:
-    from msgspec_ext.json_guard import ascii_buffer as _ascii_buffer
-except ImportError:
-    _ascii_buffer = None
+_ascii_buffer = _native.ascii_buffer
+_native_eligible = _native.eligible
+_native_text_indices = _native.eligible_text_indices
 
 _MIN_DIGEST_CHARS = 32768
 _CACHE_ENCODER = msgspec.msgpack.Encoder(order="sorted")

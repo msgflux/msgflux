@@ -64,6 +64,20 @@ def main() -> None:
     if missing:
         raise SystemExit(f"missing native symbols: {', '.join(missing)}")
 
+    from msgflux._private import native as msgflux_native  # noqa: PLC0415
+
+    msgflux_missing = [
+        name
+        for name in REQUIRED_SYMBOLS
+        if name != "json_ascii_blocks"
+        and not callable(getattr(msgflux_native, name, None))
+    ]
+    if msgflux_missing or not callable(msgflux_native.install_sqlite_guard):
+        raise SystemExit(
+            "MsgFlux did not load the native msgspec-ext guard: "
+            f"{', '.join(msgflux_missing) or 'install_sqlite_guard'}"
+        )
+
     path = Path(guard.__file__).resolve()
     if path.name.endswith(".py") or not path.is_relative_to(Path(sys.prefix).resolve()):
         raise SystemExit(f"native guard was not loaded from wheel: {path}")

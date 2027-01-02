@@ -14,17 +14,11 @@ from typing import Any, Iterable
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux._private.history_copy import HistoryPrefix
 
-try:
-    from msgspec_ext.json_guard import eligible as _native_eligible
-except ImportError:  # Universal wheels and older msgspec-ext releases.
-    _native_eligible = None
-
-try:
-    from msgspec_ext.json_guard import omit_string as _omit_string
-except ImportError:
-    _omit_string = None
+_native_eligible = _native.eligible
+_omit_string = _native.omit_string
 
 _PAYLOAD_ENCODER = msgspec.json.Encoder()
 _SORTED_PAYLOAD_ENCODER = msgspec.json.Encoder(order="sorted")

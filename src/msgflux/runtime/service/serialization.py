@@ -5,23 +5,17 @@ from typing import Any
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores.history import HistoryPage
 from msgflux.runtime.event_hub import ThreadSnapshot
 from msgflux.runtime.events import ExecutionEvent
 from msgflux.runtime.service.records import EventRecord, SnapshotRecord
 
-try:
-    from msgspec_ext.json_guard import eligible as _native_eligible
-except ImportError:
-    _native_eligible = None
-
-try:
-    from msgspec_ext.json_guard import json_size_step as _json_size_step
-    from msgspec_ext.json_guard import json_utf8_blocks as _json_utf8_blocks
-except ImportError:
-    _json_size_step = None
-    _json_utf8_blocks = None
+_native_eligible = _native.eligible
+_json_size_step = _native.json_size_step
+_json_utf8_blocks = _native.json_utf8_blocks
+_unique_strings = _native.unique_strings
 
 _SNAPSHOT_MINIMUM = 512
 _SNAPSHOT_BLOCK_BYTES = 64 * 1024
@@ -85,12 +79,6 @@ def snapshot_block_iter(snapshot: ThreadSnapshot, block_size=_SNAPSHOT_BLOCK_BYT
     if parts is None or _parts_size(parts) is None:
         return None
     return _json_utf8_blocks(parts, block_size)
-
-
-try:
-    from msgspec_ext.json_guard import unique_strings as _unique_strings
-except ImportError:
-    _unique_strings = None
 
 
 def _encode_custom(value: Any) -> Any:

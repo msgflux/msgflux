@@ -65,6 +65,7 @@ from weakref import WeakKeyDictionary
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux._private.chat_items import (
     item_payload,
     legacy_item_id,
@@ -143,15 +144,8 @@ from msgflux.data.stores.observation import make_page, validate_read
 from msgflux.data.stores.registry import register_store
 from msgflux.data.stores.types import CheckpointStoreType
 
-try:
-    from msgspec_ext.sqlite_guard import install as _install_sqlite_guard
-except ImportError:
-    _install_sqlite_guard = None
-
-try:
-    from msgspec_ext.json_guard import distinct_strings as _distinct_strings
-except ImportError:
-    _distinct_strings = None
+_distinct_strings = _native.distinct_strings
+_install_sqlite_guard = _native.install_sqlite_guard
 
 _UPSERT_STATE = """\
 INSERT INTO checkpoints

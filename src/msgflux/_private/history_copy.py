@@ -10,36 +10,14 @@ from weakref import ReferenceType, WeakKeyDictionary, ref
 
 import msgspec
 
-try:
-    from msgspec_ext.json_guard import copy_flat as _copy_flat
-except ImportError:
-    _copy_flat = None
+from msgflux._private import native as _native
 
-try:
-    from msgspec_ext.json_guard import copy_plain_tree as _copy_tree
-except ImportError:
-    _copy_tree = None
-
-try:
-    from msgspec_ext.json_guard import same_plain_tree as _same_tree
-except ImportError:
-    _same_tree = None
-
-try:
-    from msgspec_ext.json_guard import is_plain_tree as _plain_tree
-except ImportError:
-    _plain_tree = None
-
-try:
-    from msgspec_ext.json_guard import string_identity_mask as _identity_mask
-except ImportError:
-    _identity_mask = None
-
-try:
-    from msgspec_ext.json_guard import json_size_cache as _json_size_cache
-except ImportError:
-    _json_size_cache = None
-
+_copy_flat = _native.copy_flat
+_copy_tree = _native.copy_plain_tree
+_plain_tree = _native.is_plain_tree
+_json_size_cache = _native.json_size_cache
+_same_tree = _native.same_plain_tree
+_identity_mask = _native.string_identity_mask
 
 _NATIVE_TARGETS = 64
 IDWindow = tuple[str, str | None]

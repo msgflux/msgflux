@@ -1671,10 +1671,6 @@ def test_chatml_native_guard_keeps_reasoning_replay_and_display_options(monkeypa
         OpenRouterReasoningCodec,
     )
 
-    def unexpected(items):
-        pytest.fail("This projection requires the Python converter")
-
-    monkeypatch.setattr(chat_module, "_project_chatml", unexpected)
     monkeypatch.setattr(chat_module, "_MIN_NATIVE_CHATML_ITEMS", 1)
     chat = ChatMessages()
     chat.add_reasoning("private")
@@ -1685,9 +1681,21 @@ def test_chatml_native_guard_keeps_reasoning_replay_and_display_options(monkeypa
         "provider": "opencode-go",
         "reasoning_codec": OpenAICompatibleReasoningCodec(),
     }
-    chat.to_chatml(include_commentary=True, **options)
-    chat.to_chatml(include_message_ids=True, **options)
-    chat.to_chatml(provider="openrouter", reasoning_codec=OpenRouterReasoningCodec())
+    openrouter = {
+        "provider": "openrouter",
+        "reasoning_codec": OpenRouterReasoningCodec(),
+    }
+    calls = (
+        {"include_commentary": True, **options},
+        {"include_message_ids": True, **options},
+        openrouter,
+    )
+    for kwargs in calls:
+        native = chat.to_chatml(**kwargs)
+        with monkeypatch.context() as fallback:
+            fallback.setattr(chat_module, "_project_chatml", None)
+            expected = chat.to_chatml(**kwargs)
+        assert native == expected
 
 
 def test_nested_history_guard_preserves_aliases_and_cycles(monkeypatch):

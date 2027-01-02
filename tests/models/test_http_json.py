@@ -684,7 +684,7 @@ async def test_direct_blocks_match_replayed_fallback_and_split_escapes(monkeypat
 async def test_paged_utf8_upload_replays_exact_blocks(monkeypatch, limit):
     from msgflux.models import _http_json as http
 
-    if not http._UTF8_BLOCKS:
+    if http._json_blocks is None:
         pytest.skip("Native UTF-8 blocks unavailable")
     native = http._json_blocks
     width = http._BLOCK_BYTES
@@ -718,20 +718,6 @@ async def test_paged_utf8_upload_replays_exact_blocks(monkeypatch, limit):
         signal.abort()
         with pytest.raises(AbortRequestedError):
             next(stream)
-
-
-def test_legacy_blocks_decline_unbounded_preparation(monkeypatch):
-    from msgflux.models import _http_json as http
-
-    def unexpected_blocks(*args):
-        pytest.fail("unbounded preparation reached native iterator")
-
-    monkeypatch.setattr(http, "_json_blocks", unexpected_blocks)
-    text = "a" * http._BLOCK_BYTES
-    monkeypatch.setattr(http, "_UTF8_BLOCKS", False)
-    assert http._direct_blocks((text,) + (b"b",) * http._MAX_DIRECT_PARTS) is None
-    assert http._direct_blocks((text, "á" * (http._SLICE_CHARS + 1))) is None
-    assert http._direct_blocks((b"header", "small")) is None
 
 
 def test_replay_returns_single_immutable_fragment_without_copy(monkeypatch):
@@ -802,7 +788,7 @@ def test_responses_tools_preserve_wire_order_and_nested_outputs():
 async def test_unicode_blocks_replay_and_abort_without_staging(monkeypatch):
     from msgflux.models import _http_json as http
 
-    if not http._UTF8_BLOCKS:
+    if http._json_blocks is None:
         pytest.skip("Native UTF-8 blocks unavailable")
     text = "a" * (http._BLOCK_BYTES - 3) + "🌍" + 'ação中"\n' * 12000
     body = http.JSONBody((b"[", text, b"]"))
