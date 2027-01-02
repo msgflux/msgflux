@@ -1,14 +1,14 @@
 """Model profile data structures.
 
-Provides dataclasses for model and provider profiles from models.dev.
+Provides msgspec Structs for model and provider profiles from models.dev.
 """
 
-from dataclasses import dataclass
 from typing import Dict, List, Optional
 
+import msgspec
 
-@dataclass
-class ModelCapabilities:
+
+class ModelCapabilities(msgspec.Struct):
     """Model capabilities and features."""
 
     tool_call: bool
@@ -19,16 +19,14 @@ class ModelCapabilities:
     reasoning_efforts: tuple[str, ...] = ()
 
 
-@dataclass
-class ModelModalities:
+class ModelModalities(msgspec.Struct):
     """Input/output modalities supported by the model."""
 
     input: List[str]  # e.g., ["text", "image"]
     output: List[str]  # e.g., ["text"]
 
 
-@dataclass
-class ModelCost:
+class ModelCost(msgspec.Struct):
     """Model pricing information.
 
     All costs are in USD.
@@ -88,16 +86,14 @@ class ModelCost:
         return cost
 
 
-@dataclass
-class ModelLimits:
+class ModelLimits(msgspec.Struct):
     """Model context and output limits."""
 
     context: int  # Maximum context window size
     output: int  # Maximum output tokens
 
 
-@dataclass
-class ModelProfile:
+class ModelProfile(msgspec.Struct):
     """Complete profile for a model.
 
     Contains all metadata, capabilities, pricing, and limits.
@@ -117,8 +113,7 @@ class ModelProfile:
     model_type: str = "chat"
 
 
-@dataclass
-class ProviderProfile:
+class ProviderProfile(msgspec.Struct):
     """Complete profile for a provider.
 
     Contains provider metadata and all models offered.

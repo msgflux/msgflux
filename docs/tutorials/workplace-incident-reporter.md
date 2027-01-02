@@ -51,7 +51,6 @@ import msgspec
 import msgflux as mf
 import msgflux.nn as nn
 import msgflux.nn.functional as F
-from dataclasses import dataclass
 from typing import Optional
 ```
 
@@ -66,11 +65,10 @@ chat_model = mf.Model.chat_completion("openai/gpt-4.1-mini")
 
 ## Step 2 — Incident Input and Simulated Data
 
-The pipeline receives an `IncidentInput` dataclass containing everything the worker provided at the time of reporting. Real deployments attach this data from a mobile form or voice transcription; here it is simulated with eight realistic first-person narratives.
+The pipeline receives an `IncidentInput` `msgspec.Struct` containing everything the worker provided at the time of reporting. Real deployments attach this data from a mobile form or voice transcription; here it is simulated with eight realistic first-person narratives.
 
 ```python
-@dataclass
-class IncidentInput:
+class IncidentInput(msgspec.Struct):
     id:          str
     reporter:    str
     role:        str        # e.g. "Electrician", "Forklift Operator"
@@ -573,7 +571,7 @@ class TranscribingIncidentPipeline(nn.Module):
         transcript = self.transcriber(audio_bytes)
 
         # Replace the text description with the transcript
-        from dataclasses import replace
+        from msgspec.structs import replace
         incident_with_transcript = replace(incident_meta, description=transcript)
 
         return self.pipeline(incident_with_transcript)
@@ -730,7 +728,7 @@ class SmartIncidentPipeline(nn.Module):
             }
 
         # Second pass — incorporate answers and run full pipeline
-        from dataclasses import replace
+        from msgspec.structs import replace
         enriched_description = (
             f"{incident.description}\n\nWorker follow-up answers:\n{answers}"
             if answers

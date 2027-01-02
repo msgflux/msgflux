@@ -1,8 +1,9 @@
 """Integration utilities for MCP with msgflux tool system."""
 
 import json
-from dataclasses import asdict
 from typing import Any, Dict, List, Optional
+
+import msgspec
 
 from msgflux.protocols.mcp.exceptions import MCPInputRequiredError
 from msgflux.protocols.mcp.types import MCPTool, MCPToolResult
@@ -100,7 +101,10 @@ def extract_tool_result_text(result: Any) -> str:
             return json.dumps(result.structuredContent, ensure_ascii=False)
         if result.content:
             return json.dumps(
-                [content.raw or asdict(content) for content in result.content],
+                [
+                    content.raw or msgspec.to_builtins(content)
+                    for content in result.content
+                ],
                 ensure_ascii=False,
             )
         return "Tool executed successfully"

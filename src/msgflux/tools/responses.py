@@ -1,4 +1,4 @@
-from dataclasses import asdict, dataclass, field
+from copy import deepcopy
 from typing import Any, Dict, List, Optional
 
 import msgspec
@@ -6,23 +6,36 @@ import msgspec
 from msgflux.tools.runtime import ToolIntent, ToolOutcome
 
 
-@dataclass
-class ToolCall:
+def _to_builtins(value: Any) -> Any:
+    if isinstance(value, msgspec.Struct):
+        return {
+            key: _to_builtins(item)
+            for key, item in msgspec.structs.asdict(value).items()
+        }
+    if isinstance(value, dict):
+        return {key: _to_builtins(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_to_builtins(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_to_builtins(item) for item in value)
+    return deepcopy(value)
+
+
+class ToolCall(msgspec.Struct):
     """Represents the execution of a single tool call."""
 
     id: str
     name: str
-    parameters: Dict[str, Any] = field(default_factory=dict)
+    parameters: Dict[str, Any] = msgspec.field(default_factory=dict)
     result: Optional[Any] = None
     error: Optional[str] = None
 
 
-@dataclass
-class ToolResponses:
+class ToolResponses(msgspec.Struct):
     """Represents the execution of tool calls."""
 
     return_directly: bool
-    tool_calls: List[ToolCall] = field(default_factory=list)
+    tool_calls: List[ToolCall] = msgspec.field(default_factory=list)
 
     @classmethod
     def from_outcomes(
@@ -57,7 +70,7 @@ class ToolResponses:
         )
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        return _to_builtins(self)
 
     def to_json(self) -> bytes:
         """Returns a encoded-JSON."""

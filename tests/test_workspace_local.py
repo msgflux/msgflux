@@ -3,7 +3,7 @@ import os
 import time
 from io import BytesIO
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from msgspec.structs import replace
 from threading import Barrier, Event
 
 import msgspec

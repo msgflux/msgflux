@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
 from typing import Iterable, Mapping
+
+import msgspec
 
 _CAPABILITY = re.compile(r"[a-z][a-z0-9_]*(?:[.:][a-z][a-z0-9_]*)*\Z")
 
@@ -21,8 +22,7 @@ def normalize_permissions(values: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(set(names)))
 
 
-@dataclass(frozen=True)
-class ResourcePermission:
+class ResourcePermission(msgspec.Struct, frozen=True):
     """One exact host-owned resource ID and operation; no wildcard semantics."""
 
     resource: str
@@ -46,18 +46,17 @@ def normalize_resources(values) -> tuple[ResourcePermission, ...]:
     return tuple(sorted(set(result), key=lambda item: (item.resource, item.action)))
 
 
-@dataclass(frozen=True)
-class PermissionSet:
+class PermissionSet(msgspec.Struct, frozen=True):
     """Immutable grants. Intersection is the only delegation operation."""
 
-    grants: frozenset[str] = field(default_factory=frozenset)
-    resources: frozenset[ResourcePermission] = field(default_factory=frozenset)
+    grants: frozenset[str] = msgspec.field(default_factory=frozenset)
+    resources: frozenset[ResourcePermission] = msgspec.field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
-        object.__setattr__(
+        msgspec.structs.force_setattr(
             self, "grants", frozenset(normalize_permissions(self.grants))
         )
-        object.__setattr__(
+        msgspec.structs.force_setattr(
             self, "resources", frozenset(normalize_resources(self.resources))
         )
 

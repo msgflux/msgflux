@@ -3,10 +3,11 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from dataclasses import asdict
 from pathlib import Path
 from threading import RLock
 from typing import Callable
+
+import msgspec
 
 from msgflux._private.sqlite import prepare_sqlite_file
 from msgflux.data.stores.registry import register_store
@@ -105,7 +106,7 @@ class SQLiteApprovalStore(ApprovalStore):
                             request_id,
                             record.binding.thread_id,
                             record.binding.run_id,
-                            json.dumps(asdict(record), allow_nan=False),
+                            json.dumps(msgspec.to_builtins(record), allow_nan=False),
                         ),
                     )
                     self._conn.execute(
@@ -116,7 +117,7 @@ class SQLiteApprovalStore(ApprovalStore):
                             request_id,
                             record.revision,
                             json.dumps(
-                                asdict(ApprovalEvent.from_record(record)),
+                                msgspec.to_builtins(ApprovalEvent.from_record(record)),
                                 allow_nan=False,
                             ),
                         ),

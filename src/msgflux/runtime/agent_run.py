@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
 from threading import RLock
 from typing import Any, Iterator, Mapping
+
+import msgspec
 
 from msgflux._private.history_copy import copy_history
 
@@ -15,8 +16,7 @@ _CURRENT_AGENT_RUN: ContextVar[AgentRun | None] = ContextVar(
 )
 
 
-@dataclass
-class AgentRun:
+class AgentRun(msgspec.Struct, eq=False):
     """Mutable in-memory view of one durable Agent run.
 
     The run identity remains the caller's execution scope. Branch and budget
@@ -32,16 +32,42 @@ class AgentRun:
     revision: int = 0
     branch_id: str = "root"
     head_item_id: str | None = None
-    budgets: dict[str, Any] = field(default_factory=dict)
-    extension_state: dict[str, Any] = field(default_factory=dict)
+    budgets: dict[str, Any] = msgspec.field(default_factory=dict)
+    extension_state: dict[str, Any] = msgspec.field(default_factory=dict)
     # Run-local append validation token. It is intentionally not durable state,
     # not an extension and never part of semantic run equality or its repr.
-    _checkpoint_tracker: Any = field(
-        default=None, init=False, repr=False, compare=False
-    )
-    _command_receipt_lock: RLock = field(
-        default_factory=RLock, init=False, repr=False, compare=False
-    )
+    _checkpoint_tracker: Any = None
+    _command_receipt_lock: RLock = msgspec.field(default_factory=RLock)
+
+    __hash__ = None
+
+    def _public_fields(self):
+        return (
+            self.namespace,
+            self.thread_id,
+            self.run_id,
+            self.parent_run_id,
+            self.root_run_id,
+            self.revision,
+            self.branch_id,
+            self.head_item_id,
+            self.budgets,
+            self.extension_state,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            type(other) is AgentRun and self._public_fields() == other._public_fields()
+        )
+
+    def __repr__(self) -> str:
+        return (
+            f"AgentRun(namespace={self.namespace!r}, thread_id={self.thread_id!r}, "
+            f"run_id={self.run_id!r}, parent_run_id={self.parent_run_id!r}, "
+            f"root_run_id={self.root_run_id!r}, revision={self.revision!r}, "
+            f"branch_id={self.branch_id!r}, head_item_id={self.head_item_id!r}, "
+            f"budgets={self.budgets!r}, extension_state={self.extension_state!r})"
+        )
 
     def __post_init__(self) -> None:
         if (

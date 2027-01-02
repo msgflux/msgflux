@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import contextvars
 from contextlib import contextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
 from uuid import uuid4
 
@@ -61,8 +60,7 @@ def new_run_id() -> str:
     return f"run_{uuid4().hex}"
 
 
-@dataclass(frozen=True)
-class ExecutionScope:
+class ExecutionScope(msgspec.Struct, frozen=True):
     """Durable execution identity propagated through runtime components."""
 
     thread_id: str | None = None

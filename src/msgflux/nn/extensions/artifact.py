@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
 from threading import RLock
 from typing import Mapping
 
+import msgspec
 from msgspec.structs import replace
 
 from msgflux.nn.extensions.base import AgentExtension
@@ -25,8 +25,7 @@ _PREFIX = "{{artifact:"
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,239}$")
 
 
-@dataclass(frozen=True)
-class Artifact:
+class Artifact(msgspec.Struct, frozen=True):
     """An immutable, runtime-owned value addressable by a model output marker."""
 
     artifact_id: str

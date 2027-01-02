@@ -2,7 +2,7 @@ from msgflux.runtime import AgentWorkspace
 import asyncio
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from msgspec.structs import replace
 from threading import Barrier
 
 import msgspec

@@ -1,9 +1,9 @@
 """Tests for the OpenCode gateway providers (Go and Zen)."""
 
 import json
-from dataclasses import dataclass
 
 import httpx2
+import msgspec
 import pytest
 
 from msgflux.chat_messages import ChatMessages
@@ -17,8 +17,7 @@ from msgflux.tools import ToolCatalog, ToolOutcome
 API_MODES = ("chat_completions", "responses", "anthropic_messages", "interactions")
 
 
-@dataclass(frozen=True)
-class _ProviderCase:
+class _ProviderCase(msgspec.Struct, frozen=True):
     provider: str
     display_name: str
     api_key_env: str

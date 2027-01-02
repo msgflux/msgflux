@@ -311,7 +311,7 @@ async def test_reconnected_binding_survives_other_binding_close():
 
 @pytest.mark.asyncio
 async def test_managed_filesystem_cannot_escape_binding_lifecycle():
-    from dataclasses import replace
+    from msgspec.structs import replace
 
     fs = InMemoryWorkspace("project", {"/a": b"original"})
     old_environment = ExecutionEnvironment(fs)

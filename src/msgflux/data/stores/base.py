@@ -3,9 +3,10 @@ from __future__ import annotations
 import asyncio
 from abc import ABC, abstractmethod
 from copy import deepcopy
-from dataclasses import dataclass, field
 from typing import Any, List, Literal, Mapping
 from uuid import uuid4
+
+import msgspec
 
 from msgflux._private.history_copy import copy_history
 from msgflux._private.model_metadata import (
@@ -30,8 +31,7 @@ class CheckpointConflictError(RuntimeError):
     """Raised when a checkpoint writer uses a stale revision."""
 
 
-@dataclass(frozen=True)
-class CheckpointCommit:
+class CheckpointCommit(msgspec.Struct, frozen=True, eq=False):
     """Result of one revision-checked state and event commit.
 
     Built-in stores may include atomic append provenance in ``base``. It is
@@ -44,7 +44,31 @@ class CheckpointCommit:
     branch_id: str | None = None
     head_item_id: str | None = None
     # Auxiliary provenance does not change semantic commit equality or repr.
-    base: CheckpointBase | None = field(default=None, repr=False, compare=False)
+    base: CheckpointBase | None = msgspec.field(default=None)
+
+    def __eq__(self, other: object) -> bool:
+        if type(other) is not CheckpointCommit:
+            return NotImplemented
+        return (
+            self.revision,
+            self.state,
+            self.branch_id,
+            self.head_item_id,
+        ) == (
+            other.revision,
+            other.state,
+            other.branch_id,
+            other.head_item_id,
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.revision, self.state, self.branch_id, self.head_item_id))
+
+    def __repr__(self) -> str:
+        return (
+            f"CheckpointCommit(revision={self.revision!r}, state={self.state!r}, "
+            f"branch_id={self.branch_id!r}, head_item_id={self.head_item_id!r})"
+        )
 
 
 class CheckpointStore(ABC):

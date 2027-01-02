@@ -1,5 +1,4 @@
 from msgflux.runtime import AgentWorkspace
-from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -42,7 +41,7 @@ def test_resource_authority_is_exact_restrictive_and_not_restored():
     assert parent.missing_resources(
         [ResourcePermission("file:report/child", "filesystem.read")]
     )
-    assert PermissionSet(resources=[asdict(READ)]) == parent
+    assert PermissionSet(resources=[msgspec.structs.asdict(READ)]) == parent
 
 
 @pytest.mark.parametrize("background", [False, True])
@@ -120,7 +119,7 @@ def test_approval_binds_workspace_and_static_resources():
     with execution_context(scope=first):
         batch = policy.prepare(library, [intent], {"requests": {}})
         binding = batch.records["call"].binding
-    from dataclasses import replace
+    from msgspec.structs import replace
 
     second = replace(
         first,

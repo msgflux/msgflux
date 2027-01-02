@@ -1,5 +1,5 @@
 import os
-from dataclasses import replace
+from msgspec.structs import replace
 from unittest.mock import AsyncMock, Mock
 
 import pytest

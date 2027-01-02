@@ -1,6 +1,6 @@
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from msgspec.structs import replace
 from msgspec.structs import replace as replace_event
 from threading import Barrier, Event
 from unittest.mock import AsyncMock, Mock

@@ -29,13 +29,14 @@ The current design uses two core objects:
 Recommended shape:
 
 ```python
-@dataclass
-class AgentNotification:
+import msgspec
+
+class AgentNotification(msgspec.Struct):
     notification_id: str
     source: str
     ref: str | None = None
     status: str | None = None
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = msgspec.field(default_factory=dict)
     dedupe_key: str | None = None
     created_at: str | None = None
 ```

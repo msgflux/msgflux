@@ -2670,7 +2670,19 @@ class AgentConversationMixin:
         restored.namespace = self.get_module_name()
         restored.thread_id = thread_id
         restored.run_id = run_id
-        current.__dict__.update(restored.__dict__)
+        for name in (
+            "namespace",
+            "thread_id",
+            "run_id",
+            "parent_run_id",
+            "root_run_id",
+            "revision",
+            "branch_id",
+            "head_item_id",
+            "budgets",
+            "extension_state",
+        ):
+            setattr(current, name, getattr(restored, name))
         # A restored run has no in-process append provenance. The first save
         # seeds it from a full commit instead of pairing load_state with a tail.
         current._checkpoint_tracker = None

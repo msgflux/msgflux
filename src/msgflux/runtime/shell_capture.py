@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import codecs
 from contextlib import ExitStack
-from dataclasses import replace
 from itertools import chain
 from tempfile import TemporaryFile
 
 import msgspec
+from msgspec.structs import replace
 
 from msgflux.exceptions import (
     AbortRequestedError,

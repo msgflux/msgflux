@@ -1,4 +1,3 @@
-from dataclasses import dataclass
 from types import UnionType
 from typing import (
     Any,
@@ -20,14 +19,12 @@ from msgflux.utils.msgspec import StructFactory
 from msgflux.utils.xml import apply_xml_tags
 
 
-@dataclass
-class SignatureExamples:
+class SignatureExamples(msgspec.Struct):
     inputs: Dict[str, Any]
     outputs: Dict[str, Any]
 
 
-@dataclass
-class FieldInfo:
+class FieldInfo(msgspec.Struct):
     name: str
     dtype: str
     desc: Optional[str] = None

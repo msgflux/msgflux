@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import time
 from abc import ABC, abstractmethod
-from dataclasses import replace
 from typing import Callable
+
+from msgspec.structs import replace
 
 from msgflux.data.stores.types import ApprovalStoreType
 from msgflux.runtime.approvals.records import (
