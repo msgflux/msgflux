@@ -10,7 +10,7 @@ import msgflux as mf
 from msgflux.accounts.resolver import AccountCredentialResolver
 from msgflux.accounts.store import Accounts
 from msgflux.models import Model
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 from msgflux.nn import Agent
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 from msgflux.runtime.service.records import ServiceThread

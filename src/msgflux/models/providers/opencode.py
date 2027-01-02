@@ -15,28 +15,28 @@ from typing import Any, ClassVar, Dict, Optional
 from uuid import uuid4
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.models.chat_api import PreparedChatRequest
-from msgflux.models.chat_capabilities import (
+from msgflux.models.chat.api import PreparedChatRequest
+from msgflux.models.chat.capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
-from msgflux.models.http_transport import merge_headers
-from msgflux.models.model_credentials import BearerTokenCredentialResolver
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAIChatCompletionsAPI,
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
 )
-from msgflux.models.provider_env import ProviderEnvBase
-from msgflux.models.providers.anthropic import AnthropicChatCompletion
-from msgflux.models.providers.gemini import GeminiChatCompletion
-from msgflux.models.reasoning import (
+from msgflux.models.codecs.reasoning import (
     OpenAICompatibleReasoningCodec,
     OpenAIResponsesReasoningCodec,
 )
+from msgflux.models.model_credentials import BearerTokenCredentialResolver
+from msgflux.models.provider_env import ProviderEnvBase
+from msgflux.models.providers.anthropic import AnthropicChatCompletion
+from msgflux.models.providers.gemini import GeminiChatCompletion
 from msgflux.models.registry import register_model
 from msgflux.models.session import session_extra_headers
-from msgflux.models.sse import aiter_sse_json, iter_sse_json
+from msgflux.models.transport.http_transport import merge_headers
+from msgflux.models.transport.sse import aiter_sse_json, iter_sse_json
 from msgflux.runtime.context import get_thread_id
 
 # OpenCode's Google gateway mounts Interactions below the ``v1beta``

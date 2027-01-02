@@ -7,7 +7,7 @@ from types import MappingProxyType
 import pytest
 
 from msgflux._private import history_copy
-from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
+from msgflux.models.chat.openai_compatible import OpenAICompatibleChatCompletion
 from msgflux.models.providers.anthropic import AnthropicChatCompletion
 from msgflux.tools import ToolCatalogEntry, ToolRef
 from msgflux.tools.runtime import ToolIntent, _copy_mapping

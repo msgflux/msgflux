@@ -10,7 +10,7 @@ import pytest
 
 import msgflux as mf
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.coding import CodingSession
 from msgflux.nn import Agent
 from msgflux.nn.extensions import AgentExtension

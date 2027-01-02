@@ -10,7 +10,7 @@ from msgflux.exceptions import (
 )
 from msgflux.logger import logger
 from msgflux.models.base import BaseModel
-from msgflux.models.chat_extensions import validate_chat_speed
+from msgflux.models.chat.extensions import validate_chat_speed
 from msgflux.models.model import Model
 from msgflux.models.response import ModelResponse, ModelStreamResponse
 from msgflux.models.types import validate_reasoning_effort

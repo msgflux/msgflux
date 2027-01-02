@@ -6,8 +6,8 @@ import httpx2
 import pytest
 
 from msgflux.exceptions import ModelProviderHTTPError
-from msgflux.models.http_transport import HTTPTransport
-from msgflux.models.httpx import HTTPXModelClient
+from msgflux.models.transport.http_transport import HTTPTransport
+from msgflux.models.transport.httpx import HTTPXModelClient
 from msgflux.models.model_credentials import ResolvedModelCredentials
 
 

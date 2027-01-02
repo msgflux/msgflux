@@ -58,7 +58,7 @@ def test_scope_command_is_applied_only_when_caller_reaches_boundary():
 from unittest.mock import Mock
 
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn.modules.agent import Agent
 from msgflux.runtime.context import ExecutionScope
 
@@ -136,7 +136,7 @@ async def test_async_agent_applies_scope_command_after_settled_history():
 
 
 def test_scope_transition_is_exclusive_before_any_tool_executes():
-    from msgflux.models.tool_call_agg import ToolCallAggregator
+    from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 
     calls = []
 

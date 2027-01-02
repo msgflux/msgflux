@@ -395,7 +395,7 @@ def resolved_command_execution_ids(  # noqa: C901
 def _latest_tool_outputs(
     messages: Sequence[Mapping[str, Any]], pending: set[str], start: int
 ) -> dict[str, int]:
-    from msgflux.models.tool_transport import native_item_types  # noqa: PLC0415
+    from msgflux.models.codecs.tool_transport import native_item_types  # noqa: PLC0415
 
     output_types = {"function_call_output", *native_item_types(output=True)}
     outputs: dict[str, int] = {}

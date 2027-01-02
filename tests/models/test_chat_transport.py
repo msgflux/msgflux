@@ -7,14 +7,14 @@ import msgspec
 import pytest
 
 from msgflux.exceptions import ModelProviderHTTPError
-from msgflux.models.chat_api import (
+from msgflux.models.chat.api import (
     ChatAPIAdapter,
     ChatCredentialResolver,
     PreparedChatRequest,
     ResolvedChatCredentials,
 )
-from msgflux.models.chat_transport import HTTPChatTransport
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.transport import HTTPChatTransport
+from msgflux.models.chat.openai_compatible import (
     OpenAIChatCompletionsAPI,
     OpenAIResponsesAPI,
 )

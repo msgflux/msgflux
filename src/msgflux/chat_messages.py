@@ -21,9 +21,9 @@ from msgflux._private.history_copy import (
 )
 from msgflux.core.examples import Example
 from msgflux.data.types import Audio, File, Image, MediaType, Video
-from msgflux.models._chatml_prefix import project_parts
-from msgflux.models.reasoning import _can_stream_replay, _ignores_chat_reasoning
-from msgflux.models.tool_transport import history_adapter, pending_tool_calls
+from msgflux.models.chat.chatml_prefix import project_parts
+from msgflux.models.codecs.reasoning import _can_stream_replay, _ignores_chat_reasoning
+from msgflux.models.codecs.tool_transport import history_adapter, pending_tool_calls
 from msgflux.runtime.context import (
     _CURRENT_NAMESPACE,
     _CURRENT_THREAD_ID,
@@ -62,7 +62,7 @@ def _native_chatml_json_parts(
 
 
 if TYPE_CHECKING:
-    from msgflux.models.reasoning import ReasoningCodec
+    from msgflux.models.codecs.reasoning import ReasoningCodec
 
 
 _chatml_json_parts = _native.chatml_json_parts

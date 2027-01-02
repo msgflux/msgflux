@@ -13,9 +13,9 @@ pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytest.importorskip("uvicorn")
 
 from msgflux.data.stores import SQLiteCheckpointStore
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 from msgflux.models.providers.openai import OpenAIChatCompletion
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.models.response import ModelResponse
 from msgflux.nn import Agent
 from msgflux.runtime.service import AgentSession, ServiceRecoveryRequiredError

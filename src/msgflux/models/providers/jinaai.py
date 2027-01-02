@@ -2,9 +2,9 @@ from os import getenv
 from typing import Any, List, Optional, Union
 
 from msgflux.models.cache import ResponseCache, generate_cache_key
-from msgflux.models.httpx import HTTPXModelClient
 from msgflux.models.registry import register_model
 from msgflux.models.response import ModelResponse
+from msgflux.models.transport.httpx import HTTPXModelClient
 from msgflux.models.types import (
     ImageEmbedderModel,
     TextEmbedderModel,

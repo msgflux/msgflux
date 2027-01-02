@@ -10,7 +10,7 @@ import pytest
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.models.tool_adapters.openai_shell import OpenAIShellAdapter, shell_output
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import ToolLibrary
 from msgflux.nn.extensions import ToolOutputOffloadExtension
 from msgflux.nn.hooks.events import AfterTool

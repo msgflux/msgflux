@@ -6,7 +6,7 @@ import pytest
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores import InMemoryCheckpointStore
-from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
+from msgflux.models.chat.compaction import ContextTokenEstimate, ModelCompaction
 from msgflux.models.response import ModelResponse
 from msgflux.nn import Agent, CompactionExtension, CompactionPolicy
 from msgflux.runtime import ExecutionScope

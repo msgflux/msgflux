@@ -10,7 +10,7 @@ import pytest
 import msgflux as mf
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import ModelProviderHTTPError
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 from msgflux.models.providers.gemini import GeminiChatCompletion
 from msgflux.tools import ToolCatalog, ToolOutcome
 

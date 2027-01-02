@@ -708,7 +708,7 @@ class TestModule:
 
     def test_load_state_dict_roundtrips_serialized_model(self, monkeypatch):
         """A model buffer restores configuration and runtime transport."""
-        from msgflux.models.chat_transport import ChatTransport
+        from msgflux.models.chat.transport import ChatTransport
         from msgflux.models.providers.vllm import VLLMChatCompletion
 
         monkeypatch.setattr(VLLMChatCompletion, "_get_api_key", lambda self: "test")

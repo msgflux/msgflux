@@ -10,7 +10,7 @@ import pytest
 
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
 from msgflux.runtime import (
     AgentApprovals,

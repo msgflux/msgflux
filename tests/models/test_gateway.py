@@ -9,7 +9,7 @@ from msgflux.exceptions import ModelRouterError
 from msgflux.models.base import BaseModel
 from msgflux.models.gateway import ModelGateway
 from msgflux.models.response import ModelResponse
-from msgflux.models.compaction import ModelCompaction
+from msgflux.models.chat.compaction import ModelCompaction
 
 
 class MockModel(BaseModel):

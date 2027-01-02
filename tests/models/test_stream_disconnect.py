@@ -3,7 +3,7 @@
 import httpx2
 import pytest
 
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 from msgflux.models.providers.openai import OpenAIChatCompletion
 from msgflux.tools.definitions import ToolCatalog
 from tests.models._stream_disconnect import partial_text, tool_call

@@ -130,7 +130,7 @@ class TestModel:
 
     def test_from_serialized_restores_chat_runtime(self, monkeypatch):
         """A restored real model must rebuild runtime-only transport state."""
-        from msgflux.models.chat_transport import ChatTransport
+        from msgflux.models.chat.transport import ChatTransport
         from msgflux.models.providers.vllm import VLLMChatCompletion
 
         monkeypatch.setattr(VLLMChatCompletion, "_get_api_key", lambda self: "test")

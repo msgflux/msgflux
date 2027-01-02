@@ -10,7 +10,7 @@ import msgspec
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores.base import CheckpointConflictError
-from msgflux.models.tool_transport import (
+from msgflux.models.codecs.tool_transport import (
     native_item_types,
     render_native_output,
 )

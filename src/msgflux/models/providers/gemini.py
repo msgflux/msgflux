@@ -13,24 +13,24 @@ import msgspec
 from msgflux.chat_messages import ChatMessages
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import ModelProviderHTTPError
-from msgflux.models.chat_api import ChatAPIAdapter, PreparedChatRequest
-from msgflux.models.chat_capabilities import (
+from msgflux.models.chat.api import ChatAPIAdapter, PreparedChatRequest
+from msgflux.models.chat.capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.chat.openai_compatible import OpenAICompatibleChatCompletion
+from msgflux.models.codecs.reasoning import GeminiInteractionsReasoningCodec
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.usage import default_usage_codec
 from msgflux.models.model_credentials import (
     ModelCredentialResolver,
     ResolvedModelCredentials,
 )
-from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
 from msgflux.models.provider_env import ProviderEnvBase
-from msgflux.models.reasoning import GeminiInteractionsReasoningCodec
 from msgflux.models.registry import register_model
 from msgflux.models.response import ModelResponse
-from msgflux.models.sse import aiter_sse_json, iter_sse_json
-from msgflux.models.tool_call_agg import ToolCallAggregator
-from msgflux.models.usage import default_usage_codec
+from msgflux.models.transport.http_transport import HTTPTransport
+from msgflux.models.transport.sse import aiter_sse_json, iter_sse_json
 from msgflux.tools.catalog import ToolCatalogView
 from msgflux.tools.definitions import ToolCatalog
 from msgflux.tools.runtime import _copy_mapping

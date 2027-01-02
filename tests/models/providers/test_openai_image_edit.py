@@ -5,7 +5,7 @@ from __future__ import annotations
 import httpx2
 import pytest
 
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 
 
 def _image_edit_payload() -> dict:

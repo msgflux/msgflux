@@ -49,10 +49,10 @@ from msgflux.exceptions import (
     TaskInterruptRequestedError,
     TaskPauseRequestedError,
 )
+from msgflux.models.codecs.tool_transport import native_item_types
 from msgflux.models.configuration import ModelConfiguration
 from msgflux.models.gateway import ModelGateway
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_transport import native_item_types
 from msgflux.models.types import reasoning_effort_from_history
 from msgflux.nn.hooks.events import (
     NotificationContext,

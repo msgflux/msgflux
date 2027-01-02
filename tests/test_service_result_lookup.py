@@ -12,7 +12,7 @@ from msgflux.runtime.service import AgentSession, SQLiteServiceStore
 from msgflux.runtime.service.http import AgentServiceClient, AgentServiceHTTPError
 from msgflux.runtime.service.records import ServiceThread
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from tests.test_agent_service_http_integration import TOKEN, _agent, _response, _server
 
 

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.models.chat_api import ChatTransport
+from msgflux.models.chat.api import ChatTransport
 from msgflux.models.providers.openai import OpenAIChatCompletion
 
 

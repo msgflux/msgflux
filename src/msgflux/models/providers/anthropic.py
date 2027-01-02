@@ -14,21 +14,21 @@ from msgflux._private.stream_text import StreamText
 from msgflux.chat_messages import ChatMessages
 from msgflux.core.dotdict import dotdict
 from msgflux.exceptions import ModelProviderHTTPError
-from msgflux.models.chat_api import ChatAPIAdapter
-from msgflux.models.chat_capabilities import (
+from msgflux.models.chat.api import ChatAPIAdapter
+from msgflux.models.chat.capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.chat.openai_compatible import OpenAICompatibleChatCompletion
+from msgflux.models.codecs.reasoning import AnthropicThinkingCodec
 from msgflux.models.model_credentials import (
     ModelCredentialResolver,
     ResolvedModelCredentials,
 )
-from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
 from msgflux.models.provider_env import ProviderEnvBase
-from msgflux.models.reasoning import AnthropicThinkingCodec
 from msgflux.models.registry import register_model
-from msgflux.models.sse import decode_sse_payload
+from msgflux.models.transport.http_transport import HTTPTransport
+from msgflux.models.transport.sse import decode_sse_payload
 from msgflux.tools.runtime import _copy_mapping
 
 ANTHROPIC_API_VERSION = "2023-06-01"

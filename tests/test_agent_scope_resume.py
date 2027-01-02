@@ -8,7 +8,7 @@ import pytest
 from msgflux.data.stores import InMemoryCheckpointStore
 from msgflux.generation.reasoning.react import ReAct
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent, ToolTurnLimitExtension
 from msgflux.runtime.context import ExecutionScope
 from msgflux.tools.builtin import close_context_scope, open_context_scope

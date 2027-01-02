@@ -2,17 +2,17 @@ from importlib import import_module
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from msgflux.models.chat_capabilities import (
+    from msgflux.models.chat.capabilities import (
         ChatAPIModeCapabilities,
         ChatModelCapabilities,
         ChatProviderCapabilities,
     )
-    from msgflux.models.chat_context import (
+    from msgflux.models.chat.compaction import ContextTokenEstimate, ModelCompaction
+    from msgflux.models.chat.context import (
         ChatContextAdapter,
         OpenAIResponsesContextAdapter,
     )
-    from msgflux.models.chat_extensions import ChatModelExtension, ChatRequestContext
-    from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
+    from msgflux.models.chat.extensions import ChatModelExtension, ChatRequestContext
     from msgflux.models.configuration import ModelConfiguration
     from msgflux.models.model import Model
     from msgflux.models.model_credentials import (
@@ -53,19 +53,19 @@ def __getattr__(name: str):
         "ChatModelCapabilities",
         "ChatProviderCapabilities",
     }:
-        value = getattr(import_module("msgflux.models.chat_capabilities"), name)
+        value = getattr(import_module("msgflux.models.chat.capabilities"), name)
         globals()[name] = value
         return value
     if name in {"ChatContextAdapter", "OpenAIResponsesContextAdapter"}:
-        value = getattr(import_module("msgflux.models.chat_context"), name)
+        value = getattr(import_module("msgflux.models.chat.context"), name)
         globals()[name] = value
         return value
     if name in {"ChatModelExtension", "ChatRequestContext"}:
-        value = getattr(import_module("msgflux.models.chat_extensions"), name)
+        value = getattr(import_module("msgflux.models.chat.extensions"), name)
         globals()[name] = value
         return value
     if name in {"ContextTokenEstimate", "ModelCompaction"}:
-        value = getattr(import_module("msgflux.models.compaction"), name)
+        value = getattr(import_module("msgflux.models.chat.compaction"), name)
         globals()[name] = value
         return value
     if name == "ModelConfiguration":

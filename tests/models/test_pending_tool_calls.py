@@ -3,7 +3,7 @@ from collections import UserDict
 import pytest
 
 from msgflux.chat_messages import ChatMessages, _pending_tool_calls
-from msgflux.models import tool_transport
+from msgflux.models.codecs import tool_transport
 
 
 @pytest.mark.parametrize("fallback", [False, True])

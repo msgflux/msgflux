@@ -17,7 +17,7 @@ import pytest
 
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.models import Model
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 from msgflux.nn import Agent
 from msgflux.nn.modules.tool import ToolLibrary
 from msgflux.runtime.agent_inbox import AgentInbox, SQLiteAgentInboxStore

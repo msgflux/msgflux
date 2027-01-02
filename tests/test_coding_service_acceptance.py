@@ -13,7 +13,7 @@ pytestmark = pytest.mark.skipif(os.name != "posix", reason="Local coding workspa
 from msgflux.accounts import Accounts
 from msgflux.coding import factory as coding_factory
 from msgflux.models import Model
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 from msgflux.runtime.workspace.errors import WorkspaceIdentityError
 from msgflux.runtime.service import ServiceRecoveryRequiredError
 from msgflux.runtime.service.http import (

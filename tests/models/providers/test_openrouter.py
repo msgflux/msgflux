@@ -33,7 +33,7 @@ class TestOpenRouterChatCompletion:
             yield mock_client, mock_async_client
 
     def test_openrouter_defaults_to_direct_chat_transport(self):
-        from msgflux.models.chat_transport import HTTPChatTransport
+        from msgflux.models.chat.transport import HTTPChatTransport
         from msgflux.models.providers.openrouter import OpenRouterChatCompletion
 
         model = OpenRouterChatCompletion(model_id="nvidia/nemotron-3.5-lightning:free")
@@ -371,7 +371,7 @@ class TestOpenRouterChatCompletion:
     ):
         from msgflux.models.providers.openrouter import OpenRouterChatCompletion
         from msgflux.models.response import ModelStreamResponse
-        from msgflux.models.tool_call_agg import ToolCallAggregator
+        from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 
         model = OpenRouterChatCompletion(model_id="x-ai/grok-4.7", api_mode="responses")
         response = ModelStreamResponse()
@@ -412,7 +412,7 @@ class TestOpenRouterChatCompletion:
     ):
         from msgflux.models.providers.openrouter import OpenRouterChatCompletion
         from msgflux.models.response import ModelStreamResponse
-        from msgflux.models.tool_call_agg import ToolCallAggregator
+        from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 
         model = OpenRouterChatCompletion(
             model_id="deepseek/deepseek-v4-flash", api_mode="responses"
@@ -467,7 +467,7 @@ class TestOpenRouterChatCompletion:
     ):
         from msgflux.models.providers.openrouter import OpenRouterChatCompletion
         from msgflux.models.response import ModelStreamResponse
-        from msgflux.models.tool_call_agg import ToolCallAggregator
+        from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 
         model = OpenRouterChatCompletion(
             model_id="deepseek/deepseek-v3.2", api_mode="responses"

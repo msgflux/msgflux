@@ -7,7 +7,7 @@ import httpx2
 import pytest
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 from msgflux.models.providers.anthropic import AnthropicChatCompletion
 from msgflux.tools import ToolCatalog, ToolOutcome
 

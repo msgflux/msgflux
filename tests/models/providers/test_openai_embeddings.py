@@ -6,7 +6,7 @@ import httpx2
 import msgspec
 import pytest
 
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 
 
 def _embedding_payload(*, dimensions: int = 3) -> dict:

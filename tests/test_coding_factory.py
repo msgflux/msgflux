@@ -20,7 +20,7 @@ from msgflux.coding.config import (
 )
 from msgflux.runtime.service import ServiceThread
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 from msgflux.runtime.service.serialization import event_record, snapshot_record
 

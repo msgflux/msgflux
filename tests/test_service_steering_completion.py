@@ -9,7 +9,7 @@ pytest.importorskip("opentelemetry.instrumentation.asgi")
 pytest.importorskip("uvicorn")
 
 from msgflux.data.stores import SQLiteCheckpointStore
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 from msgflux.models.providers.openai import OpenAIChatCompletion
 from msgflux.nn import Agent
 from msgflux.nn.hooks import Hook

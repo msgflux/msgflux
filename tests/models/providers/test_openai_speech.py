@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx2
 import pytest
 
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 from msgflux.models.response import ModelStreamResponse
 
 

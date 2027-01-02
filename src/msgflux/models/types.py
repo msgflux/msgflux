@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING, Any
 import msgspec
 
 from msgflux._private import native as _native
-from msgflux.models.chat_extensions import validate_chat_speed
-from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
+from msgflux.models.chat.compaction import ContextTokenEstimate, ModelCompaction
+from msgflux.models.chat.extensions import validate_chat_speed
 
 _json_tree_size = _native.json_tree_size
 

@@ -9,7 +9,7 @@ import pytest
 
 from msgflux.data.stores import SQLiteCheckpointStore
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
 from msgflux.runtime.service import AgentService, AgentSession, SQLiteServiceStore
 from msgflux.runtime.workspace.api import AgentWorkspace

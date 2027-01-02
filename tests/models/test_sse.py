@@ -6,7 +6,7 @@ import math
 import pytest
 
 from msgflux.models.providers.anthropic import AnthropicChatCompletion
-from msgflux.models.sse import aiter_sse_json, iter_sse_json
+from msgflux.models.transport.sse import aiter_sse_json, iter_sse_json
 
 
 async def _lines(lines):

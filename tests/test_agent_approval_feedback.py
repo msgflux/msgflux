@@ -14,7 +14,7 @@ from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
 from msgflux.runtime import (
     AgentApprovals,
@@ -428,7 +428,7 @@ async def test_native_tool_wire_result_is_unchanged(approved, kind):
 )
 def test_provider_payload_keeps_feedback_outside_tool_result(monkeypatch, provider):
     from msgflux.models import Model
-    from msgflux.models.openai_compatible import OpenAICompatibleModel
+    from msgflux.models.chat.openai_compatible import OpenAICompatibleModel
 
     monkeypatch.setattr(OpenAICompatibleModel, "profile", property(lambda _owner: None))
     for name in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY"):
