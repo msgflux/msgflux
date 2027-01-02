@@ -2,29 +2,11 @@
 
 from __future__ import annotations
 
-import platform
-import sys
-
 from msgspec_ext import sqlite_guard
-
-
-# Native wheels are published for CPython 3.11-3.14 on Linux x86-64 glibc.
-# Other supported targets keep the portable fallback path.
-def _requires_native_guard() -> bool:
-    return (
-        sys.implementation.name == "cpython"
-        and sys.platform == "linux"
-        and platform.machine().lower() in {"x86_64", "amd64"}
-        and platform.libc_ver()[0] == "glibc"
-        and (3, 11) <= sys.version_info[:2] <= (3, 14)
-    )
-
 
 try:
     from msgspec_ext import json_guard as _json_guard
 except ImportError:
-    if _requires_native_guard():
-        raise
     _json_guard = None
 
 
@@ -34,11 +16,9 @@ def _symbol(name: str):
     try:
         return getattr(_json_guard, name)
     except AttributeError:
-        if _requires_native_guard():
-            raise RuntimeError(
-                f"installed msgspec-ext json_guard is missing required symbol {name!r}"
-            ) from None
-        return None
+        raise RuntimeError(
+            f"installed msgspec-ext json_guard is missing required symbol {name!r}"
+        ) from None
 
 
 ascii_buffer = _symbol("ascii_buffer")
