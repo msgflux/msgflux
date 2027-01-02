@@ -1,4 +1,4 @@
-"""Tests for msgflux.models.httpx module."""
+"""Tests for msgflux.models.transport.httpx module."""
 
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
@@ -10,7 +10,7 @@ class TestHTTPXModelClientImport:
 
     def test_httpx_import_available(self):
         """Test that HTTPXModelClient imports with the native HTTPX2 dependency."""
-        from msgflux.models.httpx import HTTPXModelClient
+        from msgflux.models.transport.httpx import HTTPXModelClient
 
         assert HTTPXModelClient is not None
 
@@ -21,7 +21,7 @@ class TestHTTPXModelClient:
     @pytest.fixture
     def concrete_httpx_client(self):
         """Create concrete HTTPXModelClient for testing."""
-        from msgflux.models.httpx import HTTPXModelClient
+        from msgflux.models.transport.httpx import HTTPXModelClient
         from msgflux.models.response import ModelResponse
 
         class ConcreteHTTPXClient(HTTPXModelClient):
@@ -41,7 +41,7 @@ class TestHTTPXModelClient:
     @pytest.fixture
     def mock_httpx(self):
         """Mock the HTTPX2 module."""
-        with patch("msgflux.models.httpx.httpx2") as mock_httpx:
+        with patch("msgflux.models.transport.httpx.httpx2") as mock_httpx:
             # Mock Client and AsyncClient
             mock_client = MagicMock()
             mock_async_client = MagicMock()

@@ -3,17 +3,17 @@ from typing import Any, Dict
 import msgspec
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.models.chat_capabilities import ChatAPIModeCapabilities
-from msgflux.models.chat_extensions import ChatRequestContext, ChatSpeedExtension
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.capabilities import ChatAPIModeCapabilities
+from msgflux.models.chat.extensions import ChatRequestContext, ChatSpeedExtension
+from msgflux.models.chat.openai_compatible import (
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
 )
-from msgflux.models.provider_env import ProviderEnvBase
-from msgflux.models.reasoning import (
+from msgflux.models.codecs.reasoning import (
     OpenRouterReasoningCodec,
     OpenRouterResponsesReasoningCodec,
 )
+from msgflux.models.provider_env import ProviderEnvBase
 from msgflux.models.registry import register_model
 from msgflux.models.session import merge_session_headers
 from msgflux.runtime.context import get_thread_id

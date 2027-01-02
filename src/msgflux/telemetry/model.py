@@ -14,7 +14,7 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 
 from msgflux._private.stream_text import StreamText, append_text
 from msgflux.envs import envs
-from msgflux.models.usage import default_usage_codec
+from msgflux.models.codecs.usage import default_usage_codec
 
 
 def _operation(endpoint: str) -> str:

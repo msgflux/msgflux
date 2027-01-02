@@ -6,7 +6,7 @@ them. Unknown IDs remain unsupported unless the caller supplies an override.
 
 import re
 
-from msgflux.models.chat_capabilities import ChatModelCapabilities
+from msgflux.models.chat.capabilities import ChatModelCapabilities
 
 _GPT_MODEL_ID = re.compile(
     r"^gpt-(?P<major>\d+)(?:\.(?P<minor>\d+))?"

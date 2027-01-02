@@ -5,12 +5,12 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAIChatCompletionsAPI,
     OpenAICompatibleChatCompletion,
 )
 from msgflux.models.response import ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 
 
 def test_sparse_tool_deltas_retain_identity_and_concatenate_arguments():

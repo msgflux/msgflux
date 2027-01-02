@@ -21,9 +21,11 @@ def mock_anthropic_clients():
     client = MagicMock()
     aclient = MagicMock()
     with (
-        patch("msgflux.models.http_transport.httpx2.Client", return_value=client),
         patch(
-            "msgflux.models.http_transport.httpx2.AsyncClient",
+            "msgflux.models.transport.http_transport.httpx2.Client", return_value=client
+        ),
+        patch(
+            "msgflux.models.transport.http_transport.httpx2.AsyncClient",
             return_value=aclient,
         ),
     ):
@@ -309,7 +311,7 @@ def test_anthropic_async_stream_uses_shared_transport(mock_anthropic_clients):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("asynchronous", [False, True])
 async def test_anthropic_public_stream_dispatch(asynchronous):
-    from msgflux.models.http_transport import HTTPTransport
+    from msgflux.models.transport.http_transport import HTTPTransport
     from msgflux.models.providers.anthropic import AnthropicChatCompletion
 
     events = [
@@ -858,7 +860,7 @@ def test_anthropic_native_tool_search_keeps_loaded_deferred_but_exposes_selected
 def test_anthropic_native_search_respects_explicit_model_capability(
     native_tools, override, expected
 ):
-    from msgflux.models.chat_capabilities import ChatModelCapabilities
+    from msgflux.models.chat.capabilities import ChatModelCapabilities
     from msgflux.models.providers.anthropic import AnthropicChatCompletion
 
     model = AnthropicChatCompletion(
@@ -1658,7 +1660,7 @@ def test_thinking_projection_keeps_format_checks_independent():
 def test_thinking_codec_detaches_extracted_and_replayed_blocks(nested):
     from types import MappingProxyType
 
-    from msgflux.models.reasoning import AnthropicThinkingCodec
+    from msgflux.models.codecs.reasoning import AnthropicThinkingCodec
 
     codec = AnthropicThinkingCodec()
     identity = {"provider": "anthropic", "api_mode": "anthropic_messages"}
@@ -1685,7 +1687,7 @@ def test_thinking_codec_detaches_extracted_and_replayed_blocks(nested):
 
 
 def test_thinking_codec_preserves_string_subclass_copy_hooks():
-    from msgflux.models.reasoning import AnthropicThinkingCodec
+    from msgflux.models.codecs.reasoning import AnthropicThinkingCodec
 
     class Signature(str):
         def __deepcopy__(self, memo):

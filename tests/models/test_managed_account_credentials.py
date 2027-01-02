@@ -61,7 +61,7 @@ def test_response_cache_is_partitioned_by_execution_account(monkeypatch):
 
 
 def test_disabled_response_cache_skips_key_generation(monkeypatch):
-    from msgflux.models import openai_compatible
+    from msgflux.models.chat import openai_compatible
     from msgflux.models.providers.groq import GroqChatCompletion
 
     monkeypatch.setenv("GROQ_API_KEY", "test-key")

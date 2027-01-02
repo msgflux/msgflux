@@ -5,7 +5,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.models.reasoning import OllamaReasoningCodec
+from msgflux.models.codecs.reasoning import OllamaReasoningCodec
 
 
 @pytest.fixture(autouse=True)
@@ -19,9 +19,11 @@ def mock_native_clients():
     client = MagicMock()
     aclient = MagicMock()
     with (
-        patch("msgflux.models.http_transport.httpx2.Client", return_value=client),
         patch(
-            "msgflux.models.http_transport.httpx2.AsyncClient",
+            "msgflux.models.transport.http_transport.httpx2.Client", return_value=client
+        ),
+        patch(
+            "msgflux.models.transport.http_transport.httpx2.AsyncClient",
             return_value=aclient,
         ),
     ):

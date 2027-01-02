@@ -1,14 +1,17 @@
 from typing import Any, Dict, List, Optional, Union
 
-from msgflux.models.chat_capabilities import (
+from msgflux.models.chat.capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
-from msgflux.models.httpx import HTTPXModelClient
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAIChatCompletionsAPI,
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
+)
+from msgflux.models.codecs.reasoning import (
+    OpenAICompatibleReasoningCodec,
+    TextResponsesReasoningCodec,
 )
 from msgflux.models.profiles import get_model_profile
 from msgflux.models.provider_env import ProviderEnvBase
@@ -17,12 +20,9 @@ from msgflux.models.providers.openai import (
     OpenAISpeechToText,
     OpenAITextEmbedder,
 )
-from msgflux.models.reasoning import (
-    OpenAICompatibleReasoningCodec,
-    TextResponsesReasoningCodec,
-)
 from msgflux.models.registry import register_model
 from msgflux.models.response import ModelResponse
+from msgflux.models.transport.httpx import HTTPXModelClient
 from msgflux.models.types import TextClassifierModel
 
 

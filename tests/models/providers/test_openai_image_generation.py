@@ -6,7 +6,7 @@ import httpx2
 import msgspec
 import pytest
 
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 
 
 def _image_payload(*, data=None, usage=True) -> dict:

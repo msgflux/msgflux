@@ -3335,7 +3335,7 @@ When the target API is fully OpenAI-compatible and only requires a different bas
 ???+ example "Custom provider — minimal setup"
 
     ```python
-    from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
+    from msgflux.models.chat.openai_compatible import OpenAICompatibleChatCompletion
     from msgflux.models.provider_env import ProviderEnvBase
     from msgflux.models.registry import register_model
 
@@ -3388,7 +3388,7 @@ The built-in OpenRouter provider is a real-world example:
     ```python
     from typing import Any, Dict
 
-    from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
+    from msgflux.models.chat.openai_compatible import OpenAICompatibleChatCompletion
     from msgflux.models.provider_env import ProviderEnvBase
     from msgflux.models.registry import register_model
 
@@ -3464,11 +3464,11 @@ from msgflux.models import (
     ChatProviderCapabilities,
     OpenAIResponsesContextAdapter,
 )
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAIChatCompletionsAPI,
     OpenAICompatibleChatCompletion,
 )
-from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+from msgflux.models.codecs.reasoning import OpenAICompatibleReasoningCodec
 from msgflux.models.registry import register_model
 
 
@@ -3557,8 +3557,8 @@ implements the Responses protocol:
 from os import getenv
 
 from msgflux.models import ChatAPIModeCapabilities, ChatProviderCapabilities
-from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
-from msgflux.models.openai_compatible import (
+from msgflux.models.codecs.reasoning import OpenAICompatibleReasoningCodec
+from msgflux.models.chat.openai_compatible import (
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
 )
@@ -3631,7 +3631,7 @@ service requires behavior that cannot be represented by the shared JSON/SSE
 transport:
 
 ```python
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 
 
 class MyProviderChatCompletion(
@@ -3652,7 +3652,7 @@ the model constructor:
 ```python
 import httpx2
 
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 
 client = httpx2.Client(proxy="http://127.0.0.1:8080")
 model = MyProviderChatCompletion(

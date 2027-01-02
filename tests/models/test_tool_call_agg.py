@@ -1,10 +1,10 @@
-"""Tests for msgflux.models.tool_call_agg module."""
+"""Tests for msgflux.models.codecs.tool_call_agg module."""
 
 import json
 
 import pytest
 
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.tools.runtime import ToolOutcome
 
 

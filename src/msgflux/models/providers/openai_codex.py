@@ -13,30 +13,30 @@ from msgspec.structs import replace
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import ModelProviderHTTPError
-from msgflux.models.chat_api import PreparedChatRequest
-from msgflux.models.chat_capabilities import (
+from msgflux.models.chat.api import PreparedChatRequest
+from msgflux.models.chat.capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
-from msgflux.models.chat_context import OpenAIResponsesContextAdapter
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.compaction import ModelCompaction
+from msgflux.models.chat.context import OpenAIResponsesContextAdapter
+from msgflux.models.chat.openai_compatible import (
+    OpenAICompatibleChatCompletion,
+    OpenAIResponsesAPI,
+)
+from msgflux.models.chat.transport import HTTPChatTransport
+from msgflux.models.codecs.reasoning import OpenAIResponsesReasoningCodec
 from msgflux.models.codex_credentials import (
     read_codex_credentials,
     resolve_codex_auth_file,
 )
-from msgflux.models.compaction import ModelCompaction
-from msgflux.models.http_transport import merge_headers
 from msgflux.models.model_credentials import (
     ModelCredentialResolver,
     ResolvedModelCredentials,
 )
-from msgflux.models.openai_compatible import (
-    OpenAICompatibleChatCompletion,
-    OpenAIResponsesAPI,
-)
-from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
 from msgflux.models.registry import register_model
-from msgflux.models.sse import aiter_sse_json, iter_sse_json
+from msgflux.models.transport.http_transport import merge_headers
+from msgflux.models.transport.sse import aiter_sse_json, iter_sse_json
 from msgflux.runtime.context import get_thread_id
 
 _sent_token_fingerprint: ContextVar[bytes | None] = ContextVar(

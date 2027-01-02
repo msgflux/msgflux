@@ -133,7 +133,7 @@ def test_openrouter_chat_completions_preserves_system_role(tmp_path):
 def test_normalization_keeps_mapping_and_non_mapping_items():
     from types import MappingProxyType
 
-    from msgflux.models.chat_context import normalize_responses_input_roles
+    from msgflux.models.chat.context import normalize_responses_input_roles
 
     system = MappingProxyType({"role": "system", "content": "policy"})
     user = {"role": "user", "content": "question"}

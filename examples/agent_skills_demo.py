@@ -7,8 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from msgflux import SkillsExtension, nn
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
 from msgflux.utils.msgspec import msgspec_dumps
 
 

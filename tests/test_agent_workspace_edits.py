@@ -7,7 +7,7 @@ from msgspec.structs import replace as replace_event
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent, ToolLibrary
 from msgflux.nn.hooks import Hook
 from msgflux.runtime import (

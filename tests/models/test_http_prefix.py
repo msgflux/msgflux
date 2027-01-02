@@ -14,8 +14,9 @@ from msgflux._private import history_copy
 from msgflux._private.history_copy import remember_history_text, request_history
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import AbortRequestedError
-from msgflux.models import _http_json, _http_prefix as prefixes
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport import http_json as _http_json
+from msgflux.models.transport import http_prefix as prefixes
+from msgflux.models.transport.http_transport import HTTPTransport
 from msgflux.runtime.abort import AbortSignal
 from msgflux.runtime.context import execution_context
 from tests.models.test_http_compression import _ANTHROPIC, _OPENAI, _options, _zstd

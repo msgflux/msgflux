@@ -10,8 +10,8 @@ from msgflux.exceptions import AbortRequestedError
 from msgflux.data.stores import InMemoryCheckpointStore
 from msgflux.chat_messages import ChatMessages
 from msgflux.models.response import ModelResponse
-from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.chat.compaction import ContextTokenEstimate, ModelCompaction
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import (
     Agent,
     AgentExtension,

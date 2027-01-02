@@ -9,7 +9,7 @@ import msgspec
 import pytest
 
 from msgflux._private.history_copy import HistoryPrefix
-from msgflux.models import _chatml_prefix as prefix
+from msgflux.models.chat import chatml_prefix as prefix
 
 
 @pytest.mark.asyncio

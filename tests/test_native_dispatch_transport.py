@@ -338,7 +338,7 @@ async def test_agent_native_shell_receipt_resume_after_failure(
 
 @pytest.mark.parametrize("kind", ["shell", "apply_patch"])
 def test_history_lookup_pairs_native_calls_and_outputs(kind):
-    from msgflux.models.tool_transport import history_adapter
+    from msgflux.models.codecs.tool_transport import history_adapter
 
     adapter = history_adapter({"type": f"{kind}_call"})
     assert adapter.kind == kind
@@ -347,7 +347,7 @@ def test_history_lookup_pairs_native_calls_and_outputs(kind):
 
 
 def test_history_lookup_rejects_valid_metadata_for_another_codec():
-    from msgflux.models.tool_transport import history_adapter
+    from msgflux.models.codecs.tool_transport import history_adapter
 
     transport = {"codec": "openai.responses.apply_patch", "version": 1, "name": "patch"}
     with pytest.raises(ValueError, match="does not match tool transport"):

@@ -7,7 +7,7 @@ import pytest
 from msgflux.data.stores import InMemoryCheckpointStore
 from msgflux.exceptions import TaskInterruptRequestedError
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
 from msgflux.nn.modules.tool import ToolLibrary
 from msgflux.runtime import ExecutionScope

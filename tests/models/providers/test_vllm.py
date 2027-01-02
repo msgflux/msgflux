@@ -252,8 +252,10 @@ class TestVLLMTextClassifier:
     def mock_httpx_client(self):
         """Mock HTTPX client."""
         with (
-            patch("msgflux.models.httpx.httpx2.Client") as mock_client,
-            patch("msgflux.models.httpx.httpx2.AsyncClient") as mock_async_client,
+            patch("msgflux.models.transport.httpx.httpx2.Client") as mock_client,
+            patch(
+                "msgflux.models.transport.httpx.httpx2.AsyncClient"
+            ) as mock_async_client,
         ):
             yield mock_client, mock_async_client
 

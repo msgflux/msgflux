@@ -11,9 +11,9 @@ import msgspec
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.exceptions import TaskPauseRequestedError
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_transport import validate_native_calls
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
-from msgflux.models.tool_transport import validate_native_calls
 from msgflux.nn.modules.agent.context import _UNSET
 from msgflux.runtime.agent_run import get_agent_run
 from msgflux.runtime.approvals.agent import (

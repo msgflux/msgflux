@@ -29,7 +29,7 @@ from msgflux.tools.definitions import ToolCatalog, ToolSpec
 from msgflux.tools.runtime import ToolOutcome
 from msgflux.models.tool_adapters.openai_shell import shell_output
 from msgflux.tools.shell import ShellResult, ShellCommandResult
-from msgflux.models.tool_transport import render_native_output
+from msgflux.models.codecs.tool_transport import render_native_output
 
 
 CALL = {
@@ -572,7 +572,7 @@ def test_native_cache_preserves_request_route(model):
 
 
 def test_interrupted_adapter_receives_detached_call(monkeypatch):
-    from msgflux.models.tool_transport import history_adapter
+    from msgflux.models.codecs.tool_transport import history_adapter
 
     history = ChatMessages([deepcopy(CALL)])
     history._prefix.tree_size = len(history)

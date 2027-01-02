@@ -12,7 +12,7 @@ from time import perf_counter_ns
 import httpx2
 from benchmark_event_memory import positive
 
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 
 
 def _request(transport, payload):

@@ -14,7 +14,7 @@ from msgflux.data.stores import (
 from msgflux.data.stores.base import CheckpointConflictError
 from msgflux.exceptions import TaskInterruptRequestedError, TaskPauseRequestedError
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
 from msgflux.nn.hooks import Hook
 from msgflux.runtime import (

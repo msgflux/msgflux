@@ -11,7 +11,7 @@ import pytest
 
 from msgflux._private.checkpoint_handoff import HistoryHandoff
 from msgflux.models.response import ModelResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.runtime.context import (

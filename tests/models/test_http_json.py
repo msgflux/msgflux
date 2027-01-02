@@ -4,8 +4,8 @@ import httpx2
 import pytest
 
 from msgflux.exceptions import AbortRequestedError
-from msgflux.models._http_json import AsyncJSONBody, prepare_json
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_json import AsyncJSONBody, prepare_json
+from msgflux.models.transport.http_transport import HTTPTransport
 from msgflux.runtime.abort import AbortSignal
 from msgflux.runtime.context import execution_context
 from tests.models.test_http_transport import _Owner
@@ -286,7 +286,7 @@ def test_snapshot_inline_tools_preserve_escaping_and_long_values():
 
 
 def test_snapshot_does_not_bypass_depth_or_native_type_checks(monkeypatch):
-    from msgflux.models import _http_json
+    from msgflux.models.transport import http_json as _http_json
 
     class CustomString(str):
         pass
@@ -324,7 +324,7 @@ def test_many_inline_tool_objects_across_upload_blocks():
 def test_top_level_tools_fast_path_preserves_wire_bytes_and_float_spelling(
     monkeypatch,
 ):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._native_eligible is None:
         pytest.skip("Native JSON eligibility helper unavailable")
@@ -373,7 +373,7 @@ def test_top_level_tools_fast_path_preserves_wire_bytes_and_float_spelling(
 
 
 def test_top_level_tools_fast_path_matches_builder_fallback(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     tools = [
         {
@@ -420,7 +420,7 @@ def test_top_level_tools_fast_path_matches_builder_fallback(monkeypatch):
 
 
 def test_top_level_tools_fast_path_depth_matches_general_builder(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._native_eligible is None:
         pytest.skip("Native JSON eligibility helper unavailable")
@@ -462,7 +462,7 @@ def test_top_level_tools_fast_path_depth_matches_general_builder(monkeypatch):
 
 
 def test_top_level_large_tools_fast_path_blocks_and_snapshot_detachment(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._native_eligible is None:
         pytest.skip("Native JSON eligibility helper unavailable")
@@ -528,7 +528,7 @@ def test_top_level_large_tools_fast_path_blocks_and_snapshot_detachment(monkeypa
     ],
 )
 def test_top_level_tools_fast_path_declines_non_plain_values(invalid, monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._native_eligible is None:
         pytest.skip("Native JSON eligibility helper unavailable")
@@ -597,7 +597,7 @@ def test_native_block_scan_is_bounded_and_skips_unrelated_data():
 
 @pytest.mark.asyncio
 async def test_native_body_size_matches_fallback_without_encoding(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._json_string_size is None:
         pytest.skip("Native JSON string sizing unavailable")
@@ -617,7 +617,7 @@ async def test_native_body_size_matches_fallback_without_encoding(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_body_size_reports_invalid_unicode():
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     body = http.JSONBody(("a" * http._SLICE_CHARS + "\ud800",))
     with pytest.raises(UnicodeEncodeError):
@@ -627,7 +627,7 @@ async def test_body_size_reports_invalid_unicode():
 
 
 def test_ascii_escape_preserves_upload_blocks_and_unicode_fallback(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._escape_ascii is None:
         pytest.skip("Native ASCII escaping unavailable")
@@ -658,7 +658,7 @@ def test_ascii_escape_preserves_upload_blocks_and_unicode_fallback(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_direct_blocks_match_replayed_fallback_and_split_escapes(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._json_blocks is None:
         pytest.skip("Native JSON block iterator unavailable")
@@ -682,7 +682,7 @@ async def test_direct_blocks_match_replayed_fallback_and_split_escapes(monkeypat
 @pytest.mark.asyncio
 @pytest.mark.parametrize("limit", [2, 5, 2048])
 async def test_paged_utf8_upload_replays_exact_blocks(monkeypatch, limit):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._json_blocks is None:
         pytest.skip("Native UTF-8 blocks unavailable")
@@ -721,7 +721,7 @@ async def test_paged_utf8_upload_replays_exact_blocks(monkeypatch, limit):
 
 
 def test_replay_returns_single_immutable_fragment_without_copy(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     monkeypatch.setattr(http, "_json_blocks", None)
     fragment = bytes(range(256)) * (http._BLOCK_BYTES // 256)
@@ -731,7 +731,7 @@ def test_replay_returns_single_immutable_fragment_without_copy(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_direct_binary_replay_preserves_boundaries_and_abort(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._json_blocks is None:
         pytest.skip("Native block replay unavailable")
@@ -786,7 +786,7 @@ def test_responses_tools_preserve_wire_order_and_nested_outputs():
 
 @pytest.mark.asyncio
 async def test_unicode_blocks_replay_and_abort_without_staging(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._json_blocks is None:
         pytest.skip("Native UTF-8 blocks unavailable")
@@ -817,7 +817,7 @@ async def test_unicode_blocks_replay_and_abort_without_staging(monkeypatch):
 
 @pytest.mark.parametrize("field", ["input", "messages"])
 def test_native_text_snapshot_keeps_prefix_and_detaches_nested_data(monkeypatch, field):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._json_text_parts is None:
         pytest.skip("native JSON text snapshot unavailable")
@@ -857,7 +857,7 @@ def test_native_text_snapshot_falls_back_for_numeric_history():
 
 @pytest.mark.asyncio
 async def test_batched_length_resumes_and_preserves_unicode_errors(monkeypatch):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     if http._json_size_step is None:
         pytest.skip("Native batched sizing unavailable")
@@ -875,7 +875,7 @@ async def test_batched_length_resumes_and_preserves_unicode_errors(monkeypatch):
 def _sized_conversation():
     from msgflux import chat_messages as chat_module
     from msgflux._private.history_copy import _json_size_cache, request_history
-    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAICompatibleReasoningCodec
 
     if _json_size_cache is None:
         pytest.skip("Native size cache unavailable")
@@ -989,7 +989,7 @@ def upload_model(monkeypatch):
 async def test_stream_upload_matches_regular_request_and_survives_retries(
     upload_model, system, monkeypatch
 ):
-    from msgflux.models import _http_json as http
+    from msgflux.models.transport import http_json as http
 
     chat, _ = _sized_conversation()
     chat.add_user("next")
@@ -1041,8 +1041,8 @@ async def test_stream_upload_matches_regular_request_and_survives_retries(
     ["extension", "client", "prefill", "exposed", "replay", "missing", "declined"],
 )
 def test_stream_upload_preserves_list_paths(upload_model, monkeypatch, case):
-    from msgflux.models import _http_json as http
-    from msgflux.models.reasoning import OllamaReasoningCodec
+    from msgflux.models.transport import http_json as http
+    from msgflux.models.codecs.reasoning import OllamaReasoningCodec
 
     chat, _ = _sized_conversation()
     model = upload_model

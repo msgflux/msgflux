@@ -7,39 +7,40 @@ import msgspec
 import msgflux.nn.functional as F
 from msgflux.core.dotdict import dotdict
 from msgflux.models.cache import generate_cache_key
-from msgflux.models.chat_capabilities import (
+from msgflux.models.chat.capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
-from msgflux.models.chat_context import OpenAIResponsesContextAdapter
-from msgflux.models.chat_extensions import (
+from msgflux.models.chat.context import OpenAIResponsesContextAdapter
+from msgflux.models.chat.extensions import (
     ChatRequestContext,
     ChatSpeedExtension,
 )
-from msgflux.models.http_transport import HTTPTransport
-from msgflux.models.model_credentials import ModelCredentialResolver
-from msgflux.models.multipart import (
-    aprepare_multipart_file,
-    prepare_multipart_data,
-    prepare_multipart_file,
-)
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAIChatCompletionsAPI,
     OpenAICompatibleHTTPModel,
     OpenAIResponsesAPI,
 )
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAICompatibleChatCompletion as _OpenAICompatibleChatCompletion,
 )
-from msgflux.models.reasoning import (
+from msgflux.models.codecs.reasoning import (
     OpenAIReasoningCodec,
     OpenAIResponsesReasoningCodec,
 )
+from msgflux.models.codecs.usage import default_usage_codec
+from msgflux.models.model_credentials import ModelCredentialResolver
 from msgflux.models.registry import register_model
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.sse import aiter_sse_json, iter_sse_json
 from msgflux.models.tool_adapters.openai_patch import OpenAIApplyPatchAdapter
 from msgflux.models.tool_adapters.openai_shell import OpenAIShellAdapter
+from msgflux.models.transport.http_transport import HTTPTransport
+from msgflux.models.transport.multipart import (
+    aprepare_multipart_file,
+    prepare_multipart_data,
+    prepare_multipart_file,
+)
+from msgflux.models.transport.sse import aiter_sse_json, iter_sse_json
 from msgflux.models.types import (
     ImageTextToImageModel,
     ModerationModel,
@@ -48,7 +49,6 @@ from msgflux.models.types import (
     TextToImageModel,
     TextToSpeechModel,
 )
-from msgflux.models.usage import default_usage_codec
 
 
 class OpenAIServiceTierExtension(ChatSpeedExtension):

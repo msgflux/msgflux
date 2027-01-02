@@ -8,8 +8,8 @@ import httpx2
 import pytest
 
 from msgflux.exceptions import AbortRequestedError
-from msgflux.models import _http_compression as compression
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport import http_compression as compression
+from msgflux.models.transport.http_transport import HTTPTransport
 from msgflux.runtime.abort import AbortSignal
 from msgflux.runtime.context import execution_context
 from tests.models.test_http_transport import _BaseURLCredentials, _Owner

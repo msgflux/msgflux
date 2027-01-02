@@ -6,7 +6,7 @@ import msgspec
 import pytest
 
 from msgflux.chat_messages import ChatMessages
-from msgflux.models._http_json import prepare_chatml_upload
+from msgflux.models.transport.http_json import prepare_chatml_upload
 from msgflux.models.types import ChatCompletionModel
 from msgflux.runtime.event_hub import ThreadSnapshot
 from msgflux.runtime.service import serialization
@@ -126,7 +126,7 @@ def test_pure_message_projection_uses_native_record_and_parts(monkeypatch):
         )
     native = messages.to_chatml()
     from msgflux import chat_messages as chat_module
-    import msgflux.models._http_json as http_json
+    from msgflux.models.transport import http_json
 
     monkeypatch.setattr(chat_module, "_project_chatml", None)
     fallback = messages.to_chatml()
@@ -135,7 +135,7 @@ def test_pure_message_projection_uses_native_record_and_parts(monkeypatch):
 
     # Pure-message histories previously skipped chatml_json_parts because
     # plain_end was None; sized uploads may now use the native parts path.
-    from msgflux.models.reasoning import ReasoningCodec
+    from msgflux.models.codecs.reasoning import ReasoningCodec
 
     codec = ReasoningCodec()
     messages._prefix.sized_upload = True

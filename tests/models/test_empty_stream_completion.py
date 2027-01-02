@@ -9,9 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 from msgflux.exceptions import AbortRequestedError
-from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
+from msgflux.models.chat.openai_compatible import OpenAICompatibleChatCompletion
 from msgflux.models.response import ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn import Agent
 from msgflux.nn.modules.agent.model_runtime import AgentModelRuntimeMixin
 

@@ -1,6 +1,6 @@
 """Test transports for provider-independent chat model tests."""
 
-from msgflux.models.chat_api import ChatTransport
+from msgflux.models.chat.api import ChatTransport
 
 
 class EndpointMockTransport(ChatTransport):

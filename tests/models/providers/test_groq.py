@@ -27,7 +27,7 @@ def mock_openai_client():
 
 
 def test_groq_defaults_to_direct_chat_transport():
-    from msgflux.models.chat_transport import HTTPChatTransport
+    from msgflux.models.chat.transport import HTTPChatTransport
     from msgflux.models.providers.groq import GroqChatCompletion
 
     model = GroqChatCompletion(model_id="openai/gpt-oss-20b")

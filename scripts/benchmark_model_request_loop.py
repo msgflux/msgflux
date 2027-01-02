@@ -14,9 +14,9 @@ from unittest.mock import Mock
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores import SQLiteCheckpointStore
-from msgflux.models._http_json import prepare_json
 from msgflux.models.providers.openai import OpenAIChatCompletion
 from msgflux.models.response import ModelResponse
+from msgflux.models.transport.http_json import prepare_json
 from msgflux.nn import Agent, Module
 from msgflux.nn.modules.tool.definitions import ToolDefinition
 from msgflux.nn.modules.tool.registry import ToolRegistry

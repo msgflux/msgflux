@@ -15,10 +15,10 @@ from opentelemetry.trace import SpanKind, StatusCode
 
 from msgflux.exceptions import ModelProviderHTTPError
 from msgflux.envs import envs
-from msgflux.models.chat_api import PreparedChatRequest
-from msgflux.models.chat_transport import HTTPChatTransport
-from msgflux.models.http_transport import HTTPTransport
-from msgflux.models.openai_compatible import OpenAIChatCompletionsAPI
+from msgflux.models.chat.api import PreparedChatRequest
+from msgflux.models.chat.transport import HTTPChatTransport
+from msgflux.models.transport.http_transport import HTTPTransport
+from msgflux.models.chat.openai_compatible import OpenAIChatCompletionsAPI
 from msgflux.models.model_credentials import (
     ModelCredentialResolver,
     ResolvedModelCredentials,

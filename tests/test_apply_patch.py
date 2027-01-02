@@ -9,8 +9,8 @@ from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.exceptions import TaskPauseRequestedError
 from msgflux.models.providers.openai import OpenAIChatCompletion
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
-from msgflux.models.tool_transport import render_native_output, transport_adapter
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_transport import render_native_output, transport_adapter
 from msgflux.nn import Agent, ToolLibrary
 from msgflux.runtime import (
     AgentApprovals,

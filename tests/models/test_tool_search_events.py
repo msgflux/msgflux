@@ -7,7 +7,7 @@ import pytest
 from msgflux.models.providers.openai import OpenAIChatCompletion
 from msgflux.models.providers.openai_codex import OpenAICodexChatCompletion
 from msgflux.models.response import ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.models.tool_search_events import ToolSearchEvents
 from msgflux.nn.events import emit_model_response_events
 from msgflux.nn.modules.module import Module

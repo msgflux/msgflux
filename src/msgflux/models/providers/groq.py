@@ -1,19 +1,19 @@
 from typing import Any, Dict
 
-from msgflux.models.chat_capabilities import (
+from msgflux.models.chat.capabilities import (
     ChatAPIModeCapabilities,
     ChatProviderCapabilities,
 )
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAIChatCompletionsAPI,
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
 )
-from msgflux.models.provider_env import ProviderEnvBase
-from msgflux.models.reasoning import (
+from msgflux.models.codecs.reasoning import (
     OpenAICompatibleReasoningCodec,
     TextResponsesReasoningCodec,
 )
+from msgflux.models.provider_env import ProviderEnvBase
 from msgflux.models.registry import register_model
 
 

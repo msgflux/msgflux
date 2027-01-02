@@ -18,7 +18,7 @@ import os
 import pytest
 
 import msgflux as mf
-from msgflux.models.chat_transport import HTTPChatTransport
+from msgflux.models.chat.transport import HTTPChatTransport
 from msgflux.nn import Agent
 from msgflux.nn.extensions import ToolTurnLimitExtension
 from msgflux.runtime.events import EventType

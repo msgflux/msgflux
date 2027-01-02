@@ -369,7 +369,7 @@ class TestOpenAIChatCompletion:
         assert all(item.get("type") != "configuration_update" for item in sent["input"])
 
     def test_openai_defaults_to_direct_chat_transport(self):
-        from msgflux.models.chat_transport import HTTPChatTransport
+        from msgflux.models.chat.transport import HTTPChatTransport
         from msgflux.models.providers.openai import OpenAIChatCompletion
 
         model = OpenAIChatCompletion(model_id="gpt-5.6-luna")
@@ -393,7 +393,7 @@ class TestOpenAIChatCompletion:
 
     def test_openai_is_a_concrete_compatible_provider(self, mock_openai_client):
 
-        from msgflux.models.openai_compatible import OpenAICompatibleChatCompletion
+        from msgflux.models.chat.openai_compatible import OpenAICompatibleChatCompletion
         from msgflux.models.providers.openai import OpenAIChatCompletion
 
         assert issubclass(OpenAIChatCompletion, OpenAICompatibleChatCompletion)
@@ -725,7 +725,7 @@ class TestOpenAIChatCompletion:
     ):
         from msgflux.models.providers.openai import OpenAIChatCompletion
         from msgflux.models.response import ModelStreamResponse
-        from msgflux.models.tool_call_agg import ToolCallAggregator
+        from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 
         model = OpenAIChatCompletion(model_id="gpt-5.6-luna")
         response = ModelStreamResponse()
@@ -919,7 +919,7 @@ class TestOpenAIChatCompletion:
         sync_client.return_value.responses.create.return_value = raw
         async_client.return_value.responses.create = AsyncMock(return_value=raw)
         with patch(
-            "msgflux.models.openai_compatible.generate_cache_key",
+            "msgflux.models.chat.openai_compatible.generate_cache_key",
             wraps=generate_cache_key,
         ) as key:
             provider_response = (
@@ -3455,7 +3455,7 @@ def test_responses_batches_reasoning_for_independent_consumers(
 ):
     from msgflux.models.providers.openai import OpenAIChatCompletion
     from msgflux.models.response import ModelStreamResponse
-    from msgflux.models.tool_call_agg import ToolCallAggregator
+    from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     model = OpenAIChatCompletion(

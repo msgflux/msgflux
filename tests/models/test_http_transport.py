@@ -6,7 +6,7 @@ import httpx2
 import msgspec
 import pytest
 
-from msgflux.models.http_transport import HTTPTransport
+from msgflux.models.transport.http_transport import HTTPTransport
 from msgflux.exceptions import ModelProviderHTTPError
 from msgflux.models.model_credentials import (
     ModelCredentialResolver,
@@ -429,7 +429,7 @@ async def test_astream_accepts_request_bound_credentials_without_resolving_again
 @pytest.mark.parametrize("stop", ["task", "signal", "read_error", "complete"])
 async def test_buffered_stream_yields_to_cancellation_without_replay(stop):
     from msgflux.exceptions import AbortRequestedError
-    from msgflux.models.http_transport import _STREAM_BURST_LIMIT
+    from msgflux.models.transport.http_transport import _STREAM_BURST_LIMIT
     from msgflux.runtime import AbortSignal
 
     signal = AbortSignal()
@@ -477,7 +477,10 @@ async def test_buffered_stream_yields_to_cancellation_without_replay(stop):
 
 @pytest.mark.asyncio
 async def test_stream_burst_resets_after_natural_suspension():
-    from msgflux.models.http_transport import _STREAM_BURST_LIMIT, _StreamBurst
+    from msgflux.models.transport.http_transport import (
+        _STREAM_BURST_LIMIT,
+        _StreamBurst,
+    )
 
     burst = _StreamBurst()
     for _ in range(_STREAM_BURST_LIMIT - 1):

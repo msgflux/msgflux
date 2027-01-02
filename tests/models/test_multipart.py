@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from msgflux.models.multipart import (
+from msgflux.models.transport.multipart import (
     aprepare_multipart_file,
     prepare_multipart_file,
     prepare_multipart_data,

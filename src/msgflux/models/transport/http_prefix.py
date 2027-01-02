@@ -21,7 +21,7 @@ import msgspec
 from msgflux._private import native as _native
 from msgflux._private.history_copy import HistoryText, remember_history_text
 from msgflux._private.http_compression import new_compressor
-from msgflux.models._http_json import _BLOCK_BYTES, JSONBody
+from msgflux.models.transport.http_json import _BLOCK_BYTES, JSONBody
 from msgflux.runtime.context import get_execution_scope
 
 _ascii_buffer = _native.ascii_buffer

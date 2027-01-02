@@ -12,8 +12,8 @@ from unittest.mock import AsyncMock, Mock
 from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores import InMemoryCheckpointStore
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.chat.compaction import ContextTokenEstimate, ModelCompaction
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn.hooks import Hook
 from msgflux.nn.hooks.events import BeforeRun
 from msgflux.nn.modules.agent import Agent

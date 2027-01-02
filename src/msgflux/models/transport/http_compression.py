@@ -8,8 +8,13 @@ from os import getenv
 import msgspec
 
 from msgflux._private.http_compression import block_compressor, zstd_module
-from msgflux.models._http_json import JSONBody
-from msgflux.models._http_prefix import Prefix, prefix_key, prepare_prefix, remember
+from msgflux.models.transport.http_json import JSONBody
+from msgflux.models.transport.http_prefix import (
+    Prefix,
+    prefix_key,
+    prepare_prefix,
+    remember,
+)
 
 _ENDPOINTS = {
     ("anthropic", "https://api.anthropic.com/v1/messages"): "gzip",

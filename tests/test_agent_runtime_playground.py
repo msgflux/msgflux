@@ -228,7 +228,7 @@ async def test_concurrent_workspace_runs_isolate_approvals_and_effects(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("deny", [False, True])
 async def test_compaction_scope_and_approval_preserve_budget(harness, deny):
-    from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
+    from msgflux.models.chat.compaction import ContextTokenEstimate, ModelCompaction
     from msgflux.nn.extensions import CompactionExtension, CompactionPolicy
     from msgflux.tools.builtin import close_context_scope, open_context_scope
 

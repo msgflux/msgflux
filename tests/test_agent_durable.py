@@ -7,7 +7,7 @@ from msgflux.chat_messages import ChatMessages
 from msgflux.data.stores import InMemoryCheckpointStore, SQLiteCheckpointStore
 from msgflux.exceptions import AbortRequestedError, TaskInterruptRequestedError
 from msgflux.models.response import ModelResponse, ModelStreamResponse
-from msgflux.models.tool_call_agg import ToolCallAggregator
+from msgflux.models.codecs.tool_call_agg import ToolCallAggregator
 from msgflux.nn.hooks import BeforeResume, Guard, Hook
 from msgflux.nn.modules.agent import Agent
 from msgflux.runtime import AbortSignal

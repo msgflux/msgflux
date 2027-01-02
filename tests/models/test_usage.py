@@ -1,6 +1,6 @@
 import pytest
 
-from msgflux.models.usage import UsageCodec
+from msgflux.models.codecs.usage import UsageCodec
 
 
 def test_usage_codec_normalizes_chat_completions():

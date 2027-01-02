@@ -1,6 +1,6 @@
 from typing import Any, Dict
 
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.openai_compatible import (
     OpenAICompatibleChatCompletion,
 )
 from msgflux.models.provider_env import ProviderEnvBase

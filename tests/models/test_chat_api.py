@@ -8,18 +8,18 @@ from msgflux.models import (
     ChatProviderCapabilities,
     OpenAIResponsesContextAdapter,
 )
-from msgflux.models.chat_api import (
+from msgflux.models.chat.api import (
     ChatAPIAdapter,
     ChatTransport,
     PreparedChatRequest,
     ResolvedChatCredentials,
 )
-from msgflux.models.chat_extensions import ChatModelExtension
-from msgflux.models.openai_compatible import (
+from msgflux.models.chat.extensions import ChatModelExtension
+from msgflux.models.chat.openai_compatible import (
     OpenAICompatibleChatCompletion,
     OpenAIResponsesAPI,
 )
-from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+from msgflux.models.codecs.reasoning import OpenAICompatibleReasoningCodec
 
 
 class RecordingAPI(ChatAPIAdapter):
@@ -234,7 +234,7 @@ async def test_custom_api_adapter_supports_async_transport_and_streaming():
 
 
 def test_chat_runtime_does_not_create_sdk_clients():
-    from msgflux.models.chat_transport import HTTPChatTransport
+    from msgflux.models.chat.transport import HTTPChatTransport
 
     class DirectChatCompletion(OpenAICompatibleChatCompletion):
         provider = "direct"

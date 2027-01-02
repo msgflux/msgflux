@@ -5,7 +5,7 @@ import pytest
 
 from msgflux.chat_messages import ChatMessages
 from msgflux.models.types import reasoning_effort_from_history
-from msgflux.models.reasoning import OpenRouterReasoningCodec
+from msgflux.models.codecs.reasoning import OpenRouterReasoningCodec
 from msgflux.runtime import AbortSignal
 from msgflux.runtime.context import (
     DEFAULT_NAMESPACE,
@@ -753,7 +753,7 @@ def test_materialized_compaction_and_suffix_are_independent():
 
 @pytest.mark.parametrize("method", ["to_chatml", "to_responses_input"])
 def test_projection_avoids_copying_turns_and_plain_messages(monkeypatch, method):
-    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAIResponsesReasoningCodec
 
     chat = ChatMessages()
     chat.begin_turn()
@@ -836,7 +836,7 @@ def test_projection_matches_eager_snapshot_with_compaction_and_tools(method):
 def test_reasoning_callback_cannot_rewrite_current_request(
     monkeypatch, method, override
 ):
-    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAIResponsesReasoningCodec
 
     chat = ChatMessages()
     chat.add_reasoning("thought")
@@ -882,7 +882,7 @@ def test_custom_materialization_and_observer_history_keep_their_own_sources():
 @pytest.mark.parametrize("updates", [False, True])
 def test_native_responses_prefix_resumes_at_first_unhandled_item(monkeypatch, updates):
     import msgflux.chat_messages as module
-    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAIResponsesReasoningCodec
     from msgflux.utils.msgspec import msgspec_dumps
 
     native = module._project_map_prefix
@@ -1148,7 +1148,7 @@ def test_flat_history_copy_preserves_identity_aliases_and_timeline_proofs(monkey
 def test_extract_only_chatml_keeps_reasoning_for_other_codecs(
     monkeypatch, complex_history
 ):
-    from msgflux.models.reasoning import (
+    from msgflux.models.codecs.reasoning import (
         OllamaReasoningCodec,
         OpenAICompatibleReasoningCodec,
     )
@@ -1196,7 +1196,7 @@ def test_extract_only_chatml_keeps_reasoning_for_other_codecs(
 
 def test_extract_only_chatml_preserves_cache_key_across_compaction_and_append():
     from msgflux.models.cache import ResponseCache, generate_cache_key
-    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAICompatibleReasoningCodec
 
     chat = ChatMessages()
     boundary = _completed_turn(chat, "old", "obsolete")
@@ -1377,7 +1377,7 @@ def test_extract_only_chatml_keeps_tool_commentary_local_to_its_call(
     intervening, with_ids, with_phase
 ):
     from msgflux.models.cache import generate_cache_key
-    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAICompatibleReasoningCodec
 
     chat = ChatMessages()
     chat.add_user("question")
@@ -1526,7 +1526,7 @@ def test_responses_empty_provider_data_preserves_native_content():
 
 
 def test_responses_borrows_tools_but_detaches_reasoning_with_commentary():
-    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAIResponsesReasoningCodec
 
     chat = ChatMessages()
     chat.add_user("question")
@@ -1568,7 +1568,7 @@ def test_responses_borrows_tools_but_detaches_reasoning_with_commentary():
 
 def test_responses_skips_only_stateless_reasoning_for_builtin_codec(monkeypatch):
     from msgflux.models.cache import ResponseCache, generate_cache_key
-    from msgflux.models.reasoning import OpenAIResponsesReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAIResponsesReasoningCodec
 
     chat = ChatMessages()
     chat.add_reasoning("local")
@@ -1606,7 +1606,7 @@ def test_responses_skips_only_stateless_reasoning_for_builtin_codec(monkeypatch)
 def test_native_chatml_tool_groups_match_python_and_detach(monkeypatch):
     import msgflux.chat_messages as chat_module
     from msgflux.models.cache import generate_cache_key
-    from msgflux.models.reasoning import OpenAICompatibleReasoningCodec
+    from msgflux.models.codecs.reasoning import OpenAICompatibleReasoningCodec
 
     if chat_module._project_chatml is None:
         pytest.skip("Native ChatML projection unavailable")
@@ -1666,7 +1666,7 @@ def test_native_chatml_tool_groups_match_python_and_detach(monkeypatch):
 
 def test_chatml_native_guard_keeps_reasoning_replay_and_display_options(monkeypatch):
     import msgflux.chat_messages as chat_module
-    from msgflux.models.reasoning import (
+    from msgflux.models.codecs.reasoning import (
         OpenAICompatibleReasoningCodec,
         OpenRouterReasoningCodec,
     )
