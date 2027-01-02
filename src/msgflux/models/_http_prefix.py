@@ -18,15 +18,13 @@ from typing import Any
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux._private.history_copy import HistoryText, remember_history_text
 from msgflux._private.http_compression import new_compressor
 from msgflux.models._http_json import _BLOCK_BYTES, JSONBody
 from msgflux.runtime.context import get_execution_scope
 
-try:
-    from msgspec_ext.json_guard import ascii_buffer as _ascii_buffer
-except ImportError:
-    _ascii_buffer = None
+_ascii_buffer = _native.ascii_buffer
 
 _TTL_SECONDS = 300
 _BUDGET = 16 * 1024 * 1024

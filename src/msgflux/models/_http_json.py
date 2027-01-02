@@ -10,49 +10,17 @@ from typing import Any
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux._private.history_copy import request_size_cache
 from msgflux.runtime.context import _get_abort_signal
 
-try:
-    from msgspec_ext.json_guard import eligible as _native_eligible
-except ImportError:
-    _native_eligible = None
-
-try:
-    from msgspec_ext.json_guard import json_size_step as _json_size_step
-except ImportError:
-    _json_size_step = None
-
-try:
-    from msgspec_ext.json_guard import json_string_size as _json_string_size
-except ImportError:
-    _json_string_size = None
-
-try:
-    from msgspec_ext.json_guard import escape_ascii as _escape_ascii
-except ImportError:
-    _escape_ascii = None
-
-try:
-    from msgspec_ext.json_guard import json_utf8_blocks as _json_blocks
-
-    _UTF8_BLOCKS = True
-except ImportError:
-    _UTF8_BLOCKS = False
-    try:
-        from msgspec_ext.json_guard import json_ascii_blocks as _json_blocks
-    except ImportError:
-        _json_blocks = None
-
-try:
-    from msgspec_ext.json_guard import json_text_parts as _json_text_parts
-except ImportError:
-    _json_text_parts = None
-
-try:
-    from msgspec_ext.json_guard import chatml_json_parts as _chatml_json_parts
-except ImportError:
-    _chatml_json_parts = None
+_chatml_json_parts = _native.chatml_json_parts
+_native_eligible = _native.eligible
+_escape_ascii = _native.escape_ascii
+_json_size_step = _native.json_size_step
+_json_string_size = _native.json_string_size
+_json_text_parts = _native.json_text_parts
+_json_blocks = _native.json_utf8_blocks
 
 _BLOCK_BYTES = 64 * 1024
 _SIZE_CHECK_INTERVAL = 256 * 1024
@@ -446,37 +414,7 @@ def _direct_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
     if _json_blocks is None:
         return None
     if len(parts) > _MAX_DIRECT_PARTS:
-        return _paged_utf8_blocks(parts) if _UTF8_BLOCKS else None
-    if _UTF8_BLOCKS:
-        return _json_blocks(parts, _BLOCK_BYTES)
-    return _legacy_ascii_blocks(parts)
-
-
-def _legacy_ascii_blocks(parts: tuple[bytes | str, ...]) -> Iterator[bytes] | None:
-    # Keep the replayable path for Unicode-heavy bodies. Only pre-encode a
-    # bounded amount of incidental Unicode alongside large ASCII strings.
-    remaining = _SLICE_CHARS
-    mixed = False
-    large = False
-    has_text = False
-    for part in parts:
-        if type(part) is not str:
-            continue
-        has_text = True
-        if part.isascii():
-            large = large or len(part) >= _BLOCK_BYTES
-        else:
-            remaining -= len(part)
-            if remaining < 0:
-                return None
-            mixed = True
-    # Compressed replay contains only immutable bytes. Reblock these directly.
-    if has_text and not large:
-        return None
-    if mixed:
-        parts = tuple(
-            _quote(p) if type(p) is str and not p.isascii() else p for p in parts
-        )
+        return _paged_utf8_blocks(parts)
     return _json_blocks(parts, _BLOCK_BYTES)
 
 

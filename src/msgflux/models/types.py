@@ -7,13 +7,11 @@ from typing import TYPE_CHECKING, Any
 
 import msgspec
 
+from msgflux._private import native as _native
 from msgflux.models.chat_extensions import validate_chat_speed
 from msgflux.models.compaction import ContextTokenEstimate, ModelCompaction
 
-try:
-    from msgspec_ext.json_guard import json_tree_size as _json_tree_size
-except ImportError:
-    _json_tree_size = None
+_json_tree_size = _native.json_tree_size
 
 if TYPE_CHECKING:
     from msgflux.chat_messages import ChatMessages
