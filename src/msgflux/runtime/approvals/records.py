@@ -6,8 +6,9 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
 from typing import Any, Mapping
+
+import msgspec
 
 from msgflux.runtime.permissions import normalize_permissions
 
@@ -70,8 +71,7 @@ def _digest(value: Mapping[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-@dataclass(frozen=True, kw_only=True)
-class ApprovalBinding:
+class ApprovalBinding(msgspec.Struct, frozen=True, kw_only=True):
     """Exact invocation identity, with digests instead of argument contents."""
 
     namespace: str
@@ -101,7 +101,7 @@ class ApprovalBinding:
         for value in (self.arguments_digest, self.resources_digest):
             if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value):
                 raise ValueError("Approval digests must be lowercase SHA-256 hex")
-        object.__setattr__(
+        msgspec.structs.force_setattr(
             self,
             "required_permissions",
             normalize_permissions(self.required_permissions),
@@ -138,8 +138,7 @@ class ApprovalBinding:
         )
 
 
-@dataclass(frozen=True, kw_only=True)
-class ApprovalRecord:
+class ApprovalRecord(msgspec.Struct, frozen=True, kw_only=True):
     request_id: str
     binding: ApprovalBinding
     expires_at: float
@@ -167,7 +166,9 @@ class ApprovalRecord:
             raise ValueError("Unsupported approval schema version")
         if self.decided_by is not None:
             require_name(self.decided_by)
-        object.__setattr__(self, "feedback", normalize_feedback(self.feedback))
+        msgspec.structs.force_setattr(
+            self, "feedback", normalize_feedback(self.feedback)
+        )
         if (
             self.status in {"approved", "denied", "consumed"}
             and self.decided_by is None
@@ -175,8 +176,7 @@ class ApprovalRecord:
             raise ValueError("A decided approval must identify its reviewer")
 
 
-@dataclass(frozen=True, kw_only=True)
-class ApprovalEvent:
+class ApprovalEvent(msgspec.Struct, frozen=True, kw_only=True):
     namespace: str
     request_id: str
     revision: int
@@ -186,7 +186,9 @@ class ApprovalEvent:
     feedback: str | None = None
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "feedback", normalize_feedback(self.feedback))
+        msgspec.structs.force_setattr(
+            self, "feedback", normalize_feedback(self.feedback)
+        )
 
     @classmethod
     def from_record(cls, record: ApprovalRecord) -> ApprovalEvent:

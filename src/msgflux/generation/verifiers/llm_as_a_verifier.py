@@ -1,10 +1,12 @@
 import json
 import math
 import re
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, is_dataclass
 from itertools import combinations
 from statistics import fmean
 from typing import Any, Callable, Mapping, Optional, Sequence, Union
+
+import msgspec
 
 import msgflux.nn.functional as F
 from msgflux.core.dotdict import dotdict
@@ -19,8 +21,7 @@ _TAG_PATTERN = re.compile(r"</?[^>]+>")
 _TOKEN_STRIP_CHARS = " \t\r\n.,:;!?()[]{}\"'`"  # noqa: S105
 
 
-@dataclass(frozen=True)
-class VerificationCriterion:
+class VerificationCriterion(msgspec.Struct, frozen=True):
     id: str
     name: str
     description: str
@@ -31,8 +32,7 @@ class VerificationCriterion:
             raise ValueError("`weight` must be greater than 0")
 
 
-@dataclass(frozen=True)
-class ScoreScale:
+class ScoreScale(msgspec.Struct, frozen=True):
     description: str
     score_format: str
     token_values: Mapping[str, float]
@@ -127,8 +127,7 @@ class ScoreScale:
         return (expected - min_value) / (max_value - min_value)
 
 
-@dataclass(frozen=True)
-class VerificationPromptInput:
+class VerificationPromptInput(msgspec.Struct, frozen=True):
     task: Any
     criterion: VerificationCriterion
     candidates: Mapping[str, Any]
@@ -138,16 +137,14 @@ class VerificationPromptInput:
     context: Optional[Mapping[str, Any]] = None
 
 
-@dataclass
-class ScoreEvidence:
+class ScoreEvidence(msgspec.Struct):
     score: float
     method: str
     raw_token: Optional[str] = None
-    token_probabilities: dict[str, float] = field(default_factory=dict)
+    token_probabilities: dict[str, float] = msgspec.field(default_factory=dict)
 
 
-@dataclass
-class VerificationAttempt:
+class VerificationAttempt(msgspec.Struct):
     criterion_id: str
     repetition: int
     prompt_text: Optional[str]
@@ -157,35 +154,31 @@ class VerificationAttempt:
     metadata: dict[str, Any]
 
 
-@dataclass
-class CriterionVerification:
+class CriterionVerification(msgspec.Struct):
     criterion: VerificationCriterion
     scores: dict[str, float]
     attempts: list[VerificationAttempt]
 
 
-@dataclass(frozen=True)
-class VerificationRequest:
+class VerificationRequest(msgspec.Struct, frozen=True):
     criterion_index: int
     repetition: int
     prompt_text: str
     request_kwargs: dict[str, Any]
 
 
-@dataclass(frozen=True)
-class TournamentRequest:
+class TournamentRequest(msgspec.Struct, frozen=True):
     candidate_a_label: str
     candidate_b_label: str
     candidates: dict[str, Any]
 
 
-@dataclass
-class VerifierResult:
+class VerifierResult(msgspec.Struct):
     scores: dict[str, float]
     criteria_results: list[CriterionVerification]
     verdict: str
     winner: Optional[str] = None
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = msgspec.field(default_factory=dict)
 
     @property
     def score(self) -> float:
@@ -194,20 +187,18 @@ class VerifierResult:
         return next(iter(self.scores.values()))
 
 
-@dataclass
-class TournamentMatch:
+class TournamentMatch(msgspec.Struct):
     candidate_a_label: str
     candidate_b_label: str
     result: VerifierResult
 
 
-@dataclass
-class TournamentResult:
+class TournamentResult(msgspec.Struct):
     winner: str
     wins: dict[str, float]
     average_scores: dict[str, float]
     matches: list[TournamentMatch]
-    metadata: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = msgspec.field(default_factory=dict)
 
     @property
     def ranking(self) -> list[str]:
@@ -1616,7 +1607,9 @@ class LLMAsVerifier:
 def _render_prompt_value(value: Any) -> str:
     if isinstance(value, str):
         return value
-    if is_dataclass(value):
+    if isinstance(value, msgspec.Struct):
+        value = msgspec.to_builtins(value)
+    elif is_dataclass(value):
         value = asdict(value)
     if isinstance(value, Mapping):
         return json.dumps(value, ensure_ascii=True, indent=2, sort_keys=True)

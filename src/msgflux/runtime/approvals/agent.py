@@ -7,7 +7,6 @@ import json
 import time
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any, Mapping
 
@@ -68,8 +67,7 @@ def _approval_arguments(definition, arguments, *, dispatch_mode=None):
     return visible_arguments, selected_dispatch
 
 
-@dataclass(frozen=True)
-class AgentApprovals:
+class AgentApprovals(msgspec.Struct, frozen=True):
     """Approval rules for executable tools; versions are owned by the host."""
 
     store: ApprovalStore
@@ -92,7 +90,7 @@ class AgentApprovals:
             require_name(name): require_name(revision)
             for name, revision in self.tools.items()
         }
-        object.__setattr__(self, "tools", MappingProxyType(tools))
+        msgspec.structs.force_setattr(self, "tools", MappingProxyType(tools))
 
     def binding(
         self, library, intent, *, arguments=None, change=None, dispatch_mode=None

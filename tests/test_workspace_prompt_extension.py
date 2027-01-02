@@ -3,7 +3,7 @@ import asyncio
 import json
 import os
 import re
-from dataclasses import replace
+from msgspec.structs import replace
 from typing import Any
 from unittest.mock import Mock
 

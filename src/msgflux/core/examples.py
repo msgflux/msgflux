@@ -1,11 +1,11 @@
-from dataclasses import dataclass, field
 from typing import Any, List, Mapping, Optional, Union
+
+import msgspec
 
 from msgflux.utils.xml import apply_xml_tags
 
 
-@dataclass
-class Example:
+class Example(msgspec.Struct):
     """Represents a single example for a LM.
 
     Args:
@@ -26,12 +26,14 @@ class Example:
     reasoning: Optional[str] = None
     title: Optional[str] = None
     topic: Optional[str] = None
-    _inputs_needs_transform: bool = field(init=False)
-    _labels_needs_transform: bool = field(init=False)
 
-    def __post_init__(self):
-        self._inputs_needs_transform = isinstance(self.inputs, dict)
-        self._labels_needs_transform = isinstance(self.labels, dict)
+    @property
+    def _inputs_needs_transform(self) -> bool:
+        return isinstance(self.inputs, dict)
+
+    @property
+    def _labels_needs_transform(self) -> bool:
+        return isinstance(self.labels, dict)
 
     def transform(
         self,

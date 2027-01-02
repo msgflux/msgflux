@@ -1,7 +1,7 @@
 """Restart adoption validates the saved batch without settling decisions."""
 
 import asyncio
-from dataclasses import replace
+from msgspec.structs import replace
 
 import pytest
 

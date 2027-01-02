@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import re
 from copy import deepcopy
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping
 
 import msgspec
@@ -21,8 +20,7 @@ _RUNTIME_KEY = "runtime"
 _NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 
 
-@dataclass(frozen=True)
-class ContextScopeCommand:
+class ContextScopeCommand(msgspec.Struct, frozen=True):
     """Typed command emitted by a scope tool and applied at a settled boundary."""
 
     action: str
@@ -38,8 +36,7 @@ class ContextScopeCommand:
         }
 
 
-@dataclass(frozen=True)
-class ScopeTransition:
+class ScopeTransition(msgspec.Struct, frozen=True):
     action: str
     scope: str
     branch_id: str

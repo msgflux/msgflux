@@ -10,7 +10,6 @@ from msgflux.runtime import AgentWorkspace
 
 import asyncio
 import os
-from dataclasses import dataclass
 from pathlib import Path
 
 import msgspec
@@ -34,8 +33,7 @@ from msgflux.runtime import (
 from msgflux.tools.builtin import BashTool
 
 
-@dataclass(frozen=True)
-class _ProviderCase:
+class _ProviderCase(msgspec.Struct, frozen=True):
     name: str
     model_path: str
     api_mode: str

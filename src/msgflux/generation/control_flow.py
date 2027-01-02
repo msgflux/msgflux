@@ -1,14 +1,14 @@
 from abc import abstractmethod
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Dict, List, Mapping, Optional, Tuple
+
+import msgspec
 
 if TYPE_CHECKING:
     from msgflux.nn.modules.tool import ToolResponses
     from msgflux.tools.catalog import ToolCatalogView
 
 
-@dataclass
-class ToolFlowResult:
+class ToolFlowResult(msgspec.Struct):
     """Result of a tool flow iteration.
 
     Attributes:

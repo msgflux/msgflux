@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import replace
 from threading import RLock
 from typing import Literal
 
 import msgspec
+from msgspec.structs import replace
 
 from msgflux.runtime.permissions import (
     PermissionSet,

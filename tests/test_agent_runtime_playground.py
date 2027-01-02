@@ -9,7 +9,7 @@ import json
 import subprocess
 import sys
 from copy import deepcopy
-from dataclasses import replace
+from msgspec.structs import replace
 from pathlib import Path
 from unittest.mock import AsyncMock
 

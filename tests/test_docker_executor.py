@@ -3,7 +3,7 @@ import asyncio
 import os
 import shutil
 import subprocess
-from dataclasses import replace
+from msgspec.structs import replace
 from uuid import uuid4
 
 import pytest
@@ -306,7 +306,7 @@ async def test_real_agent_stream_checkpoints_only_offload_reference(
     docker_scope, tmp_path
 ):
     from unittest.mock import AsyncMock, Mock
-    from dataclasses import replace
+    from msgspec.structs import replace
     import msgspec
     from msgflux.data.stores import SQLiteCheckpointStore
     from msgflux.models.response import ModelResponse

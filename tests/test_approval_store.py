@@ -3,7 +3,7 @@ import json
 import multiprocessing
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import FrozenInstanceError, asdict, replace
+import msgspec
 
 import pytest
 
@@ -86,11 +86,11 @@ def test_lifecycle_and_idempotency(journal):
         "consumed",
     ]
     assert [event.revision for event in store.events("tools", "request")] == [1, 2, 3]
-    with pytest.raises(FrozenInstanceError):
+    with pytest.raises(AttributeError):
         consumed.status = "approved"
-    with pytest.raises(FrozenInstanceError):
+    with pytest.raises(AttributeError):
         consumed.binding.principal = "admin"
-    assert "secret-value" not in json.dumps(asdict(consumed))
+    assert "secret-value" not in json.dumps(msgspec.to_builtins(consumed))
     assert "private-name" not in repr(store.events("tools", "request"))
 
 
@@ -260,8 +260,8 @@ def test_live_authority_is_required_even_after_approval(journal):
     approve(store, binding)
     scopes = [
         ExecutionScope(**scope_for(binding).to_dict()),
-        replace(scope_for(binding), permissions=PermissionSet()),
-        replace(scope_for(binding), principal="other"),
+        msgspec.structs.replace(scope_for(binding), permissions=PermissionSet()),
+        msgspec.structs.replace(scope_for(binding), principal="other"),
     ]
     for scope in scopes:
         with execution_context(scope=scope):

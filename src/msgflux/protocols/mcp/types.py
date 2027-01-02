@@ -1,11 +1,11 @@
 """MCP type definitions."""
 
-from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
+import msgspec
 
-@dataclass
-class MCPResource:
+
+class MCPResource(msgspec.Struct):
     """Represents an MCP resource."""
 
     uri: str
@@ -15,8 +15,7 @@ class MCPResource:
     annotations: Optional[Dict[str, Any]] = None
 
 
-@dataclass
-class MCPTool:
+class MCPTool(msgspec.Struct):
     """Represents an MCP tool."""
 
     name: str
@@ -28,8 +27,7 @@ class MCPTool:
     icons: Optional[List[Dict[str, Any]]] = None
 
 
-@dataclass
-class MCPPrompt:
+class MCPPrompt(msgspec.Struct):
     """Represents an MCP prompt."""
 
     name: str
@@ -37,8 +35,7 @@ class MCPPrompt:
     arguments: Optional[List[Dict[str, Any]]] = None
 
 
-@dataclass
-class MCPContent:
+class MCPContent(msgspec.Struct):
     """Represents MCP content block."""
 
     type: str
@@ -51,8 +48,7 @@ class MCPContent:
     raw: Optional[Dict[str, Any]] = None
 
 
-@dataclass
-class MCPToolResult:
+class MCPToolResult(msgspec.Struct):
     """Result from tool execution."""
 
     content: List[MCPContent]

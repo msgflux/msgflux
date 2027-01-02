@@ -2,6 +2,8 @@ import json
 from dataclasses import asdict, is_dataclass
 from typing import Any, Mapping, Optional, Sequence
 
+import msgspec
+
 _STEP_KEY_ORDER = (
     "reasoning",
     "thought",
@@ -136,7 +138,9 @@ def _format_section(title: str, value: Any) -> str:
 def _render_value(value: Any) -> str:
     if isinstance(value, str):
         return value
-    if is_dataclass(value):
+    if isinstance(value, msgspec.Struct):
+        value = msgspec.to_builtins(value)
+    elif is_dataclass(value):
         value = asdict(value)
     if isinstance(value, Mapping):
         return json.dumps(value, ensure_ascii=True, indent=2, sort_keys=True)

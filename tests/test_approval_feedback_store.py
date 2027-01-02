@@ -1,7 +1,7 @@
 import json
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+import msgspec
 
 import pytest
 
@@ -245,11 +245,11 @@ def test_legacy_records_and_events_default_feedback_to_none():
     assert legacy_record.feedback is None
     assert legacy_event.feedback is None
     # Legacy JSON without the new keys decodes the same way.
-    payload = asdict(legacy_record)
+    payload = msgspec.to_builtins(legacy_record)
     payload.pop("feedback")
-    payload["binding"] = asdict(binding)
+    payload["binding"] = msgspec.to_builtins(binding)
     assert ApprovalRecord(**{**payload, "binding": binding}).feedback is None
-    event_payload = asdict(legacy_event)
+    event_payload = msgspec.to_builtins(legacy_event)
     event_payload.pop("feedback")
     assert ApprovalEvent(**event_payload).feedback is None
 

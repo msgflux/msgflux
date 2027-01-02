@@ -12,7 +12,7 @@ Lifecycle payloads are frozen `msgspec.Struct` records. When migrating an
 extension, switch the hook's `replace` import from `dataclasses` to
 `msgspec.structs`. Use `msgspec.structs.asdict(ctx)` for a shallow field
 mapping. Nested objects are shared, so copy any mapping you need to edit.
-`ctx.scope` remains an `ExecutionScope` dataclass.
+`ctx.scope` is an `ExecutionScope` `msgspec.Struct`.
 
 ```python
 from msgspec.structs import replace

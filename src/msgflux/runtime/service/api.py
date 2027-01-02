@@ -7,13 +7,13 @@ import contextvars
 import inspect
 from collections.abc import Callable
 from contextlib import ExitStack, aclosing, asynccontextmanager
-from dataclasses import replace
 from functools import partial
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import msgspec
+from msgspec.structs import replace
 from opentelemetry.trace import SpanContext
 
 from msgflux._private.checkpoint_handoff import HistoryHandoff, current_handoff

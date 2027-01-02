@@ -8,8 +8,9 @@ import math
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager, nullcontext
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal
+
+import msgspec
 
 from msgflux.runtime.abort import AbortSignal, await_with_abort
 from msgflux.runtime.agent_run import get_agent_run
@@ -38,8 +39,7 @@ if TYPE_CHECKING:
     from msgflux.runtime.workspace.changes import WorkspaceEditor
 
 
-@dataclass(frozen=True)
-class ProcessRequest:
+class ProcessRequest(msgspec.Struct, frozen=True):
     """Explicit argv, virtual cwd and limits; executor owns environment policy."""
 
     argv: tuple[str, ...]
@@ -57,8 +57,8 @@ class ProcessRequest:
             or any(not isinstance(arg, str) or "\0" in arg for arg in argv)
         ):
             raise ValueError("argv must contain a program and valid string arguments")
-        object.__setattr__(self, "argv", argv)
-        object.__setattr__(self, "cwd", workspace_path(self.cwd))
+        msgspec.structs.force_setattr(self, "argv", argv)
+        msgspec.structs.force_setattr(self, "cwd", workspace_path(self.cwd))
         if (
             isinstance(self.timeout_seconds, bool)
             or not isinstance(self.timeout_seconds, (int, float))
@@ -70,8 +70,7 @@ class ProcessRequest:
             raise ValueError("max_output_bytes must be a positive integer")
 
 
-@dataclass(frozen=True)
-class ProcessResult:
+class ProcessResult(msgspec.Struct, frozen=True):
     returncode: int
     stdout: bytes = b""
     stderr: bytes = b""
@@ -156,18 +155,44 @@ class ProcessExecutor(ABC):
         raise NotImplementedError
 
 
-@dataclass(frozen=True)
-class ExecutionEnvironment:
+class ExecutionEnvironment(msgspec.Struct, frozen=True, eq=False):
     filesystem: WorkspaceFilesystem
     process_executor: ProcessExecutor | None = None
-    requirements: SandboxRequirements = field(
+    requirements: SandboxRequirements = msgspec.field(
         default_factory=lambda: SandboxRequirements(
             {"filesystem", "network", "process", "resource_limits"}
         )
     )
-    binding: WorkspaceBinding | None = field(default=None, repr=False, compare=False)
-    write_guarantee: WriteGuarantee = field(default="atomic_compare", kw_only=True)
-    max_edit_bytes: int = field(default=1_000_000, kw_only=True)
+    binding: WorkspaceBinding | None = None
+    write_guarantee: WriteGuarantee = "atomic_compare"
+    max_edit_bytes: int = 1_000_000
+
+    def _public_fields(self):
+        return (
+            self.filesystem,
+            self.process_executor,
+            self.requirements,
+            self.write_guarantee,
+            self.max_edit_bytes,
+        )
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            type(other) is ExecutionEnvironment
+            and self._public_fields() == other._public_fields()
+        )
+
+    def __hash__(self) -> int:
+        return hash(self._public_fields())
+
+    def __repr__(self) -> str:
+        return (
+            f"ExecutionEnvironment(filesystem={self.filesystem!r}, "
+            f"process_executor={self.process_executor!r}, "
+            f"requirements={self.requirements!r}, "
+            f"write_guarantee={self.write_guarantee!r}, "
+            f"max_edit_bytes={self.max_edit_bytes!r})"
+        )
 
     def __post_init__(self):  # noqa: C901
         if type(self.max_edit_bytes) is not int or self.max_edit_bytes <= 0:

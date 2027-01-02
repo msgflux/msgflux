@@ -10,13 +10,13 @@ import shutil
 import subprocess
 import sys
 import tomllib
-from dataclasses import dataclass
 from html.parser import HTMLParser
 from importlib.metadata import distribution
 from pathlib import Path
 from urllib.parse import unquote, urlsplit, urlunsplit
 
 import httpx2
+import msgspec
 from packaging.requirements import Requirement
 from packaging.specifiers import SpecifierSet
 from packaging.utils import (
@@ -158,8 +158,7 @@ def latest_version(*, prereleases: bool, index_url: str = _DEFAULT_INDEX) -> str
     return str(max(versions))
 
 
-@dataclass(frozen=True)
-class ToolInstallation:
+class ToolInstallation(msgspec.Struct, frozen=True):
     uv: str
     executable: Path
     extras: tuple[str, ...] = ()

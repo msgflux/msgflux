@@ -85,23 +85,22 @@ import keyword
 import mimetypes
 import re
 import urllib.request
-from dataclasses import dataclass, field
 from pathlib import Path
 from textwrap import wrap
 from tokenize import COMMENT, NAME, NUMBER, OP, STRING, TokenError, generate_tokens
 
+import msgspec
 
-@dataclass(frozen=True)
-class CodeBlock:
+
+class CodeBlock(msgspec.Struct, frozen=True):
     title: str
     subtitle: str
     code: str
-    green_lines: frozenset[int] = field(default_factory=frozenset)
-    red_lines: frozenset[int] = field(default_factory=frozenset)
+    green_lines: frozenset[int] = msgspec.field(default_factory=frozenset)
+    red_lines: frozenset[int] = msgspec.field(default_factory=frozenset)
 
 
-@dataclass(frozen=True)
-class RenderLine:
+class RenderLine(msgspec.Struct, frozen=True):
     text: str
     directive: str | None
     source_line_number: int

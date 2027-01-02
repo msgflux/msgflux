@@ -1,9 +1,9 @@
 import re
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 import httpx2
+import msgspec
 
 from msgflux.core.dotdict import dotdict
 from msgflux.data.retrievers.base import BaseRetriever
@@ -15,8 +15,7 @@ WhenKind = Literal["now", "future", "past"]
 LocationSource = Literal["coordinates", "geocoding"]
 
 
-@dataclass(frozen=True)
-class ResolvedLocation:
+class ResolvedLocation(msgspec.Struct, frozen=True):
     input: str
     latitude: float
     longitude: float
@@ -24,16 +23,14 @@ class ResolvedLocation:
     source: LocationSource
 
 
-@dataclass(frozen=True)
-class ResolvedWhen:
+class ResolvedWhen(msgspec.Struct, frozen=True):
     input: str
     target: datetime
     kind: WhenKind
     clamped: bool = False
 
 
-@dataclass
-class CacheEntry:
+class CacheEntry(msgspec.Struct):
     value: Any
     expires_at: datetime
 

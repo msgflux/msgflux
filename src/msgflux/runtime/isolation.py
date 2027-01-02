@@ -1,6 +1,6 @@
 """Isolation capability negotiation, not an operating-system sandbox."""
 
-from dataclasses import dataclass, field
+import msgspec
 
 _MECHANISMS = frozenset({"filesystem", "network", "process", "resource_limits"})
 
@@ -14,22 +14,20 @@ def _mechanisms(values):
     return result
 
 
-@dataclass(frozen=True)
-class SandboxRequirements:
-    mechanisms: frozenset[str] = field(default_factory=frozenset)
+class SandboxRequirements(msgspec.Struct, frozen=True):
+    mechanisms: frozenset[str] = msgspec.field(default_factory=frozenset)
 
     def __post_init__(self):
-        object.__setattr__(self, "mechanisms", _mechanisms(self.mechanisms))
+        msgspec.structs.force_setattr(self, "mechanisms", _mechanisms(self.mechanisms))
 
 
-@dataclass(frozen=True)
-class SandboxCapabilities:
+class SandboxCapabilities(msgspec.Struct, frozen=True):
     """Trusted backend declarations; a successful check is not enforcement."""
 
-    mechanisms: frozenset[str] = field(default_factory=frozenset)
+    mechanisms: frozenset[str] = msgspec.field(default_factory=frozenset)
 
     def __post_init__(self):
-        object.__setattr__(self, "mechanisms", _mechanisms(self.mechanisms))
+        msgspec.structs.force_setattr(self, "mechanisms", _mechanisms(self.mechanisms))
 
     def require(self, requirements: SandboxRequirements) -> None:
         if not isinstance(requirements, SandboxRequirements):
